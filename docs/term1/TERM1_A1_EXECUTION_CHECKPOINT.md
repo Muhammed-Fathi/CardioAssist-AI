@@ -1,6 +1,8 @@
 # Term 1 Candidate A — execution checkpoint
 
-Documentation-only proposal; no authorization or admission. Stage branch `arena/3d447541-cardioassist-ai` targets `delivery/term1-prototype`, based on `070aff26aaadf58757c10b2902f655d8feae26b7`. PR #149 merged at that baseline; the tested pre-merge commit `edc410cd176cbfd87ec05e7b66666c1576cf9919` is not an ancestor of the merge commit, but their tree IDs are identical (`68d238dea2a1ad01adc1768e9f5c75029712a559`). The accelerated readiness package at `213445dcc73507cc8703f2a4a6f074b4e3544039` is a historical planning reference, not a controlling contract; its earlier PR state is superseded by the actual merge.
+Stage branch `arena/3d447541-cardioassist-ai` targets `delivery/term1-prototype`, based on `070aff26aaadf58757c10b2902f655d8feae26b7`. PR #149 merged at that baseline. **Ancestry correction:** the earlier checkpoint incorrectly said tested commit `edc410cd176cbfd87ec05e7b66666c1576cf9919` was not an ancestor. The execution checkout was shallow (`git rev-parse --is-shallow-repository` returned `true`) and treated the baseline as a boundary. GitHub's commit API listed the merge parents as `5c96a2b9d5438b6600cf5eebebb70294fdeeadad` and `edc410cd176cbfd87ec05e7b66666c1576cf9919`. After `git fetch --deepen=1 --no-tags origin delivery/term1-prototype`, `git show --no-patch --format='%P' 070aff26aaadf58757c10b2902f655d8feae26b7` confirmed both direct parents and `git merge-base --is-ancestor edc410cd176cbfd87ec05e7b66666c1576cf9919 070aff26aaadf58757c10b2902f655d8feae26b7` exited 0. Both trees are `68d238dea2a1ad01adc1768e9f5c75029712a559`. No history was rewritten. The accelerated readiness package at `213445dcc73507cc8703f2a4a6f074b4e3544039` is a historical planning reference, not a controlling contract; its earlier PR state is superseded by the actual merge.
+
+The owner posted the exact baseline-bound A1 grant on PR #150 [comment 7289705347](https://github.com/Muhammed-Fathi/CardioAssist-AI/pull/150#issuecomment-7289705347), explicitly reserving A2, A3, B, exceptions, C3–C5 and merge. A1 is authorized; actual bundle admission is not established.
 
 ## Exact reuse and boundaries
 
@@ -17,15 +19,19 @@ Documentation-only proposal; no authorization or admission. Stage branch `arena/
 
 ## Review points and blockers
 
-- **A1 pending:** no runtime changes or private-artifact access before the human owner's literal A1 grant on this stage PR. A2, A3, B and exceptions are not inferred from A1 or SAFE_SCOPE.
+- **A1 granted:** the owner posted the literal baseline-bound grant on PR #150. A2, A3, B and exceptions are not inferred from A1 or SAFE_SCOPE; no private artifact may be accessed in Arena.
 - **Actual bundle admission and producer compatibility unverified:** only the owner can test the private bundle locally after the appropriate grant; stop if identity or pins do not match, without retraining or substituting a model.
-- **Publication barrier:** the accepted SAFE_SCOPE `tr_result_insert_forbidden` unconditionally refuses inserts. It remains intact during A1 disabled preparation; any later publication/trigger migration needs explicit A3 and separately reviewed implementation, not a silent weakening.
+- **Publication barrier / exact-tree binding:** the accepted SAFE_SCOPE `tr_result_insert_forbidden` unconditionally refuses inserts. It remains intact during A1 disabled preparation. Before an A2 candidate, independently review how a pre-reviewed, A2-tree-bound future migration/activation procedure can preserve this barrier until a separately verified A3 grant, preserve startup trigger verification and populated-database upgrades, and enable publication without requiring an unreviewed code change after A2. This is an unresolved design, not authorization to implement a migration or weaken the barrier.
 - **Numerical verification:** existing exact coalition oracle must be checked for independence from the computation under test; stop and request review if a genuinely independent oracle cannot be obtained without changing preserved algorithms.
 
-## Exact proposed owner A1 token (not yet granted)
+## Exact owner A1 token (posted on PR #150)
 
 ```text
 AUTHORIZE-TERM1-A1-REAL-CLEVELAND-REUSE-V1: Authorize isolated 127.0.0.1 worker IPC adapter design (standalone CLI verify-only vs POST /internal/ai/v1/infer activate) and owner-local verification for historical Cleveland D-047 bundle cai_real_cleveland_d047_20261027T070610Z_deffa577 (model cai_real_da-a2_da_a2_resting_v1 v0.2.0, panel da_a2_resting_v1 v1.0.0) on delivery/term1-prototype at commit 070aff26aaadf58757c10b2902f655d8feae26b7 under proposed RD-09-TERM1-EDU-DEMO-V1. Educational local demo only; no retraining, no clinical use, no Gate PT closure, no legacy mock or offline diagnostic scope change.
 ```
 
-The proposed token is the existing draft with its exact baseline substituted. It is not a ratification of RD-09 or the OCR exception, A2 evidence, A3 activation, B display, or a merge authorization.
+The owner posted this token with the exact baseline substituted. It is not a ratification of RD-09 or the OCR exception, A2 evidence, A3 activation, B display, or a merge authorization.
+
+## A1 work in progress — not an A2 candidate
+
+Added `backend/app/term1_c2/coalition_oracle.py`, an independent five-feature permutation-definition Shapley oracle operating on caller-supplied coalition values, and `tests/backend/term1_c2/test_coalition_oracle.py`, synthetic additive/interaction and malformed-value unit tests. This is not connected to a model or verification CLI. `python -m unittest tests.backend.term1_c2.test_coalition_oracle -v`: 3 tests passed, exit 0. The environment lacked `numpy`, so no research numerical suite was run. No AI worker, A2 CLI, backend adapter, model-output verification, owner-local procedure or broad regression evidence is complete yet. No bundle was accessed and no inference was activated.
