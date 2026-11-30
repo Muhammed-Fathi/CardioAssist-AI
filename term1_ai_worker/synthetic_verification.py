@@ -5,7 +5,7 @@ records, artifact paths, DB writes, or output publication are accepted here.
 """
 from __future__ import annotations
 
-from backend.app.term1_c2.independent_checks import verify_numerics
+from term1_ai_worker.independent_checks import verify_numerics
 
 
 def _fixtures():

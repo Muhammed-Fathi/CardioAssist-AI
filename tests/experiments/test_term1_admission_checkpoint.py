@@ -2,7 +2,7 @@
 from unittest.mock import Mock
 import pytest
 
-from backend.app.term1_c2 import verify_local_bundle as cli
+from term1_ai_worker import verify_local_bundle as cli
 
 
 @pytest.fixture

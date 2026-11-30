@@ -11,7 +11,7 @@ from ai.calibration import OofLogisticCalibrator
 from ai.explainability import ShapBackgroundReference, explain_clinical_instance
 from ai.panels import DA_A2_RESTING_PANEL, validate_clinical_record
 from ai.preprocessing import FoldSafeClinicalPreprocessor
-from backend.app.term1_c2.independent_checks import verify_numerics
+from term1_ai_worker.independent_checks import verify_numerics
 
 
 def _case(slope=-1.5, missing=False):
@@ -98,7 +98,7 @@ def test_nonfinite_calibration_refused():
 def _untrained_synthetic_predictor():
     from ai.inference import ResearchCadPredictor
     from ai.training import FoldEnsembleMember
-    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    from term1_ai_worker.synthetic_verification import verify_fixed_synthetic_fixtures
     prepared, _, _ = _case(slope=1.2)
     model = {'model_id': prepared.model_id, 'model_version': prepared.model_version,
              'protocol_id': prepared.protocol_id, 'selected_model_family': prepared.model_family,
@@ -113,7 +113,7 @@ def _untrained_synthetic_predictor():
 
 
 def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
-    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    from term1_ai_worker.synthetic_verification import verify_fixed_synthetic_fixtures
     outcome = verify_fixed_synthetic_fixtures(_untrained_synthetic_predictor())
     assert outcome['fixture_count'] == 4
     assert [item['status'] for item in outcome['fixtures']] == ['VERIFIED', 'VERIFIED', 'ABSTAINED_OPTIONAL_FIELD_MISSING', 'ABSTAINED_OPTIONAL_FIELD_MISSING']
@@ -122,7 +122,7 @@ def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
 
 def test_lime_failed_policy_withholds_weights(monkeypatch):
     import ai.lime_quality
-    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    from term1_ai_worker.synthetic_verification import verify_fixed_synthetic_fixtures
     strict = ai.lime_quality.LimeQualityPolicy(min_effective_samples=1000000)
     monkeypatch.setattr(ai.lime_quality, 'LimeQualityPolicy', lambda: strict)
     outcome = verify_fixed_synthetic_fixtures(_untrained_synthetic_predictor())
@@ -130,7 +130,7 @@ def test_lime_failed_policy_withholds_weights(monkeypatch):
 
 
 def test_verification_boundary_refuses_non_synthetic_input(monkeypatch):
-    import backend.app.term1_c2.synthetic_verification as verification
+    import term1_ai_worker.synthetic_verification as verification
     predictor = _untrained_synthetic_predictor()
     record = verification._fixtures()[0]
     record['synthetic'] = False
