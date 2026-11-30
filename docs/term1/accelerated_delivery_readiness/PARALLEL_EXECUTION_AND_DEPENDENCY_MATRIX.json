@@ -1,0 +1,91 @@
+{
+  "schema_version": "1.0",
+  "checkpoint": "Term 1 accelerated delivery readiness",
+  "status": "DOCUMENTATION_ONLY_PENDING_INDEPENDENT_REVIEW",
+  "baseline": {
+    "research_correction_commit": "383b2c3e3eb708ddc45f71f8706ff9d5d322ae29",
+    "accepted_prototype_base_reference": "5c96a2b9d5438b6600cf5eebebb70294fdeeadad",
+    "c2_candidate_commit_read_only": "edc410cd176cbfd87ec05e7b66666c1576cf9919",
+    "c2_candidate_branch": "review/c2-windows-ipc-stability",
+    "c2_safe_scope_acceptance": "UNCONFIRMED",
+    "c2_windows_acceptance": "UNCONFIRMED",
+    "c2_candidate_pr_lookup": "No PR returned for named head; PR #149 is OPEN/DRAFT at a different head (96e935476728ac1904b27d8b07a35574fba8f3bb); do not treat as candidate acceptance.",
+    "c2_candidate_check_runs": "GitHub check-runs API returned zero for inspected commit; no acceptance inference."
+  },
+  "global_constraints": [
+    "Only additive documentation under docs/term1/accelerated_delivery_readiness/ in this checkpoint.",
+    "No model/data artifact access, inference, training, serving activation, migration, contract, runtime, frontend, or governance changes.",
+    "Preserve MOCK_SYNTHETIC; no fabricated-score fallback; preserve C1/legacy behavior and current stage ordering.",
+    "No clinical-readiness claim; no PR #149/#141 edits or merge.",
+    "Every future implementation prompt must rebind to the latest accepted base and requires explicit authorization."
+  ],
+  "lanes": [
+    {
+      "id": "P1_REAL_AI_REUSE",
+      "priority": 1,
+      "type": "readiness",
+      "inputs": ["accepted base", "current C2 gate ledger", "A1/A2/A3 and B authorization evidence", "approved synthetic fixtures"],
+      "reuses": ["ai/inference.py", "ai/panels.py", "ai/preprocessing.py", "backend/app/artifact_admission/", "backend/app/inference/", "backend/app/term1/inference_lifecycle.py"],
+      "blocked_by": ["accepted C2 base and SAFE_SCOPE review", "independent model/artifact eligibility decision", "separate A1 then A2 then A3 evidence; B only for patient display", "exact worker/IPC and panel contract reconciliation"],
+      "parallel_with": ["P4 client contract inventory", "P5 document-only scope reconciliation"],
+      "stop_conditions": ["any gate status inferred rather than documented", "private artifact/data required in Arena", "backend loads protected artifact", "mock fallback or score leakage", "contract or candidate ancestry unclear"],
+      "deliverable": "readiness delta only; no activation"
+    },
+    {
+      "id": "P2_C3_READINESS",
+      "priority": 2,
+      "type": "readiness",
+      "inputs": ["latest accepted C2 SAFE_SCOPE base", "C3 migration/API specs", "C0 state machine and auth/idempotency rules"],
+      "reuses": ["backend/app/term1/accounts.py", "backend/app/term1/audit.py", "backend/app/term1/idempotency.py", "backend/app/term1/tx.py", "backend/app/term1/models.py", "backend/app/term1/c2_authz.py"],
+      "blocked_by": ["independent C2 acceptance", "explicit C3 implementation authorization", "frozen canonical contract and migration boundary"],
+      "parallel_with": ["P1 documentation", "P4 contract-only handoff"],
+      "stop_conditions": ["C2 not accepted", "new auth/notification architecture proposed without audit", "race/replay/assignment semantics unresolved", "C3 migration contract conflict"],
+      "deliverable": "C3 readiness map; no code"
+    },
+    {
+      "id": "P3_C4_ACCEPTANCE",
+      "priority": 3,
+      "type": "planning",
+      "inputs": ["accepted C1-C3 stage evidence", "exact-head CI and native Windows evidence", "synthetic fixtures"],
+      "blocked_by": ["C1/C2/C3 acceptance", "owner and independent review"],
+      "parallel_with": ["P1-P2 docs", "P4 handoff prep"],
+      "stop_conditions": ["mock mislabeled as real", "unavailable state hidden", "platform evidence inferred", "clinical claim or unauthorized score"],
+      "deliverable": "scenario and acceptance checklist; not executed"
+    },
+    {
+      "id": "P4_CLIENT_HANDOFF",
+      "priority": 4,
+      "type": "contract_inventory_only",
+      "inputs": ["canonical OpenAPI and shared schemas", "confirmed client ownership/platform/access", "auth and token-storage review"],
+      "blocked_by": ["canonical contract freeze", "product/team confirmation", "security and owner approval before client implementation"],
+      "parallel_with": ["P1-P3 docs"],
+      "stop_conditions": ["invented endpoint", "browser localhost call", "token logging/insecure storage", "client fabricated result", "implementation requested during docs-only checkpoint"],
+      "deliverable": "React/Flutter integration notes; no frontend edits"
+    },
+    {
+      "id": "P5_SCIENTIFIC_SCOPE",
+      "priority": 5,
+      "type": "scope_reconciliation",
+      "inputs": ["full AI Master Plan", "RD-06/RD-07/RD-09", "current decision register"],
+      "blocked_by": [],
+      "parallel_with": ["all documentation lanes"],
+      "stop_conditions": ["new real-data experiment proposed", "Issue #107 reopened without a specific evidence question", "more than one optional extension", "optional work placed on critical path"],
+      "deliverable": "scope constraints only; no extension selected"
+    }
+  ],
+  "dependency_edges": [
+    {"from": "accepted C2 SAFE_SCOPE", "to": "P2_C3_READINESS implementation", "type": "hard_gate"},
+    {"from": "A1", "to": "A2", "type": "ordered_authorization"},
+    {"from": "A2 exact-commit local verification", "to": "A3", "type": "exact_sha_gate"},
+    {"from": "A3", "to": "real inference activation", "type": "separate_gate"},
+    {"from": "B", "to": "patient research-output projection", "type": "separate_display_gate"},
+    {"from": "accepted C1-C3", "to": "P3_C4_ACCEPTANCE", "type": "hard_gate"},
+    {"from": "canonical API contract", "to": "P4_CLIENT_IMPLEMENTATION", "type": "hard_gate"},
+    {"from": "RD-06/RD-07/RD-09", "to": "all scientific claims and model work", "type": "governance_constraint"}
+  ],
+  "approval": {
+    "independent_reviewer_required": true,
+    "owner_approval_required_before_runtime_work": true,
+    "prompt_artifacts_authorize_execution": false
+  }
+}
