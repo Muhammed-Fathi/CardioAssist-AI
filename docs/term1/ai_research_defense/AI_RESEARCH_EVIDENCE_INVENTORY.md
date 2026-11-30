@@ -64,7 +64,7 @@ Different cohorts and sampling, source-specific outcome definitions (`>50%` word
 
 The selected procedure chose LR in 19/20 outer folds under the pre-registered rule: LR preferred when its inner AUROC was within 0.01 of the best family. This is partly a designed parsimony preference, not proof of universal LR superiority. Repeat SD is not a CI; no independent population variability or inferential test is represented. Prevalence is 0.4587, so AUPRC is interpreted relative to that baseline, not 0.5.
 
-Reported calibration summaries include estimable slopes in 3/4 repeats for LR and selected procedure, 3/4 RF (with instability statuses described in source). Estimable slopes do not establish good calibration; unestimated slopes must not be assigned causes without evidence. See primary report §5 for exact caveats.
+Reported calibration summaries include estimable slopes in 3/4 repeats for LR, 3/4 for RF, and 4/4 for the inner-selected procedure (with instability statuses described in source). Estimable slopes do not establish good calibration; unestimated slopes must not be assigned causes without evidence. See primary report §5 for exact caveats.
 
 ### M3a UCI-412
 
