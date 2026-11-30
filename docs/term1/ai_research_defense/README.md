@@ -12,7 +12,7 @@ Open [`AI_RESEARCH_DASHBOARD.html`](AI_RESEARCH_DASHBOARD.html) directly in a cu
 
 - [Evidence inventory](AI_RESEARCH_EVIDENCE_INVENTORY.md) — source roles, methods, implementation and limits.
 - [Defense report](AI_RESEARCH_DEFENSE_REPORT.md) — study rationale, methods, synthesis and integration story.
-- [Discussion Q&A](AI_GRADUATION_DISCUSSION_QA.md) — 25 concise examiner questions and defensible answers.
+- [Discussion Q&A](AI_GRADUATION_DISCUSSION_QA.md) — 34 concise examiner questions and defensible answers.
 - [Next-experiments proposal](AI_RESEARCH_NEXT_EXPERIMENTS_PROPOSAL.md) — R2–R4 proposals only; no execution authorized.
 - [Claim/evidence matrix](AI_RESEARCH_CLAIM_EVIDENCE_MATRIX.json) — machine-readable claim classifications and source paths.
 - [Verification report](AI_RESEARCH_VERIFICATION_REPORT.md) — exact review boundary and static checks.
@@ -25,8 +25,8 @@ Cleveland and UCI-412 are two **separate historical referred cohorts**, each wit
 
 ## Evidence vocabulary
 
-The matrix uses exactly the proposal's six classifications: `HISTORICAL_REAL_INTERNAL_EXPLORATORY`, `SOURCE_VERIFIED_IMPLEMENTATION`, `VERIFIED_SYNTHETIC_ENGINEERING`, `MAINTAINER_REPORTED`, `PROPOSED`, `BLOCKED`, and `NOT_RUN`. These seven labels describe the strength/status of each claim, not a unified quality score. "Source-verified implementation" means code/protocol inspected, not that a protected historical execution was independently rerun.
+The matrix uses exactly the proposal's seven classifications: `HISTORICAL_REAL_INTERNAL_EXPLORATORY`, `SOURCE_VERIFIED_IMPLEMENTATION`, `VERIFIED_SYNTHETIC_ENGINEERING`, `MAINTAINER_REPORTED`, `PROPOSED`, `BLOCKED`, and `NOT_RUN`. These seven labels describe the strength/status of each claim, not a unified quality score. "Source-verified implementation" means code/protocol inspected, not that a protected historical execution was independently rerun.
 
 ## Reproducible viewing
 
-There is nothing to install or run. Open the HTML from disk; all figures are hand-authored explanatory SVGs or literal representations of documented aggregates. No ROC, precision-recall, or calibration curve is supplied because admissible underlying prediction points are not in the public evidence set. The local HTML/Mardown references are relative and portable within this folder.
+There is nothing to install or run. Open the HTML from disk; all figures are hand-authored explanatory SVGs or literal representations of documented aggregates. No ROC, precision-recall, or calibration curve is supplied because admissible underlying prediction points are not in the public evidence set. The local HTML/Markdown references are relative and portable within this folder.
