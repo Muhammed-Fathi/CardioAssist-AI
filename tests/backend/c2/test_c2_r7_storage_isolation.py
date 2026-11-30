@@ -518,6 +518,36 @@ def test_restricted_storage_probe_three_phase_evidence_lifecycle_and_tamper_reje
 
     monkeypatch.setattr(Path, "open", deny_manifest_write)
 
+    # This is a simulated account lifecycle, not real NTFS evidence. On Windows
+    # exercise the actual manifest policy against simulated DACL observations
+    # before moving on to the hash and role checks. Never patch the policy itself.
+    if os.name == "nt":
+        def read_manifest_dacl(path):
+            assert path == manifest_file
+            return [], False
+
+        monkeypatch.setattr(probe, "_read_windows_dacl", read_manifest_dacl)
+        with pytest.raises(RuntimeError, match="DACL is not protected"):
+            probe._load_probe_manifest(
+                manifest_file, expected_sha256=manifest_sha, restricted_user="cai-ocr"
+            )
+
+        def read_broad_write_dacl(path):
+            assert path == manifest_file
+            return [("S-1-1-0", 0x00040000, 0)], True  # Everyone / WRITE_DAC
+
+        monkeypatch.setattr(probe, "_read_windows_dacl", read_broad_write_dacl)
+        with pytest.raises(RuntimeError, match="write/mutate rights to broad SID"):
+            probe._load_probe_manifest(
+                manifest_file, expected_sha256=manifest_sha, restricted_user="cai-ocr"
+            )
+
+        def read_protected_manifest_dacl(path):
+            assert path == manifest_file
+            return [("S-1-5-18", 0x001F01FF, 0)], True  # SYSTEM only
+
+        monkeypatch.setattr(probe, "_read_windows_dacl", read_protected_manifest_dacl)
+
     # Phase 2 rejects wrong/missing manifest SHA-256, tampered content, and self-attestation.
     with pytest.raises(RuntimeError, match="64-char"):
         probe._load_probe_manifest(
