@@ -109,3 +109,21 @@ class DisabledWorkerClient:
         except (OSError, ValueError, UnicodeError, RecursionError):
             raise WorkerUnavailable('worker_unavailable') from None
         raise WorkerUnavailable('real_ai_not_authorized')
+
+
+BINDING_FIELDS = ('assessment_id', 'attempt_id', 'generation', 'fence_token', 'worker_id',
+                  'snapshot_sha256', 'panel_id', 'panel_version', 'panel_contract_sha256',
+                  'source_contract_version', 'source_kind')
+
+
+def assert_response_binding(request: dict, response: dict) -> None:
+    """Preliminary identity echo check; never authorizes or publishes a result.
+
+    This is not full response schema or result-digest validation, and the
+    disabled client intentionally does not accept success responses.
+    """
+    if not isinstance(request, dict) or not isinstance(response, dict):
+        raise WorkerUnavailable('identity_binding_mismatch')
+    for field in BINDING_FIELDS:
+        if field not in request or field not in response or type(request[field]) is not type(response[field]) or request[field] != response[field]:
+            raise WorkerUnavailable('identity_binding_mismatch')

@@ -128,3 +128,19 @@ class TransportNegativeTests(unittest.TestCase):
             with self.subTest(response=response), patch('socket.create_connection', return_value=FakeSocket(response)):
                 with self.assertRaisesRegex(WorkerUnavailable, 'malformed_worker_response'):
                     DisabledWorkerClient('http://127.0.0.1:1234', TOKEN).probe(payload())
+
+
+class ResponseBindingTests(unittest.TestCase):
+    def test_every_binding_is_required_and_exact(self):
+        from backend.app.term1_c2.worker_client import BINDING_FIELDS, WorkerUnavailable, assert_response_binding
+        request = payload()
+        response = {field: request[field] for field in BINDING_FIELDS}
+        assert_response_binding(request, response)
+        for field in BINDING_FIELDS:
+            changed = dict(response)
+            changed[field] = 'wrong'
+            with self.subTest(field=field), self.assertRaisesRegex(WorkerUnavailable, 'identity_binding_mismatch'):
+                assert_response_binding(request, changed)
+        response['generation'] = False
+        with self.assertRaisesRegex(WorkerUnavailable, 'identity_binding_mismatch'):
+            assert_response_binding(request, response)
