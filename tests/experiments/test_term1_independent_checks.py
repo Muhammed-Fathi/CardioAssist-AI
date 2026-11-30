@@ -95,7 +95,7 @@ def test_nonfinite_calibration_refused():
         verify_numerics(predictor=predictor, payload=payload, result=result)
 
 
-def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
+def _untrained_synthetic_predictor():
     from ai.inference import ResearchCadPredictor
     from ai.training import FoldEnsembleMember
     from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
@@ -109,7 +109,21 @@ def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
     predictor = ResearchCadPredictor(descriptor=descriptor, preprocessor=prepared._preprocessor,
         estimator=prepared._estimator, calibrator=prepared._calibrator,
         shap_background=prepared._shap_background, fold_ensemble=(member,))
-    outcome = verify_fixed_synthetic_fixtures(predictor)
+    return predictor
+
+
+def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
+    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    outcome = verify_fixed_synthetic_fixtures(_untrained_synthetic_predictor())
     assert outcome['fixture_count'] == 4
     assert [item['status'] for item in outcome['fixtures']] == ['VERIFIED', 'VERIFIED', 'ABSTAINED_OPTIONAL_FIELD_MISSING', 'ABSTAINED_OPTIONAL_FIELD_MISSING']
     assert all(item['repeatable'] and item['coalitions_evaluated'] == 32 for item in outcome['fixtures'][:2])
+
+
+def test_lime_failed_policy_withholds_weights(monkeypatch):
+    import ai.lime_quality
+    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    strict = ai.lime_quality.LimeQualityPolicy(min_effective_samples=1000000)
+    monkeypatch.setattr(ai.lime_quality, 'LimeQualityPolicy', lambda: strict)
+    outcome = verify_fixed_synthetic_fixtures(_untrained_synthetic_predictor())
+    assert all(item['lime_status'] == 'WITHHELD_QUALITY_NOT_MET' for item in outcome['fixtures'][:2])

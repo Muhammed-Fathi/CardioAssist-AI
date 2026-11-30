@@ -65,7 +65,12 @@ def verify_numerics(*, predictor, payload, result) -> dict:
     fields = tuple(prep.field_transforms)
     slices = tuple(tuple(f.slice_indices) for f in fields)
     indices = tuple(index for group in slices for index in group)
-    if tuple(f.name for f in fields) != FEATURES or sorted(indices) != list(range(prep.n_encoded_features)):
+    if (tuple(f.name for f in fields) != FEATURES
+            or sorted(indices) != list(range(prep.n_encoded_features))
+            or any(not group for group in slices)
+            or any(tuple(prep.encoded_feature_names[index] for index in field.slice_indices) != tuple(field.encoded_columns)
+                   or any(not name.startswith(field.name + "__") for name in field.encoded_columns)
+                   for field in fields)):
         raise ValueError("encoded feature lineage mismatch")
     record = validate_clinical_record(payload, panel, require_synthetic=True)
     encoded = np.asarray(prep.transform(record.as_row_array()), dtype=np.float64)
@@ -86,7 +91,8 @@ def verify_numerics(*, predictor, payload, result) -> dict:
         logits = np.asarray(estimator.decision_function(hybrid), dtype=np.float64)
         if logits.shape != (len(hybrid),) or not np.isfinite(logits).all():
             raise ValueError("invalid model output")
-        calibrated = intercept + slope * logits
+        with np.errstate(over="ignore", invalid="ignore"):
+            calibrated = intercept + slope * logits
         if not np.isfinite(calibrated).all():
             raise ValueError("non-finite calibration output")
         coalition_values.append(math.fsum(float(x) / len(calibrated) for x in calibrated))

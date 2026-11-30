@@ -87,3 +87,30 @@ def test_symlinked_trusted_root_refused(operator_config, tmp_path):
     operator_config['CARDIOASSIST_LOCAL_TRUSTED_ROOT'] = str(link)
     with pytest.raises(cli.Refusal, match='operator_path_invalid'):
         cli.check_admission(operator_config)
+
+
+def test_synthetic_quarantine_refuses_before_deserialization(operator_config, monkeypatch):
+    import ai.inference
+    from ai.errors import BundleIntegrityError
+    from pathlib import Path
+    marker = Path(operator_config['CARDIOASSIST_LOCAL_BUNDLE_DIR']) / 'QUARANTINED_DO_NOT_TRUST.json'
+    marker.write_text('{}')
+    load = Mock(side_effect=AssertionError('must not deserialize'))
+    monkeypatch.setattr(ai.inference.ResearchCadPredictor, 'from_verified_bundle', load)
+    with pytest.raises(BundleIntegrityError) as failure:
+        cli.check_admission(operator_config)
+    assert failure.value.code == 'bundle_quarantined_not_accepted'
+    load.assert_not_called()
+
+
+def test_identity_mismatch_refuses_before_deserialization(operator_config, monkeypatch):
+    import ai.packaging
+    import ai.diagnostic_inference
+    import ai.inference
+    monkeypatch.setattr(ai.packaging, 'verify_trusted_local_bundle', Mock(return_value=object()))
+    monkeypatch.setattr(ai.diagnostic_inference, 'verify_accepted_bundle_identity', Mock(side_effect=ValueError('synthetic identity mismatch')))
+    load = Mock(side_effect=AssertionError('must not deserialize'))
+    monkeypatch.setattr(ai.inference.ResearchCadPredictor, 'from_verified_bundle', load)
+    with pytest.raises(ValueError, match='identity mismatch'):
+        cli.check_admission(operator_config)
+    load.assert_not_called()
