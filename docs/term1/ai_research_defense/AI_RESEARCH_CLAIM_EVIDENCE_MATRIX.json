@@ -1,0 +1,246 @@
+{
+  "matrix_version": "1.0.0",
+  "title": "CardioAssist-AI Term 1 research claim/evidence matrix",
+  "evidence_snapshot_commit": "0e8109f3dcffee6b4c6bfc6b6c276e7163ffea41",
+  "created_for": "R0/R1 additive documentation checkpoint",
+  "not_a_rerun": true,
+  "classification_vocabulary": [
+    "HISTORICAL_REAL_INTERNAL_EXPLORATORY",
+    "SOURCE_VERIFIED_IMPLEMENTATION",
+    "VERIFIED_SYNTHETIC_ENGINEERING",
+    "MAINTAINER_REPORTED",
+    "PROPOSED",
+    "BLOCKED",
+    "NOT_RUN"
+  ],
+  "claims": [
+    {
+      "id": "DS-CLE-01",
+      "claim": "D-047 concerns a historical Cleveland UCI-45 cohort of 303 records, reported as 139 positive and 164 negative.",
+      "classification": ["HISTORICAL_REAL_INTERNAL_EXPLORATORY", "MAINTAINER_REPORTED"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§§1.2, 2.1", "evidence_commit": "146122b7e20447c4a635215a34f6db47a5efefbb", "basis": "Existing report labels counts as maintainer-reported; repo code/protocol checked there."}],
+      "limitation": "Protected source records and original local outputs were not opened or rerun in this checkpoint."
+    },
+    {
+      "id": "DS-CLE-02",
+      "claim": "D-047's five source fields are age, sex, cp, trestbps and restecg; reference-coded LR uses eight slope coefficients.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "HISTORICAL_REAL_INTERNAL_EXPLORATORY"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§2.2"}, {"path": "research/experiments/cleveland_d047_exploratory_plan.v0.1.json", "section": "feature/parameter contract"}],
+      "limitation": "Source-defined panel is not proof of per-record pre-angiography acquisition."
+    },
+    {
+      "id": "DS-U412-01",
+      "claim": "M3a concerns a separate historical 303-person UCI-412 cohort, 216 CAD and 87 Normal, with a 16-field registered panel.",
+      "classification": ["HISTORICAL_REAL_INTERNAL_EXPLORATORY", "MAINTAINER_REPORTED", "SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§4.1, 4.2, 4.4", "evidence_commit": "f859cf63efd31b7f88eaeeed69b5cc3606288727", "basis": "Counts are supplied sanitized maintainer aggregates; source/panel specification inspected."}],
+      "limitation": "UCI-412 is not pooled with Cleveland; fields and timing remain source-specific."
+    },
+    {
+      "id": "GOV-U412-01",
+      "claim": "Repository governance records at the evidence snapshot keep D-048/M3a proposed/not authorized, although a later synthesis records maintainer-reported aggregates from a historical run.",
+      "classification": ["BLOCKED", "MAINTAINER_REPORTED"],
+      "evidence": [{"path": "AGENTS.md", "section": "M3a context / D-048 status"}, {"path": "docs/DECISIONS.md", "section": "D-048"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§4.1, 4.5"}],
+      "limitation": "This package does not resolve or retroactively legitimize the governance discrepancy. Owner review is required before asserting authorization."
+    },
+    {
+      "id": "DS-U411-01",
+      "claim": "UCI-411 is not an independent 303-person external cohort for UCI-412; it is an extension with angiography-related artery fields.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "BLOCKED"],
+      "evidence": [{"path": "docs/research/next_phase/RH02_PRIMARY_SOURCE_ADMISSIBILITY_2026_11_19.md", "section": "§§1–2, PS-411 / Q-09"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§7.5"}],
+      "limitation": "No independent evaluation role is supported; source metadata and repository's local same-participant audit are not row-level evidence reproduced here."
+    },
+    {
+      "id": "DS-POOL-01",
+      "claim": "Cleveland and UCI-412 results must not be pooled or ranked head-to-head because participants, source populations, predictors and endpoint wording differ and compatibility is unresolved.",
+      "classification": ["BLOCKED", "SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§1.2, 6–7"}],
+      "limitation": "This is a governance/scientific comparability constraint, not a numerical conclusion about which model is better."
+    },
+    {
+      "id": "OUTCOME-01",
+      "claim": "Cleveland source outcome uses num=0 versus num=1–4 and UCI-412 uses Cath Cad versus Normal; source descriptions use >50% and ≥50% wording, respectively.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "BLOCKED"],
+      "evidence": [{"path": "docs/research/next_phase/RH02_PRIMARY_SOURCE_ADMISSIBILITY_2026_11_19.md", "section": "§§1–2, PS-45/PS-412"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§3.2, 4.3, 7.1"}],
+      "limitation": "Exact-50% record coding correspondence is unresolved; neither target is future event risk."
+    },
+    {
+      "id": "MISSING-01",
+      "claim": "D-047 report records six '?' missing cells but no missingness reasons; UCI-412 owner metadata says no missing values while workbook/feature-count reconciliation remains a separate issue.",
+      "classification": ["MAINTAINER_REPORTED", "SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§3.3"}, {"path": "docs/research/next_phase/RH02_PRIMARY_SOURCE_ADMISSIBILITY_2026_11_19.md", "section": "§§1–2, PS-412/Q-08"}],
+      "limitation": "No row-level missingness was inspected in this checkpoint; do not infer a cause."
+    },
+    {
+      "id": "TIMING-01",
+      "claim": "UCI-412 has zero of 16 fields owner-verified as pre-angiography in the repository source review.",
+      "classification": ["BLOCKED", "SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "docs/research/next_phase/RH02_PRIMARY_SOURCE_ADMISSIBILITY_2026_11_19.md", "section": "§2, Q-04"}, {"path": "docs/research/next_phase/AI12_2_GRADUATION_RESEARCH_MANUSCRIPT_DRAFT_2026_11_19.md", "section": "FR-05"}],
+      "limitation": "Owner-verified timing is absent; this is not proof that every field was measured after angiography."
+    },
+    {
+      "id": "MODEL-01",
+      "claim": "Historical studies compare a prior prevalence dummy, bounded L2 logistic regression, constrained random forest, and inner-selected procedure.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "HISTORICAL_REAL_INTERNAL_EXPLORATORY"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§3.1"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§2, 4.5"}, {"path": "ai/training.py", "section": "model grids/selection"}],
+      "limitation": "Gradient boosting is not an executed UCI-412 candidate in these reports."
+    },
+    {
+      "id": "SELECT-01",
+      "claim": "The registered selector prefers LR when inner AUROC is within 0.01 of best; reported LR selections are 19/20 Cleveland and 20/20 UCI-412 outer folds.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "MAINTAINER_REPORTED"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§§3.1, 4.4"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§4.5"}],
+      "limitation": "The frequency partly follows from the simplicity preference and does not prove universal LR superiority."
+    },
+    {
+      "id": "CV-01",
+      "claim": "Studies use stratified outer five-fold CV repeated four times and inner stratified five-fold selection; each repeat reuses the same 303 participants.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "HISTORICAL_REAL_INTERNAL_EXPLORATORY"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§§1.1, 3"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§2, 3.4, 4.5"}, {"path": "ai/training.py", "section": "nested evaluation"}],
+      "limitation": "Four repeat estimates are dependent, not 1,212 independent participants or four cohorts."
+    },
+    {
+      "id": "LEAK-01",
+      "claim": "Imputation, encoding and scaling are intended and implemented fold-locally; source-specific predictor restrictions and nested inner selection separate held-out outer assessment.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "ai/preprocessing.py", "section": "FoldSafeClinicalPreprocessor.fit/transform"}, {"path": "ai/training.py", "section": "_run_single_nested_pass / _select_best_params_and_inner_oof"}, {"path": "research/experiments/models.py", "section": "fold-safe pipeline"}],
+      "limitation": "Implementation review does not exclude all source-selection bias or establish every historic output independently."
+    },
+    {
+      "id": "CAL-01",
+      "claim": "Calibration methods and comprehensive metrics are implemented; OOF logistic calibration is isolated from outer assessment and reported separately from primary uncalibrated estimates.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "ai/calibration.py", "section": "evaluate_comprehensive_metrics / OofLogisticCalibrator"}, {"path": "ai/training.py", "section": "cross-fitted calibration flow"}, {"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§5"}],
+      "limitation": "Calibration estimates are small-sample descriptive evidence; no admissible curve points are published here."
+    },
+    {
+      "id": "METRIC-CLE-01",
+      "claim": "D-047 reported inner-selected AUROC 0.8271±0.0097, AUPRC 0.7712±0.0193, accuracy 0.7723±0.0077, sensitivity 0.7536±0.0060, specificity 0.7881±0.0117, Brier 0.1671±0.0049.",
+      "classification": ["HISTORICAL_REAL_INTERNAL_EXPLORATORY", "MAINTAINER_REPORTED"],
+      "evidence": [{"path": "docs/research/gate-pt/04_d047_first_internal_results_REVIEW_DRAFT.md", "section": "§4.2", "evidence_commit": "146122b7e20447c4a635215a34f6db47a5efefbb"}],
+      "limitation": "± is population SD across four dependent repeats, not CI; no independent rerun or point-level curves."
+    },
+    {
+      "id": "METRIC-U412-01",
+      "claim": "M3a reported LR/selected AUROC 0.9107±0.0071, AUPRC 0.9504±0.0077, accuracy 0.8771±0.0027, sensitivity 0.9225±0.0038, specificity 0.7644±0.0129, Brier 0.0995±0.0043.",
+      "classification": ["HISTORICAL_REAL_INTERNAL_EXPLORATORY", "MAINTAINER_REPORTED"],
+      "evidence": [{"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§4.5", "evidence_commit": "f859cf63efd31b7f88eaeeed69b5cc3606288727"}],
+      "limitation": "Sanitized aggregates; ± is dependent-repeat population SD; no independent rerun or cross-source ranking."
+    },
+    {
+      "id": "CURVES-01",
+      "claim": "No ROC, precision-recall or calibration curve is recreated because admissible underlying evaluation points are unavailable.",
+      "classification": ["BLOCKED", "NOT_RUN"],
+      "evidence": [{"path": "docs/research/next_phase/AI12_2_GRADUATION_RESEARCH_MANUSCRIPT_DRAFT_2026_11_19.md", "section": "FR-07 / FR-10"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§§3.5, 4.5"}],
+      "limitation": "Aggregate AUC/metrics do not determine curve coordinates."
+    },
+    {
+      "id": "XAI-SHAP-01",
+      "claim": "The implementation contains grouped LinearSHAP and TreeSHAP with declared output target/scale and additivity checks.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "ai/explainability.py", "section": "GroupedShapExplainer / additivity verification"}, {"path": "ai/README.md", "section": "AI-5.1"}],
+      "limitation": "No new attribution values are produced here; explanations are not causal or clinical findings."
+    },
+    {
+      "id": "XAI-LIME-01",
+      "claim": "The implementation contains local tabular LIME that queries model outputs and separately assesses local fidelity and seed stability with failure/abstention states.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "ai/lime_explainability.py", "section": "FaithfulLimeExplanation / stability report"}, {"path": "ai/lime_quality.py", "section": "quality statuses and policy"}, {"path": "ai/README.md", "section": "AI-5.1"}],
+      "limitation": "Stability does not imply fidelity; explanation output does not establish causality."
+    },
+    {
+      "id": "XAI-SYN-01",
+      "claim": "An existing sanitized AI-12.1 synthetic demo illustrates grouped SHAP additivity on calibrated log-odds and LIME fidelity/stability diagnostics; the synthetic fixture is explicitly not a patient result.",
+      "classification": ["VERIFIED_SYNTHETIC_ENGINEERING"],
+      "evidence": [{"path": "docs/research/ai12_1/linux-example.v1.json", "section": "inference.records[0].shap_explanation and lime_explanation.explanation", "evidence_commit": "0e8109f3dcffee6b4c6bfc6b6c276e7163ffea41"}, {"path": "docs/research/ai12_1/README.md", "section": "evidence pack scope"}],
+      "limitation": "The example uses fabricated inputs and synthetic non-patient background; LIME weights are local surrogate coefficients, not SHAP values, probability changes, causal effects or clinical findings."
+    },
+    {
+      "id": "SYN-AI9-01",
+      "claim": "AI-9.1 is a 120-record fabricated paired Clinical vs Clinical+Labs experiment with reported synthetic AUROC delta −0.0344327655.",
+      "classification": ["VERIFIED_SYNTHETIC_ENGINEERING"],
+      "evidence": [{"path": "docs/research/next_phase/AI9_1_MERGE_AND_WINDOWS_ACCEPTANCE_2026_11_18.md", "section": "§4", "evidence_commit": "b21ca074e9ef609894354e6d0327c4b7cc717093"}, {"path": "docs/research/ai9_1/README.md", "section": "scope/limitations", "evidence_commit": "b21ca074e9ef609894354e6d0327c4b7cc717093"}, {"path": "ai/ai9_paired_synthetic.py", "section": "synthetic fixture and paired execution"}],
+      "limitation": "Invented lab values/missingness; fixed prediction bootstrap omits model refit/selection uncertainty; no medical inference."
+    },
+    {
+      "id": "SYN-AI10-01",
+      "claim": "AI-10.1 rehearses a one-shot locked-site evaluation flow entirely on fabricated records.",
+      "classification": ["VERIFIED_SYNTHETIC_ENGINEERING"],
+      "evidence": [{"path": "docs/research/next_phase/AI10_1_MERGE_AND_WINDOWS_ACCEPTANCE_2026_11_18.md", "section": "§§4–5", "evidence_commit": "5786424593c5fa9387a1bf382b2233b02779de42"}, {"path": "docs/research/ai10_1/README.md", "section": "scope/limitations", "evidence_commit": "5786424593c5fa9387a1bf382b2233b02779de42"}, {"path": "ai/ai10_synthetic_transport.py", "section": "synthetic runner"}],
+      "limitation": "No Hungary records, no real transportability, and metadata digest is not an authenticated estimator-weight digest."
+    },
+    {
+      "id": "SYN-AUG-01",
+      "claim": "A future real-vs-synthetic augmentation comparison is proposed with real-only, real-plus-synthetic and synthetic-only/real-heldout arms and fold-local generator fitting.",
+      "classification": ["PROPOSED", "NOT_RUN"],
+      "evidence": [{"path": "docs/term1/TERM1_PARALLEL_AI_RESEARCH_STRENGTHENING_PROPOSAL_20261130.md", "section": "§3 R3"}, {"path": "docs/term1/ai_research_defense/AI_RESEARCH_NEXT_EXPERIMENTS_PROPOSAL.md", "section": "R3"}],
+      "limitation": "No permission to fit a generator or access real data is granted."
+    },
+    {
+      "id": "SIZE-01",
+      "claim": "The Cleveland Riley-style proportion-precision calculation gives n=382 for φ=139/303 and selected half-width 0.05; a separate approximate MAPE criterion gives n=459 at p=8. Adequacy remains NOT ASSESSED; neither number is universal.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "BLOCKED"],
+      "evidence": [{"path": "docs/research/gate-pt/05_m2e1_sample_size_research_ADEQUACY_REVIEW_DRAFT.md", "section": "§§2, 6"}, {"path": "docs/research/gate-pt/11_two_dataset_scientific_evidence_synthesis_REVIEW_DRAFT.md", "section": "§5.1"}],
+      "limitation": "Conditional on source cohort proportion/tolerance; R²-dependent criteria require anticipated performance and are not thereby satisfied."
+    },
+    {
+      "id": "EXT-01",
+      "claim": "Real Hungary external evaluation remains blocked and was not run; AI-10.1 is synthetic only.",
+      "classification": ["BLOCKED", "NOT_RUN"],
+      "evidence": [{"path": "docs/research/gate-pt/07_m2f_hungary_scientific_decision_and_conditional_protocol.md", "section": "readiness/conditions"}, {"path": "docs/research/next_phase/RH02_PRIMARY_SOURCE_ADMISSIBILITY_2026_11_19.md", "section": "§2 Q-10/Q-11"}, {"path": "docs/research/next_phase/AI10_1_MERGE_AND_WINDOWS_ACCEPTANCE_2026_11_18.md", "section": "§4"}],
+      "limitation": "Identity, target, timing, units, eligible denominator, precision, rights and separate approval unresolved."
+    },
+    {
+      "id": "SEC-01",
+      "claim": "Research code has source/panel/version bindings, fail-closed validation and integrity-oriented checks for approved offline workflows.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "ai/inference.py", "section": "binding, validation and integrity checks"}, {"path": "ai/research_registry.py", "section": "registered model/source/panel bindings"}, {"path": "ai/research_facade.py", "section": "request validation/refusal flow"}],
+      "limitation": "Hash integrity does not prove origin; no private bundle accessed or admitted by this checkpoint."
+    },
+    {
+      "id": "TEST-01",
+      "claim": "Existing repository contains focused tests for research, synthetic runs, contracts and security; prior RH-05 acceptance reports 2909 passed/3 skipped at its exact tested SHA.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "VERIFIED_SYNTHETIC_ENGINEERING"],
+      "evidence": [{"path": "docs/research/next_phase/RH05_INDEPENDENT_ACCEPTANCE_REVIEW_2026_11_20.md", "section": "acceptance evidence", "evidence_commit": "64f34e4cb8580ced461237ffa46ba0a91e8fc1c5"}, {"path": "docs/research/next_phase/RH03_REPORTING_CROSSWALK_2026_11_21.md", "section": "source/reproducibility rules"}],
+      "limitation": "Historical tests were not run in this documentation checkpoint and are not attributed to this commit."
+    },
+    {
+      "id": "INTEGRATION-01",
+      "claim": "Research concepts connect to React/Flutter clients through FastAPI and authorization/provenance gates; OCR/AI workers are isolated, and research experiments do not automatically become serving models.",
+      "classification": ["PROPOSED", "SOURCE_VERIFIED_IMPLEMENTATION"],
+      "evidence": [{"path": "docs/term1/TERM1_C0_ARCHITECTURE_AND_CONTRACTS.md", "section": "architecture overview"}, {"path": "docs/term1/TERM1_C2_FINAL_INTEGRATION_DESIGN_AND_READINESS_20261127.md", "section": "authorized integration design"}, {"path": "docs/term1/TERM1_PARALLEL_AI_RESEARCH_STRENGTHENING_PROPOSAL_20261130.md", "section": "§§1, 5"}],
+      "limitation": "This workstream did not inspect private model admission or implement prototype changes; intended admission is not asserted complete."
+    },
+    {
+      "id": "CARD-01",
+      "claim": "RH-07 inventories five research-registry slots: two active offline synthetic routes and three blocked/locked contracts; one fixture-specific synthetic Cleveland model card is embedded, while historical D-047/M3a studies are separate and source-bound card drafts remain unaccepted.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "VERIFIED_SYNTHETIC_ENGINEERING", "BLOCKED"],
+      "evidence": [{"path": "docs/research/next_phase/RH07_MODEL_CARD_INVENTORY_2026_11_21.md", "section": "Already committed / source-specific entries"}, {"path": "docs/research/next_phase/RH07_SOURCE_BOUND_MODEL_CARDS_DRAFT_2026_11_21.md", "section": "§§A–D", "evidence_commit": "8f11b188f0e0326d1b06f76fc2e36eb564898ff0"}, {"path": "ai/research_registry.py", "section": "registry entries"}],
+      "limitation": "No registry entry is a serving clinical model. Card coverage/review is incomplete; synthetic fixture capability is not evidence of real-model provenance."
+    },
+    {
+      "id": "REPORT-01",
+      "claim": "Existing TRIPOD+AI/PROBAST+AI maps have incomplete reporting and no completed overall risk-of-bias certification.",
+      "classification": ["SOURCE_VERIFIED_IMPLEMENTATION", "BLOCKED"],
+      "evidence": [{"path": "docs/research/next_phase/RH03_REPORTING_CROSSWALK_2026_11_21.md", "section": "TRIPOD+AI items and PROBAST+AI domains"}, {"path": "docs/research/next_phase/AI12_2_GRADUATION_RESEARCH_MANUSCRIPT_DRAFT_2026_11_19.md", "section": "FR-03/FR-15"}],
+      "limitation": "Reporting frameworks are not study approval, ethical approval or clinical validation."
+    },
+    {
+      "id": "R2-01",
+      "claim": "An external-source feasibility review followed only by a separately authorized frozen evaluation is a proposed next research priority.",
+      "classification": ["PROPOSED", "NOT_RUN"],
+      "evidence": [{"path": "docs/term1/TERM1_PARALLEL_AI_RESEARCH_STRENGTHENING_PROPOSAL_20261130.md", "section": "§3 R2"}, {"path": "docs/term1/ai_research_defense/AI_RESEARCH_NEXT_EXPERIMENTS_PROPOSAL.md", "section": "Priority 1"}],
+      "limitation": "Proposal is not authorization; source identity, endpoint, predictor timing, precision and governance gates remain open."
+    }
+  ],
+  "curves": {"roc": "NOT_RECONSTRUCTED_NO_ADMISSIBLE_POINTS", "precision_recall": "NOT_RECONSTRUCTED_NO_ADMISSIBLE_POINTS", "calibration": "NOT_RECONSTRUCTED_NO_ADMISSIBLE_POINTS"},
+  "prohibited_inferences": [
+    "Cleveland vs UCI-412 head-to-head model ranking",
+    "Four CV repeats equal four independent cohorts or 1212 people",
+    "Synthetic patients increase independent sample size",
+    "Synthetic AI-10.1 is Hungary external validation",
+    "AI-9.1 proves labs help or harm real patients",
+    "SHAP/LIME explain causality",
+    "382 is a universal sufficient sample size",
+    "Historical exploratory CAD presence is future event risk or clinical validation"
+  ]
+}
