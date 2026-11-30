@@ -75,8 +75,14 @@ def _scientific(doc):
             or abs(meta['intercept'] + meta['slope'] * raw_log - cal_log) > 1e-9):
         raise ValueError('invalid_response')
     shap = doc['shap']
-    _keys(shap, {'scale', 'explained_quantity', 'base_value', 'attributions', 'target', 'sum_check_passed', 'max_abs_discrepancy'})
-    if (shap['scale'] != 'calibrated_log_odds' or shap['explained_quantity'] != 'calibrated_log_odds'
+    _keys(shap, {'method', 'model_family', 'faithful_to_model_family', 'synthetic_placeholder',
+                 'additive_on_calibrated_probability', 'linked_probability_value',
+                 'scale', 'explained_quantity', 'base_value', 'attributions', 'target', 'sum_check_passed', 'max_abs_discrepancy'})
+    if (shap['method'] != 'linear_shap_interventional' or shap['model_family'] != 'l2_logistic_regression'
+            or shap['faithful_to_model_family'] is not True or shap['synthetic_placeholder'] is not False
+            or shap['additive_on_calibrated_probability'] is not False
+            or abs(_number(shap['linked_probability_value']) - cal) > 1e-9
+            or shap['scale'] != 'calibrated_log_odds' or shap['explained_quantity'] != 'calibrated_log_odds'
             or shap['sum_check_passed'] is not True):
         raise ValueError('invalid_response')
     _keys(shap['attributions'], FIELDS)

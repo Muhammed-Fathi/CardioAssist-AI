@@ -30,7 +30,10 @@ def project_scientific(result, calibrator):
     calibration = calibrator.to_json_dict()
     output = {k: getattr(result, k) for k in ('raw_model_score', 'raw_model_log_odds', 'calibrated_research_score', 'calibrated_log_odds')}
     output.update(calibration_meta={k:calibration[k] for k in ('intercept','slope','input_link','fit_scope','development_prevalence')},
-        shap={'scale':shap['scale'], 'explained_quantity':shap['explained_quantity'], 'base_value':shap['base_value'],
+        shap={'method':shap['method'], 'model_family':shap['model_family'], 'faithful_to_model_family':shap['faithful_to_model_family'],
+              'synthetic_placeholder':shap['synthetic_placeholder'], 'additive_on_calibrated_probability':shap['additive_on_calibrated_probability'],
+              'linked_probability_value':shap['linked_probability_value'],
+              'scale':shap['scale'], 'explained_quantity':shap['explained_quantity'], 'base_value':shap['base_value'],
               'attributions':{a['feature_name']:a['shap_value'] for a in attributions}, 'target':shap['target_prediction_on_scale'],
               'sum_check_passed':shap['sum_check']['passed'], 'max_abs_discrepancy':shap['sum_check']['max_abs_discrepancy']},
         fold_dispersion={k:fold[k] for k in ('min','max','mean','std')}, limitations=list(LIMITATIONS))

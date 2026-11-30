@@ -79,3 +79,38 @@ def test_actual_prediction_scientific_projection():
     assert projected['shap']['target'] == result.calibrated_log_odds
     assert projected['fold_dispersion']['mean'] == result.uncertainty['fold_calibrated_score_dispersion']['mean']
     assert projected['lime_status'] == 'CERTIFIED'
+
+
+def test_synthetic_result_maps_through_full_wire_validator():
+    import hashlib
+    from tests.experiments.test_term1_independent_checks import _untrained_synthetic_predictor
+    from tests.backend.term1_c2.test_proposed_response import example
+    from term1_ai_worker.synthetic_verification import _fixtures
+    from term1_ai_worker.scientific_wire import project_scientific
+    from backend.app.term1_c2 import proposed_response as p
+    from ai.lime_explainability import LimeConfig
+    predictor = _untrained_synthetic_predictor()
+    result = predictor.predict_research_only(_fixtures()[0], lime_config=LimeConfig(), lime_quality_policy=LimeQualityPolicy())
+    scientific = project_scientific(result, predictor._calibrator)
+    request, response, hashes, stored = example()
+    response.update(scientific)
+    stored.update({key:response[key] for key in p.SCORES})
+    stored.update({dest:response[src] for src,dest in p.RENAMED.items()})
+    stored['lime_status'] = response['lime_status']
+    response['result_sha256'] = hashlib.sha256(p.canonical(stored)).hexdigest()
+    mapped = p.validate_synthetic_response(request, p.canonical(response), trusted_sibling_sha256s=hashes,
+                                          trusted_calibration=scientific['calibration_meta'])
+    assert mapped == stored
+
+
+def test_actual_projection_withholds_unstable_explanation():
+    from dataclasses import replace
+    from tests.experiments.test_term1_independent_checks import _untrained_synthetic_predictor
+    from term1_ai_worker.synthetic_verification import _fixtures
+    from term1_ai_worker.lime_wire import project_lime
+    from ai.lime_explainability import LimeConfig
+    predictor = _untrained_synthetic_predictor()
+    result = predictor.predict_research_only(_fixtures()[0], lime_config=LimeConfig(), lime_quality_policy=LimeQualityPolicy())
+    unstable = replace(result.lime_stability, min_pairwise_spearman=0.0)
+    projection = project_lime(result.lime_explanation, unstable, target=result.calibrated_log_odds)
+    assert projection['lime_status'] == 'WITHHELD_QUALITY_NOT_MET' and projection['lime'] is None
