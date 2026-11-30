@@ -90,7 +90,7 @@ def _sha(data: bytes) -> str:
 def _schema_features(schema_id: str, order: tuple[str, ...]) -> list[dict]:
     """Build a descriptor feature list for ``order`` from the shared schema."""
     filename = f"mock_clinical_feature_schema.{schema_id.rsplit('_', 1)[-1]}.json"
-    schema = json.loads((SCHEMAS / filename).read_text())
+    schema = json.loads((SCHEMAS / filename).read_text(encoding="utf-8"))
     required = set(schema["required"])
     features = []
     for position, name in enumerate(order):
@@ -523,7 +523,9 @@ def test_only_the_one_reviewed_policy_is_registered():
 def test_admission_order_is_not_the_schema_serialization_order(source, policy):
     """mock_clinical_v2 declares `fraction` third; the binding places it last."""
 
-    v2_schema = json.loads((SCHEMAS / "mock_clinical_feature_schema.v2.json").read_text())
+    v2_schema = json.loads(
+        (SCHEMAS / "mock_clinical_feature_schema.v2.json").read_text(encoding="utf-8")
+    )
     serialization_order = tuple(v2_schema["properties"])
     policy_order = SYNTHETIC_FIXTURE_INPUT_ORDER.order_for("mock_clinical_v2")
 
