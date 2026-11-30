@@ -208,7 +208,7 @@ def test_worker_bounds_simultaneous_parser_jobs(tmp_path, monkeypatch):
         return {"ok": False, "code": "worker_unavailable", "reason": "done"}
 
     monkeypatch.setattr(wmod.WorkerCore, "extract", slow_extract)
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     server = build_server(port=0, store=store, engine_config=ocr_engine_config(),
                           token=TOKEN, manifest=load_manifest(), max_concurrency=1)
     port = server.server_address[1]
@@ -384,19 +384,155 @@ def test_parse_tsv_data_handles_crlf_and_empty_tables():
         "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t96.45\tAge:\r\n"
         "5\t1\t1\t1\t1\t2\t45\t20\t20\t12\t94.00\t54\r\n"
     )
-    parsed = _parse_tsv_data(crlf_tsv)
+    parsed = _parse_tsv_data(crlf_tsv, image_size=(100, 100))
     assert parsed["text"] == ["", "Age:", "54"]
     assert parsed["conf"] == [-1.0, 96.45, 94.0]
     assert parsed["left"] == [0, 10, 45]
 
+    # Valid LF TSV with omitted trailing empty text cell on structural row and tab inside text.
+    lf_tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "1\t1\t0\t0\t0\t0\t0\t0\t100\t100\t-1\n"
+        "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.0\tA\tB\n"
+    )
+    parsed_lf = _parse_tsv_data(lf_tsv, image_size=(100, 100))
+    assert parsed_lf["text"] == ["", "A\tB"]
+
+    # Valid header-only TSV (blank image / zero OCR tokens) stays valid and empty.
     header_only = (
         "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\r\n"
     )
-    empty = _parse_tsv_data(header_only)
+    empty = _parse_tsv_data(header_only, image_size=(100, 100))
     assert empty["text"] == []
 
-    with pytest.raises(OcrUnavailableError):
-        _parse_tsv_data("bad_col\tother\r\n1\t2\r\n")
+    # Valid structural-only no-text TSV stays valid and groups to zero lines.
+    from backend.app.term1_c2_documents.ocr_engine import _group_lines
+
+    no_text_tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n"
+        "1\t1\t0\t0\t0\t0\t0\t0\t100\t100\t-1\t\n"
+        "2\t1\t1\t0\t0\t0\t0\t0\t100\t100\t-1\t\n"
+    )
+    assert _group_lines(_parse_tsv_data(no_text_tsv, image_size=(100, 100)), 1) == []
+
+
+def test_parse_tsv_data_rejects_corrupt_malformed_and_out_of_bounds_output():
+    hdr = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext"
+    bad_cases = [
+        # Empty / whitespace-only output.
+        "",
+        "   \r\n\t\n",
+        # Missing required columns.
+        "bad_col\tother\r\n1\t2\r\n",
+        # Empty column header.
+        hdr + "\t\n",
+        # Duplicate column header.
+        hdr + "\ttext\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.0\tAge:\tEXTRA\n",
+        # text column not final.
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\ttext\tconf\n"
+        "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\tAge:\t95.0\n",
+        # Blank interior line.
+        f"{hdr}\n\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.0\tAge:\n",
+        # Truncated row (missing required numeric/conf columns).
+        f"{hdr}\n5\t1\t1\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\n",
+        # Malformed integer fields (alpha, float, empty, negative).
+        f"{hdr}\n5\t1\t1\t1\t1\t1\tBAD\t20\t30\t12\t95.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10.5\t20\t30\t12\t95.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t\t20\t30\t12\t95.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t-5\t20\t30\t12\t95.0\tAge:\n",
+        # Out-of-range level.
+        f"{hdr}\n0\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.0\tAge:\n",
+        f"{hdr}\n6\t1\t1\t1\t1\t1\t10\t20\t30\t12\t95.0\tAge:\n",
+        # Degenerate zero-dimension word geometry.
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t0\t12\t95.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t0\t95.0\tAge:\n",
+        # Out-of-bounds geometry for (100, 100) image.
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t90\t20\t30\t12\t95.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t95\t30\t12\t95.0\tAge:\n",
+        # Non-finite, out-of-range, non-numeric, or -1 conf on word text.
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\tnan\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\tinf\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t-inf\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t999.0\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t-0.5\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t-2\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\tBAD\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t9_5\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t1e2\tAge:\n",
+        f"{hdr}\n5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t-1\tAge:\n",
+        # Non-word structural row carrying text.
+        f"{hdr}\n4\t1\t1\t1\t1\t0\t10\t20\t30\t12\t95.0\tAge:\n",
+    ]
+    for sample in bad_cases:
+        with pytest.raises(OcrUnavailableError) as exc:
+            _parse_tsv_data(sample, image_size=(100, 100))
+        assert not isinstance(exc.value, ExtractionDeadlineError)
+
+
+def test_tesseract_runner_rejects_empty_non_utf8_and_corrupt_tsv_as_unavailable(monkeypatch):
+    """Zero-exit subprocess producing missing, empty, non-UTF-8, or corrupt TSV must raise OcrUnavailableError."""
+    import time
+    from PIL import Image
+    from backend.app.term1_c2_documents.ocr_engine import OcrEngineConfig, _ocr_image
+
+    blank = Image.new("RGB", (100, 100), "white")
+    cfg = OcrEngineConfig(tesseract_cmd=sys.executable, page_timeout=5.0, total_timeout=10.0)
+
+    for script in (
+        # Exit 0 without writing output.tsv at all.
+        "pass",
+        # Empty output.tsv (0 bytes) on exit 0.
+        "import sys, pathlib; pathlib.Path(sys.argv[1]).write_bytes(b'')",
+        # Invalid UTF-8 bytes in output.tsv on exit 0.
+        "import sys, pathlib; pathlib.Path(sys.argv[1]).write_bytes(b'level\\ttext\\n\\xff\\xfe\\n')",
+        # Truncated/corrupt TSV in output.tsv on exit 0.
+        (
+            "import sys, pathlib; pathlib.Path(sys.argv[1]).write_text("
+            "'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\n"
+            "5\\t1\\t1\\n', encoding='utf-8')"
+        ),
+    ):
+        monkeypatch.setattr(
+            OcrEngineConfig,
+            "tesseract_argv",
+            lambda self, _inp, _out, _s=script: [sys.executable, "-c", _s, f"{_out}.tsv"],
+        )
+        with pytest.raises(OcrUnavailableError) as exc:
+            _ocr_image(blank, 1, cfg, time.monotonic() + 5.0)
+        assert not isinstance(exc.value, ExtractionDeadlineError)
+
+    # Genuine valid header-only output.tsv on exit 0 succeeds with empty page text.
+    valid_empty = (
+        "import sys, pathlib; pathlib.Path(sys.argv[1]).write_bytes("
+        "b'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\r\\n')"
+    )
+    monkeypatch.setattr(
+        OcrEngineConfig,
+        "tesseract_argv",
+        lambda self, _inp, _out: [sys.executable, "-c", valid_empty, f"{_out}.tsv"],
+    )
+    text, lines = _ocr_image(blank, 1, cfg, time.monotonic() + 5.0)
+    assert text == ""
+    assert lines == []
+
+    # Genuine valid CRLF word output.tsv produces exact text, bbox, and confidence.
+    valid_words = (
+        "import sys, pathlib; pathlib.Path(sys.argv[1]).write_bytes("
+        "b'level\\tpage_num\\tblock_num\\tpar_num\\tline_num\\tword_num\\tleft\\ttop\\twidth\\theight\\tconf\\ttext\\r\\n"
+        "5\\t1\\t1\\t1\\t1\\t1\\t10\\t20\\t30\\t12\\t96.0\\tAge:\\r\\n"
+        "5\\t1\\t1\\t1\\t1\\t2\\t45\\t20\\t20\\t12\\t94.0\\t54\\r\\n')"
+    )
+    monkeypatch.setattr(
+        OcrEngineConfig,
+        "tesseract_argv",
+        lambda self, _inp, _out: [sys.executable, "-c", valid_words, f"{_out}.tsv"],
+    )
+    text, lines = _ocr_image(blank, 1, cfg, time.monotonic() + 5.0)
+    assert text == "Age: 54"
+    assert len(lines) == 1
+    assert lines[0].bbox == (10, 20, 65, 32)
+    assert lines[0].confidence == pytest.approx(0.95)
 
 
 @requires_native_ocr

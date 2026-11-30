@@ -205,7 +205,7 @@ def test_containment_cleanup_error_is_raised_after_pipe_and_thread_cleanup(monke
 
 @requires_native_ocr
 def test_next_valid_ocr_succeeds_after_stall_kill(tmp_path):
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     data = (FIXTURES / "resting.png").read_bytes()
     key = make_storage_key(str(uuid.uuid4()), str(uuid.uuid4()))
     store.promote(store.stage(data, key), key)
@@ -250,7 +250,7 @@ def test_worker_poisoned_after_process_tree_failure(tmp_path, monkeypatch, failu
     manifest = load_manifest()
     entry = manifest.lookup(digest)
     assert entry is not None
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     key = make_storage_key(str(uuid.uuid4()), str(uuid.uuid4()))
     store.promote(store.stage(data, key), key)
     calls = []
@@ -302,7 +302,7 @@ def test_worker_bounds_connections(tmp_path, monkeypatch):
         return {"ok": False, "code": "worker_unavailable", "reason": "done"}
 
     monkeypatch.setattr(wmod.WorkerCore, "extract", slow_extract)
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     server, port, thread = _serve(store, max_concurrency=1, max_connections=1)
     sha = next(iter(load_manifest().entries))
     entry = load_manifest().lookup(sha)
@@ -341,7 +341,7 @@ def test_absolute_request_deadline_bounds_dribbled_body(tmp_path, monkeypatch):
     # A short absolute deadline so the test is fast; the body is dribbled and then
     # stalled past the deadline. A per-socket timeout alone would not bound this.
     monkeypatch.setattr(C, "WORKER_REQUEST_DEADLINE_SECONDS", 0.5)
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     server, port, thread = _serve(store)
     headers = (
         f"POST {C.IPC_VALIDATE_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
@@ -366,7 +366,7 @@ def test_absolute_request_deadline_bounds_dribbled_headers(tmp_path, monkeypatch
     # the first byte must not hold a bounded connection slot past the deadline.
     monkeypatch.setattr(C, "WORKER_REQUEST_DEADLINE_SECONDS", 0.5)
     monkeypatch.setattr(C, "WORKER_READ_TIMEOUT_SECONDS", 2.0)
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     server, port, thread = _serve(store)
     sock = socket.create_connection(("127.0.0.1", port), timeout=2)
     started = time.monotonic()

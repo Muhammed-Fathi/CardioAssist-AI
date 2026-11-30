@@ -54,7 +54,7 @@ def _promote(store):
 
 # --- read-only worker access ------------------------------------------------
 def test_read_only_store_never_chmods(tmp_path, monkeypatch):
-    root = provision_private_doc_root(tmp_path / "docs")
+    root = provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path)
     PrivateDocStore(root)  # backend writer owns + chmods (POSIX) or verifies DACL (Windows)
     mode_before = stat.S_IMODE(os.stat(root).st_mode)
     dacl_before = _read_windows_dacl(root) if os.name == "nt" else None
@@ -88,7 +88,7 @@ def test_writer_constructor_would_chmod_and_fail_if_not_owner(tmp_path, monkeypa
 
 
 def test_read_only_store_refuses_all_writes(tmp_path):
-    root = provision_private_doc_root(tmp_path / "docs")
+    root = provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path)
     writer = PrivateDocStore(root)
     key, sha, size = _promote(writer)
     reader = PrivateDocStore(root, read_only=True)
@@ -199,10 +199,15 @@ def test_win_acl_sddl_builder_grants_only_system_admins_and_specific_user():
             build_restricted_test_sddl(bad)
 
 
-def test_win_acl_target_guard_refuses_repo_temp_home_and_relative_paths(tmp_path):
+def test_win_acl_target_guard_enforces_disposable_root_and_rejects_redirections(tmp_path):
     import tempfile
 
     repo_root = Path(__file__).resolve().parents[3]
+    sibling_base = tmp_path.parent / f"{tmp_path.name}-sibling"
+    sibling_base.mkdir(exist_ok=True)
+
+    # Rejects relative, repo, TEMP root, home, fs root, allowed_base itself,
+    # traversal, and arbitrary paths outside allowed_base.
     for forbidden in (
         Path("relative-docs"),
         repo_root,
@@ -210,11 +215,53 @@ def test_win_acl_target_guard_refuses_repo_temp_home_and_relative_paths(tmp_path
         Path(tempfile.gettempdir()),
         Path.home(),
         Path(tmp_path.anchor),
+        tmp_path,
+        tmp_path / ".." / "escape",
+        sibling_base / "unrelated-dir",
+        Path("/var/tmp/arbitrary-outside-dir") if os.name != "nt" else Path("C:\\arbitrary-outside-dir"),
     ):
         with pytest.raises(ValueError):
-            _guard_test_root_target(forbidden)
-    # A disposable child directory under tmp_path is accepted.
-    assert _guard_test_root_target(tmp_path / "private-docs") == tmp_path / "private-docs"
+            _guard_test_root_target(forbidden, allowed_base=tmp_path)
+
+    # Rejects an allowed_base outside the OS temporary directory (e.g. repo or home).
+    with pytest.raises(ValueError):
+        _guard_test_root_target(repo_root / "private-docs", allowed_base=repo_root)
+    with pytest.raises(ValueError):
+        _guard_test_root_target(Path.home() / "private-docs", allowed_base=Path.home())
+    with pytest.raises(ValueError):
+        _guard_test_root_target(
+            Path(tempfile.gettempdir()) / "direct-child",
+            allowed_base=Path(tempfile.gettempdir()),
+        )
+
+    # Rejects symlink/reparse point on target itself, on an intermediate ancestor
+    # of target, AND on an ancestor of allowed_base.
+    unrelated = sibling_base / "unrelated-user-dir"
+    unrelated.mkdir(exist_ok=True)
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(unrelated, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        _guard_test_root_target(link_parent, allowed_base=tmp_path)
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        _guard_test_root_target(link_parent / "private-docs", allowed_base=tmp_path)
+    with pytest.raises(ValueError, match="symlink/reparse"):
+        _guard_test_root_target(link_parent / "private-docs", allowed_base=link_parent)
+
+    # Refuses pre-existing target directory unless allow_existing=True is explicit.
+    existing = tmp_path / "already-exists"
+    existing.mkdir()
+    with pytest.raises(ValueError, match="already-existing"):
+        provision_private_doc_root(existing, allowed_base=tmp_path)
+    assert (
+        provision_private_doc_root(existing, allowed_base=tmp_path, allow_existing=True)
+        == existing
+    )
+
+    # A fresh disposable child directory strictly inside tmp_path is accepted.
+    assert (
+        _guard_test_root_target(tmp_path / "private-docs", allowed_base=tmp_path)
+        == tmp_path / "private-docs"
+    )
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows NTFS DACL check")
@@ -231,26 +278,30 @@ def test_windows_unprotected_root_is_refused(tmp_path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows NTFS DACL check")
 def test_windows_verify_policy_refuses_broad_access_and_unprotected_dacl(tmp_path):
-    root = provision_private_doc_root(tmp_path / "docs")
+    root = provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path)
     store = PrivateDocStore(root)
 
     # Broad READ (Everyone / S-1-1-0) must fail closed.
-    weaken_windows_root_with_broad_ace(root, broad_sid="S-1-1-0", rights="FR")
+    weaken_windows_root_with_broad_ace(
+        root, allowed_base=tmp_path, broad_sid="S-1-1-0", rights="FR"
+    )
     with pytest.raises(StorageError):
         store.verify_access_policy()
 
     # Broad WRITE (BUILTIN\Users / S-1-5-32-545) must fail closed.
-    weaken_windows_root_with_broad_ace(root, broad_sid="S-1-5-32-545", rights="FW")
+    weaken_windows_root_with_broad_ace(
+        root, allowed_base=tmp_path, broad_sid="S-1-5-32-545", rights="FW"
+    )
     with pytest.raises(StorageError):
         store.verify_access_policy()
 
     # Unprotected DACL (inheritance enabled) must fail closed.
-    unprotect_windows_root_dacl(root)
+    unprotect_windows_root_dacl(root, allowed_base=tmp_path)
     with pytest.raises(StorageError):
         store.verify_access_policy()
 
     # Re-applying the restricted protected DACL restores compliance.
-    provision_private_doc_root(root)
+    provision_private_doc_root(root, allowed_base=tmp_path, allow_existing=True)
     store.verify_access_policy()
 
 
@@ -398,35 +449,244 @@ def test_restricted_storage_probe_inaccessible_parent_requires_owner_manifest(
         probe._assert_read_denied(target, owner_verified=True)
 
 
-def test_restricted_storage_probe_manifest_roundtrip_and_self_attestation_rejected(tmp_path):
+def test_restricted_storage_probe_three_phase_evidence_lifecycle_and_tamper_rejection(
+    tmp_path, monkeypatch
+):
+    from datetime import datetime, timedelta, timezone
+    import errno
+    import json
     import scripts.verify_c2_restricted_storage as probe
 
-    synthetic = tmp_path / "synthetic-db-probe.txt"
-    synthetic.write_bytes(b"synthetic-probe-only\n")
+    synthetic_a = tmp_path / "synthetic-db-probe.txt"
+    synthetic_a.write_bytes(b"synthetic-db-probe-only\n")
+    synthetic_b = tmp_path / "synthetic-key-probe.txt"
+    synthetic_b.write_bytes(b"synthetic-key-probe-only\n")
     empty = tmp_path / "empty-probe.txt"
     empty.write_bytes(b"")
+    symlink_probe = tmp_path / "symlink-probe.txt"
+    symlink_probe.symlink_to(synthetic_a)
     manifest_file = tmp_path / "probe-manifest.json"
+    observation_file = tmp_path / "probe-observation.json"
+    t0 = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
 
-    # Rejects missing, empty, and relative paths.
+    # Phase 1 rejects missing, empty, relative, symlinked probes, and running as cai-ocr.
     with pytest.raises(RuntimeError, match="does not exist"):
         probe._write_probe_manifest(
-            manifest_file, [tmp_path / "missing.txt"], verified_by="owner-user"
+            manifest_file, [tmp_path / "missing.txt"], verified_by="cai-backend", now_utc=t0
         )
     with pytest.raises(RuntimeError, match="non-empty"):
-        probe._write_probe_manifest(manifest_file, [empty], verified_by="owner-user")
+        probe._write_probe_manifest(
+            manifest_file, [empty], verified_by="cai-backend", now_utc=t0
+        )
     with pytest.raises(RuntimeError, match="absolute"):
         probe._write_probe_manifest(
-            manifest_file, [Path("relative-probe.txt")], verified_by="owner-user"
+            manifest_file, [Path("relative-probe.txt")], verified_by="cai-backend", now_utc=t0
+        )
+    with pytest.raises(RuntimeError, match="symlink/reparse"):
+        probe._write_probe_manifest(
+            manifest_file, [symlink_probe], verified_by="cai-backend", now_utc=t0
+        )
+    with pytest.raises(RuntimeError, match="owning account"):
+        probe._write_probe_manifest(
+            manifest_file, [synthetic_a], verified_by="cai-ocr", now_utc=t0
         )
 
-    doc = probe._write_probe_manifest(manifest_file, [synthetic], verified_by="owner-user")
-    assert len(doc["probes"]) == 1
+    # Phase 1 succeeds as owner and returns exact raw-byte manifest SHA-256.
+    doc, manifest_sha = probe._write_probe_manifest(
+        manifest_file, [synthetic_a, synthetic_b], verified_by="cai-backend", now_utc=t0
+    )
+    assert len(doc["probes"]) == 2
     assert b"\r" not in manifest_file.read_bytes()
+    assert manifest_sha == hashlib.sha256(manifest_file.read_bytes()).hexdigest()
 
-    # Restricted account loads owner-verified manifest cleanly.
-    loaded = probe._load_probe_manifest(manifest_file, restricted_user="cai-ocr")
-    assert loaded == [synthetic.resolve()]
+    # Phase 2 refuses a writable manifest (proving restricted-account write protection).
+    with pytest.raises(RuntimeError, match="writable"):
+        probe._load_probe_manifest(
+            manifest_file,
+            expected_sha256=manifest_sha,
+            restricted_user="cai-ocr",
+            enforce_read_only=True,
+        )
 
-    # Self-attestation by the restricted account itself is rejected.
+    # Simulate read-only protection on manifest (open("r+b") -> Access Denied).
+    orig_open = Path.open
+
+    def deny_manifest_write(self, mode="r", *args, **kwargs):
+        if self == manifest_file and "+" in mode:
+            raise PermissionError(errno.EACCES, "Access is denied", str(self))
+        return orig_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_manifest_write)
+
+    # Phase 2 rejects wrong/missing manifest SHA-256, tampered content, and self-attestation.
+    with pytest.raises(RuntimeError, match="64-char"):
+        probe._load_probe_manifest(
+            manifest_file, expected_sha256="not-a-sha", restricted_user="cai-ocr"
+        )
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        probe._load_probe_manifest(
+            manifest_file, expected_sha256="0" * 64, restricted_user="cai-ocr"
+        )
     with pytest.raises(RuntimeError, match="self-attested"):
-        probe._load_probe_manifest(manifest_file, restricted_user="owner-user")
+        probe._load_probe_manifest(
+            manifest_file, expected_sha256=manifest_sha, restricted_user="cai-backend"
+        )
+
+    # Phase 2 loads bound, read-only owner manifest cleanly.
+    loaded_doc, loaded_sha = probe._load_probe_manifest(
+        manifest_file, expected_sha256=manifest_sha, restricted_user="cai-ocr"
+    )
+    assert loaded_sha == manifest_sha
+    assert loaded_doc["run_id"] == doc["run_id"]
+
+    # Phase 2 records a PROVISIONAL observation bound to run_id and manifest_sha.
+    obs, obs_sha = probe._write_observation(
+        observation_file,
+        run_id=loaded_doc["run_id"],
+        manifest_sha256=loaded_sha,
+        restricted_user="cai-ocr",
+        storage_root=tmp_path / "docs",
+        storage_key=f"{uuid.uuid4()}/{uuid.uuid4()}.bin",
+        storage_sha256="a" * 64,
+        storage_size=123,
+        probe_results=[
+            {"path": str(synthetic_a.resolve()), "outcome": "owner_verified_parent_denied"},
+            {"path": str(synthetic_b.resolve()), "outcome": "file_level_denied"},
+        ],
+        now_utc=t0 + timedelta(seconds=10),
+    )
+    assert obs["status"] == "PROVISIONAL"
+
+    # Phase 3 owner post-check passes ONLY when manifest, observation, freshness,
+    # and post-run synthetic probe digests all match.
+    summary = probe._finalize_evidence(
+        manifest_file,
+        expected_manifest_sha256=manifest_sha,
+        observation_path=observation_file,
+        expected_observation_sha256=obs_sha,
+        owner_user="cai-backend",
+        now_utc=t0 + timedelta(seconds=20),
+    )
+    assert summary["run_id"] == doc["run_id"]
+    assert summary["probe_count"] == 2
+
+    # Phase 3 rejects tampered/mismatched observation SHA-256.
+    with pytest.raises(RuntimeError, match="Observation SHA-256 mismatch"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256="0" * 64,
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects wrong owner / restricted account attempting finalization.
+    with pytest.raises(RuntimeError, match="created by"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256=obs_sha,
+            owner_user="cai-ocr",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects stale evidence exceeding max_age_seconds.
+    with pytest.raises(RuntimeError, match="stale"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256=obs_sha,
+            owner_user="cai-backend",
+            max_age_seconds=60,
+            now_utc=t0 + timedelta(seconds=120),
+        )
+
+    # Phase 3 rejects replayed observation with mismatched run_id.
+    replayed_obs = tmp_path / "replayed-obs.json"
+    tampered = dict(obs)
+    tampered["run_id"] = "f" * 32
+    replayed_bytes = json.dumps(tampered).encode("utf-8")
+    replayed_obs.write_bytes(replayed_bytes)
+    with pytest.raises(RuntimeError, match="run_id"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=replayed_obs,
+            expected_observation_sha256=hashlib.sha256(replayed_bytes).hexdigest(),
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects observation predating manifest creation.
+    early_obs = tmp_path / "early-obs.json"
+    tampered_early = dict(obs)
+    tampered_early["observed_at_utc"] = (t0 - timedelta(seconds=30)).isoformat()
+    early_bytes = json.dumps(tampered_early).encode("utf-8")
+    early_obs.write_bytes(early_bytes)
+    with pytest.raises(RuntimeError, match="predates"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=early_obs,
+            expected_observation_sha256=hashlib.sha256(early_bytes).hexdigest(),
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects incomplete probe coverage in observation.
+    partial_obs = tmp_path / "partial-obs.json"
+    tampered_partial = dict(obs)
+    tampered_partial["probe_results"] = [obs["probe_results"][0]]
+    partial_bytes = json.dumps(tampered_partial).encode("utf-8")
+    partial_obs.write_bytes(partial_bytes)
+    with pytest.raises(RuntimeError, match="do not exactly match"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=partial_obs,
+            expected_observation_sha256=hashlib.sha256(partial_bytes).hexdigest(),
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects a probe modified between pre-check and post-check.
+    synthetic_b.write_bytes(b"tampered-after-precheck!\n")
+    with pytest.raises(RuntimeError, match="changed between pre-check and post-check"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256=obs_sha,
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects a probe replaced by a symlink between pre-check and post-check.
+    decoy = tmp_path / "decoy-identical.txt"
+    decoy.write_bytes(b"synthetic-key-probe-only\n")
+    synthetic_b.unlink()
+    synthetic_b.symlink_to(decoy)
+    with pytest.raises(RuntimeError, match="symlink/reparse"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256=obs_sha,
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )
+
+    # Phase 3 rejects a probe deleted between pre-check and post-check.
+    synthetic_b.unlink()
+    with pytest.raises(RuntimeError, match="does not exist"):
+        probe._finalize_evidence(
+            manifest_file,
+            expected_manifest_sha256=manifest_sha,
+            observation_path=observation_file,
+            expected_observation_sha256=obs_sha,
+            owner_user="cai-backend",
+            now_utc=t0 + timedelta(seconds=20),
+        )

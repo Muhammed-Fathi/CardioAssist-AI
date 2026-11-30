@@ -113,7 +113,9 @@ def doc_store(tmp_path) -> PrivateDocStore:
     # Private blob root outside the repository working tree / any web root.
     # On native Windows, provision an explicit protected NTFS DACL on this
     # disposable test directory so real PrivateDocStore ACL verification runs.
-    return PrivateDocStore(provision_private_doc_root(tmp_path / "private-docs"))
+    return PrivateDocStore(
+        provision_private_doc_root(tmp_path / "private-docs", allowed_base=tmp_path)
+    )
 
 
 @pytest.fixture

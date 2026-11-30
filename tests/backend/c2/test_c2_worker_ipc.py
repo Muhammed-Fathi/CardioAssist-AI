@@ -32,14 +32,14 @@ TOKEN = "c2-test-ocr-ipc-token-0000000000000001"
 
 
 def test_worker_refuses_non_loopback_bind(tmp_path):
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     with pytest.raises(WorkerStartupError):
         build_server(host="0.0.0.0", port=0, store=store,
                      engine_config=ocr_engine_config(), token=TOKEN, manifest=load_manifest())
 
 
 def test_worker_refuses_short_token(tmp_path):
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     with pytest.raises(WorkerStartupError):
         build_server(port=0, store=store, engine_config=ocr_engine_config(), token="short",
                      manifest=load_manifest())
@@ -69,7 +69,7 @@ def test_sanitized_env_accepts_clean_environment():
 
 @pytest.fixture
 def worker_server(tmp_path):
-    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs", allowed_base=tmp_path))
     server = build_server(port=0, store=store, engine_config=ocr_engine_config(), token=TOKEN,
                           manifest=load_manifest())
     port = server.server_address[1]

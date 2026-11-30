@@ -189,35 +189,57 @@ These must be executed and the output captured as evidence:
    (e.g. `CARDIOASSIST_PEPPER`) to `worker-config.json` and confirm
    `windows_launch_worker` refuses to start (`LauncherError`), so a leaked secret
    can never reach the worker environment.
-8. **Automated real-account storage probe** (OWNER RUN): create one known stored
-   fixture as `cai-backend`; identify its exact `<patient-uuid>/<document-uuid>.bin`
-   key, SHA-256 and byte size; and create existing non-empty **synthetic** probe
-   files (never real keys, databases, or clinical data) in the DB, AI-bundle,
-   signing-key and research roots. First, as the owning `cai-backend` account,
-   record owner-verified existence proof for those synthetic probe files (required
-   whenever the protected parent directories deny `cai-ocr` traversal/attribute
-   reads, so missing files can never become a false PASS):
+8. **Automated real-account storage probe** (OWNER RUN — three-phase bounded
+   evidence procedure, **synthetic probe files only**; never real keys,
+   databases, or clinical records): create one known stored fixture as
+   `cai-backend`; identify its exact `<patient-uuid>/<document-uuid>.bin` key,
+   SHA-256 and byte size; and create existing non-empty synthetic probe files in
+   the DB, AI-bundle, signing-key and research roots.
+
+   **Phase 1 — Owner pre-check** (as `cai-backend` / owning account, NOT
+   `cai-ocr`): verify every synthetic probe file on disk and emit a run-bound
+   manifest plus its exact `MANIFEST_SHA256`:
    ```bat
    C:\cai\venv\Scripts\python.exe C:\CardioAssist-Term1-Prototype\scripts\verify_c2_restricted_storage.py --write-probe-manifest D:\cai-private\probe-manifest.json --deny-read D:\cai-private\db\probe.db --deny-read D:\cai-ai\bundles\probe.bin --deny-read D:\cai-ai\signing-keys\probe.key --deny-read D:\cai-research\probe.txt
    ```
-   Grant `cai-ocr` read-only access to the non-sensitive `probe-manifest.json`
-   file (not to the protected roots), then run the checker as `cai-ocr` (the
-   checker verifies the Windows token username via `GetUserNameW`, not an
-   inherited `USERNAME` variable). Replace every angle-bracket value with the
-   real fixture identity before running the command (do not include the
-   brackets):
+   Protect `D:\cai-private\probe-manifest.json` so `cai-ocr` has **read-only**
+   access (no write/modify/delete rights for `cai-ocr` or broad principals) and
+   prepare a separate writable output path (e.g. `D:\cai-ocr-out\probe-observation.json`)
+   for `cai-ocr`'s provisional observation file:
    ```bat
-   runas /user:cai-ocr "C:\cai\venv\Scripts\python.exe C:\CardioAssist-Term1-Prototype\scripts\verify_c2_restricted_storage.py --root D:\cai-private\documents --storage-key <patient-uuid>/<document-uuid>.bin --sha256 <lowercase-sha256> --size <byte-count> --deny-read-manifest D:\cai-private\probe-manifest.json"
+   icacls D:\cai-private\probe-manifest.json /inheritance:r /grant:r "cai-backend:F" "SYSTEM:F" "Administrators:F" "cai-ocr:R"
    ```
-   (Direct `--deny-read <path>` remains supported when a protected parent
-   directory allows attribute inspection and only the file denies reads; if
-   `stat()` returns Access Denied without `--deny-read-manifest`, the probe
-   fails closed.) Expected output contains `PASS read-verified`,
-   `PASS denied-write`, one `PASS denied-read` for every protected synthetic
-   probe file, and `PASS restricted-account: cai-ocr`. Any readable sensitive
-   file, writable private root, wrong account, failed DACL verification or
-   missing probe file is a FAIL. Capture the complete command/output and the
-   Windows build; do not label this check passed until the owner executes it.
+
+   **Phase 2 — Restricted-account provisional probe** (as `cai-ocr`): bind the
+   exact `MANIFEST_SHA256` printed in Phase 1 (the script verifies the Windows
+   token username via `GetUserNameW`, verifies the manifest is read-only to
+   `cai-ocr` and matches `MANIFEST_SHA256`, verifies the document-root DACL and
+   read-only blob digest, proves root write denial, proves read denial on every
+   probe, and writes a **PROVISIONAL** observation file). Replace every
+   angle-bracket value before running (do not include the brackets):
+   ```bat
+   runas /user:cai-ocr "C:\cai\venv\Scripts\python.exe C:\CardioAssist-Term1-Prototype\scripts\verify_c2_restricted_storage.py --root D:\cai-private\documents --storage-key <patient-uuid>/<document-uuid>.bin --sha256 <lowercase-sha256> --size <byte-count> --deny-read-manifest D:\cai-private\probe-manifest.json --manifest-sha256 <manifest-sha256> --write-observation D:\cai-ocr-out\probe-observation.json"
+   ```
+   Expected Phase 2 output contains `PASS read-verified`, `PASS denied-write`,
+   a `PROVISIONAL denied-read` / `PASS denied-read` line for every probe, and
+   `PROVISIONAL restricted-account observation`. Phase 2 alone is
+   **PROVISIONAL** (not final acceptance).
+
+   **Phase 3 — Owner post-check & finalization** (as `cai-backend` / owning
+   account, immediately after Phase 2): bind BOTH `MANIFEST_SHA256` (from Phase
+   1) and `OBSERVATION_SHA256` (from Phase 2), verify run ID, freshness window
+   (`--max-age-seconds`, default 1800s), complete 1:1 probe coverage, and
+   re-verify on disk that every synthetic probe still exists with its exact
+   pre-check byte size and SHA-256:
+   ```bat
+   C:\cai\venv\Scripts\python.exe C:\CardioAssist-Term1-Prototype\scripts\verify_c2_restricted_storage.py --finalize-evidence --deny-read-manifest D:\cai-private\probe-manifest.json --manifest-sha256 <manifest-sha256> --observation D:\cai-ocr-out\probe-observation.json --observation-sha256 <observation-sha256>
+   ```
+   Only `PASS owner-verified final evidence` from Phase 3 completes
+   restricted-account storage evidence. Any readable sensitive file, writable
+   manifest or document root, wrong account, failed DACL verification, stale or
+   mismatched observation, or missing/modified probe file is a FAIL. Capture the
+   complete commands/outputs from all three phases and the Windows build; do not
+   label this check passed until the owner executes all three phases.
 
 ## 5. Genuine OCR on Windows (OWNER RUN)
 

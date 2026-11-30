@@ -57,11 +57,16 @@ from .extraction_types import (
 Image.MAX_IMAGE_PIXELS = C.MAX_PIXELS
 
 _TESSERACT_VERSION_RE = re.compile(r"\bv?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_STRICT_INT_RE = re.compile(r"^[+-]?\d+$")
+_STRICT_CONF_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _MIN_TESSERACT_VERSION = (3, 5)
 _TSV_REQUIRED_COLUMNS = (
+    "level",
+    "page_num",
     "block_num",
     "par_num",
     "line_num",
+    "word_num",
     "left",
     "top",
     "width",
@@ -213,37 +218,119 @@ def _check_tesseract(config: OcrEngineConfig) -> str:
     return match.group(0).lstrip("vV")
 
 
-def _parse_tsv_data(tsv_text: str) -> dict[str, list]:
-    """Parse Tesseract TSV output into column lists across LF and CRLF inputs."""
-    raw_lines = [line for line in tsv_text.splitlines() if line]
-    if not raw_lines:
-        return {col: [] for col in _TSV_REQUIRED_COLUMNS}
+def _parse_tsv_data(
+    tsv_text: str, *, image_size: tuple[int, int] | None = None
+) -> dict[str, list]:
+    """Strictly parse Tesseract TSV output across LF and CRLF inputs.
+
+    Valid header-only tables and valid no-text structural rows (level 1-5 with
+    empty text and ``conf == -1``) are preserved. Empty files, duplicate or
+    missing required headers, truncated rows, malformed numeric fields, invalid
+    geometry, and non-finite or out-of-range confidences fail closed with
+    :class:`OcrUnavailableError` rather than fabricating zeroed values.
+    """
+    if not tsv_text or not tsv_text.strip():
+        raise OcrUnavailableError("Native Tesseract produced empty TSV output.")
+    raw_lines = tsv_text.splitlines()
     header = raw_lines[0].split("\t")
-    if not set(_TSV_REQUIRED_COLUMNS).issubset(header):
-        raise OcrUnavailableError("Native Tesseract produced malformed TSV output.")
+    if any(not col for col in header):
+        raise OcrUnavailableError("Native Tesseract TSV header contains an empty column name.")
+    if len(set(header)) != len(header):
+        raise OcrUnavailableError("Native Tesseract TSV header contains duplicate columns.")
+    if not set(_TSV_REQUIRED_COLUMNS).issubset(header) or header[-1] != "text":
+        raise OcrUnavailableError("Native Tesseract produced malformed TSV header.")
+
     result: dict[str, list] = {head: [] for head in header}
     if len(raw_lines) < 2:
         return result
+
     col_count = len(header)
-    for line in raw_lines[1:]:
+    for line_no, line in enumerate(raw_lines[1:], start=2):
+        if not line:
+            raise OcrUnavailableError(
+                f"Native Tesseract TSV output contains an unexpected blank line (line {line_no})."
+            )
         cells = line.split("\t", maxsplit=col_count - 1)
-        if len(cells) < col_count:
-            cells.extend([""] * (col_count - len(cells)))
+        if len(cells) == col_count - 1:
+            # Tesseract may omit the trailing empty text cell on non-word rows;
+            # header[-1] == "text" is verified above, so only text is filled.
+            cells.append("")
+        elif len(cells) != col_count:
+            raise OcrUnavailableError(
+                f"Native Tesseract TSV output has a truncated row (line {line_no})."
+            )
+
+        row: dict[str, int | float | str] = {}
         for idx, head in enumerate(header):
             raw_val = cells[idx]
             if head in _TSV_INT_COLUMNS:
-                try:
-                    val: int | float | str = int(float(raw_val))
-                except ValueError:
-                    val = 0
+                if not _STRICT_INT_RE.match(raw_val):
+                    raise OcrUnavailableError(
+                        f"Malformed integer in Tesseract TSV column {head!r} (line {line_no})."
+                    )
+                row[head] = int(raw_val)
             elif head == "conf":
-                try:
-                    val = float(raw_val)
-                except ValueError:
-                    val = -1.0
+                if not raw_val or not _STRICT_CONF_RE.match(raw_val):
+                    raise OcrUnavailableError(
+                        f"Malformed confidence value in Tesseract TSV output (line {line_no})."
+                    )
+                conf_val = float(raw_val)
+                if not math.isfinite(conf_val):
+                    raise OcrUnavailableError(
+                        f"Non-finite confidence value in Tesseract TSV output (line {line_no})."
+                    )
+                if conf_val != -1.0 and not (0.0 <= conf_val <= 100.0):
+                    raise OcrUnavailableError(
+                        f"Out-of-range confidence value in Tesseract TSV output (line {line_no})."
+                    )
+                row[head] = conf_val
             else:
-                val = raw_val
-            result[head].append(val)
+                row[head] = raw_val
+
+        level = int(row["level"])
+        page_num = int(row["page_num"])
+        left = int(row["left"])
+        top = int(row["top"])
+        width = int(row["width"])
+        height = int(row["height"])
+        text = str(row["text"])
+
+        if not (1 <= level <= 5):
+            raise OcrUnavailableError(
+                f"Invalid TSV hierarchy level {level} in Tesseract output (line {line_no})."
+            )
+        if page_num < 1:
+            raise OcrUnavailableError(
+                f"Invalid TSV page_num {page_num} in Tesseract output (line {line_no})."
+            )
+        if any(
+            int(row[col]) < 0
+            for col in ("block_num", "par_num", "line_num", "word_num", "left", "top", "width", "height")
+        ):
+            raise OcrUnavailableError(
+                f"Negative index or geometry in Tesseract TSV output (line {line_no})."
+            )
+        if text.strip() and (width <= 0 or height <= 0):
+            raise OcrUnavailableError(
+                f"Non-positive word bounding box in Tesseract TSV output (line {line_no})."
+            )
+        if text.strip() and float(row["conf"]) < 0.0:
+            raise OcrUnavailableError(
+                f"Negative confidence on word token in Tesseract TSV output (line {line_no})."
+            )
+        if level < 5 and text.strip():
+            raise OcrUnavailableError(
+                f"Unexpected text in non-word Tesseract TSV row (line {line_no})."
+            )
+        if image_size is not None:
+            img_w, img_h = image_size
+            if left > img_w or top > img_h or left + width > img_w or top + height > img_h:
+                raise OcrUnavailableError(
+                    f"Bounding box exceeds image dimensions in Tesseract TSV output (line {line_no})."
+                )
+
+        for head in header:
+            result[head].append(row[head])
     return result
 
 
@@ -304,8 +391,16 @@ def _run_tesseract_tsv(
         tsv_path = Path(f"{output_base}.tsv")
         if not tsv_path.is_file():
             raise OcrUnavailableError("Native Tesseract did not produce TSV output.")
-        tsv_text = tsv_path.read_text(encoding="utf-8", errors="replace")
-    return _parse_tsv_data(tsv_text)
+        raw_bytes = tsv_path.read_bytes()
+        if not raw_bytes:
+            raise OcrUnavailableError("Native Tesseract produced empty TSV output.")
+        try:
+            tsv_text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise OcrUnavailableError(
+                "Native Tesseract produced non-UTF-8 TSV output."
+            ) from error
+    return _parse_tsv_data(tsv_text, image_size=(img.width, img.height))
 
 
 def _guard_pixels(width: int, height: int, config: OcrEngineConfig) -> None:
@@ -359,11 +454,15 @@ def _group_lines(data: dict, page_number: int) -> list[OcrLine]:
         idxs = buckets[key]
         words = [data["text"][i].strip() for i in idxs]
         confs = [float(data["conf"][i]) for i in idxs if float(data["conf"][i]) >= 0]
+        if any((not math.isfinite(c)) or c > 100.0 for c in confs):
+            raise OcrUnavailableError("Invalid OCR confidence value in line grouping.")
         confidence = (sum(confs) / len(confs) / 100.0) if confs else None
         left = min(data["left"][i] for i in idxs)
         top = min(data["top"][i] for i in idxs)
         right = max(data["left"][i] + data["width"][i] for i in idxs)
         bottom = max(data["top"][i] + data["height"][i] for i in idxs)
+        if left < 0 or top < 0 or right <= left or bottom <= top:
+            raise OcrUnavailableError("Invalid OCR bounding box in line grouping.")
         lines.append(
             OcrLine(
                 page_number=page_number,
