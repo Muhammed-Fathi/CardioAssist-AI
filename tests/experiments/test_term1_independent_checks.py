@@ -93,3 +93,23 @@ def test_nonfinite_calibration_refused():
     predictor._calibrator = replace(predictor._calibrator, slope=float('inf'))
     with pytest.raises(ValueError, match='calibration'):
         verify_numerics(predictor=predictor, payload=payload, result=result)
+
+
+def test_fixed_fixtures_use_real_prediction_and_quality_verifier():
+    from ai.inference import ResearchCadPredictor
+    from ai.training import FoldEnsembleMember
+    from backend.app.term1_c2.synthetic_verification import verify_fixed_synthetic_fixtures
+    prepared, _, _ = _case(slope=1.2)
+    model = {'model_id': prepared.model_id, 'model_version': prepared.model_version,
+             'protocol_id': prepared.protocol_id, 'selected_model_family': prepared.model_family,
+             'execution_profile': prepared.execution_profile}
+    descriptor = SimpleNamespace(panel=prepared.panel, manifest={'model': model}, verified_files={})
+    member = FoldEnsembleMember(fold_index=0, model_family=prepared.model_family, preprocessor=prepared._preprocessor,
+                                estimator=prepared._estimator, calibrator=prepared._calibrator)
+    predictor = ResearchCadPredictor(descriptor=descriptor, preprocessor=prepared._preprocessor,
+        estimator=prepared._estimator, calibrator=prepared._calibrator,
+        shap_background=prepared._shap_background, fold_ensemble=(member,))
+    outcome = verify_fixed_synthetic_fixtures(predictor)
+    assert outcome['fixture_count'] == 4
+    assert [item['status'] for item in outcome['fixtures']] == ['VERIFIED', 'VERIFIED', 'ABSTAINED_OPTIONAL_FIELD_MISSING', 'ABSTAINED_OPTIONAL_FIELD_MISSING']
+    assert all(item['repeatable'] and item['coalitions_evaluated'] == 32 for item in outcome['fixtures'][:2])
