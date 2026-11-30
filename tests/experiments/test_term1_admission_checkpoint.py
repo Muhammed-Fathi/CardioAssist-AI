@@ -30,6 +30,7 @@ def test_authenticated_test_double_still_refuses_before_deserialization(operator
     load = Mock(side_effect=AssertionError('must not deserialize'))
     monkeypatch.setattr(ai.packaging, 'verify_trusted_local_bundle', verify)
     monkeypatch.setattr(ai.diagnostic_inference, 'verify_accepted_bundle_identity', identity)
+    monkeypatch.setattr(cli, '_verify_panel_version', Mock())
     monkeypatch.setattr(ai.inference.ResearchCadPredictor, 'from_verified_bundle', load)
     with pytest.raises(cli.Refusal, match='producer_compatibility_unproven'):
         cli.check_admission(operator_config)
@@ -114,3 +115,66 @@ def test_identity_mismatch_refuses_before_deserialization(operator_config, monke
     with pytest.raises(ValueError, match='identity mismatch'):
         cli.check_admission(operator_config)
     load.assert_not_called()
+
+
+def test_full_pipeline_on_simulated_synthetic_bundle_only(tmp_path, monkeypatch):
+    """Real packager/loader/predictor; only test-local identity and evidence differ."""
+    import platform
+    from importlib.metadata import version
+    from tests.experiments.diagnostic_fixtures import make_simulated_accepted_bundle
+    from ai.diagnostic_scope import RATIFIED_DIAGNOSTIC_INFERENCE_SCOPES
+
+    fixture = make_simulated_accepted_bundle(tmp_path)
+    config = {'CARDIOASSIST_LOCAL_TRUSTED_ROOT': str(fixture.trusted_root),
+              'CARDIOASSIST_LOCAL_BUNDLE_DIR': str(fixture.bundle_dir),
+              'CARDIOASSIST_LOCAL_HMAC_KEY_PATH': str(fixture.key_path)}
+    identity = dict(RATIFIED_DIAGNOSTIC_INFERENCE_SCOPES[cli.SCOPE])
+    identity['expected_manifest_sha256'] = fixture.manifest_sha256
+    monkeypatch.setitem(RATIFIED_DIAGNOSTIC_INFERENCE_SCOPES, cli.SCOPE, identity)
+    versions = {'python': platform.python_version(), 'numpy': version('numpy'), 'scipy': version('scipy'),
+                'scikit_learn': version('scikit-learn'), 'joblib': version('joblib'),
+                'threadpoolctl': version('threadpoolctl')}
+    # Explicit test-only evidence double: cannot authorize any real artifact.
+    monkeypatch.setattr(cli, '_producer_evidence', lambda descriptor: versions)
+    import sqlite3
+    monkeypatch.setattr(sqlite3, 'connect', Mock(side_effect=AssertionError('runtime database access')))
+    report = cli.run_verification(config)
+    assert report['status'] == 'VERIFIED_SYNTHETIC_FIXTURES'
+    assert report['synthetic_verification']['fixture_count'] == 4
+    assert [x['status'] for x in report['synthetic_verification']['fixtures']] == [
+        'VERIFIED', 'VERIFIED', 'ABSTAINED_OPTIONAL_FIELD_MISSING', 'ABSTAINED_OPTIONAL_FIELD_MISSING']
+    assert str(fixture.root) not in str(report)
+
+
+def test_incompatible_synthetic_evidence_refused_before_loader(monkeypatch):
+    import platform
+    from importlib.metadata import version
+    values = {'python': platform.python_version(), 'numpy': version('numpy'), 'scipy': version('scipy'),
+              'scikit_learn': version('scikit-learn'), 'joblib': '0.0.0', 'threadpoolctl': version('threadpoolctl')}
+    with pytest.raises(cli.Refusal, match='producer_version_mismatch'):
+        cli._verify_runtime_compatibility(values)
+
+
+def test_wrong_panel_version_refused():
+    from types import SimpleNamespace
+    descriptor = SimpleNamespace(panel=SimpleNamespace(panel_id='da_a2_resting_v1', panel_version='1.0.0'),
+        manifest={'panel_contract': {'panel_version': 'wrong'}})
+    with pytest.raises(cli.Refusal, match='panel_version_mismatch'):
+        cli._verify_panel_version(descriptor)
+
+
+def test_predictor_rechecks_identity_before_joblib_load(monkeypatch, tmp_path):
+    import ai.inference
+    import ai.diagnostic_inference
+    import joblib
+    descriptor = object()
+    original = Mock(return_value=descriptor)
+    monkeypatch.setattr(ai.inference, 'verify_trusted_local_bundle', original)
+    monkeypatch.setattr(ai.diagnostic_inference, 'verify_accepted_bundle_identity', Mock(side_effect=ValueError('changed identity')))
+    loader = Mock(side_effect=AssertionError('deserialization must not happen'))
+    monkeypatch.setattr(joblib, 'load', loader)
+    admitted = cli.AdmittedBundle(tmp_path / 'bundle', tmp_path, b'k' * 32, object(), descriptor, {})
+    with pytest.raises(ValueError, match='changed identity'):
+        cli._construct_predictor(admitted)
+    loader.assert_not_called()
+    assert ai.inference.verify_trusted_local_bundle is original

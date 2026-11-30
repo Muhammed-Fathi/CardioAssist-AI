@@ -138,3 +138,13 @@ def test_verification_boundary_refuses_non_synthetic_input(monkeypatch):
     from ai.errors import ClinicalInputValidationError
     with pytest.raises(ClinicalInputValidationError):
         verification.verify_fixed_synthetic_fixtures(predictor)
+
+
+def test_missing_fixtures_abstain_before_predictor(monkeypatch):
+    import term1_ai_worker.synthetic_verification as verification
+    predictor = _untrained_synthetic_predictor()
+    missing = verification._fixtures()[2:]
+    monkeypatch.setattr(verification, '_fixtures', lambda: missing)
+    monkeypatch.setattr(predictor, 'predict_research_only', lambda *args, **kwargs: pytest.fail('missing input must abstain'))
+    report = verification.verify_fixed_synthetic_fixtures(predictor)
+    assert [item['status'] for item in report['fixtures']] == ['ABSTAINED_OPTIONAL_FIELD_MISSING'] * 2
