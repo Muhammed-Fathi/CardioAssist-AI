@@ -35,3 +35,26 @@ def synthetic_assessment(predictor):
     return {'status':'SYNTHETIC_EMPIRICAL_CHECKS_PASSED', 'tested_runtime':runtime,
             'historical_producer_versions':'UNPROVEN', 'historical_reproducibility':'UNPROVEN',
             'clinical_validity':'NOT_ASSESSED', 'persistence':'NONE', 'checks':checks}
+
+
+def synthetic_bundle_assessment(bundle, root, key, manifest_sha256, captured):
+    """Synthetic signed bundle only; warnings are errors before deserialization.
+
+    The underlying loader independently invokes trusted local authentication,
+    verifies the supplied exact buffers and refuses non-synthetic provenance.
+    This is not connected to historical admission or a production CLI.
+    """
+    from ai.inference import ResearchCadPredictor
+    from sklearn.exceptions import InconsistentVersionWarning
+    from term1_ai_worker.synthetic_verification import verify_fixed_synthetic_fixtures
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        warnings.filterwarnings('error', category=InconsistentVersionWarning)
+        runtime = candidate_runtime()
+        predictor = ResearchCadPredictor.from_verified_synthetic_bytes(
+            bundle, trusted_local_root=root, signing_key=key,
+            manifest_sha256=manifest_sha256, captured=captured)
+        checks = verify_fixed_synthetic_fixtures(predictor)
+    return {'status':'SYNTHETIC_EMPIRICAL_CHECKS_PASSED', 'tested_runtime':runtime,
+            'historical_producer_versions':'UNPROVEN', 'historical_reproducibility':'UNPROVEN',
+            'clinical_validity':'NOT_ASSESSED', 'persistence':'NONE', 'checks':checks}

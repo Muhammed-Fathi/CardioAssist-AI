@@ -138,3 +138,16 @@ def test_worker_boolean_flags_do_not_certify():
     from backend.app.term1_c2.lime_evidence import certified
     with pytest.raises(ValueError):
         certified({'fidelity_passed':True,'stability_passed':True}, dict.fromkeys(p.FIELDS,1.), target=0.)
+
+
+def test_unassessed_nullable_evidence_is_withheld_but_malformed_is_refused():
+    from backend.app.term1_c2.lime_evidence import certified
+    evidence = good_evidence()
+    evidence['fidelity']['holdout_weighted_r2'] = None
+    evidence['fidelity']['holdout_rows'] = 0
+    evidence['stability'] = {'seeds': [], 'top_k':3, 'min_pairwise_spearman':None,
+                             'sign_agreement_fraction':None, 'top_k_overlap_fraction':None}
+    assert not certified(evidence, dict.fromkeys(p.FIELDS, 1.), target=0.)
+    evidence['stability']['min_pairwise_spearman'] = float('nan')
+    with pytest.raises(ValueError):
+        certified(evidence, dict.fromkeys(p.FIELDS, 1.), target=0.)
