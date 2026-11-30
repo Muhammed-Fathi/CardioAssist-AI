@@ -17,7 +17,7 @@ def permutation_shapley(coalition_values: Sequence[float], *, feature_count: int
     Exactly five features are admitted: the fixed D-047 panel. The caller must
     compute every coalition independently, including both endpoints.
     """
-    if feature_count != 5 or len(coalition_values) != 32:
+    if type(feature_count) is not int or feature_count != 5 or len(coalition_values) != 32:
         raise ValueError("expected the exact five-feature coalition table")
     values = []
     for value in coalition_values:
@@ -29,7 +29,16 @@ def permutation_shapley(coalition_values: Sequence[float], *, feature_count: int
         mask = 0
         for feature in order:
             next_mask = mask | (1 << feature)
-            increments[feature].append(values[next_mask] - values[mask])
+            delta = values[next_mask] - values[mask]
+            if not math.isfinite(delta):
+                raise ValueError("non-finite coalition difference")
+            increments[feature].append(delta)
             mask = next_mask
     count = math.factorial(feature_count)
-    return values[0], values[-1], tuple(math.fsum(parts) / count for parts in increments)
+    try:
+        contributions = tuple(math.fsum(value / count for value in parts) for parts in increments)
+    except OverflowError as exc:
+        raise ValueError("coalition sum overflow") from exc
+    if not all(math.isfinite(value) for value in contributions):
+        raise ValueError("non-finite contribution")
+    return values[0], values[-1], contributions

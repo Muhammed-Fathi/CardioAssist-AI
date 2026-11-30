@@ -22,8 +22,14 @@ class PermutationOracleTests(unittest.TestCase):
         base, target, contributions = permutation_shapley(values, feature_count=5)
         self.assertEqual((base, target, contributions), (0.0, 8.0, (4.0, 4.0, 0.0, 0.0, 0.0)))
 
+    def test_overflow_is_rejected(self):
+        values = [-1e308] * 32
+        values[1] = 1e308
+        with self.assertRaises(ValueError):
+            permutation_shapley(values, feature_count=5)
+
     def test_refuses_wrong_shape_and_nonfinite(self):
-        for values, count in (([0.0] * 16, 5), ([0.0] * 32, 4), ([0.0] * 31 + [float('nan')], 5), ([0.0] * 31 + [float('inf')], 5), ([0.0] * 31 + [True], 5)):
+        for values, count in (([0.0] * 16, 5), ([0.0] * 32, 4), ([0.0] * 32, 5.0), ([0.0] * 32, True), ([0.0] * 31 + [float('nan')], 5), ([0.0] * 31 + [float('inf')], 5), ([0.0] * 31 + [True], 5)):
             with self.subTest(values=values, count=count), self.assertRaises(ValueError):
                 permutation_shapley(values, feature_count=count)
 
