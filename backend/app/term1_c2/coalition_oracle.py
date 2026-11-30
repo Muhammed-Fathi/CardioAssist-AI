@@ -17,13 +17,23 @@ def permutation_shapley(coalition_values: Sequence[float], *, feature_count: int
     Exactly five features are admitted: the fixed D-047 panel. The caller must
     compute every coalition independently, including both endpoints.
     """
-    if type(feature_count) is not int or feature_count != 5 or len(coalition_values) != 32:
+    try:
+        valid_size = len(coalition_values) == 32
+    except TypeError:
+        valid_size = False
+    if type(feature_count) is not int or feature_count != 5 or not valid_size:
         raise ValueError("expected the exact five-feature coalition table")
     values = []
     for value in coalition_values:
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("coalition values must be finite numbers")
-        values.append(float(value))
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            raise ValueError("coalition values must be finite numbers") from None
+        if not math.isfinite(number):
+            raise ValueError("coalition values must be finite numbers")
+        values.append(number)
     increments: list[list[float]] = [[] for _ in range(feature_count)]
     for order in permutations(range(feature_count)):
         mask = 0

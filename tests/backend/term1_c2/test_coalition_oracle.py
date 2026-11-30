@@ -29,7 +29,7 @@ class PermutationOracleTests(unittest.TestCase):
             permutation_shapley(values, feature_count=5)
 
     def test_refuses_wrong_shape_and_nonfinite(self):
-        for values, count in (([0.0] * 16, 5), ([0.0] * 32, 4), ([0.0] * 32, 5.0), ([0.0] * 32, True), ([0.0] * 31 + [float('nan')], 5), ([0.0] * 31 + [float('inf')], 5), ([0.0] * 31 + [True], 5)):
+        for values, count in (([0.0] * 16, 5), ([0.0] * 32, 4), ([0.0] * 32, 5.0), ([0.0] * 32, True), ([0.0] * 31 + [float('nan')], 5), ([0.0] * 31 + [float('inf')], 5), ([0.0] * 31 + [True], 5), ([0.0] * 31 + [10**1000], 5), (None, 5)):
             with self.subTest(values=values, count=count), self.assertRaises(ValueError):
                 permutation_shapley(values, feature_count=count)
 
