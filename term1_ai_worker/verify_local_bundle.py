@@ -7,7 +7,7 @@ is supported, production admission refuses before any deserialization.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import version
 import platform
 import os
@@ -64,7 +64,7 @@ def _read_key(path: Path) -> bytes:
 class AdmittedBundle:
     bundle: Path
     root: Path
-    key: bytes
+    key: bytes = field(repr=False)
     identity: object
     descriptor: object
     producer_versions: dict
@@ -126,6 +126,11 @@ def check_admission(environ) -> AdmittedBundle:
     return AdmittedBundle(bundle, root, key, identity, descriptor, producer)
 
 
+def _require_deserialization_custody():
+    """Closed until exact-byte loading and native custody receive independent review."""
+    raise Refusal('deserialization_custody_unproven')
+
+
 def _construct_predictor(admitted: AdmittedBundle):
     """Bind the predictor's own re-verification to exact identity pre-load.
 
@@ -134,6 +139,7 @@ def _construct_predictor(admitted: AdmittedBundle):
     exact identity and producer checks to *that* verifier invocation. No
     historical research source file or authorization registry is modified.
     """
+    _require_deserialization_custody()
     import ai.inference as inference
     from ai.diagnostic_inference import verify_accepted_bundle_identity
     original = inference.verify_trusted_local_bundle
@@ -160,6 +166,15 @@ def run_verification(environ) -> dict:
     from term1_ai_worker.synthetic_verification import verify_fixed_synthetic_fixtures
     admitted = check_admission(environ)
     predictor = _construct_predictor(admitted)
+    expected = admitted.identity
+    if (predictor.model_id != expected.expected_model_id
+            or predictor.model_version != expected.expected_model_version
+            or predictor.protocol_id != expected.expected_protocol_id
+            or predictor.execution_profile != expected.expected_execution_profile
+            or predictor.model_family != expected.expected_model_family
+            or predictor.panel.panel_id != expected.expected_panel_id
+            or dict(predictor._descriptor.verified_files) != dict(admitted.descriptor.verified_files)):
+        raise Refusal('predictor_identity_mismatch')
     report = verify_fixed_synthetic_fixtures(predictor)
     return {'status': 'VERIFIED_SYNTHETIC_FIXTURES', 'bundle_dir_name': admitted.bundle.name,
             'manifest_sha256': admitted.identity.expected_manifest_sha256,

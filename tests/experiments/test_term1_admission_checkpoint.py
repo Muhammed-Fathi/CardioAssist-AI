@@ -136,6 +136,7 @@ def test_full_pipeline_on_simulated_synthetic_bundle_only(tmp_path, monkeypatch)
                 'threadpoolctl': version('threadpoolctl')}
     # Explicit test-only evidence double: cannot authorize any real artifact.
     monkeypatch.setattr(cli, '_producer_evidence', lambda descriptor: versions)
+    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)  # synthetic test only
     import sqlite3
     monkeypatch.setattr(sqlite3, 'connect', Mock(side_effect=AssertionError('runtime database access')))
     report = cli.run_verification(config)
@@ -168,6 +169,7 @@ def test_predictor_rechecks_identity_before_joblib_load(monkeypatch, tmp_path):
     import ai.diagnostic_inference
     import joblib
     descriptor = object()
+    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)  # synthetic test only
     original = Mock(return_value=descriptor)
     monkeypatch.setattr(ai.inference, 'verify_trusted_local_bundle', original)
     monkeypatch.setattr(ai.diagnostic_inference, 'verify_accepted_bundle_identity', Mock(side_effect=ValueError('changed identity')))
@@ -178,3 +180,29 @@ def test_predictor_rechecks_identity_before_joblib_load(monkeypatch, tmp_path):
         cli._construct_predictor(admitted)
     loader.assert_not_called()
     assert ai.inference.verify_trusted_local_bundle is original
+
+
+def test_signing_key_is_not_in_admission_repr(tmp_path):
+    key = b'INVENTED_TEST_SECRET_SHOULD_NOT_APPEAR'
+    admitted = cli.AdmittedBundle(tmp_path / 'bundle', tmp_path, key, object(), object(), {})
+    assert key.decode() not in repr(admitted)
+
+
+def test_predictor_identity_substitution_refused_before_fixtures(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    identity = SimpleNamespace(expected_model_id='expected', expected_model_version='v',
+        expected_protocol_id='p', expected_execution_profile='e', expected_model_family='f', expected_panel_id='panel')
+    descriptor = SimpleNamespace(verified_files={})
+    admitted = cli.AdmittedBundle(tmp_path, tmp_path, b'x'*32, identity, descriptor, {})
+    predictor = SimpleNamespace(model_id='substituted')
+    monkeypatch.setattr(cli, 'check_admission', lambda _: admitted)
+    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)  # synthetic test only
+    monkeypatch.setattr(cli, '_construct_predictor', lambda _: predictor)
+    with pytest.raises(cli.Refusal, match='predictor_identity_mismatch'):
+        cli.run_verification({})
+
+
+def test_second_closed_gate_refuses_even_if_admission_is_stubbed(monkeypatch):
+    monkeypatch.setattr(cli, 'check_admission', lambda _: object())
+    with pytest.raises(cli.Refusal, match='deserialization_custody_unproven'):
+        cli._construct_predictor(object())

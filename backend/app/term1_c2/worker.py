@@ -21,7 +21,7 @@ MAX_BODY = 16 * 1024
 DEADLINE_SECONDS = 30
 PANEL_HASH = "c18ad4cd2cf08f6fefb2e340573760da7000bc1d8eb4ad38783b873c018e57b8"
 FIELDS = ("age", "sex", "cp", "trestbps", "restecg")
-KEYS = frozenset({"assessment_id", "attempt_id", "generation", "fence_token", "worker_id", "snapshot_sha256", "panel_id", "panel_version", "panel_contract_sha256", "source_contract_version", "source_kind", "inputs", "units", "missing_reasons", "lime_seed"})
+KEYS = frozenset({"assessment_id", "attempt_id", "snapshot_id", "schema_version", "generation", "fence_token", "worker_id", "snapshot_sha256", "panel_id", "panel_version", "panel_contract_sha256", "source_contract_version", "source_kind", "inputs", "units", "missing_reasons", "lime_seed"})
 HEX = re.compile(r"[0-9a-f]{64}\Z")
 TOKEN = re.compile(r"[0-9a-f]{64}\Z")
 ALLOWED_ENV = frozenset({"PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "CARDIOASSIST_AI_IPC_TOKEN"})
@@ -51,7 +51,7 @@ def validate_request(body: bytes) -> dict:
     doc = json.loads(body.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_reject_constant)
     if not isinstance(doc, dict) or set(doc) != KEYS:
         raise ValueError("request keys")
-    for key in ("assessment_id", "attempt_id"):
+    for key in ("assessment_id", "attempt_id", "snapshot_id"):
         try:
             if not isinstance(doc[key], str) or str(uuid.UUID(doc[key])) != doc[key]:
                 raise ValueError("invalid identity")
@@ -63,7 +63,7 @@ def validate_request(body: bytes) -> dict:
             or not isinstance(doc["snapshot_sha256"], str) or not HEX.fullmatch(doc["snapshot_sha256"])
             or not isinstance(doc["worker_id"], str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", doc["worker_id"])):
         raise ValueError("invalid binding")
-    if (doc["panel_id"] != "da_a2_resting_v1" or doc["panel_version"] != "1.0.0"
+    if (doc["schema_version"] != "term1.c2.result/v1" or doc["panel_id"] != "da_a2_resting_v1" or doc["panel_version"] != "1.0.0"
             or doc["panel_contract_sha256"] != PANEL_HASH
             or doc["source_contract_version"] != "term1.c2.intake/v1"
             or doc["source_kind"] not in ("synthetic_demo_patient_manual", "synthetic_demo_ocr_confirmed")):

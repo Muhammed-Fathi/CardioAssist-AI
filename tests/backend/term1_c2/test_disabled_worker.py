@@ -12,6 +12,7 @@ TOKEN = 'a' * 64
 
 def payload():
     return {'assessment_id':'12345678-1234-4234-8234-123456789abc', 'attempt_id':'12345678-1234-4234-8234-123456789abd',
+            'snapshot_id':'12345678-1234-4234-8234-123456789abe', 'schema_version':'term1.c2.result/v1',
             'generation':0, 'fence_token':'b'*64, 'worker_id':'worker_1', 'snapshot_sha256':'c'*64,
             'panel_id':'da_a2_resting_v1','panel_version':'1.0.0','panel_contract_sha256':PANEL_HASH,
             'source_contract_version':'term1.c2.intake/v1','source_kind':'synthetic_demo_patient_manual',

@@ -35,6 +35,12 @@ def verify_fixed_synthetic_fixtures(predictor):
             continue
         first = predictor.predict_research_only(payload, lime_config=config, lime_quality_policy=policy)
         second = predictor.predict_research_only(payload, lime_config=config, lime_quality_policy=policy)
+        for result in (first, second):
+            if (dict(result.verified_artifact_hashes) != dict(predictor._descriptor.verified_files)
+                    or result.serving_eligibility != 'RESEARCH_ONLY'
+                    or result.clinical_use_authorized is not False
+                    or result.approved_for_serving is not False):
+                raise ValueError('result_identity_or_eligibility_mismatch')
         diagnostic = verify_diagnostic_result(result=first, reference=second, calibrator=predictor._calibrator,
             lime_requested=True, lime_policy=policy, require_acceptable_lime_quality=False)
         numerical = verify_numerics(predictor=predictor, payload=payload, result=first)

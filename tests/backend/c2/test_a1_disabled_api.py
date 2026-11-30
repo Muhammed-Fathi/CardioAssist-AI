@@ -30,9 +30,22 @@ def test_s1_s2_s3_disabled_no_network_or_result(client, patient, c2_app):
         detail = client.get('/v1/assessments/' + output['assessment_id'], headers={'Authorization': f'Bearer {token}'})
         assert detail.status_code == 200
         assert detail.json()['research_output'] is None
+        doctor_token = patient['doctor']['token']
+        doctor_detail = client.get('/v1/assessments/' + output['assessment_id'], headers={'Authorization': f'Bearer {doctor_token}'})
+        assert doctor_detail.status_code == 200
+        assert doctor_detail.json()['research_output'] is None
+        ocr_body = dict(body, input_mode='ocr_confirmed')
+        ocr = client.post('/v1/assessments', headers=both(token, f'ocr-{uuid.uuid4()}'), json=ocr_body)
+        assert ocr.status_code == 403 and ocr.json()['error']['code'] == 'ocr_inference_not_authorized'
         history = client.get('/v1/me/assessments', headers={'Authorization': f'Bearer {token}'})
         assert history.status_code == 200
         assert all('research_output' not in item for item in history.json()['items'])
+        revoke = client.post('/v1/me/consent/synthetic-demo/revoke', headers=both(token, f'revoke-{uuid.uuid4()}'),
+                             json={'reason_code': 'patient_revoked_demo'})
+        assert revoke.status_code == 200
+        denied = client.post('/v1/assessments', headers=both(token, f'after-revoke-{uuid.uuid4()}'), json=body)
+        assert denied.status_code == 403 and denied.json()['error']['code'] == 'consent_required'
+
     with read_transaction(c2_app.state.database) as session:
         assert session.execute(text('SELECT COUNT(*) FROM inference_result')).scalar_one() == 0
         assert session.execute(text('SELECT COUNT(*) FROM inference_attempt')).scalar_one() == 1

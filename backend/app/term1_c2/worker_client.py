@@ -111,7 +111,7 @@ class DisabledWorkerClient:
         raise WorkerUnavailable('real_ai_not_authorized')
 
 
-BINDING_FIELDS = ('assessment_id', 'attempt_id', 'generation', 'fence_token', 'worker_id',
+BINDING_FIELDS = ('assessment_id', 'attempt_id', 'snapshot_id', 'schema_version', 'generation', 'fence_token', 'worker_id',
                   'snapshot_sha256', 'panel_id', 'panel_version', 'panel_contract_sha256',
                   'source_contract_version', 'source_kind')
 
