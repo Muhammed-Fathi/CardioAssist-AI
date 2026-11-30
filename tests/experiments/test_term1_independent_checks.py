@@ -127,3 +127,14 @@ def test_lime_failed_policy_withholds_weights(monkeypatch):
     monkeypatch.setattr(ai.lime_quality, 'LimeQualityPolicy', lambda: strict)
     outcome = verify_fixed_synthetic_fixtures(_untrained_synthetic_predictor())
     assert all(item['lime_status'] == 'WITHHELD_QUALITY_NOT_MET' for item in outcome['fixtures'][:2])
+
+
+def test_verification_boundary_refuses_non_synthetic_input(monkeypatch):
+    import backend.app.term1_c2.synthetic_verification as verification
+    predictor = _untrained_synthetic_predictor()
+    record = verification._fixtures()[0]
+    record['synthetic'] = False
+    monkeypatch.setattr(verification, '_fixtures', lambda: (record,))
+    from ai.errors import ClinicalInputValidationError
+    with pytest.raises(ClinicalInputValidationError):
+        verification.verify_fixed_synthetic_fixtures(predictor)
