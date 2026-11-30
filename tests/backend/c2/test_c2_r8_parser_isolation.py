@@ -155,14 +155,32 @@ def test_parser_ipc_rejects_oversized_frames():
     assert not proc.is_alive()
 
 
+def _malformed_message_then_stall(conn):
+    """Windows message-mode pipe: complete message, incomplete JSON, live child."""
+    conn.send_bytes(b"{")
+    while True:
+        time.sleep(3600)
+
+
 def test_partial_parser_ipc_frame_stays_within_absolute_deadline():
     started = time.monotonic()
-    result, proc = spawn_and_wait(
-        _partial_ipc_child, (), started + 0.5
-    )
-    elapsed = time.monotonic() - started
-    assert result["reason"] == "deadline_exceeded"
-    assert elapsed < 4  # includes only the bounded termination grace
+    if os.name == "nt":
+        # Windows PipeConnection is message-oriented and has no POSIX _send
+        # length-prefix API. A short complete message is malformed JSON, not
+        # an unfinished transport frame. Require rejection and process cleanup.
+        # The separate stalled-parser test covers the no-message deadline.
+        result, proc = spawn_and_wait(
+            _malformed_message_then_stall, (), started + 5
+        )
+        assert result["reason"] == "malformed_parser_result"
+        assert time.monotonic() - started < 5 + C.WORKER_PARSER_KILL_GRACE_SECONDS
+    else:
+        result, proc = spawn_and_wait(
+            _partial_ipc_child, (), started + 0.5
+        )
+        assert result["reason"] == "deadline_exceeded"
+        assert time.monotonic() - started < 4
+    assert result["ok"] is False
     assert not proc.is_alive()
 
 
