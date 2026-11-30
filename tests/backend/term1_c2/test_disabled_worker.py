@@ -86,3 +86,45 @@ class WorkerEnvironmentTests(unittest.TestCase):
             verify_sanitized_env({'CARDIOASSIST_IDENTITY_MATCH_KEY': 'secret'})
         with self.assertRaises(ValueError):
             verify_sanitized_env({'CARDIOASSIST_PRIVATE_DOC_DIR': '/private'})
+
+
+class WorkerClientTests(DisabledWorkerTests):
+    def test_real_http_client_only_accepts_disabled_response(self):
+        from backend.app.term1_c2.worker_client import DisabledWorkerClient, WorkerUnavailable
+        client = DisabledWorkerClient(f'http://127.0.0.1:{self.server.server_port}', TOKEN)
+        with self.assertRaisesRegex(WorkerUnavailable, 'real_ai_not_authorized'):
+            client.probe(payload())
+
+    def test_origin_and_malformed_input_refused(self):
+        from backend.app.term1_c2.worker_client import DisabledWorkerClient, WorkerUnavailable
+        for origin in ('http://localhost:8000', 'http://127.0.0.1.evil:80', 'http://127.0.0.1:80/path', 'http://user@127.0.0.1:80'):
+            with self.subTest(origin=origin), self.assertRaises(ValueError):
+                DisabledWorkerClient(origin, TOKEN)
+        client = DisabledWorkerClient(f'http://127.0.0.1:{self.server.server_port}', TOKEN)
+        with self.assertRaisesRegex(WorkerUnavailable, 'malformed_request'):
+            client.probe({'patient_id': 'not allowed'})
+
+
+class TransportNegativeTests(unittest.TestCase):
+    def test_refuses_redirect_oversize_and_invalid_reply(self):
+        from backend.app.term1_c2.worker_client import DisabledWorkerClient, WorkerUnavailable
+        class FakeSocket:
+            def __init__(self, response):
+                self.response = response
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def settimeout(self, value): pass
+            def send(self, data): return len(data)
+            def recv(self, count):
+                part, self.response = self.response[:count], self.response[count:]
+                return part
+        replies = [
+            b'HTTP/1.1 302 Found\r\nLocation: http://evil.invalid/\r\nContent-Length: 0\r\n\r\n',
+            b'HTTP/1.1 503 Error\r\nContent-Length: 524289\r\n\r\n',
+            b'HTTP/1.1 503 Error\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}',
+            b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}',
+        ]
+        for response in replies:
+            with self.subTest(response=response), patch('socket.create_connection', return_value=FakeSocket(response)):
+                with self.assertRaisesRegex(WorkerUnavailable, 'malformed_worker_response'):
+                    DisabledWorkerClient('http://127.0.0.1:1234', TOKEN).probe(payload())
