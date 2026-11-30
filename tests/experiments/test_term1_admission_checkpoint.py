@@ -136,7 +136,13 @@ def test_full_pipeline_on_simulated_synthetic_bundle_only(tmp_path, monkeypatch)
                 'threadpoolctl': version('threadpoolctl')}
     # Explicit test-only evidence double: cannot authorize any real artifact.
     monkeypatch.setattr(cli, '_producer_evidence', lambda descriptor: versions)
-    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)  # synthetic test only
+    # Test-only construction of an explicitly synthetic packaged fixture. This
+    # does not substitute a verifier or provide a production loader.
+    from ai.inference import ResearchCadPredictor
+    from pathlib import Path
+    key = Path(config['CARDIOASSIST_LOCAL_HMAC_KEY_PATH']).read_bytes()
+    monkeypatch.setattr(cli, '_construct_predictor', lambda admitted: ResearchCadPredictor.from_verified_bundle(
+        admitted.bundle, trusted_local_root=admitted.root, signing_key=key))
     import sqlite3
     monkeypatch.setattr(sqlite3, 'connect', Mock(side_effect=AssertionError('runtime database access')))
     report = cli.run_verification(config)
@@ -164,22 +170,14 @@ def test_wrong_panel_version_refused():
         cli._verify_panel_version(descriptor)
 
 
-def test_predictor_rechecks_identity_before_joblib_load(monkeypatch, tmp_path):
-    import ai.inference
-    import ai.diagnostic_inference
+def test_construct_remains_closed_even_if_custody_gate_is_stubbed(monkeypatch):
     import joblib
-    descriptor = object()
-    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)  # synthetic test only
-    original = Mock(return_value=descriptor)
-    monkeypatch.setattr(ai.inference, 'verify_trusted_local_bundle', original)
-    monkeypatch.setattr(ai.diagnostic_inference, 'verify_accepted_bundle_identity', Mock(side_effect=ValueError('changed identity')))
-    loader = Mock(side_effect=AssertionError('deserialization must not happen'))
+    loader = Mock(side_effect=AssertionError('must not deserialize'))
     monkeypatch.setattr(joblib, 'load', loader)
-    admitted = cli.AdmittedBundle(tmp_path / 'bundle', tmp_path, b'k' * 32, object(), descriptor, {})
-    with pytest.raises(ValueError, match='changed identity'):
-        cli._construct_predictor(admitted)
+    monkeypatch.setattr(cli, '_require_deserialization_custody', lambda: None)
+    with pytest.raises(cli.Refusal, match='verified_byte_loader_not_implemented'):
+        cli._construct_predictor(object())
     loader.assert_not_called()
-    assert ai.inference.verify_trusted_local_bundle is original
 
 
 def test_signing_key_is_not_in_admission_repr(tmp_path):

@@ -9,6 +9,18 @@ from backend.app.term1_c2.worker_client import BINDING_FIELDS
 from tests.backend.term1_c2.test_disabled_worker import payload
 
 
+def good_evidence():
+    from backend.app.term1_c2.lime_evidence import POLICY_SHA256, POLICY_VERSION, SEEDS
+    return {'policy_version':POLICY_VERSION, 'policy_sha256':POLICY_SHA256, 'num_perturbations':512,
+        'fidelity':{'model_prediction_at_instance':0., 'local_fidelity_abs_error':0.,
+          'local_fidelity_relative_error':0., 'neighborhood_output_weighted_sd':1.,
+          'local_fidelity_error_in_neighborhood_sigma':0., 'weighted_r2':.7,
+          'holdout_weighted_r2':.8, 'holdout_rows':100},
+        'surrogate':{'surrogate_prediction_at_instance':0., 'n_effective_samples':100., 'design_condition_number':10.},
+        'stability':{'seeds':list(SEEDS), 'top_k':3, 'min_pairwise_spearman':.8,
+          'sign_agreement_fraction':.9, 'top_k_overlap_fraction':.8}}
+
+
 def example():
     request = payload()
     hashes = {name: format(i + 1, '064x') for i, name in enumerate(p.SIBLINGS)}
@@ -21,7 +33,7 @@ def example():
         shap={'scale':'calibrated_log_odds', 'explained_quantity':'calibrated_log_odds', 'base_value':0.,
               'attributions':{field: 0. for field in p.FIELDS}, 'target':0., 'sum_check_passed':True, 'max_abs_discrepancy':0.},
         lime_status='WITHHELD_QUALITY_NOT_MET', lime=None,
-        lime_meta={'quality_status':'QUALITY_NOT_MET', 'fidelity_passed':False, 'stability_passed':True},
+        lime_meta={'quality_status':'QUALITY_NOT_MET', 'evidence':None},
         fold_dispersion={'min':0.2, 'max':0.8, 'mean':0.5, 'std':0.1}, limitations=list(p.LIMITATIONS))
     # Independent oracle intentionally spells out all canonical schema keys.
     persisted = {k: request[k] for k in ('assessment_id','attempt_id','generation','snapshot_id','snapshot_sha256',
@@ -90,8 +102,8 @@ def test_failure_schemas_reject_results_and_duplicate_keys():
 def test_certified_lime_and_missing_field():
     req, response, hashes, _ = example()
     response['lime_status'] = 'CERTIFIED'
-    response['lime_meta'] = {'quality_status':'ACCEPTABLE_LOCAL_APPROXIMATION','fidelity_passed':True,'stability_passed':True}
-    response['lime'] = {'scale':'calibrated_log_odds','weights':{f:0. for f in p.FIELDS}}
+    response['lime_meta'] = {'quality_status':'ACCEPTABLE_LOCAL_APPROXIMATION','evidence':good_evidence()}
+    response['lime'] = {'scale':'calibrated_log_odds','weights':{f:1. for f in p.FIELDS}}
     # Recompute using independent oracle, then validate the positive branch.
     _, _, _, stored = example()
     stored.update(lime_status=response['lime_status'], lime_json=response['lime'], lime_meta_json=response['lime_meta'])
@@ -101,3 +113,26 @@ def test_certified_lime_and_missing_field():
     del req['units']['trestbps']
     req['missing_reasons']['trestbps'] = 'not_measured'
     with pytest.raises(ValueError): validate(req, response, hashes)
+
+
+@pytest.mark.parametrize('group,field,value', [
+    ('fidelity','weighted_r2',.49), ('fidelity','holdout_weighted_r2',.49),
+    ('surrogate','n_effective_samples',19), ('surrogate','design_condition_number',1000001),
+    ('stability','min_pairwise_spearman',.49), ('stability','sign_agreement_fraction',.74),
+    ('stability','top_k_overlap_fraction',.59), ('stability','seeds',[20261026,20261026,20261028]),
+    ('fidelity','local_fidelity_abs_error',float('nan'))])
+def test_certification_rejects_insufficient_numerical_evidence(group, field, value):
+    from backend.app.term1_c2.lime_evidence import certified
+    evidence = good_evidence()
+    evidence[group][field] = value
+    weights = dict.fromkeys(p.FIELDS, 1.)
+    try:
+        assert certified(evidence, weights, target=0.) is False
+    except ValueError:
+        pass
+
+
+def test_worker_boolean_flags_do_not_certify():
+    from backend.app.term1_c2.lime_evidence import certified
+    with pytest.raises(ValueError):
+        certified({'fidelity_passed':True,'stability_passed':True}, dict.fromkeys(p.FIELDS,1.), target=0.)

@@ -31,10 +31,8 @@ IDENTITY = {
 RENAMED = {'calibration_meta': 'calibration_meta_json', 'shap': 'shap_json',
            'lime': 'lime_json', 'lime_meta': 'lime_meta_json',
            'fold_dispersion': 'fold_dispersion_json', 'limitations': 'limitations_json'}
-LIMITATIONS = ('Synthetic educational research only; not individual clinical risk.',
-               'No clinical diagnosis, treatment recommendation or automated triage.',
-               'SHAP and LIME are model explanations, not causal or clinical evidence.',
-               'Fold dispersion is descriptive and not validated individual uncertainty.')
+# Exact preserved research limitations; no generated or model-derived text.
+LIMITATIONS = ('RESEARCH_ONLY output: not approved for clinical diagnosis, triage, treatment, or patient self-assessment.', 'Do NOT interpret calibrated_research_score as a clinically reliable individual CAD risk; formal Gate PT (P-1/P-3), external transportability validation, and clinician sign-off (P-4) remain required.', 'SHAP attributions are NEVER additive in calibrated probability units: for l2_logistic_regression they sum to calibrated_log_odds = logit(calibrated_research_score); for constrained_random_forest they sum to uncalibrated raw_model_score.', 'Outer-fold dispersion reports descriptive CV split sensitivity only—NOT validated patient-specific epistemic uncertainty or a coverage interval.', 'Target construct is cross-sectional angiographic CAD presence in a referral cohort—NEVER a 30-day or future cardiovascular event horizon.', 'Track B wearable/monitoring observations are not valid predictors for this model and are rejected.', 'LIME weights are local weighted-linear surrogate approximations of the declared model output, NOT exact Shapley values: they satisfy no efficiency/local-accuracy guarantee, may differ from SHAP in magnitude and sign, and are never causal or clinical claims. Every LIME payload carries an explicit quality status; when it is not ACCEPTABLE_LOCAL_APPROXIMATION the weights must not be relied upon at all.')
 SCORES = ('raw_model_score', 'raw_model_log_odds', 'calibrated_research_score', 'calibrated_log_odds')
 SUCCESS_KEYS = set(BINDING_FIELDS) | set(IDENTITY) | set(SCORES) | set(RENAMED) | {
     'status', 'reason_code', 'sibling_sha256s', 'lime_status', 'result_sha256'}
@@ -88,21 +86,17 @@ def _scientific(doc):
     if abs(target-cal_log) > 1e-9 or actual > 1e-9 or not 0 <= discrepancy <= 1e-9 or abs(discrepancy-actual) > 1e-12:
         raise ValueError('invalid_response')
     lime_meta = doc['lime_meta']
-    _keys(lime_meta, {'quality_status', 'fidelity_passed', 'stability_passed'})
-    if type(lime_meta['fidelity_passed']) is not bool or type(lime_meta['stability_passed']) is not bool:
-        raise ValueError('invalid_response')
+    _keys(lime_meta, {'quality_status', 'evidence'})
     if doc['lime_status'] == 'CERTIFIED':
-        if lime_meta != {'quality_status': 'ACCEPTABLE_LOCAL_APPROXIMATION', 'fidelity_passed': True, 'stability_passed': True}:
-            raise ValueError('invalid_response')
+        from .lime_evidence import certified
         lime = doc['lime']
         _keys(lime, {'scale', 'weights'})
-        if lime['scale'] != 'calibrated_log_odds':
+        if (lime_meta['quality_status'] != 'ACCEPTABLE_LOCAL_APPROXIMATION'
+                or lime['scale'] != 'calibrated_log_odds'
+                or not certified(lime_meta['evidence'], lime['weights'], target=cal_log)):
             raise ValueError('invalid_response')
-        _keys(lime['weights'], FIELDS)
-        for value in lime['weights'].values():
-            _number(value)
     elif doc['lime_status'] == 'WITHHELD_QUALITY_NOT_MET':
-        if doc['lime'] is not None or lime_meta['quality_status'] != 'QUALITY_NOT_MET' or (lime_meta['fidelity_passed'] and lime_meta['stability_passed']):
+        if doc['lime'] is not None or lime_meta['quality_status'] not in ('QUALITY_NOT_MET', 'LOW_LOCAL_FIDELITY', 'UNSTABLE', 'UNVERIFIED_STABILITY', 'INVALID') or lime_meta['evidence'] is not None:
             raise ValueError('invalid_response')
     else:
         raise ValueError('invalid_response')

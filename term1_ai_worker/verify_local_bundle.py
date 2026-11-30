@@ -132,34 +132,11 @@ def _require_deserialization_custody():
 
 
 def _construct_predictor(admitted: AdmittedBundle):
-    """Bind the predictor's own re-verification to exact identity pre-load.
-
-    This runs only inside the one-shot isolated verification process. The
-    predictor itself re-verifies before joblib.load; the temporary wrapper adds
-    exact identity and producer checks to *that* verifier invocation. No
-    historical research source file or authorization registry is modified.
-    """
+    """No operational loader until a byte-stable, independently reviewed seam exists."""
     _require_deserialization_custody()
-    import ai.inference as inference
-    from ai.diagnostic_inference import verify_accepted_bundle_identity
-    original = inference.verify_trusted_local_bundle
-
-    def bound_verifier(*args, **kwargs):
-        checked = original(*args, **kwargs)
-        verify_accepted_bundle_identity(checked, scope=admitted.identity)
-        _verify_panel_version(checked)
-        producer = _producer_evidence(checked)
-        _verify_runtime_compatibility(producer)
-        if producer != admitted.producer_versions:
-            raise Refusal('producer_evidence_conflict')
-        return checked
-
-    inference.verify_trusted_local_bundle = bound_verifier
-    try:
-        return inference.ResearchCadPredictor.from_verified_bundle(
-            admitted.bundle, trusted_local_root=admitted.root, signing_key=admitted.key)
-    finally:
-        inference.verify_trusted_local_bundle = original
+    # Even accidental modification of the gate cannot activate the old
+    # pathname loader; implementation requires a separately reviewed seam.
+    raise Refusal('verified_byte_loader_not_implemented')
 
 
 def run_verification(environ) -> dict:
