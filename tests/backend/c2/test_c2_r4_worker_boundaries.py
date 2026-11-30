@@ -9,8 +9,11 @@ Genuine PDF extraction + native Tesseract are preserved (see EVIDENCE.md).
 from __future__ import annotations
 
 import json
+import os
 import struct
+import sys
 import threading
+import time
 import uuid
 import zlib
 from pathlib import Path
@@ -21,13 +24,20 @@ from backend.app.term1_c2_documents import constants as C
 from backend.app.term1_c2_documents.extraction_types import (
     ExtractionDeadlineError,
     ExtractionLimitError,
+    OcrUnavailableError,
 )
 from backend.app.term1_c2_documents.fixture_manifest import load_manifest
-from backend.app.term1_c2_documents.ocr_engine import OcrEngineConfig, extract
+from backend.app.term1_c2_documents.ocr_engine import (
+    OcrEngineConfig,
+    _ocr_image,
+    _parse_tsv_data,
+    extract,
+)
 from backend.app.term1_c2_documents.storage import PrivateDocStore
 from backend.app.term1_c2_documents.worker import build_server
 from backend.app.term1_c2_documents.worker_client import HttpOcrWorkerClient, WorkerUnavailableError
 
+from ._win_acl import provision_private_doc_root
 from .conftest import ocr_engine_config, requires_native_ocr
 
 FIXTURES = Path(__file__).resolve().parents[3] / "backend" / "app" / "term1_c2_documents" / "fixtures"
@@ -198,7 +208,7 @@ def test_worker_bounds_simultaneous_parser_jobs(tmp_path, monkeypatch):
         return {"ok": False, "code": "worker_unavailable", "reason": "done"}
 
     monkeypatch.setattr(wmod.WorkerCore, "extract", slow_extract)
-    store = PrivateDocStore(tmp_path / "docs")
+    store = PrivateDocStore(provision_private_doc_root(tmp_path / "docs"))
     server = build_server(port=0, store=store, engine_config=ocr_engine_config(),
                           token=TOKEN, manifest=load_manifest(), max_concurrency=1)
     port = server.server_address[1]
@@ -241,3 +251,169 @@ def test_worker_bounds_simultaneous_parser_jobs(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+# --- W2: Windows path-with-spaces argv handling & error classification ------
+def test_tesseract_argv_handles_windows_and_posix_paths_with_spaces_without_literal_quotes(tmp_path):
+    win_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+    win_tessdata = r"C:\Program Files\Tesseract-OCR\tessdata"
+    for raw_dir in (
+        win_tessdata,
+        f'"{win_tessdata}"',
+        win_tessdata + "\\",
+        f'  "{win_tessdata}\\"  ',
+    ):
+        cfg = OcrEngineConfig(tesseract_cmd=win_cmd, tessdata_dir=raw_dir)
+        argv = cfg.tesseract_argv(r"C:\Temp\in file.png", r"C:\Temp\out base")
+        assert argv[0] == win_cmd
+        idx = argv.index("--tessdata-dir")
+        assert argv[idx + 1] == win_tessdata
+        # No argv element may carry literal quotes (which Windows shlex.split
+        # with posix=False previously leaked into Tesseract CLI args).
+        assert all('"' not in arg for arg in argv)
+
+    native_dir = tmp_path / "ocr tools" / "tess data"
+    native_cfg = OcrEngineConfig(
+        tesseract_cmd=str(tmp_path / "ocr tools" / "tesseract"),
+        tessdata_dir=f'"{native_dir}{os.sep}"',
+    )
+    native_argv = native_cfg.tesseract_argv(
+        str(tmp_path / "a b" / "in.png"), str(tmp_path / "a b" / "out")
+    )
+    idx = native_argv.index("--tessdata-dir")
+    assert native_argv[idx + 1] == str(native_dir)
+    assert all('"' not in arg for arg in native_argv)
+
+    default_cfg = OcrEngineConfig(tesseract_cmd="tesseract", tessdata_dir=None)
+    assert "--tessdata-dir" not in default_cfg.tesseract_argv("in.png", "out")
+
+
+def test_ocr_engine_distinguishes_native_init_failure_from_timeout(monkeypatch):
+    """Subprocess error-classification regression (not an OCR extraction substitute).
+
+    Verifies that native Tesseract initialization / language-data failures raise
+    OcrUnavailableError (never ExtractionDeadlineError), while actual subprocess
+    timeouts terminate the child process and raise ExtractionDeadlineError.
+    """
+    from PIL import Image
+    import backend.app.term1_c2_documents.ocr_engine as omod
+
+    blank = Image.new("RGB", (64, 32), "white")
+
+    # 1. Missing binary -> OcrUnavailableError (not ExtractionDeadlineError).
+    missing_cfg = OcrEngineConfig(
+        tesseract_cmd=str(Path("/nonexistent-path-with spaces/tesseract-missing-bin")),
+        tessdata_dir=r"C:\Program Files\Tesseract-OCR\tessdata",
+    )
+    with pytest.raises(OcrUnavailableError) as exc_missing:
+        _ocr_image(blank, 1, missing_cfg, time.monotonic() + 5.0)
+    assert not isinstance(exc_missing.value, ExtractionDeadlineError)
+
+    # 2. Real OS subprocess exiting non-zero (simulating Tesseract language-data
+    #    initialization failure) -> OcrUnavailableError, never timeout.
+    fail_cfg = OcrEngineConfig(
+        tesseract_cmd=sys.executable,
+        tessdata_dir=r"C:\Program Files\Tesseract-OCR\tessdata",
+    )
+    monkeypatch.setattr(
+        OcrEngineConfig,
+        "tesseract_argv",
+        lambda self, _inp, _out: [
+            sys.executable,
+            "-c",
+            "import sys; sys.stderr.write('Error opening data file eng.traineddata\\n'); sys.exit(1)",
+        ],
+    )
+    with pytest.raises(OcrUnavailableError, match="eng.traineddata") as exc_init:
+        _ocr_image(blank, 1, fail_cfg, time.monotonic() + 5.0)
+    assert not isinstance(exc_init.value, ExtractionDeadlineError)
+
+    # 3. Real OS subprocess stalling past page_timeout -> ExtractionDeadlineError
+    #    and bounded child termination.
+    stall_cfg = OcrEngineConfig(tesseract_cmd=sys.executable, page_timeout=0.2, total_timeout=5.0)
+    monkeypatch.setattr(
+        OcrEngineConfig,
+        "tesseract_argv",
+        lambda self, _inp, _out: [sys.executable, "-c", "import time; time.sleep(30)"],
+    )
+    started = time.monotonic()
+    with pytest.raises(ExtractionDeadlineError):
+        _ocr_image(blank, 1, stall_cfg, time.monotonic() + 5.0)
+    assert time.monotonic() - started < 8.0
+
+    # 4. Verify real Popen call uses shell=False, unquoted path-with-spaces argv,
+    #    and clean child TESSDATA_PREFIX without mutating parent os.environ.
+    monkeypatch.undo()
+    captured: dict = {}
+    env_before = os.environ.get("TESSDATA_PREFIX")
+
+    class _FakeFailingProc:
+        returncode = 1
+        stdout = None
+        stderr = None
+
+        def poll(self):
+            return 1
+
+        def communicate(self, timeout=None):
+            return b"", b"simulated init failure"
+
+    def record_popen(argv, **kwargs):
+        captured["argv"] = argv
+        captured["kwargs"] = kwargs
+        return _FakeFailingProc()
+
+    monkeypatch.setattr(omod.subprocess, "Popen", record_popen)
+    space_cfg = OcrEngineConfig(
+        tesseract_cmd=r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        tessdata_dir=r'"C:\Program Files\Tesseract-OCR\tessdata\"',
+    )
+    with pytest.raises(OcrUnavailableError):
+        _ocr_image(blank, 1, space_cfg, time.monotonic() + 5.0)
+    assert captured["kwargs"]["shell"] is False
+    idx = captured["argv"].index("--tessdata-dir")
+    assert captured["argv"][idx + 1] == r"C:\Program Files\Tesseract-OCR\tessdata"
+    assert captured["kwargs"]["env"]["TESSDATA_PREFIX"] == r"C:\Program Files\Tesseract-OCR\tessdata"
+    assert os.environ.get("TESSDATA_PREFIX") == env_before
+
+
+def test_parse_tsv_data_handles_crlf_and_empty_tables():
+    crlf_tsv = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\r\n"
+        "1\t1\t0\t0\t0\t0\t0\t0\t100\t100\t-1\t\r\n"
+        "5\t1\t1\t1\t1\t1\t10\t20\t30\t12\t96.45\tAge:\r\n"
+        "5\t1\t1\t1\t1\t2\t45\t20\t20\t12\t94.00\t54\r\n"
+    )
+    parsed = _parse_tsv_data(crlf_tsv)
+    assert parsed["text"] == ["", "Age:", "54"]
+    assert parsed["conf"] == [-1.0, 96.45, 94.0]
+    assert parsed["left"] == [0, 10, 45]
+
+    header_only = (
+        "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\r\n"
+    )
+    empty = _parse_tsv_data(header_only)
+    assert empty["text"] == []
+
+    with pytest.raises(OcrUnavailableError):
+        _parse_tsv_data("bad_col\tother\r\n1\t2\r\n")
+
+
+@requires_native_ocr
+def test_native_tesseract_missing_tessdata_dir_with_spaces_raises_unavailable_not_deadline(tmp_path):
+    """Genuine native Tesseract run against a nonexistent space-containing tessdata dir.
+
+    Executes only when native Tesseract is installed; proves real native
+    language-data initialization failure raises OcrUnavailableError, never
+    ExtractionDeadlineError.
+    """
+    missing_tessdata = tmp_path / "missing tess data"
+    missing_tessdata.mkdir()
+    cfg = OcrEngineConfig(
+        tesseract_cmd=ocr_engine_config().tesseract_cmd,
+        tessdata_dir=str(missing_tessdata),
+    )
+    data = (FIXTURES / "resting.png").read_bytes()
+    with pytest.raises(OcrUnavailableError) as exc:
+        extract(data, C.MEDIA_PNG, cfg)
+    assert not isinstance(exc.value, ExtractionDeadlineError)

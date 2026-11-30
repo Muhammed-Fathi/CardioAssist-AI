@@ -31,12 +31,16 @@ from __future__ import annotations
 
 import io
 import math
+import os
+import re
+import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pdfminer
 import pypdfium2 as pdfium
-import pytesseract
 from pdfminer.high_level import extract_text as _pdfminer_extract_text
 from PIL import Image
 
@@ -52,6 +56,90 @@ from .extraction_types import (
 # Pillow decompression-bomb guard (defence in depth alongside explicit checks).
 Image.MAX_IMAGE_PIXELS = C.MAX_PIXELS
 
+_TESSERACT_VERSION_RE = re.compile(r"\bv?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+_MIN_TESSERACT_VERSION = (3, 5)
+_TSV_REQUIRED_COLUMNS = (
+    "block_num",
+    "par_num",
+    "line_num",
+    "left",
+    "top",
+    "width",
+    "height",
+    "conf",
+    "text",
+)
+_TSV_INT_COLUMNS = frozenset({
+    "level",
+    "page_num",
+    "block_num",
+    "par_num",
+    "line_num",
+    "word_num",
+    "left",
+    "top",
+    "width",
+    "height",
+})
+
+
+def _normalize_tessdata_dir(tessdata_dir: str | None) -> str | None:
+    """Normalize an explicit tessdata directory without injecting quotes.
+
+    Strips outer whitespace and one pair of matching surrounding double quotes
+    (if a shell variable carried them), and strips trailing path separators on
+    non-root paths so Windows ``CreateProcess`` argv serialization never treats
+    a trailing backslash as escaping a closing quote.
+    """
+    if tessdata_dir is None:
+        return None
+    cleaned = tessdata_dir.strip()
+    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return None
+    if os.name == "nt":
+        return os.path.normpath(cleaned)
+    if re.match(r"^[A-Za-z]:[\\/]+$", cleaned):
+        return cleaned[:2] + "\\"
+    stripped = cleaned.rstrip("/\\")
+    return stripped if stripped else cleaned
+
+
+def _windows_hidden_startupinfo():
+    """Suppress transient console windows when spawning Tesseract on Windows."""
+    if hasattr(subprocess, "STARTUPINFO"):
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        info.wShowWindow = subprocess.SW_HIDE
+        return info
+    return None
+
+
+def _kill_process_bounded(proc: subprocess.Popen[bytes]) -> None:
+    """Terminate/kill a Tesseract child process and close its pipes."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=0.5)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
 
 @dataclass(frozen=True)
 class OcrEngineConfig:
@@ -66,23 +154,158 @@ class OcrEngineConfig:
     max_pixel_side: int = C.MAX_PIXEL_SIDE
     max_decoded_raster_bytes: int = C.MAX_DECODED_RASTER_BYTES
 
-    def tesseract_config(self) -> str:
+    def tesseract_args(self) -> list[str]:
+        """Return explicit unquoted CLI option args (no shell, no shlex)."""
         # --psm 6: assume a uniform block of text (the fixed-template layout).
-        cfg = "--psm 6"
-        if self.tessdata_dir:
-            cfg += f' --tessdata-dir "{self.tessdata_dir}"'
-        return cfg
+        args = ["--psm", "6"]
+        tessdata = _normalize_tessdata_dir(self.tessdata_dir)
+        if tessdata is not None:
+            args.extend(["--tessdata-dir", tessdata])
+        return args
+
+    def tesseract_argv(self, input_path: str, output_base: str) -> list[str]:
+        """Build the exact no-shell argv list for native Tesseract TSV OCR."""
+        return [
+            self.tesseract_cmd,
+            input_path,
+            output_base,
+            "-l",
+            self.lang,
+            "-c",
+            "tessedit_create_tsv=1",
+            *self.tesseract_args(),
+            "tsv",
+        ]
 
 
 def _check_tesseract(config: OcrEngineConfig) -> str:
-    pytesseract.pytesseract.tesseract_cmd = config.tesseract_cmd
     try:
-        version = pytesseract.get_tesseract_version()
-    except Exception as error:  # noqa: BLE001 - normalize to a typed failure
+        completed = subprocess.run(
+            [config.tesseract_cmd, "--version"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=min(max(config.page_timeout, 1.0), 10.0),
+            shell=False,
+            startupinfo=_windows_hidden_startupinfo(),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
         raise OcrUnavailableError(
             "Native Tesseract binary is unavailable or not executable."
         ) from error
-    return str(version)
+    if completed.returncode != 0:
+        raise OcrUnavailableError(
+            f"Native Tesseract version check failed (exit {completed.returncode})."
+        )
+    output = completed.stdout.decode("utf-8", errors="replace")
+    first_line = next((line.strip() for line in output.splitlines() if line.strip()), "")
+    match = _TESSERACT_VERSION_RE.search(first_line)
+    if match is None:
+        raise OcrUnavailableError(
+            "Native Tesseract returned an unrecognizable version banner."
+        )
+    major, minor = int(match.group(1)), int(match.group(2))
+    if (major, minor) < _MIN_TESSERACT_VERSION:
+        raise OcrUnavailableError(
+            f"Native Tesseract version {major}.{minor} does not support TSV output."
+        )
+    return match.group(0).lstrip("vV")
+
+
+def _parse_tsv_data(tsv_text: str) -> dict[str, list]:
+    """Parse Tesseract TSV output into column lists across LF and CRLF inputs."""
+    raw_lines = [line for line in tsv_text.splitlines() if line]
+    if not raw_lines:
+        return {col: [] for col in _TSV_REQUIRED_COLUMNS}
+    header = raw_lines[0].split("\t")
+    if not set(_TSV_REQUIRED_COLUMNS).issubset(header):
+        raise OcrUnavailableError("Native Tesseract produced malformed TSV output.")
+    result: dict[str, list] = {head: [] for head in header}
+    if len(raw_lines) < 2:
+        return result
+    col_count = len(header)
+    for line in raw_lines[1:]:
+        cells = line.split("\t", maxsplit=col_count - 1)
+        if len(cells) < col_count:
+            cells.extend([""] * (col_count - len(cells)))
+        for idx, head in enumerate(header):
+            raw_val = cells[idx]
+            if head in _TSV_INT_COLUMNS:
+                try:
+                    val: int | float | str = int(float(raw_val))
+                except ValueError:
+                    val = 0
+            elif head == "conf":
+                try:
+                    val = float(raw_val)
+                except ValueError:
+                    val = -1.0
+            else:
+                val = raw_val
+            result[head].append(val)
+    return result
+
+
+def _run_tesseract_tsv(
+    img: "Image.Image", config: OcrEngineConfig, timeout: float
+) -> dict[str, list]:
+    """Run native Tesseract directly via explicit argv (no shell / no shlex).
+
+    Passing ``--tessdata-dir`` as an unquoted argv pair avoids Windows
+    ``shlex.split(..., posix=False)`` quote-preservation bugs on paths with
+    spaces (e.g. ``C:\\Program Files\\Tesseract-OCR\\tessdata``), and explicitly
+    distinguishes subprocess timeouts (:class:`ExtractionDeadlineError`) from
+    native binary/initialization/language-data errors (:class:`OcrUnavailableError`).
+    """
+    with tempfile.TemporaryDirectory(prefix="cai_ocr_") as tmpdir:
+        input_path = os.path.join(tmpdir, "input.png")
+        output_base = os.path.join(tmpdir, "output")
+        img.save(input_path, format="PNG")
+        argv = config.tesseract_argv(input_path, output_base)
+        child_env = dict(os.environ)
+        tessdata = _normalize_tessdata_dir(config.tessdata_dir)
+        if tessdata is not None:
+            child_env["TESSDATA_PREFIX"] = tessdata
+        elif "TESSDATA_PREFIX" in child_env:
+            env_tessdata = _normalize_tessdata_dir(child_env["TESSDATA_PREFIX"])
+            if env_tessdata is None:
+                child_env.pop("TESSDATA_PREFIX", None)
+            else:
+                child_env["TESSDATA_PREFIX"] = env_tessdata
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=child_env,
+                shell=False,
+                startupinfo=_windows_hidden_startupinfo(),
+            )
+        except OSError as error:
+            raise OcrUnavailableError(
+                "Native Tesseract binary is unavailable or not executable."
+            ) from error
+        try:
+            _stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            _kill_process_bounded(proc)
+            raise ExtractionDeadlineError("OCR page deadline exceeded.") from error
+        except BaseException:
+            _kill_process_bounded(proc)
+            raise
+        if proc.returncode != 0:
+            detail = " ".join(stderr.decode("utf-8", errors="replace").split())[:240]
+            raise OcrUnavailableError(
+                f"Native Tesseract execution failed (exit {proc.returncode}): "
+                f"{detail or 'no stderr output'}"
+            )
+        tsv_path = Path(f"{output_base}.tsv")
+        if not tsv_path.is_file():
+            raise OcrUnavailableError("Native Tesseract did not produce TSV output.")
+        tsv_text = tsv_path.read_text(encoding="utf-8", errors="replace")
+    return _parse_tsv_data(tsv_text)
 
 
 def _guard_pixels(width: int, height: int, config: OcrEngineConfig) -> None:
@@ -115,15 +338,7 @@ def _ocr_image(img: "Image.Image", page_number: int, config: OcrEngineConfig,
         img = img.convert("RGB")
     remaining = max(0.1, deadline - time.monotonic())
     timeout = min(config.page_timeout, remaining)
-    try:
-        data = pytesseract.image_to_data(
-            img, lang=config.lang, config=config.tesseract_config(),
-            output_type=pytesseract.Output.DICT, timeout=timeout,
-        )
-    except RuntimeError as error:
-        # pytesseract raises RuntimeError on subprocess timeout (it kills the
-        # Tesseract child process), so an expired page never runs unbounded.
-        raise ExtractionDeadlineError("OCR page deadline exceeded.") from error
+    data = _run_tesseract_tsv(img, config, timeout)
     lines = _group_lines(data, page_number)
     text = "\n".join(line.text for line in lines)
     return text, lines

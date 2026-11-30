@@ -27,10 +27,12 @@ from backend.app.term1.c2_api import register_c2_routes
 from backend.app.term1.timeutil import Clock
 from backend.app.term1_c2_documents.api import DocumentHandler, register_document_routes
 from backend.app.term1_c2_documents.fixture_manifest import load_manifest
-from backend.app.term1_c2_documents.ocr_engine import OcrEngineConfig
+from backend.app.term1_c2_documents.ocr_engine import OcrEngineConfig, _check_tesseract
 from backend.app.term1_c2_documents.service import DocumentService
 from backend.app.term1_c2_documents.storage import PrivateDocStore
 from backend.app.term1_c2_documents.worker_client import LocalOcrWorkerClient
+
+from ._win_acl import provision_private_doc_root
 
 # Reuse the deterministic C1 test material and helpers (synthetic only).
 from tests.backend.c1.conftest import (  # noqa: F401
@@ -75,10 +77,7 @@ def native_ocr_available() -> bool:
     if not (Path(cmd).is_file() or shutil.which(cmd)):
         return False
     try:
-        import pytesseract
-
-        pytesseract.pytesseract.tesseract_cmd = cmd
-        pytesseract.get_tesseract_version()
+        _check_tesseract(OcrEngineConfig(tesseract_cmd=cmd))
         return True
     except Exception:
         return False
@@ -112,7 +111,9 @@ def c2_schema(c2_database_url) -> str:
 @pytest.fixture
 def doc_store(tmp_path) -> PrivateDocStore:
     # Private blob root outside the repository working tree / any web root.
-    return PrivateDocStore(tmp_path / "private-docs")
+    # On native Windows, provision an explicit protected NTFS DACL on this
+    # disposable test directory so real PrivateDocStore ACL verification runs.
+    return PrivateDocStore(provision_private_doc_root(tmp_path / "private-docs"))
 
 
 @pytest.fixture

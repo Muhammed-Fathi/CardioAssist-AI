@@ -341,6 +341,7 @@ def write_fixtures(directory: Path = FIXTURE_DIR) -> dict:
     (directory / "fixture_manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     return manifest
 

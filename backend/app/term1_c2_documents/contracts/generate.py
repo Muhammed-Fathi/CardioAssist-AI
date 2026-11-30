@@ -23,7 +23,11 @@ HERE = Path(__file__).resolve().parent
 
 
 def _write_json(path: Path, document: dict) -> None:
-    path.write_text(json.dumps(document, indent=2, ensure_ascii=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(document, indent=2, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
 
 
 def generate() -> list[Path]:
@@ -59,8 +63,11 @@ def generate() -> list[Path]:
         "operations": OPERATIONS,
     }
     paths_path = HERE / "paths-documents.yaml"
-    paths_path.write_text(yaml.safe_dump(paths_doc, sort_keys=False, allow_unicode=True),
-                          encoding="utf-8")
+    paths_path.write_text(
+        yaml.safe_dump(paths_doc, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+        newline="\n",
+    )
     written.append(paths_path)
 
     errors_doc = {
@@ -77,8 +84,11 @@ def generate() -> list[Path]:
         "codes": ERROR_CODES,
     }
     errors_yaml = HERE / "errors.c2.yaml"
-    errors_yaml.write_text(yaml.safe_dump(errors_doc, sort_keys=False, allow_unicode=True),
-                           encoding="utf-8")
+    errors_yaml.write_text(
+        yaml.safe_dump(errors_doc, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+        newline="\n",
+    )
     written.append(errors_yaml)
     errors_json = HERE / "errors.c2.json"
     _write_json(errors_json, errors_doc)

@@ -42,7 +42,7 @@ FORBIDDEN_PATH_MARKERS = ("research", "synth", "facade", "artifact", "registry")
 
 
 def _c2_module() -> dict:
-    return yaml.safe_load((TERM1_DIR / "c2-paths-assessment.yaml").read_text())
+    return yaml.safe_load((TERM1_DIR / "c2-paths-assessment.yaml").read_text(encoding="utf-8"))
 
 
 def _served_document() -> dict:
@@ -81,7 +81,7 @@ def test_c2_paths_carry_no_forbidden_markers():
 
 
 def test_document_paths_are_authoritative_in_the_composed_openapi():
-    module = yaml.safe_load((TERM1_DIR / "c2-paths-documents.yaml").read_text())
+    module = yaml.safe_load((TERM1_DIR / "c2-paths-documents.yaml").read_text(encoding="utf-8"))
     assert module["status"] == "PROPOSED — NOT APPROVED, NOT DEPLOYED"
     declared = {
         (op["method"].lower(), op["path"]): op for op in module["operations"]
@@ -246,7 +246,7 @@ def test_every_c2_error_matrix_code_is_in_the_closed_catalogue():
 
 
 def _schema(name: str) -> dict:
-    return json.loads((SCHEMA_DIR / name).read_text())
+    return json.loads((SCHEMA_DIR / name).read_text(encoding="utf-8"))
 
 
 def test_c2_schemas_are_valid_draft_2020_12():
@@ -373,3 +373,26 @@ def test_panel_identity_literals_match_the_authorization_token():
     assert constants.SOURCE_CONTRACT_VERSION == "term1.c2.intake/v1"
     assert constants.LEASE_SECONDS == 300
     assert constants.WORKER_ID_DISABLED == "disabled_stub"
+
+
+def test_c2_contract_yaml_readers_explicitly_decode_utf8(monkeypatch):
+    """W3 regression: contract YAML files contain UTF-8 em-dashes and must be
+    decoded with explicit UTF-8 rather than platform-default encodings (cp1252).
+    """
+    orig_read_text = Path.read_text
+    seen_encodings: list[tuple[str, str | None]] = []
+
+    def tracking_read_text(self, encoding=None, errors=None, **kwargs):
+        if self.parent in (TERM1_DIR, SCHEMA_DIR):
+            seen_encodings.append((self.name, encoding))
+            if encoding is None:
+                # Simulate Windows cp1252 default decoding to prove omission fails.
+                return self.read_bytes().decode("cp1252")
+        return orig_read_text(self, encoding=encoding, errors=errors, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", tracking_read_text)
+    test_document_paths_are_authoritative_in_the_composed_openapi()
+    test_every_c2_error_matrix_code_is_in_the_closed_catalogue()
+    _schema("term1_health_profile_response.schema.json")
+    assert seen_encodings
+    assert all(enc == "utf-8" for _name, enc in seen_encodings)

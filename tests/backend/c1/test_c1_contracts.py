@@ -47,7 +47,7 @@ def _load_paths_modules() -> list[dict]:
     """Load every paths-*.yaml contract module as machine-readable YAML."""
     modules = []
     for path in sorted(TERM1_DIR.glob("paths-*.yaml")):
-        data = yaml.safe_load(path.read_text())
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert isinstance(data, dict), f"{path.name} is not a YAML mapping"
         assert "operations" in data, f"{path.name} has no operations inventory"
         modules.append(data)
@@ -67,7 +67,7 @@ def test_all_contract_yaml_is_valid_machine_readable_yaml():
     """Every paths-*.yaml and errors.yaml parses as valid YAML (Markdown is not
     accepted as a substitute for machine-readable contract source)."""
     for path in sorted(TERM1_DIR.glob("*.yaml")):
-        yaml.safe_load(path.read_text())
+        yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
 def test_c1_operations_match_contract_modules():
@@ -139,7 +139,7 @@ def test_c1_auth_and_idempotency_per_method_and_path():
 
 
 def _load_errors_yaml() -> dict[str, dict]:
-    data = yaml.safe_load((TERM1_DIR / "errors.yaml").read_text())
+    data = yaml.safe_load((TERM1_DIR / "errors.yaml").read_text(encoding="utf-8"))
     assert isinstance(data, dict) and "codes" in data
     return data["codes"]
 
@@ -172,7 +172,7 @@ def test_error_codes_closed_and_status_consistent():
 
 
 def test_errors_v1_json_matches_error_codes():
-    data = json.loads((TERM1_DIR / "errors.v1.json").read_text())
+    data = json.loads((TERM1_DIR / "errors.v1.json").read_text(encoding="utf-8"))
     assert data["contract_version"] == "v1"
     assert data["source"] == "backend/app/term1/errors.py::ERROR_CATALOGUE"
     assert data["codes"] == {
@@ -193,7 +193,7 @@ def _schema_files() -> list[Path]:
 
 @pytest.mark.parametrize("path", _schema_files(), ids=lambda p: p.name)
 def test_term1_schema_is_valid_draft_2020_12(path: Path):
-    data = json.loads(path.read_text())
+    data = json.loads(path.read_text(encoding="utf-8"))
     # Must be a valid JSON Schema meta-schema.
     jsonschema.Draft202012Validator.check_schema(data)
     assert data["$schema"] == "https://json-schema.org/draft/2020-12/schema"
