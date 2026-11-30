@@ -41,13 +41,25 @@ def verify_numerics(*, predictor, payload, result) -> dict:
     bg = predictor._shap_background
     estimator = predictor._estimator
     calibrator = predictor._calibrator
-    if (panel.panel_id != DA_A2_RESTING_PANEL.panel_id
+    if (predictor.model_id != "cai_real_da-a2_da_a2_resting_v1"
+            or predictor.model_version != "0.2.0"
+            or predictor.protocol_id != "CAI-D047-CLEVELAND-EXPLORATORY-V1"
+            or result.model_id != predictor.model_id
+            or result.model_version != predictor.model_version
+            or result.protocol_id != predictor.protocol_id
+            or result.model_family != "l2_logistic_regression"
+            or result.panel_id != panel.panel_id
+            or result.panel_contract_sha256 != panel.contract_sha256
+            or bg.panel_id != panel.panel_id
+            or bg.panel_contract_sha256 != panel.contract_sha256
+            or panel.panel_id != DA_A2_RESTING_PANEL.panel_id
             or panel.contract_sha256 != DA_A2_RESTING_PANEL.contract_sha256
             or tuple(panel.feature_names) != FEATURES
             or tuple(prep.raw_feature_names) != FEATURES
             or tuple(bg.encoded_feature_names) != tuple(prep.encoded_feature_names)
             or predictor.model_family != "l2_logistic_regression"
             or predictor.execution_profile != "CLEVELAND_D047_FROZEN_V1"
+            or calibrator.model_family != "l2_logistic_regression"
             or calibrator.input_link != "exact_raw_log_odds"):
         raise ValueError("model or feature contract mismatch")
     fields = tuple(prep.field_transforms)
@@ -92,8 +104,10 @@ def verify_numerics(*, predictor, payload, result) -> dict:
               float(result.calibrated_research_score), float(result.calibrated_log_odds))
     expected = (base, target, *attribution, _sigmoid(raw), raw, _sigmoid(expected_cal), expected_cal)
     if (not all(math.isfinite(x) for x in (*actual, *expected))
-            or any(abs(a-b) > TOLERANCE for a, b in zip(actual, expected))
-            or abs(base + math.fsum(attribution) - target) > TOLERANCE):
+            or any(abs(a-b) > (1e-9 if i in (7, 8, 9) else TOLERANCE)
+                   for i, (a, b) in enumerate(zip(actual, expected)))
+            or abs(base + math.fsum(attribution) - target) > TOLERANCE
+            or abs(actual[0] + math.fsum(actual[2:7]) - actual[1]) > TOLERANCE):
         raise ValueError("independent model or SHAP disagreement")
     return {"coalitions_evaluated": 32, "feature_count": 5,
             "max_abs_discrepancy": max(abs(a-b) for a, b in zip(actual, expected)),

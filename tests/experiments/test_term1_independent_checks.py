@@ -37,10 +37,14 @@ def _case(slope=-1.5, missing=False):
         missing_feature_names=frozenset({'trestbps'} if missing else ()))
     raw = float(estimator.decision_function(z.reshape(1, -1))[0])
     eta = 0.2 + slope * raw
-    result = SimpleNamespace(explanation=explanation, raw_model_score=float(expit(raw)), raw_model_log_odds=raw,
+    result = SimpleNamespace(model_id='cai_real_da-a2_da_a2_resting_v1', model_version='0.2.0',
+                             protocol_id='CAI-D047-CLEVELAND-EXPLORATORY-V1', model_family='l2_logistic_regression',
+                             panel_id=panel.panel_id, panel_contract_sha256=panel.contract_sha256,
+                             explanation=explanation, raw_model_score=float(expit(raw)), raw_model_log_odds=raw,
                              calibrated_log_odds=eta, calibrated_research_score=float(expit(eta)))
     predictor = SimpleNamespace(panel=panel, _preprocessor=prep, _shap_background=background,
-        _estimator=estimator, _calibrator=cal, model_family='l2_logistic_regression', execution_profile='CLEVELAND_D047_FROZEN_V1')
+        _estimator=estimator, _calibrator=cal, model_family='l2_logistic_regression', execution_profile='CLEVELAND_D047_FROZEN_V1',
+        model_id='cai_real_da-a2_da_a2_resting_v1', model_version='0.2.0', protocol_id='CAI-D047-CLEVELAND-EXPLORATORY-V1')
     return predictor, payload, result
 
 
@@ -65,4 +69,27 @@ def test_wrong_score_refused():
     predictor, payload, result = _case()
     result.calibrated_research_score += 0.1
     with pytest.raises(ValueError, match='disagreement'):
+        verify_numerics(predictor=predictor, payload=payload, result=result)
+
+
+def test_result_identity_mismatch_refused():
+    predictor, payload, result = _case()
+    result.model_id = 'wrong'
+    with pytest.raises(ValueError, match='contract'):
+        verify_numerics(predictor=predictor, payload=payload, result=result)
+
+
+def test_overlapping_lineage_refused():
+    predictor, payload, result = _case()
+    fields = list(predictor._preprocessor.field_transforms)
+    fields[1] = replace(fields[1], slice_indices=fields[0].slice_indices)
+    predictor._preprocessor = replace(predictor._preprocessor, field_transforms=tuple(fields))
+    with pytest.raises(ValueError, match='lineage'):
+        verify_numerics(predictor=predictor, payload=payload, result=result)
+
+
+def test_nonfinite_calibration_refused():
+    predictor, payload, result = _case()
+    predictor._calibrator = replace(predictor._calibrator, slope=float('inf'))
+    with pytest.raises(ValueError, match='calibration'):
         verify_numerics(predictor=predictor, payload=payload, result=result)
