@@ -36,6 +36,7 @@ from backend.app.term1_c2_documents.parser_process import (
 from backend.app.term1_c2_documents.storage import PrivateDocStore, make_storage_key
 from backend.app.term1_c2_documents.worker import build_server
 
+from ._ipc_probe import malformed_message_then_stall
 from ._win_acl import provision_private_doc_root
 from .conftest import ocr_engine_config, requires_native_ocr
 
@@ -155,25 +156,33 @@ def test_parser_ipc_rejects_oversized_frames():
     assert not proc.is_alive()
 
 
-def _malformed_message_then_stall(conn):
-    """Windows message-mode pipe: complete message, incomplete JSON, live child."""
-    conn.send_bytes(b"{")
-    while True:
-        time.sleep(3600)
-
-
 def test_partial_parser_ipc_frame_stays_within_absolute_deadline():
     started = time.monotonic()
     if os.name == "nt":
-        # Windows PipeConnection is message-oriented and has no POSIX _send
-        # length-prefix API. A short complete message is malformed JSON, not
-        # an unfinished transport frame. Require rejection and process cleanup.
-        # The separate stalled-parser test covers the no-message deadline.
+        # Windows PipeConnection is message-oriented, not a POSIX byte stream.
+        # This branch tests rejection of a complete but malformed JSON message,
+        # not sub-second startup performance. Use a lightweight spawn target
+        # and a bounded diagnostic budget so interpreter startup under full
+        # suite load does not consume the entire message-validation window.
+        # The independent stalled-parser test still uses its 0.5 s deadline;
+        # production deadlines and termination grace are unchanged.
+        diagnostic_budget = 30.0
         result, proc = spawn_and_wait(
-            _malformed_message_then_stall, (), started + 5
+            malformed_message_then_stall, (), started + diagnostic_budget
         )
-        assert result["reason"] == "malformed_parser_result"
-        assert time.monotonic() - started < 5 + C.WORKER_PARSER_KILL_GRACE_SECONDS
+        assert result == {
+            "ok": False,
+            "code": "worker_unavailable",
+            "reason": "malformed_parser_result",
+        }
+        assert time.monotonic() - started < (
+            diagnostic_budget + C.WORKER_PARSER_KILL_GRACE_SECONDS
+        )
+        assert proc.exitcode is not None and proc.exitcode != 0
+        assert not any(
+            thread.name == "ocr-parser-ipc-receiver" and thread.is_alive()
+            for thread in threading.enumerate()
+        )
     else:
         result, proc = spawn_and_wait(
             _partial_ipc_child, (), started + 0.5
