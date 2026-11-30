@@ -33,8 +33,6 @@ def certified(evidence, weights, *, target):
         raise ValueError('invalid_lime_evidence')
     _shape(weights, FIELDS)
     values = [_number(weights[k]) for k in FIELDS]
-    if not any(values):
-        return False
     f = evidence['fidelity']
     _shape(f, {'model_prediction_at_instance', 'local_fidelity_abs_error', 'local_fidelity_relative_error',
                'neighborhood_output_weighted_sd', 'local_fidelity_error_in_neighborhood_sigma',
@@ -66,7 +64,7 @@ def certified(evidence, weights, *, target):
             or not 0 <= stab['top_k_overlap_fraction'] <= 1
             or fval['weighted_r2'] > 1 or fval['holdout_weighted_r2'] > 1):
         raise ValueError('invalid_lime_evidence')
-    return (sval['n_effective_samples'] >= 20 and sval['design_condition_number'] <= 1e6
+    return (any(values) and sval['n_effective_samples'] >= 20 and sval['design_condition_number'] <= 1e6
             and fval['local_fidelity_relative_error'] <= .25
             and fval['local_fidelity_error_in_neighborhood_sigma'] <= .25
             and fval['weighted_r2'] >= .5 and fval['holdout_weighted_r2'] >= .5

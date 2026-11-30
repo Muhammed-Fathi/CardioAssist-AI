@@ -35,7 +35,7 @@ def example():
               'scale':'calibrated_log_odds', 'explained_quantity':'calibrated_log_odds', 'base_value':0.,
               'attributions':{field: 0. for field in p.FIELDS}, 'target':0., 'sum_check_passed':True, 'max_abs_discrepancy':0.},
         lime_status='WITHHELD_QUALITY_NOT_MET', lime=None,
-        lime_meta={'quality_status':'QUALITY_NOT_MET', 'evidence':None},
+        lime_meta={'quality_status':'QUALITY_NOT_MET', 'evidence':good_evidence()},
         fold_dispersion={'min':0.2, 'max':0.8, 'mean':0.5, 'std':0.1}, limitations=list(p.LIMITATIONS))
     # Independent oracle intentionally spells out all canonical schema keys.
     persisted = {k: request[k] for k in ('assessment_id','attempt_id','generation','snapshot_id','snapshot_sha256',

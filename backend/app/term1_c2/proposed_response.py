@@ -102,8 +102,11 @@ def _scientific(doc):
                 or not certified(lime_meta['evidence'], lime['weights'], target=cal_log)):
             raise ValueError('invalid_response')
     elif doc['lime_status'] == 'WITHHELD_QUALITY_NOT_MET':
-        if doc['lime'] is not None or lime_meta['quality_status'] not in ('QUALITY_NOT_MET', 'LOW_LOCAL_FIDELITY', 'UNSTABLE', 'UNVERIFIED_STABILITY', 'INVALID') or lime_meta['evidence'] is not None:
+        if doc['lime'] is not None or lime_meta['quality_status'] not in ('QUALITY_NOT_MET', 'LOW_LOCAL_FIDELITY', 'UNSTABLE', 'UNVERIFIED_STABILITY', 'INVALID') or lime_meta['evidence'] is None:
             raise ValueError('invalid_response')
+        from .lime_evidence import certified
+        # Validate diagnostics, but never recover or publish untrusted weights.
+        certified(lime_meta['evidence'], dict.fromkeys(FIELDS, 1.0), target=cal_log)
     else:
         raise ValueError('invalid_response')
     fold = doc['fold_dispersion']

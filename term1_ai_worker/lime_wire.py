@@ -27,12 +27,11 @@ def project_lime(explanation, stability, *, target):
         'fidelity': {k:value['fidelity'][k] for k in fidelity_keys},
         'surrogate': {k:value['surrogate'][k] for k in surrogate_keys},
         'stability': {k:stable[k] for k in stability_keys}}
-    try:
-        passed = value['scale'] == 'calibrated_log_odds' and certified(evidence, weights, target=target)
-    except ValueError:
-        passed = False
+    if value['scale'] != 'calibrated_log_odds':
+        raise ValueError('lime_scale_mismatch')
+    passed = certified(evidence, weights, target=target)
     if passed and quality['status'] == 'ACCEPTABLE_LOCAL_APPROXIMATION':
         return {'lime_status':'CERTIFIED', 'lime':{'scale':value['scale'], 'weights':weights},
                 'lime_meta':{'quality_status':quality['status'], 'evidence':evidence}}
     return {'lime_status':'WITHHELD_QUALITY_NOT_MET', 'lime':None,
-            'lime_meta':{'quality_status':'QUALITY_NOT_MET', 'evidence':None}}
+            'lime_meta':{'quality_status':'QUALITY_NOT_MET', 'evidence':evidence}}

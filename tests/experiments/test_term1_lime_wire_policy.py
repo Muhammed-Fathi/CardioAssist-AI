@@ -114,3 +114,11 @@ def test_actual_projection_withholds_unstable_explanation():
     unstable = replace(result.lime_stability, min_pairwise_spearman=0.0)
     projection = project_lime(result.lime_explanation, unstable, target=result.calibrated_log_odds)
     assert projection['lime_status'] == 'WITHHELD_QUALITY_NOT_MET' and projection['lime'] is None
+
+
+def test_malformed_evidence_never_hidden_by_zero_weights():
+    from backend.app.term1_c2.lime_evidence import certified
+    evidence = good_evidence()
+    evidence['fidelity']['weighted_r2'] = float('nan')
+    with pytest.raises(ValueError):
+        certified(evidence, dict.fromkeys(('age','sex','cp','trestbps','restecg'), 0.0), target=0.)
