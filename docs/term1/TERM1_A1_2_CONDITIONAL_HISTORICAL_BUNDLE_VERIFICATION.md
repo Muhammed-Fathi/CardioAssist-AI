@@ -1,10 +1,10 @@
 # Term 1 A1.2 — Conditional owner-local historical bundle verification architecture
 
-- **Status:** `A1_2=PARTIAL_CORRECTION_REQUIRED` — A1.2-R1 mandatory corrections A12-F01…F07 implemented for independent review; **not accepted**
-- **Date:** 2026-12-01 (UTC) · A1.2-R1 revision of the original `42a3751`/`0ccb422` publication
+- **Status:** `A1_2=CORRECTION_REQUIRED` — A1.2-R2 focused evidence-boundary corrections implemented for independent review; **not accepted**
+- **Date:** 2026-12-01 (UTC) · A1.2-R2 revision (R2-01…R2-10) of the `9e408b5` R1 publication
 - **Branch:** `arena/86a17d3f-cardioassist-ai` (base HEAD for A1.2 work: `cfc4a0b1c74a8aaf98187e6617879cb2d230dfba`, tree `51322b15c4f9a092246c2425ec83fb8249baaeb8`)
-- **Stage:** A1.2 (A1.2-R1 corrections) of the Candidate-A execution checkpoint (A1 authorized; A2/A3/B not)
-- **Independent review outcome:** Central Engineering rejected acceptance of the original A1.2 delivery (32 tests / 1383 passes acknowledged but "do not establish an integrated, byte-bound loading/evidence boundary"). A1.1-R2 native synthetic acceptance remains accepted; A1.2 remains incomplete pending R1 review.
+- **Stage:** A1.2 (A1.2-R2 corrections) of the Candidate-A execution checkpoint (A1 authorized; A2/A3/B not)
+- **Independent review outcome:** Central Engineering rejected acceptance of the original A1.2 delivery (R1), then issued A1.2-R1's corrections; after reviewing the R1 publication (`9e408b5`), CE issued **A1.2-R2: Focused Evidence Boundary Closure**, confirming the evidence-provenance defect (test-only all-true controls could mint a PASS-shaped historical record) and the envelope-integrity/binding defects, and directing the snapshot, key/authority, marker, migration, verification and publication corrections recorded here. A1.1-R2 native synthetic acceptance remains accepted; A1.2 remains incomplete pending R2 review.
 - **A1 overall:** `A1=INCOMPLETE` · **A2:** `NOT_RUN` · **A3:** `NOT_AUTHORIZED` · **B:** `NOT_AUTHORIZED` · **C3:** `READINESS_ONLY`
 - **Historical marker provenance:** `UNRESOLVED` (`SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED`)
 - **Historical admission & real deserialization:** `CLOSED` — this document does not open them
@@ -36,15 +36,33 @@ Standing guarantees reaffirmed by this work:
   deserialization scope is entered;
 - unconditional refusals were not removed, stubbed or weakened to make a demonstration succeed.
 
+## 1A. A1.2-R2 correction summary (independent review closure of the evidence boundary)
+
+Central Engineering verified the R1 publication and issued A1.2-R2: *Focused Evidence Boundary Closure*. The R2 corrections, all implemented and synthetic-tested on Linux:
+
+**R2-01 — Evidence provenance (confirmed defect; closed).** Test code could build an all-`True` `ExecutionControls`, wrap it in the reviewable report type and mint a PASS-shaped `term1.a2.empirical-evidence/v1` record; the suite asserted PASS. Fixed by construction, not by obscurity: the report type is now `SyntheticExecutionReport` (provenance **must** be `synthetic_fixture`; historical provenance strings refused as `synthetic_execution_only`), and **`build_empirical_evidence_record` is an unconditional refusal (`historical_evidence_issuance_closed`) — no production-shaped historical A2 PASS issuer exists in this candidate**. The proposed evidence *schema* remains only as a PROPOSED review contract; a clearly-labelled test-only schema fixture exists inside the test module and is never admitted as evidence. Regression controls pin: all-True synthetic controls cannot mint historical evidence; relabeling a constructed object does not establish historical execution; arbitrary caller metadata cannot substitute for execution identity (the report's `source_sha256` is the literal `SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED` for synthetic development packages); genuine synthetic execution remains verifiable; historical issuance remains closed.
+
+**R2-02 — Envelope integrity and binding (confirmed defects; closed).** `build_evidence_envelope` now round-trips the record through the strict `term1.a2.empirical-evidence/v1` parser and signs the parser's output (never the caller's dictionary); the signed payload is exactly the strict contract. `parse_evidence_envelope` now **mandates every expected binding** (authorization id, commit, tree, deployment, expected identity mapping, six sibling digests, review-record digest, and — new — an explicit `expected_reference_status` with consistent digest semantics) via sentinel refusal (`empirical_evidence_conflict`) when any is omitted; `expected_identity=None` is no longer expressible. Reference-expectation semantics are **symmetric**: `AUTHENTICATED_MATCH` requires the record digest to equal the independently expected digest; `NOT_AVAILABLE` requires a null record digest and refuses a supplied expected digest (downgrade attempt); a `NOT_AVAILABLE` expectation cannot dodge an independently expected digest and vice-versa. **Valid HMAC is not proof that any execution occurred; every historical admission API remains closed; nothing in this candidate admits anything.**
+
+**R2-03 — Synthetic input/loading boundary (closed).** The captured mapping is snapshotted **once, before any hashing or parsing** (`snapshot_captured`): non-mapping input refused, planted quarantine sentinel refused first, unknown inventories refused, non-`bytes` values refused, per-file payloads above `MAX_FILE` (64 MiB) refused, aggregate payloads above `MAX_TOTAL` (128 MiB) refused; the returned snapshot is an exact, caller-independent immutable-bytes inventory used by every later stage (authentication, digest comparison, loading, execution reporting, and the source↔stage handoff). Synthetic packages have no source binding at all: the execution report's `source_sha256` is the literal `SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED`, and no caller-supplied source metadata is represented as authenticated historical source evidence. Fixture outcomes are gated on an **exact expected outcome inventory** (`expected_fixture_inventory`: exactly two `VERIFIED` + two `ABSTAINED_OPTIONAL_FIELD_MISSING`, exact key sets, `coalitions_evaluated == 32`, `repeatable is True`, finite non-negative `max_abs_discrepancy` float, non-empty `lime_status`) — never on vacuous `all()` predicates. `from_verified_synthetic_bytes` performs trusted-local **path** verification at call time before deserializing the captured bytes; it is **not** continuous native custody, **not** historical authentication and **not** historical admission, and is documented as exactly that (`ai/inference.py`, `conditional_historical.py`). Strict runtime verification is preserved outside monkeypatched test paths (the monkeypatch pattern exists for Linux 3.11.2 corroboration only; see §4).
+
+**R2-04 — Key/authority boundary (ratified as UNRATIFIED; no keys created).** The proposed HMAC schemas remain UNRATIFIED. Authorization-issuance authority and evidence-issuance authority are separate roles with separate keys and separate domains; **no shared protected key is proposed**, and any future shared-key proposal must carry an explicit written justification of its trust implications for Central Engineering approval (a shared key couples the two failure domains and voids independent signature semantics). A concrete future trusted-local provisioning and custody boundary is REQUIRED before any ratification: offline, operator-witnessed provisioning; distinct keys per role under owner-local protected directories with private ACLs and no copies outside the boundary; documented rotation and emergency revocation; an independently recorded high-water/ledger binding so a restored backup can never resurrect a revoked authorization; review-record binding for every use. No keys were created, no key material accessed, no external signing infrastructure assumed, no owner-local historical access performed or permitted by this work.
+
+**R2-05 — Historical marker.** Provenance discovery not reopened; the marker remains `UNRESOLVED`. One prepared owner decision for a possible *contemporary admission* policy (present-day evidence only; provenance explicitly remains UNRESOLVED; design-phase authorization only if selected) is recorded in `TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_OWNER_DECISION.md`; it is not executed and infers nothing.
+
+**R2-06 — Migration disposition.** Central Engineering has **selected Scenario M′** (accepted revision 08 → dormant activation scaffold → future C3 revision) as the architectural direction, subject to final implementation design review; Scenario N′ is **rejected**. ORM metadata parity for `a3_activation_state` is the **recommended** ownership mode (not a raw-SQL exception); six mandatory design corrections (DISABLED-only CHECK insufficiency; dormant/active/revoked state invariants; revision-08 checkpoint verification vs current-head startup; exact per-state trigger inventories; anti-rollback/high-water recovery — backup restore alone must never resurrect a revoked authorization; populated-upgrade preservation via row digests as well as counts) are recorded in `TERM1_A1_4_MIGRATION_DEPENDENCY_FORECAST.md`. **No migrations authored or executed; no revision number reserved; C3 remains `READINESS_ONLY`.**
+
+**R2-07/08 — Bounded verification.** Focused suite + preservation tests executed first, then the full experiments preservation suite; Linux Python **3.11.2** results are reported separately from the pinned candidate (Python **3.12.9**) and the latter was **NOT** executed; the monkeypatched candidate-runtime check in Linux is recorded as exactly that. One final owner-native synthetic verification procedure for the reviewed candidate is prepared in `TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md` (not executed). No historical artifact was accessed.
+
 ## 2. Implementation — modules added (all synthetic-tested, none connected to admission)
 
 | Module | Role |
 |---|---|
 | `term1_ai_worker/strict_json.py` | Shared strict primitives: bounded UTF-8 JSON object decoding with duplicate-key and nonfinite rejection; canonical serialization for HMAC domains; exact closed-key/type/format validators (RFC 3339 UTC `Z`, UUIDv4, 64-hex, 40-hex, bundle-name, printable-ASCII bounds, path-like string rejection). |
 | `term1_ai_worker/producer_compatibility.py` | PROPOSED strict parser for `term1.producer-compatibility/v1` (the producer-evidence amendment route). Bounded (≤65,536 B), closed top-level keys, duplicate-free, no nulls/nonfinite, exact six `producer_versions`, identity binding against caller-supplied literals, `hmac-sha256-local-compatibility-record-v1` attestation over domain `b'cardioassist.term1.producer-compatibility/v1\x00'` (single NUL byte, 0x00, terminator as committed) + canonical JSON; key ID is the full lowercase SHA-256 of the key (as the proposal text states). Enforces the exact candidate pins (`producer_version_mismatch`). |
-| `term1_ai_worker/empirical_authorization.py` | PROPOSED strict interfaces for the empirical route: (a) `term1.a2.empirical-authorization/v1` — the machine-checkable binding record implied by the ratification draft's grant wording (exact 40-hex reviewed commit/tree, UUIDv4 authorization/deployment IDs, owner/reviewer IDs, RFC 3339 UTC validity window with not-yet-valid/expired refusal, the ten artifact identity literals, exact six sibling digests, exact candidate pins, `evidence_schema_version` pin, attestation `hmac-sha256-local-empirical-authorization-v1` over domain `b'cardioassist.term1.a2.empirical-authorization/v1\x00'`, key ID = SHA-256[:16] mirroring the bundle-producer convention). **R1 (A12-F05):** the parser now additionally binds the record to independently established expected `deployment_id`/`owner_id`/`reviewer_id` boundary arguments (caller-supplied key + caller record is never authorization; the expected boundary must come from the trusted local boundary, never from the record). (b) `term1.a2.empirical-evidence/v1` — the closed sanitized evidence record exactly as proposed in the ratification draft (all twelve control booleans exactly `true`, `reference_status` enum with conditional digest presence, fixed `UNPROVEN`/`NOT_ASSESSED`/`NONE` historical literals, `verdict`=`PASS`). **R1 (A12-F04/F05):** records can be constructed only from `AuthenticatedExecution` (execution-derived `ExecutionControls`) via `build_empirical_evidence_record` — a dictionary of booleans is refused; a proposed signed **evidence envelope** (`term1.a2.empirical-evidence-envelope/v1`, domain `b'cardioassist.term1.a2.empirical-evidence/v1\x00'` — single NUL terminator, scheme `hmac-sha256-local-a2-evidence-envelope-v1`, key ID = SHA-256[:16]) binds commit/tree, deployment, authorization identity, six sibling digests, review-record digest and optional reference evidence; `parse_evidence_envelope` admits only against independently established expected values. Synthetic executions contain false controls and can never mint this record. No paths, keys, rows or raw outputs can enter; canonical output contains no backslash, drive letter or `..`. |
-| `term1_ai_worker/conditional_historical.py` | The conditional orchestrator. **R1 (A12-F01/F02/F03/F04):** ordered fail-closed stages — provenance/route validation → quarantine fast path (`quarantine_sentinel_present`) → profile derived from the authenticated byte set (never from the caller's provenance string) → byte-only capture verification (wraps `verify_captured_bytes`; synthetic development packages: pin + manifest HMAC + six-sibling sizes/digests + bounded duplicate-free sibling JSON) → optional byte-stable source↔stage handoff → **complete authenticated manifest model/protocol/profile/panel identity verified BEFORE any loader** (`manifest_identity_mismatch`) → evidence route (producer: not-ratified refusal / parse + candidate pins; empirical: missing-authorization refusal / parse + deployment/owner/reviewer boundary + **six ACTUAL captured digests bound to the authenticated authorization** (`sibling_digest_mismatch`)) → exact runtime pins → **historical artifacts refuse with `historical_loading_not_ratified` before any deserialization** → authenticated synthetic-only eligibility enforced before any synthetic load (manifest `eligibility.synthetic_only is True` AND `research_authorization is None` AND unaccepted development package; a caller-supplied provenance string is never sufficient) → the ONLY deserialization path consumes the exact captured immutable bytes through the reviewed seam `ResearchCadPredictor.from_verified_synthetic_bytes` (`io.BytesIO`; never a reopened path; the caller-supplied `predictor_loader` is REMOVED) under a warnings-as-errors scope that covers the real load (warnings-promoted-to-errors propagate with identity) → fixed fixtures (raw/calibrated numerics, 32-coalition SHAP, LIME policy withholding, repeatability, missingness) → returns an `AuthenticatedExecution` (aggregate verdicts only). Evidence cannot be minted from it while synthetic controls are false. |
-| `tests/experiments/test_term1_conditional_historical.py` | **57** synthetic-only tests (A1.2-R1): every stage, refusal code, binding failure, boundary condition, fixed independent HMAC test vectors, genuine fabricated-bundle end-to-end deserialization from authenticated bytes (raw/calibrated + 32-coalition SHAP + LIME + repeatability + missingness), six-digest parametrized mismatch controls, parametrized manifest-identity mismatch controls, eligibility acceptance/refusal controls, envelope round-trip/tamper/boundary controls, evidence-minting impossibility for synthetic executions, warnings-scope-through-real-load regression, no-side-effects import scan (top-level forbidden roots incl. `ai`; lazy function-level `ai` imports permitted per A12-F02 seam reuse). The preconstructed-predictor pattern was REMOVED; no test labels itself custody evidence. |
+| `term1_ai_worker/empirical_authorization.py` | PROPOSED strict interfaces for the empirical route: (a) `term1.a2.empirical-authorization/v1` — the machine-checkable binding record implied by the ratification draft's grant wording (exact 40-hex reviewed commit/tree, UUIDv4 IDs, owner/reviewer IDs, RFC 3339 UTC validity window, the ten artifact identity literals, exact six sibling digests, exact candidate pins, `evidence_schema_version` pin, attestation `hmac-sha256-local-empirical-authorization-v1` over domain `b'cardioassist.term1.a2.empirical-authorization/v1\x00'` single-NUL terminator, key ID = SHA-256[:16] mirroring the bundle-producer convention). **R1 (A12-F05):** binds to independently established expected `deployment_id`/`owner_id`/`reviewer_id` boundary arguments (caller-supplied key + caller record is never authorization; the expected boundary must come from the trusted local boundary, never from the record). (b) `term1.a2.empirical-evidence/v1` — the closed sanitized evidence record as proposed in the ratification draft (twelve control booleans exactly `true`, `reference_status` enum with conditional digest presence, fixed `UNPROVEN`/`NOT_ASSESSED`/`NONE` historical literals, `verdict`=`PASS`). **R2-01: `build_empirical_evidence_record` is an UNCONDITIONAL refusal (`historical_evidence_issuance_closed`) — no production-shaped historical A2 issuer exists in this candidate; the schema remains a PROPOSED review contract only.** Proposed signed **evidence envelope** (`term1.a2.empirical-evidence-envelope/v1`, domain `b'cardioassist.term1.a2.empirical-evidence/v1\x00'` single-NUL terminator, scheme `hmac-sha256-local-a2-evidence-envelope-v1`, key ID = SHA-256[:16]) — **R2-02: `build_evidence_envelope` round-trips the record through the strict parser and signs the parser's output only; `parse_evidence_envelope` mandates every expected binding (authorization id, commit/tree, deployment, expected identity mapping (no `None` permitted), six sibling digests, review-record digest and an explicit `expected_reference_status` with symmetric digest semantics) and refuses omissions with `empirical_evidence_conflict`; a valid HMAC is never proof that any execution occurred; every historical admission API remains CLOSED.** No paths, keys, rows or raw outputs can enter; canonical output contains no backslash, drive letter or `..`. |
+| `term1_ai_worker/conditional_historical.py` | The conditional orchestrator. Ordered fail-closed stages — provenance/route validation → **R2-03: captured mapping snapshotted ONCE before any hashing/parsing (`snapshot_captured`: non-mapping refused, quarantine sentinel precedes inventory checks, unknown inventories refused, non-`bytes` refused, per-file `MAX_FILE` and aggregate `MAX_TOTAL` caps; every later stage reads the immutable snapshot, never the caller's mapping)** → profile derived from the authenticated byte set (never from the caller's provenance string) → byte-only capture verification (wraps `verify_captured_bytes` on the snapshot; synthetic development packages: pin + manifest HMAC + sibling size/digest + bounded duplicate-free sibling JSON) → optional byte-stable source↔stage handoff (staged mapping snapshotted identically) → **complete authenticated manifest model/protocol/profile/panel identity verified BEFORE any loader** (`manifest_identity_mismatch`) → evidence route (producer: not-ratified refusal; empirical: missing-authorization refusal / parse + deployment/owner/reviewer boundary + **six ACTUAL captured digests bound to the authenticated authorization** (`sibling_digest_mismatch`)) → exact runtime pins → **historical artifacts refuse with `historical_loading_not_ratified` before any deserialization** → authenticated synthetic-only eligibility before any synthetic load (manifest `eligibility.synthetic_only is True` AND `research_authorization is None` AND unaccepted development package; a caller-supplied provenance string is never sufficient) → the ONLY deserialization path consumes the exact captured snapshot through the reviewed seam `ResearchCadPredictor.from_verified_synthetic_bytes` (`io.BytesIO`, never a reopened path, caller loader REMOVED; seam performs trusted-local **path** verification at call time — NOT continuous custody, NOT historical authentication, NOT historical admission) under a warnings-as-errors scope → fixed fixtures (numerics, 32-coalition SHAP, LIME withholding, repeatability, missingness) gated on an **exact expected outcome inventory** (`expected_fixture_inventory`: exactly two `VERIFIED` + two abstentions, exact key sets, `coalitions_evaluated == 32`, `repeatable is True`, finite non-negative discrepancy, non-empty `lime_status`) → **R2-01: returns a `SyntheticExecutionReport` (provenance `synthetic_fixture` only; synthetic development packages carry `source_sha256='SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED'`); historical A2 evidence issuance is unconditionally closed.** |
+| `tests/experiments/test_term1_conditional_historical.py` | **67** synthetic-only tests (A1.2-R2): every stage, refusal code, binding failure, fixed HMAC test vectors, genuine fabricated-bundle end-to-end deserialization from authenticated bytes, six-digest parametrized mismatch controls, parametrized manifest-identity mismatch controls, eligibility controls, envelope round-trip/tamper/boundary controls with **symmetric reference-expectation semantics** (missing expected identity, reference downgrade/updodge, mismatched authorization, malformed records), **R2-01 regression controls** (issuance unconditionally closed — even for genuine synthetic executions; all-True synthetic controls cannot mint historical evidence; relabeling a constructed object refused `synthetic_execution_only`; caller metadata cannot substitute for execution identity), **R2-03 controls** (snapshot rejects non-bytes/oversize/aggregate/unknown/planted sentinel; caller-independent copy; exact fixture-inventory semantics accept the genuine fixture and reject vacuous or plausible-but-wrong inventories; synthetic source marked `SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED`; staged mapping snapshotted and bytes-rejected), warnings-scope-through-real-load regression, no-side-effects import scan. No test labels itself custody evidence. |
 
 Reused, not rebuilt (accepted native custody): `windows_bundle_capture.py` (handle-pinned capture),
 `windows_protected_staging.py` (two-account NTFS protected staging, Job-Object containment,
@@ -69,15 +87,17 @@ Python 3.12.9 · numpy 1.26.4 · scipy 1.15.3 · scikit-learn 1.6.1 · joblib 1.
 | Independent raw/calibrated numerical checks and 32-coalition LinearSHAP oracle | `independent_checks.verify_numerics` via `synthetic_verification.verify_fixed_synthetic_fixtures` (coalitions_evaluated == 32, max_abs_discrepancy, raw + calibrated log-odds) | IMPLEMENTED (reused, covered by suite) |
 | Registered LIME quality policy and withholding behavior | `synthetic_verification` (LimeQualityPolicy via `ai.lime_quality`, `lime_weights_trusted` gate; withholding proven when quality not met); `lime_wire.project_lime` for the proposed certified projection | IMPLEMENTED (reused, covered by suite) |
 | Repeatability and missingness/refusal verification | `verify_fixed_synthetic_fixtures` (double prediction, explanation repeatability, `ABSTAINED_OPTIONAL_FIELD_MISSING` for optional missing `trestbps`/`restecg`); refusal controls exercised per parser/capture/pins/quarantine/identity/handoff | IMPLEMENTED (reused + new) |
-| Sanitized, bounded evidence output | Closed `term1.a2.empirical-evidence/v1` record; constructible ONLY from `AuthenticatedExecution` (execution-derived controls); round-trip-validated; cannot carry paths, keys, rows or raw outputs; ≤16,384 B; six-sibling digests only; fixed historical literals. **R1: synthetic executions can never mint it; a proposed signed evidence envelope binds commit/tree, deployment, authorization identity, six sibling digests, review-record digest and optional reference evidence** | IMPLEMENTED (synthetic-tested); envelope PROPOSED |
+| Sanitized, bounded evidence output | PROPOSED closed `term1.a2.empirical-evidence/v1` record; **historical issuance is UNCONDITIONALLY CLOSED in this candidate (`historical_evidence_issuance_closed`)**; cannot carry paths, keys, rows or raw outputs; ≤16,384 B; six-sibling digests only; fixed historical literals. A proposed signed evidence envelope binds commit/tree, deployment, authorization identity, six sibling digests, review-record digest and an explicit reference-expectation; **a valid HMAC is never proof that an execution occurred and is not admission** | SCHEMA PROPOSED ONLY; ISSUER CLOSED; envelope PROPOSED |
+| Executor-input snapshot boundary (R2-03) | `snapshot_captured` — bounded immutable-byte inventory established BEFORE any hashing/parsing (non-bytes refused; `MAX_FILE`/`MAX_TOTAL` caps; quarantine fast path; unknown inventories refused); the same snapshot feeds authentication, digest comparison, loading, reporting and handoff | IMPLEMENTED (synthetic-tested) |
+| Fixture-outcome inventory (R2-03) | `expected_fixture_inventory` — exact outcome multiset enforced before pipeline controls read as passed | IMPLEMENTED (synthetic-tested) |
 | Zero runtime database writes or inference publication | New modules import no backend module, `sqlite3`, network, subprocess or pickle roots at ANY level; module-level import roots additionally forbid `ai` (lazy function-level `ai` imports permitted solely to reuse the reviewed synthetic seam, A12-F02); no `inference_result` access; outputs are aggregate verdicts only | IMPLEMENTED (AST-scanned) |
 
 ## 4. Test evidence (Linux sandbox; Python 3.11.2 venv `/tmp/venv-ai-worker`, pins present)
 
-- New suite: **57 passed, 0 failed** (`tests/experiments/test_term1_conditional_historical.py`)
-- Full `tests/experiments` preservation suite after the change: **1408 passed, 15 skipped, 0 failed**, 486.95 s (skips are the pre-accepted platform/conditional skips, e.g. POSIX-only and native-Windows-only paths)
-- `pip check`: **No broken requirements found.**
-- Linux-sandbox results are a separate evidence class from native Windows results; this document makes no native-Windows claim for A1.2 code. Note: the Linux Python is 3.11.2, so the exact-candidate-runtime check is exercised via the established monkeypatch pattern; the native Windows candidate (Python 3.12.9) is where the pins bind for real.
+- A1.2-R2 focused suite: **67 passed, 0 failed, 0 skipped** (`tests/experiments/test_term1_conditional_historical.py`)
+- Full `tests/experiments` preservation suite after the change: **1418 passed, 15 skipped, 0 failed**, 503.78 s (skips are the pre-accepted platform/conditional skips; the Linux run re-measured at the R2 commit)
+- `pip check`: **No broken requirements found** (re-verified at R2 commit)
+- Linux-sandbox results are a separate evidence class from native Windows results; this document makes no native-Windows claim for A1.2 code and **no claim of Python 3.12.9 execution**: the Linux Python is **3.11.2**, so the exact-candidate-runtime check is exercised via the established monkeypatch pattern and is recorded as exactly that; the native Windows candidate (Python 3.12.9) has NOT executed the A1.2 modules. One final owner-native synthetic verification procedure is prepared (`TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md`); it has NOT been executed.
 - Native Windows for the A1.2 modules: **NOT_RUN**. The A1.1-R2 acceptance covers only the A1.1-R2 gate (see `TERM1_A1_1_R2_NATIVE_SYNTHETIC_ACCEPTANCE.md`).
 - **Genuinely exercised by A1.2-R1 tests:** authenticated manifest HMAC; six captured digests bound to the authenticated authorization; manifest model/protocol/profile/panel identity verified before load; quarantine fast path; warnings-strict scope covering the real seam deserialization; actual byte-stream load from captured bytes (spy-verified `io.BytesIO` carrying the exact captured model bytes); raw/calibrated numerics; 32-coalition LinearSHAP; LIME withholding; repeatability; missingness abstention.
 - **NOT established by these tests (do not over-read):** native Windows behavior; historical producer compatibility/reproducibility; historical marker provenance; any A2 verdict; any authorization to load anything real; custody of a real artifact.
@@ -106,17 +126,27 @@ Python 3.12.9 · numpy 1.26.4 · scipy 1.15.3 · scikit-learn 1.6.1 · joblib 1.
 6. **`_producer_evidence`** in `verify_local_bundle.py` remains unconditionally
    `producer_compatibility_unproven` (pinned by test); the authenticated-manifest parser
    (`manifest_evidence.py`) remains unconnected.
-7. **A1.2 review status** — the original delivery was rejected (A1.2-R1 pending); the R1
-   corrections are synthetic-verified on Linux only; independent review and native Windows
-   execution are outstanding.
-8. **Evidence authenticity** — `term1.a2.empirical-evidence-envelope/v1` is a NEW proposal
-   (domain, scheme, key-ID format, max size) introduced by A1.2-R1 for review; it is not text
-   from any ratified document and MUST be ratified (or amended) before any use. No operational
-   A2 admission parser exists or is authorized until its trust design is independently approved.
-   The proposed HMAC trust model is unratified; no external signing infrastructure is assumed
-   or invented; key separation between the bundle-producer HMAC key and authorization/evidence
-   keys is structurally enforced (`evidence_key_not_independent`), but the key lifecycle itself
-   is an owner/reviewer decision.
+7. **A1.2 review status** — the original delivery was rejected; R1 was published (`9e408b5`)
+   and Central Engineering then issued **A1.2-R2** (evidence-boundary closure); the R2 corrections
+   are synthetic-verified on Linux only; independent review and native Windows execution are
+   outstanding.
+8. **Evidence authenticity** — `term1.a2.empirical-evidence-envelope/v1` remains an UNRATIFIED
+   proposal (domain, scheme, key-ID format, max size); it is not text from any ratified document
+   and MUST be ratified (or amended) before any use. `build_evidence_envelope` only signs a strict
+   parser-valid record; `parse_evidence_envelope` only verifies shape/binding/integrity against a
+   caller-supplied expected boundary; **a valid HMAC envelope is never proof that any execution
+   occurred and never authorizes A2**; no operational A2 admission parser exists or is authorized
+   until its trust design is independently approved. Authority is separated by role:
+   **authorization issuance** (who may grant the right to load/execute) and **evidence issuance**
+   (who may attest an execution) are distinct roles with distinct keys and domains; NO shared
+   protected key is proposed, and any future shared-key proposal must carry an explicit written
+   justification of its trust implications for Central Engineering approval. A concrete future
+   trusted-local provisioning and custody boundary is REQUIRED before any ratification: offline,
+   operator-witnessed provisioning; distinct keys per role under owner-local protected directories
+   (private ACLs, no copies outside the boundary); documented rotation and emergency revocation;
+   an independently recorded high-water/ledger binding so a restored backup can never resurrect a
+   revoked authorization; review-record binding for every use. No keys were created and no key
+   material was accessed in this work.
 9. **Historical marker provenance** — procedure boundary documented in
    `TERM1_A1_2_R1_HISTORICAL_MARKER_PROVENANCE_PROCEDURE.md`; status remains
    `UNRESOLVED`; a contemporaneous-admission alternative would change the proposed admission
@@ -145,7 +175,10 @@ Ratification adopts the exact wording already drafted in
 `docs/term1/TERM1_A1_EMPIRICAL_RATIFICATION_DRAFT.md` §1 (`AUTHORIZE-TERM1-A2-EMPIRICAL-COMPATIBILITY-V1: …`)
 **together with** ratification (or amendment) of the two schemas in
 `term1_ai_worker/empirical_authorization.py` (`term1.a2.empirical-authorization/v1`) and the
-draft's `term1.a2.empirical-evidence/v1`. Suggested supplemental sentence to append to the grant
+draft's `term1.a2.empirical-evidence/v1` — noting that in this candidate historical evidence
+*issuance* is unconditionally closed (`historical_evidence_issuance_closed`) and ratification of
+the schema alone would not create an issuer; any future issuance design requires its own
+independently approved trust design. Suggested supplemental sentence to append to the grant
 to cover the new proposed authorization record:
 
 > "…and the machine-checkable authorization is recorded as `term1.a2.empirical-authorization/v1`
@@ -157,25 +190,29 @@ A pass under this route applies only to the exact artifact and exact tested envi
 not prove historical producer versions, historical reproducibility, clinical validity, A3, B or
 any activation. Stop on any missing prerequisite, ambiguity or failure.
 
-### 6.3 Independent review requests
+### 6.3 Independent review requests (R2)
 
-- review the R1 implementation commit/tree recorded in the A1.2-R1 publication message;
-- confirm the expected-boundary argument binding (deployment/owner/reviewer) is the correct
-  shape of "independently established", or direct amendments;
-- confirm the six-digest binding, manifest-identity-before-load ordering, and the
-  synthetic-only-eligibility enforcement (manifest-authenticated, not caller-string) are sound;
-- confirm reuse of `from_verified_synthetic_bytes` as the only deserialization seam is acceptable,
-  and that removal of the caller-supplied `predictor_loader` is correct;
+- review the R2 implementation commit/tree recorded in the A1.2-R2 publication message (the R1 base is `9e408b5`);
+- confirm `build_empirical_evidence_record`'s unconditional refusal is the correct closure of the R2-01 provenance defect, and that no production-shaped historical A2 issuer remains anywhere in the candidate;
+- confirm the test-only schema fixture inside the test module is clearly labelled and never admissible as genuine evidence, and the R2-01 regression controls are adequate;
+- confirm the R2-02 envelope contract is acceptable: builder round-trips through the strict parser and signs only parser output; every expected binding mandatory (no `None` identity; explicit `expected_reference_status` with symmetric digest semantics); omitting any expected value refuses with `empirical_evidence_conflict`; a valid HMAC is not proof of execution; no historical admission API exists;
+- confirm the R2-02 negative controls (missing expected identity, reference downgrade/updodge, mismatched authorization, malformed records) are sufficient;
+- confirm the R2-03 snapshot boundary is sound: bounded immutable-byte inventory established before any hashing/parsing; non-bytes/oversize/aggregate/unknown/planted-sentinel refusals; the same snapshot is used end-to-end including the staged handoff; synthetic packages carry `SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED`; the exact fixture-outcome inventory is enforced and cannot pass vacuously;
+- confirm the R2-04 authority split (authorization issuance vs evidence issuance) and the required future trusted-local provisioning/custody boundary are correctly stated, and that the proposed shared-key ban (with explicit written justification required) is acceptable;
+- confirm the R2-05 contemporary-admission prepared decision records the option space without executing, inferring or preferring either option, and leaves provenance `UNRESOLVED`;
+- confirm the R2-06 forecast records CE's selection of Scenario M′ subject to final design review, the ORM-metadata-parity recommendation, and the six mandatory design corrections — with no migration authored, none executed, no revision reserved;
+- confirm reuse of `from_verified_synthetic_bytes` as the only deserialization seam is acceptable and that it is documented as trusted-local path verification, not continuous custody;
 - confirm the warnings-promoted-to-errors propagation contract (warnings keep identity) is sound;
-- confirm the proposed evidence-envelope scheme (`term1.a2.empirical-evidence-envelope/v1`),
-  its domain/key-ID format, or direct amendments — and that no A2 admission parser may be built
-  before that trust design is approved;
-- confirm the closed-key sets, NUL-terminated HMAC domains, key-ID conventions, RFC 3339 bounds
-  and the fixed independent test vectors in the suite are acceptable;
-- confirm the sanitized evidence output cannot carry paths, keys, rows or raw model outputs;
-- confirm `verify_local_bundle.py` remains unmodified.
+- confirm `verify_local_bundle.py` remains unmodified and all unconditional refusals stand.
 
 ## 7. Next exact local verification procedure (owner-local, only after review + ratification)
+
+**The one final owner-native synthetic verification procedure for the A1.2-R2 candidate is
+`TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md`** (native Python 3.12.9, synthetic
+fixtures only, candidate-runtime check binding for real; not executed by Arena; records measured
+runtime separately from Linux 3.11.2 monkeypatch-class results). The A1.2-R2 candidate MUST NOT be
+considered verified-native until that procedure runs and passes. The real-bundle sequence below
+remains gated on §6 decisions AND a separately granted A2 authorization and is NOT authorized:
 
 Do not execute against the real bundle before §6 decisions and the A1.2 candidate's independent
 review. When authorized, the exact sequence is:
@@ -203,7 +240,7 @@ review. When authorized, the exact sequence is:
 
 ## 8. Remaining blockers (owner/reviewer decisions or evidence)
 
-- B-A1.2-1: independent review of the A1.2-R1 candidate tree (this implementation) — pending Central Engineering.
+- B-A1.2-1: independent review of the A1.2-R2 candidate tree (this implementation) — pending Central Engineering.
 - B-A1.2-2: native Windows execution of the A1.2 suite — NOT_RUN.
 - B-A1.2-3: ratification (or amendment) of `term1.producer-compatibility/v1` and/or the empirical
   authorization/evidence schemas — owner decision, pending §6 review.
@@ -214,15 +251,42 @@ review. When authorized, the exact sequence is:
   synthetic seam exists and is the ONLY sanctioned deserialization interface (A1.2-R1); the
   historical artifact itself stops at `historical_loading_not_ratified`;
   `verified_byte_loader_not_implemented` in `verify_local_bundle.py` stands.
-- B-A1.2-8: contemporaneous-admission alternative for the historical marker (if the owner wants
-  one) — a policy CHANGE requiring separate owner ratification; must record "historical
-  provenance: UNRESOLVED"; not opened by A1.2-R1.
+- B-A1.2-8: contemporary-admission alternative for the historical marker — prepared as ONE owner
+  decision in `TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_OWNER_DECISION.md`; a policy CHANGE requiring
+  separate owner ratification; must record "historical provenance: UNRESOLVED"; not executed, not
+  inferred, not opened by A1.2-R2.
 - B-A1.2-9: evidence-envelope ratification (or amendment) — owner/reviewer decision; no A2
-  admission parser is authorized until its trust design is independently approved.
+  admission parser is authorized until its trust design is independently approved; historical A2
+  evidence issuance is CLOSED in this candidate (`historical_evidence_issuance_closed`) and any
+  future issuer requires its own independently approved trust design.
+- B-A1.2-10: trusted-local provisioning/custody boundary for the (still unratified) HMAC trust
+  model — required before ANY ratification of the authorization/evidence schemas; distinct
+  authorization-issuance vs evidence-issuance keys; no shared protected key absent explicit,
+  written, CE-approved trust justification; high-water/ledger binding against backup-restore
+  resurrection; no keys created in this work.
 - B-A1.2-7: A3/B remain unauthorized; `tr_result_insert_forbidden` remains armed; no Alembic
   revision reserved (see `docs/term1/TERM1_A1_4_MIGRATION_DEPENDENCY_FORECAST.md`).
 
 ## 9. Changed files (this workstream)
+
+A1.2-R2 corrections (R2-01…R2-10, building on `9e408b5`):
+`term1_ai_worker/empirical_authorization.py` (`AuthenticatedExecution`→`SyntheticExecutionReport`
+with provenance-enforcement `__post_init__`; `build_empirical_evidence_record` unconditionally
+closed; envelope builder strict round-trip; envelope parser mandatory expected boundary incl.
+`expected_reference_status`; symmetric reference semantics; `_conflict` refusals preserved; module
+docstring: authority separation + future provisioning/custody boundary + closed-issuance notice),
+`term1_ai_worker/conditional_historical.py` (snapshot boundary `snapshot_captured`; exact outcome
+inventory `expected_fixture_inventory`; `SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED` report identity;
+snapshot threaded through stages incl. staged handoff; module docstring corrections),
+`ai/inference.py` (seam docstring: trusted-local path verification, not continuous custody),
+`tests/experiments/test_term1_conditional_historical.py` (57 → 67 tests; test-only schema fixture
+replaces PASS-minting helper; R2-01/R2-02/R2-03 regression controls).
+
+A1.2-R2 documents: this file (R2 revision); `docs/term1/TERM1_A1_4_MIGRATION_DEPENDENCY_FORECAST.md`
+(R2 revision — CE-SELECTED Scenario M′, ORM-parity recommendation, six mandatory design
+corrections); `docs/term1/TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_OWNER_DECISION.md` (new — the one
+prepared owner decision); `docs/term1/TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md`
+(new — the one final owner-native synthetic procedure; not executed).
 
 A1.2-R1 corrections (commit `c37b86a`, building on `42a3751`/`0ccb422`):
 `term1_ai_worker/empirical_authorization.py` (expected deployment/owner/reviewer boundary
@@ -251,7 +315,8 @@ Untouched, intentionally: `term1_ai_worker/verify_local_bundle.py`, `captured_bu
 
 ## 10. Governance snapshot (unchanged)
 
-`A1_1=ACCEPTED_SYNTHETIC_NATIVE` · `A1_2=PARTIAL_CORRECTION_REQUIRED` · `A1=INCOMPLETE` · `A2=NOT_RUN` ·
-`A3=NOT_AUTHORIZED` · `B=NOT_AUTHORIZED` · `C3=READINESS_ONLY` · `A3_DDL=NOT_AUTHORIZED` ·
-`CLINICAL_DEPLOYMENT=NOT_CLAIMED`. No historical artifact access; no operational deserialization;
-no real inference activation; no patient-visible score; no merge.
+`A1_1=ACCEPTED_SYNTHETIC_NATIVE` · `A1_2=CORRECTION_REQUIRED` · `HISTORICAL_MARKER_PROVENANCE=UNRESOLVED` ·
+`HISTORICAL_ADMISSION=CLOSED` · `A1=INCOMPLETE` · `A2=NOT_RUN` · `A3=NOT_AUTHORIZED` ·
+`B=NOT_AUTHORIZED` · `C3=READINESS_ONLY` · `A3_DDL=NOT_AUTHORIZED` · `CLINICAL_DEPLOYMENT=NOT_CLAIMED`.
+No historical artifact access; no operational deserialization; no inference activation; no database
+migration; no real inference activation; no patient-visible score; no merge.

@@ -1,4 +1,4 @@
-"""PROPOSED synthetic-review interfaces for the empirical A2 route — A1.2-R1.
+"""PROPOSED synthetic-review interfaces for the empirical A2 route — A1.2-R2.
 
 The empirical alternative is described in
 ``docs/term1/TERM1_A1_EMPIRICAL_A2_ALTERNATIVE_PROPOSED.md`` and its proposed
@@ -30,6 +30,34 @@ are distinct local keys, neither of which is the bundle producer key. The
 algorithm/keys for historical producer evidence are a separate route
 (``producer_compatibility.py``); do not interchange their semantics or keys.
 
+Authority separation and future provisioning boundary (R2-04; PROPOSED)
+----------------------------------------------------------------------
+Authorization-issuance authority (who may grant the right to load/execute)
+is separate from evidence-issuance authority (who may attest that a specific
+execution happened and what it verified). The current schemas propose distinct
+keys and distinct domain separators for the two roles; a shared protected key
+is NOT proposed and MUST NOT be introduced without an explicit, written
+justification presented to and approved by Central Engineering (a shared key
+couples the two failure domains and voids independent signature semantics).
+
+A concrete future trusted-local provisioning boundary (not created here, no
+keys created or accessed in this checkpoint) would require at minimum: an
+offline, operator-witnessed provisioning procedure; distinct keys per role
+stored under owner-local protected directories with private ACLs and no
+copies outside the boundary; documented rotation and emergency-revocation;
+an independently recorded high-water/ledger binding so a restored backup
+alone can never resurrect a revoked authorization; and review-record binding
+for every use. No real key creation, no external signing infrastructure and
+no owner-local historical access are part of this design.
+
+Historical A2 evidence issuance is CLOSED in this candidate
+----------------------------------------------------------
+``build_empirical_evidence_record`` is an unconditional refusal stub. The
+``term1.a2.empirical-evidence/v1`` schema remains as a PROPOSED contract for
+review only. ``SyntheticExecutionReport`` objects are the only execution
+report type this candidate produces; they are synthetic-only by construction
+and establish nothing about any historical artifact.
+
 Exact domain bytes, canonical serialization and key-ID formats (PROPOSED;
 frozen test vectors in ``tests/experiments/test_term1_conditional_historical.py``):
 
@@ -60,6 +88,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import hmac
+from collections.abc import Mapping
 
 from term1_ai_worker.strict_json import (
     BUNDLE_NAME, HEX, KEY_ID16, StrictJsonRefusal, VERSION, bounded_json_object,
@@ -164,14 +193,20 @@ class ExecutionControls:
         return {key: getattr(self, key) for key in EVIDENCE_BOOLEAN_KEYS}
 
 
-@dataclass(frozen=True)
-class AuthenticatedExecution:
-    """Sanitized aggregate of one authenticated execution; never raw outputs.
+SYNTHETIC_SOURCE_UNAUTHENTICATED = 'SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED'
 
-    ``identity['source_sha256']`` is present for accepted artifacts whose
-    manifest binds a research authorization; it is ``None`` for fabricated
-    synthetic packages (no source binding exists there), which can therefore
-    never mint an A2 evidence record.
+@dataclass(frozen=True)
+class SyntheticExecutionReport:
+    """Sanitized aggregate of one SYNTHETIC pipeline execution; never raw outputs.
+
+    This is a report object, not evidence of anything historical. Construction
+    is refused for any provenance other than ``synthetic_fixture``; a relabeled
+    or hand-built object is never an authenticated historical execution and can
+    never establish one. ``identity['source_sha256']`` carries marker-bound
+    values for accepted fixtures and the literal
+    ``SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED`` for synthetic development
+    packages (which have no source binding at all). No method of this class
+    issues, admits or implies historical A2 evidence.
     """
     provenance: str
     route: str
@@ -183,14 +218,29 @@ class AuthenticatedExecution:
     controls: ExecutionControls
     authorization_id: str | None = None
 
-    def evidence_identity(self):
-        identity = dict(self.identity)
-        identity['manifest_sha256'] = self.manifest_sha256
-        missing = [key for key in IDENTITY_KEYS
-                   if not isinstance(identity.get(key), str) or not identity[key]]
-        if missing:
+    def __post_init__(self):
+        if self.provenance != 'synthetic_fixture':
+            raise EmpiricalEvidenceRefusal('synthetic_execution_only')
+        if self.route not in ('producer', 'empirical'):
             raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
-        return {key: identity[key] for key in IDENTITY_KEYS}
+        if not isinstance(self.controls, ExecutionControls):
+            raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
+        if self.tested_runtime != CANDIDATE_PINS:
+            raise EmpiricalEvidenceRefusal('empirical_evidence_runtime_pin_mismatch')
+        if not isinstance(self.identity, dict):
+            raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
+        for key in IDENTITY_KEYS:
+            if type(self.identity.get(key)) is not str or not self.identity[key]:
+                raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
+        if type(self.manifest_sha256) is not str or not HEX.fullmatch(self.manifest_sha256):
+            raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
+        if _check_siblings(self.sibling_sha256s) is None:
+            raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
+        if self.authorization_id is not None:
+            try:
+                require_uuid4(self.authorization_id, 'empirical_evidence_malformed')
+            except StrictJsonRefusal as exc:
+                raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
 
     def verdict(self):
         return {'status': 'SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED',
@@ -357,6 +407,10 @@ def parse_empirical_evidence_record(raw, *, expected_identity=None,
     Historical fields are fixed literals and can never become ``PROVEN`` through
     this parser. When ``expected_identity``/``expected_commit``/``expected_tree``
     are supplied they must match exactly. Returns the record mapping.
+
+    This is a PROPOSED schema contract for review — shape verification only.
+    It never performs admission, never proves an execution occurred, and never
+    authorizes A2 handling of any artifact.
     """
     try:
         doc = bounded_json_object(raw, max_bytes=MAX_EVIDENCE_BYTES,
@@ -421,90 +475,50 @@ def parse_empirical_evidence_record(raw, *, expected_identity=None,
         raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
 
 
-def build_empirical_evidence_record(*, execution, commit, tree, deployment_id,
-                                    completed_at_utc, review_record_sha256,
-                                    reference_status='NOT_AVAILABLE',
-                                    reference_evidence_sha256=None):
-    """Construct and round-trip-validate an evidence record from an EXECUTION.
+def build_empirical_evidence_record(*args, **kwargs):
+    """CLOSED in this candidate — historical A2 evidence issuance does not exist.
 
-    ``execution`` must be an ``AuthenticatedExecution`` produced by the
-    conditional pipeline — a hand-built dict of booleans is refused. Every
-    identity, digest, runtime and control value in the record comes from the
-    verified execution, never from the author's parameters. All twelve
-    execution-derived controls must be exactly true. No paths, keys, rows or
-    raw outputs can enter the record. Synthetic executions in this tree yield
-    at least one false control and can never mint this record.
+    Central Engineering (A1.2-R1/R2-01) established that a production-shaped
+    issuer must not exist while historical execution is unimplemented: no
+    statement, dataclass, truthiness, key possession or signature in this tree
+    can establish that a historical artifact executed. This function therefore
+    accepts no inputs and always refuses with
+    ``historical_evidence_issuance_closed``. A future issuance design requires
+    its own independently approved trust design and its own ratified grant; it
+    is not implied, hinted at or seeded here. The
+    ``term1.a2.empirical-evidence/v1`` *schema* below remains as a PROPOSED
+    contract for review; it is not an issuer and never returns authority.
     """
-    if not isinstance(execution, AuthenticatedExecution):
-        raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
-    controls = execution.controls.as_dict()
-    if any(value is not True for value in controls.values()):
-        raise EmpiricalEvidenceRefusal('empirical_evidence_failed')
-    identity = execution.evidence_identity()
-    pins = dict(execution.tested_runtime)
-    if pins != CANDIDATE_PINS:
-        raise EmpiricalEvidenceRefusal('empirical_evidence_runtime_pin_mismatch')
-    try:
-        siblings = _siblings_or_raise(execution.sibling_sha256s)
-        require_commit(commit, 'empirical_evidence_malformed')
-        require_commit(tree, 'empirical_evidence_malformed')
-        require_uuid4(deployment_id, 'empirical_evidence_malformed')
-        require_rfc3339_utc(completed_at_utc, 'empirical_evidence_malformed')
-        require_hex64(review_record_sha256, 'empirical_evidence_malformed')
-        if reference_status == 'AUTHENTICATED_MATCH':
-            require_hex64(reference_evidence_sha256, 'empirical_evidence_malformed')
-        elif reference_status == 'NOT_AVAILABLE':
-            if reference_evidence_sha256 is not None:
-                raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
-        else:
-            raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
-    except StrictJsonRefusal as exc:
-        raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
-    record = {
-        'schema_version': EVIDENCE_SCHEMA_VERSION,
-        'commit': commit, 'tree': tree, 'deployment_id': deployment_id,
-        **identity,
-        'sibling_sha256s': dict(siblings),
-        'runtime_versions': dict(pins),
-        **controls,
-        'reference_status': reference_status,
-        'reference_evidence_sha256': reference_evidence_sha256,
-        'historical_producer_versions': 'UNPROVEN',
-        'historical_reproducibility': 'UNPROVEN',
-        'clinical_validity': 'NOT_ASSESSED',
-        'runtime_persistence': 'NONE',
-        'completed_at_utc': completed_at_utc,
-        'review_record_sha256': review_record_sha256,
-        'verdict': 'PASS',
-    }
-    raw = canonical_json(record)
-    return parse_empirical_evidence_record(
-        raw, expected_identity=identity, expected_commit=commit,
-        expected_tree=tree, expected_deployment_id=deployment_id)
+    raise EmpiricalEvidenceRefusal('historical_evidence_issuance_closed')
 
 
 def build_evidence_envelope(record, *, authorization_id, signing_key):
     """Wrap an evidence record in a canonically signed envelope (PROPOSED).
 
-    The envelope binds the exact canonical payload bytes and the consuming
-    authorization identity. ``signing_key`` is the independently protected
-    local evidence-envelope key — never the bundle producer key. The resulting
-    envelope is evidence only after an admission boundary reviews it; it is
-    not an A2 verdict by itself.
+    The record is admitted to the envelope path ONLY after it passes the strict
+    ``term1.a2.empirical-evidence/v1`` parser round-trip, and the signed payload
+    is the parser's output — never the caller's dictionary. The envelope binds
+    the exact canonical payload bytes and the consuming authorization identity.
+    ``signing_key`` is the independently protected local evidence-envelope key —
+    never the bundle producer key. This function issues NO evidence and grants
+    NO admission: a valid HMAC envelope is never proof that any execution
+    occurred, and no code path in this candidate treats one as such.
     """
-    if (not isinstance(record, dict)
-            or record.get('schema_version') != EVIDENCE_SCHEMA_VERSION):
+    if not isinstance(record, dict):
         raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
     if type(signing_key) is not bytes or not 32 <= len(signing_key) <= 4096:
         raise EmpiricalEvidenceRefusal('empirical_evidence_unauthenticated')
     try:
         require_uuid4(authorization_id, 'empirical_evidence_malformed')
-        # Round-trip the record through the strict parser before signing.
-        canonical_json(record)
     except StrictJsonRefusal as exc:
         raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
+    try:
+        raw = canonical_json(record)
+    except (StrictJsonRefusal, ValueError, TypeError) as exc:
+        raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
+    parsed = parse_empirical_evidence_record(raw)  # strict round-trip; pass-or-refuse
     core = {'schema_version': ENVELOPE_SCHEMA_VERSION,
-            'payload': record,
+            'payload': parsed,
             'authorization_id': authorization_id}
     mac = hmac.new(signing_key, ENVELOPE_HMAC_DOMAIN + canonical_json(core),
                    hashlib.sha256).hexdigest()
@@ -518,33 +532,71 @@ def build_evidence_envelope(record, *, authorization_id, signing_key):
 
 
 def parse_evidence_envelope(raw, *, signing_key,
-                            expected_authorization_id,
-                            expected_commit, expected_tree,
-                            expected_deployment_id, expected_identity,
-                            expected_sibling_sha256s,
-                            expected_review_record_sha256,
-                            expected_reference_evidence_sha256='UNSET'):
-    """Authenticate and admit an evidence envelope against a trusted boundary.
+                            expected_authorization_id='UNSET',
+                            expected_commit='UNSET', expected_tree='UNSET',
+                            expected_deployment_id='UNSET',
+                            expected_identity='UNSET',
+                            expected_sibling_sha256s='UNSET',
+                            expected_review_record_sha256='UNSET',
+                            expected_reference_status='UNSET',
+                            expected_reference_evidence_sha256=None):
+    """Verify a proposed evidence envelope against an expected boundary.
 
-    Every ``expected_*`` argument is mandatory binding from the trusted local
+    This is a PROPOSED contract for review only — NOT admission. Nothing in
+    this candidate contains an authoritative source for the ``expected_*``
+    values, so no call to this function establishes that any execution
+    occurred, that any artifact is genuine, or that A2 may proceed; a valid
+    HMAC envelope is never proof of execution. Every ``expected_*`` argument
+    is mandatory and must come from an independently approved trusted local
     boundary (independently established reviewed candidate commit/tree,
-    deployment, artifact identity including manifest and source digests, six
-    sibling digests, the independently established review-record digest and
-    the consuming authorization). Nothing is optional or inferred. The inner
-    record must itself pass the strict evidence parser with the same bindings.
-    Returns the verified inner record mapping. Genuine historical A2 evidence
-    is never constructible in this tree; synthetic envelopes admitted here are
-    test fixtures, not A2 verdicts.
+    deployment, artifact identity, six sibling digests, review-record digest,
+    consuming authorization, and reference-evidence expectation); the sentinel
+    default refuses with ``empirical_evidence_conflict`` when it is not
+    replaced. The reference expectation is symmetric:
+
+    * AUTHENTICATED_MATCH — the record's reference digest must be exactly
+      ``expected_reference_evidence_sha256`` (mandatory, 64-hex);
+    * NOT_AVAILABLE — the record's reference digest must be null and
+      ``expected_reference_evidence_sha256`` must not be supplied;
+
+    i.e. a NOT_AVAILABLE record cannot dodge an independently expected digest,
+    and an AUTHENTICATED_MATCH record cannot be waved through without one.
+    The inner record must itself pass the strict evidence parser bound to the
+    same expected identity, commit/tree and deployment. Returns the verified
+    inner record mapping for review; the caller decides nothing on the basis
+    of this function in this candidate.
     """
     malformed = 'empirical_evidence_malformed'
     try:
         if type(signing_key) is not bytes or not 32 <= len(signing_key) <= 4096:
             raise EmpiricalEvidenceRefusal('empirical_evidence_unauthenticated')
+        if expected_authorization_id == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_commit == 'UNSET' or expected_tree == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_deployment_id == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_identity == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_sibling_sha256s == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_review_record_sha256 == 'UNSET':
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_reference_status not in ('NOT_AVAILABLE', 'AUTHENTICATED_MATCH'):
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_reference_status == 'AUTHENTICATED_MATCH':
+            require_hex64(expected_reference_evidence_sha256,
+                          'empirical_evidence_conflict')
+        elif expected_reference_evidence_sha256 is not None:
+            # A digest expected under NOT_AVAILABLE is a downgrade attempt.
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
         require_uuid4(expected_authorization_id, 'empirical_evidence_conflict')
         require_commit(expected_commit, 'empirical_evidence_conflict')
         require_commit(expected_tree, 'empirical_evidence_conflict')
         require_uuid4(expected_deployment_id, 'empirical_evidence_conflict')
         require_hex64(expected_review_record_sha256, 'empirical_evidence_conflict')
+        if not isinstance(expected_identity, Mapping) or set(expected_identity) != set(IDENTITY_KEYS):
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
         doc = bounded_json_object(raw, max_bytes=MAX_ENVELOPE_BYTES,
                                   refusal_code=malformed)
         if set(doc) != {'schema_version', 'payload', 'authorization_id', 'attestation'}:
@@ -583,30 +635,24 @@ def parse_evidence_envelope(raw, *, signing_key,
             raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
         if record['review_record_sha256'] != expected_review_record_sha256:
             raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
-        if record['reference_status'] == 'AUTHENTICATED_MATCH':
-            if expected_reference_evidence_sha256 == 'UNSET':
-                raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
-            require_hex64(expected_reference_evidence_sha256, 'empirical_evidence_conflict')
+        # Symmetric reference-expectation semantics: the record's status must
+        # equal the independently expected status, and the digest coupling must
+        # agree exactly in both directions.
+        if record['reference_status'] != expected_reference_status:
+            raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        if expected_reference_status == 'AUTHENTICATED_MATCH':
             if record['reference_evidence_sha256'] != expected_reference_evidence_sha256:
+                raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
+        else:
+            if record['reference_evidence_sha256'] is not None:
                 raise EmpiricalEvidenceRefusal('empirical_evidence_conflict')
         return record
     except EmpiricalEvidenceRefusal:
         raise
     except StrictJsonRefusal as exc:
-        raise EmpiricalEvidenceRefusal(malformed) from exc
+        code = exc.args[0] if exc.args else None
+        if not (isinstance(code, str) and code.endswith('_conflict')):
+            code = malformed
+        raise EmpiricalEvidenceRefusal(code) from exc
     except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise EmpiricalEvidenceRefusal(malformed) from exc
-
-
-def _siblings_or_raise(value):
-    digests = _check_siblings(value)
-    if digests is None:
-        raise EmpiricalEvidenceRefusal('empirical_evidence_malformed')
-    return digests
-
-
-def _pins_or_raise(value):
-    pins = _check_pins(value)
-    if pins is None or pins != CANDIDATE_PINS:
-        raise EmpiricalEvidenceRefusal('empirical_evidence_runtime_pin_mismatch')
-    return pins

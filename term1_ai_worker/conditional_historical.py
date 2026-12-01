@@ -24,6 +24,31 @@ Hard boundaries, unchanged by this module:
 * No database access, no runtime writes, no inference publication, no clinical
   claim. This module imports nothing from the backend.
 
+A1.2-R2 corrections (independent review):
+
+* A12-R2-03 — the captured mapping is snapshotted ONCE, before any hashing or
+  parsing, into a bounded immutable-byte inventory (non-byte values refused;
+  per-file and aggregate bounds enforced; known inventories only). Every later
+  stage reads this snapshot, never the caller's mutable mapping. The reviewed
+  synthetic seam additionally performs trusted-local *path* verification
+  (``verify_trusted_local_bundle``) before deserializing the captured model
+  bytes; this is NOT continuous native custody, NOT historical authentication
+  and NOT historical admission, and never implied otherwise.
+* A12-R2-03 — executed reports for synthetic development packages carry the
+  literal ``SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED`` as ``source_sha256``:
+  synthetic packages have no source binding at all, and no caller-supplied
+  source metadata is represented as authenticated source evidence.
+* A12-R2-01 — reports are ``SyntheticExecutionReport`` objects (synthetic
+  provenance only by construction); historical A2 evidence issuance is
+  unconditionally closed in this candidate (``historical_evidence_issuance_closed``).
+* A12-R2-03 — fixture outcomes are gated on the EXACT expected inventory
+  (four outcomes: two ``VERIFIED`` with ``coalitions_evaluated == 32``,
+  ``repeatable is True``, finite non-negative ``max_abs_discrepancy`` and a
+  non-empty ``lime_status``; two ``ABSTAINED_OPTIONAL_FIELD_MISSING`` with no
+  other keys), never on vacuous ``all()`` predicates. Candidate runtime pins
+  are verified strictly and are monkeypatched ONLY in the Linux 3.11.2 test
+  environment; on the native Python 3.12.9 candidate they bind for real.
+
 A1.2-R1 corrections (independent review):
 
 * A12-F01 — six actual captured digests are bound to the authenticated manifest,
@@ -39,10 +64,10 @@ A1.2-R1 corrections (independent review):
   provenance string is never the sole synthetic/historical distinction.
 * A12-F03 — genuine fabricated-bundle end-to-end tests deserialize the actual
   synthetic model from the authenticated bytes; no preconstructed predictor.
-* A12-F04 — evidence records are built only from ``AuthenticatedExecution``
-  (execution-derived controls); envelope admission binds commit/tree,
-  deployment, authorization identity, six sibling digests, review-record digest
-  and optional reference evidence. A dictionary of booleans cannot mint it.
+* A12-F04 — evidence-shaped records were bound to execution-derived controls;
+  in A1.2-R1 the report type was ``AuthenticatedExecution``. A12-R2-01 (below)
+  supersedes this: historical evidence issuance is unconditionally closed and
+  the report type is ``SyntheticExecutionReport``.
 * A12-F05 — authorization is bound to independently established expected
   deployment/owner/reviewer/commit/tree/artifact/digest/pin boundary passed as
   explicit arguments; the evidence key must differ from the bundle producer key.
@@ -52,18 +77,20 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import math
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
 
 from term1_ai_worker.captured_bundle import (
-    INVENTORY, SIBLINGS, QUARANTINE, CapturedBundleRefused, verify_captured_bytes)
+    INVENTORY, SIBLINGS, QUARANTINE, MAX_FILE, MAX_TOTAL,
+    CapturedBundleRefused, verify_captured_bytes)
 from term1_ai_worker.staged_integrity import StagedIntegrityRefused, verify_source_and_stage
 from term1_ai_worker.strict_json import (
     HEX, StrictJsonRefusal, bounded_json_object, canonical_json)
 from term1_ai_worker.empirical_authorization import (
-    CANDIDATE_PINS, AuthenticatedExecution, ExecutionControls,
-    parse_empirical_authorization_record)
+    CANDIDATE_PINS, SyntheticExecutionReport, ExecutionControls,
+    SYNTHETIC_SOURCE_UNAUTHENTICATED, parse_empirical_authorization_record)
 from term1_ai_worker.producer_compatibility import (
     parse_producer_compatibility_record)
 
@@ -97,6 +124,82 @@ def require_quarantine_free(captured):
         raise Refusal('invalid_input')
     if QUARANTINE in captured:
         raise Refusal('quarantine_sentinel_present')
+    return True
+
+
+def snapshot_captured(captured):
+    """Snapshot a captured mapping ONCE into a bounded immutable-byte inventory.
+
+    Rejects, BEFORE any hashing or parsing: non-mapping input, a planted
+    quarantine sentinel, unknown inventories, non-``bytes`` values, per-file
+    payloads above ``MAX_FILE`` and aggregate payloads above ``MAX_TOTAL``.
+    ``bytes`` are already immutable, so the returned shallow copy is an exact,
+    caller-independent snapshot; every later stage MUST read it and never the
+    caller's mapping again (which may be mutated concurrently).
+    """
+    if not isinstance(captured, Mapping):
+        raise Refusal('invalid_input')
+    if QUARANTINE in captured:
+        raise Refusal('quarantine_sentinel_present')
+    names = frozenset(captured)
+    if names != INVENTORY and names != frozenset({MANIFEST, *SIBLINGS}):
+        raise Refusal('capture_inventory_unknown')
+    total = 0
+    snapshot = {}
+    for name in names:
+        data = captured[name]
+        if type(data) is not bytes:
+            raise Refusal('captured_not_bytes')
+        if len(data) > MAX_FILE:
+            raise Refusal('captured_file_too_large')
+        total += len(data)
+        snapshot[name] = data
+    if total > MAX_TOTAL:
+        raise Refusal('captured_total_too_large')
+    return snapshot
+
+
+def expected_fixture_inventory(checks):
+    """Require the EXACT expected fixed-fixture outcome inventory.
+
+    Returns True only when: four outcomes total; exactly two ``VERIFIED`` and
+    exactly two ``ABSTAINED_OPTIONAL_FIELD_MISSING``; each ``VERIFIED`` outcome
+    carries ``coalitions_evaluated == 32``, ``repeatable is True``, an exact
+    finite non-negative ``max_abs_discrepancy`` float and a non-empty
+    ``lime_status`` string; each abstained outcome carries exactly the single
+    key ``status``. Any deviation — extra keys, missing keys, wrong values,
+    vacuous collections — returns False. Never infer truth from an empty set.
+    """
+    if not isinstance(checks, Mapping) or checks.get('fixture_count') != 4:
+        return False
+    fixtures = checks.get('fixtures')
+    if not isinstance(fixtures, list) or len(fixtures) != 4:
+        return False
+    verified = [f for f in fixtures
+                if isinstance(f, Mapping) and f.get('status') == 'VERIFIED']
+    abstained = [f for f in fixtures
+                 if isinstance(f, Mapping) and f.get('status') == 'ABSTAINED_OPTIONAL_FIELD_MISSING']
+    if len(verified) != 2 or len(abstained) != 2:
+        return False
+    if len(verified) + len(abstained) != 4:
+        return False
+    for outcome in verified:
+        if set(outcome) != {'status', 'coalitions_evaluated', 'max_abs_discrepancy',
+                            'repeatable', 'lime_status'}:
+            return False
+        if outcome['coalitions_evaluated'] != 32:
+            return False
+        if outcome['repeatable'] is not True:
+            return False
+        discrepancy = outcome['max_abs_discrepancy']
+        if (not isinstance(discrepancy, float)
+                or not math.isfinite(discrepancy) or discrepancy < 0.0):
+            return False
+        if not isinstance(outcome['lime_status'], str) or not outcome['lime_status']:
+            return False
+    for outcome in abstained:
+        if set(outcome) != {'status'}:
+            return False
     return True
 
 
@@ -271,7 +374,13 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
     established identity, and ratified evidence where a route requires it. The
     only deserialization path is the reviewed synthetic seam consuming the exact
     captured bytes (never a reopened path, never a caller-supplied predictor).
-    Returns an ``AuthenticatedExecution`` (aggregate verdicts only) on success.
+    Returns a ``SyntheticExecutionReport`` (aggregate verdicts only) on success.
+
+    The captured mapping is snapshotted ONCE up front (see ``snapshot_captured``);
+    every stage below reads the snapshot. Note: the reviewed synthetic seam
+    performs trusted-local *path* verification (``verify_trusted_local_bundle``)
+    before deserializing the captured model bytes; that is not continuous
+    native custody, not historical authentication and not historical admission.
     """
     if provenance not in PROVENANCES:
         raise Refusal('invalid_input')
@@ -287,35 +396,39 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
     if ident['bundle_dir_name'] != bundle_name:
         raise Refusal('identity_mismatch')
 
-    # 1. Quarantine takes precedence over every other check (packaging parity).
+    # 1. Quarantine takes precedence over every other check (packaging parity),
+    #    then the caller-controlled mapping is snapshotted ONCE into a bounded
+    #    immutable-byte inventory before ANY hashing/parsing happens.
     require_quarantine_free(captured)
+    snap = snapshot_captured(captured)
 
     # 2. Authenticate the captured bytes (profile derived from the authenticated
     #    byte set, never from the caller's provenance string).
-    profile = _profile_from_captured(captured)
+    profile = _profile_from_captured(snap)
     if profile is None:
         raise Refusal('capture_inventory_unknown')
     if synthetic_profile is not None and synthetic_profile != profile:
         raise Refusal('invalid_input')
     if profile == 'accepted_fixture':
         try:
-            verify_captured_bytes(captured, bundle_name=bundle_name,
+            verify_captured_bytes(snap, bundle_name=bundle_name,
                                   expected_manifest_sha256=ident['manifest_sha256'],
                                   expected_source_sha256=ident['source_sha256'],
                                   signing_key=signing_key)
         except CapturedBundleRefused as exc:
             code = exc.args[0] if exc.args else 'invalid_input'
             raise Refusal(f'captured_bundle_{code}') from exc
-        manifest_doc = _parse_authenticated_manifest(captured[MANIFEST], signing_key)
+        manifest_doc = _parse_authenticated_manifest(snap[MANIFEST], signing_key)
     else:
-        manifest_doc = _verify_synthetic_package(captured, ident=ident,
+        manifest_doc = _verify_synthetic_package(snap, ident=ident,
                                                  signing_key=signing_key)
 
     # 3. Optional byte-stable source↔stage handoff (no path reopen).
     if (staged is None) != (expected_marker_sha256 is None):
         raise Refusal('invalid_input')
     if staged is not None:
-        verify_stage_handoff(captured, staged, identity=ident,
+        staged_snap = snapshot_captured(staged)
+        verify_stage_handoff(snap, staged_snap, identity=ident,
                              expected_marker_sha256=expected_marker_sha256,
                              signing_key=signing_key)
 
@@ -323,7 +436,7 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
     _bind_complete_identity(manifest_doc, ident)
 
     # 5. Evidence route — producer record or ratified-shape empirical grant.
-    actual_siblings = {name: hashlib.sha256(captured[name]).hexdigest()
+    actual_siblings = {name: hashlib.sha256(snap[name]).hexdigest()
                        for name in SIBLINGS}
     authorization_id = None
     if route == 'producer':
@@ -403,7 +516,7 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
                 bundle_dir, trusted_local_root=trusted_root,
                 signing_key=signing_key,
                 manifest_sha256=ident['manifest_sha256'],
-                captured={name: captured[name] for name in (MANIFEST, *SIBLINGS)})
+                captured={name: snap[name] for name in (MANIFEST, *SIBLINGS)})
         except Exception as exc:
             # Warnings-promoted-to-errors MUST propagate with their identity;
             # they are the strict-scope tripwire, not a load refusal.
@@ -424,28 +537,29 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
             raise Refusal('predictor_identity_mismatch')
         checks = verify_fixed_synthetic_fixtures(predictor)
 
-    outcomes = checks.get('fixtures', [])
-    verified_outcomes = [o for o in outcomes if o.get('status') == 'VERIFIED']
-    abstained = [o for o in outcomes if o.get('status') == 'ABSTAINED_OPTIONAL_FIELD_MISSING']
+    inventory_ok = expected_fixture_inventory(checks)
     controls = ExecutionControls.from_pipeline(
         hmac_authenticated=True,                 # capture/manifest HMAC verified
         acceptance_verified=False,                # synthetic packages carry no accepted marker
         quarantine_absent=True,                  # fast path enforced before everything else
         windows_custody_verified=False,          # no native custody evidence in this environment
-        exact_bytes_loaded=True,                 # deserializer consumed captured bytes only
+        exact_bytes_loaded=True,                 # deserializer consumed captured snapshot only
         warnings_strict=True,                    # scope entered before deserialization
-        fixed_fixtures_passed=checks.get('fixture_count') == 4,
-        independent_numerics_passed=all(
-            o.get('coalitions_evaluated') == 32 and 'max_abs_discrepancy' in o
-            for o in verified_outcomes),
-        lime_policy_passed=True,                 # enforced by verify_fixed_synthetic_fixtures
-        repeatability_passed=all(o.get('repeatable') is True for o in verified_outcomes),
-        missingness_passed=len(abstained) == 2,
+        fixed_fixtures_passed=inventory_ok,
+        independent_numerics_passed=inventory_ok,
+        lime_policy_passed=inventory_ok,         # withholding enforced in verify_fixed_synthetic_fixtures
+        repeatability_passed=inventory_ok,
+        missingness_passed=inventory_ok,
         refusal_controls_passed=False,           # refusal battery is test-side, not in-execution
     )
-    execution = AuthenticatedExecution(
+    report_identity = {key: ident[key] for key in IDENTITY_KEYS}
+    if profile == 'synthetic_package':
+        # Synthetic development packages have NO source binding at all; no
+        # caller-supplied source metadata may read as authenticated evidence.
+        report_identity['source_sha256'] = SYNTHETIC_SOURCE_UNAUTHENTICATED
+    execution = SyntheticExecutionReport(
         provenance='synthetic_fixture', route=route,
-        identity={key: ident[key] for key in IDENTITY_KEYS},
+        identity=report_identity,
         manifest_sha256=ident['manifest_sha256'],
         sibling_sha256s=actual_siblings,
         tested_runtime=dict(runtime),

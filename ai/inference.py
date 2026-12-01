@@ -368,11 +368,17 @@ class ResearchCadPredictor:
         """Synthetic-only byte-loader experiment; never admits historical bundles.
 
         The existing trusted-local verifier is invoked internally, not supplied
-        as a descriptor or boolean. Caller-supplied buffers are immutable bytes,
+        as a descriptor or boolean. This is a trusted-local *path* verification
+        performed at call time: it re-reads and re-authenticates the bundle
+        directory on disk before deserializing the captured model bytes — it is
+        NOT continuous native custody, NOT historical authentication and NOT
+        historical admission. Caller-supplied buffers are immutable bytes,
         independently authenticated against the exact pinned signed manifest and
-        all six signed sibling hashes before any deserialization. This API does
-        not prove native custody, quarantine stability or real-artifact identity;
-        non-synthetic admission is unconditionally refused.
+        all six signed sibling hashes before any deserialization, and the
+        captured mapping is snapshotted before verification (mutable bytearray
+        refused). This API does not prove native custody, quarantine stability
+        or real-artifact identity; non-synthetic admission is unconditionally
+        refused.
         """
         if (type(signing_key) is not bytes or not 32 <= len(signing_key) <= 4096
                 or type(manifest_sha256) is not str or len(manifest_sha256) != 64

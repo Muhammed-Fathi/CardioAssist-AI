@@ -290,26 +290,35 @@ def parse_auth(raw, identity, **overrides):
     return ea.parse_empirical_authorization_record(raw, **args)
 
 
-def all_true_execution(identity, sibling_digests):
-    """TEST-ONLY all-true controls; synthetic material, never A2 evidence."""
-    controls = ea.ExecutionControls(**{key: True for key in ea.EVIDENCE_BOOLEAN_KEYS})
-    return ea.AuthenticatedExecution(
-        provenance='synthetic_fixture', route='empirical',
-        identity={key: identity[key] for key in ea.IDENTITY_KEYS},
-        manifest_sha256=identity['manifest_sha256'],
-        sibling_sha256s=dict(sibling_digests),
-        tested_runtime=dict(ea.CANDIDATE_PINS),
-        checks={'fixture_count': 4, 'fixtures': []}, controls=controls,
-        authorization_id=AUTHORIZATION_ID)
+def _test_only_evidence_record(identity, sibling_digests, **overrides):
+    """TEST-ONLY schema fixture — a hand-written evidence-shaped dict.
 
-
-def build_evidence(identity, sibling_digests, **overrides):
-    args = dict(execution=all_true_execution(identity, sibling_digests),
-                commit=COMMIT, tree=TREE, deployment_id=DEPLOYMENT,
-                completed_at_utc=NOW, review_record_sha256='e' * 64,
-                reference_status='NOT_AVAILABLE', reference_evidence_sha256=None)
-    args.update(overrides)
-    return ea.build_empirical_evidence_record(**args)
+    This constructs a PROPOSED-schema-valid record for testing the parsers and
+    envelope machinery. It is NOT an execution report, it is NOT evidence of
+    anything, it certifies no artifact and no execution, it is never admitted
+    as historical A2 evidence, and it exists only in this test module. Every
+    value below is invented test material.
+    """
+    trues = {key: True for key in ea.EVIDENCE_BOOLEAN_KEYS}
+    record = {
+        'schema_version': ea.EVIDENCE_SCHEMA_VERSION,
+        'commit': COMMIT, 'tree': TREE, 'deployment_id': DEPLOYMENT,
+        **{key: identity[key] for key in ea.IDENTITY_KEYS},
+        'sibling_sha256s': dict(sibling_digests),
+        'runtime_versions': dict(ea.CANDIDATE_PINS),
+        **trues,
+        'reference_status': 'NOT_AVAILABLE',
+        'reference_evidence_sha256': None,
+        'historical_producer_versions': 'UNPROVEN',
+        'historical_reproducibility': 'UNPROVEN',
+        'clinical_validity': 'NOT_ASSESSED',
+        'runtime_persistence': 'NONE',
+        'completed_at_utc': NOW,
+        'review_record_sha256': 'e' * 64,
+        'verdict': 'PASS',
+    }
+    record.update(overrides)
+    return record
 
 
 # --------------------------------------------------------------------------- #
@@ -515,7 +524,7 @@ def test_authorization_hmac_and_shape(identity, sibling_digests):
 # --------------------------------------------------------------------------- #
 
 def test_evidence_record_round_trip(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     parsed = ea.parse_empirical_evidence_record(
         _canonical(record), expected_identity=identity,
         expected_commit=COMMIT, expected_tree=TREE,
@@ -528,48 +537,94 @@ def test_evidence_record_round_trip(identity, sibling_digests):
 
 
 def test_evidence_authenticated_match_requires_digest(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests,
-                            reference_status='AUTHENTICATED_MATCH',
-                            reference_evidence_sha256='f' * 64)
-    assert record['reference_evidence_sha256'] == 'f' * 64
+    record = _test_only_evidence_record(identity, sibling_digests,
+                                        reference_status='AUTHENTICATED_MATCH',
+                                        reference_evidence_sha256='f' * 64)
+    parsed = ea.parse_empirical_evidence_record(
+        _canonical(record), expected_identity=identity,
+        expected_commit=COMMIT, expected_tree=TREE,
+        expected_deployment_id=DEPLOYMENT)
+    assert parsed['reference_evidence_sha256'] == 'f' * 64
     with pytest.raises(ea.EmpiricalEvidenceRefusal):
-        build_evidence(identity, sibling_digests,
-                       reference_status='AUTHENTICATED_MATCH',
-                       reference_evidence_sha256=None)
+        ea.parse_empirical_evidence_record(_canonical(
+            _test_only_evidence_record(identity, sibling_digests,
+                                       reference_status='AUTHENTICATED_MATCH',
+                                       reference_evidence_sha256=None)))
     with pytest.raises(ea.EmpiricalEvidenceRefusal):
-        build_evidence(identity, sibling_digests,
-                       reference_status='NOT_AVAILABLE',
-                       reference_evidence_sha256='f' * 64)
+        ea.parse_empirical_evidence_record(_canonical(
+            _test_only_evidence_record(identity, sibling_digests,
+                                       reference_status='NOT_AVAILABLE',
+                                       reference_evidence_sha256='f' * 64)))
 
 
-def test_evidence_rejects_untrusted_construction(identity, sibling_digests):
-    """A dict of booleans is not execution proof; only AuthenticatedExecution."""
+def test_historical_evidence_issuance_is_unconditionally_closed():
+    """R2-01: no production-shaped historical A2 issuer exists in this candidate."""
+    for kwargs in ({}, {'execution': 'anything'},
+                   {key: True for key in ea.EVIDENCE_BOOLEAN_KEYS},
+                   {'commit': COMMIT, 'tree': TREE, 'deployment_id': DEPLOYMENT}):
+        with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+            ea.build_empirical_evidence_record(**kwargs)
+        assert exc.value.code == 'historical_evidence_issuance_closed'
+
+
+def test_all_true_synthetic_controls_cannot_mint_historical_evidence(identity,
+                                                                     sibling_digests):
+    """R2-01 regression: all-True synthetic controls mint nothing."""
+    controls = ea.ExecutionControls(**{key: True for key in ea.EVIDENCE_BOOLEAN_KEYS})
+    report = ea.SyntheticExecutionReport(
+        provenance='synthetic_fixture', route='empirical',
+        identity={key: identity[key] for key in ea.IDENTITY_KEYS},
+        manifest_sha256=identity['manifest_sha256'],
+        sibling_sha256s=dict(sibling_digests),
+        tested_runtime=dict(ea.CANDIDATE_PINS),
+        checks={'fixture_count': 4, 'fixtures': []}, controls=controls,
+        authorization_id=AUTHORIZATION_ID)
+    assert report.verdict()['historical_producer_versions'] == 'UNPROVEN'
+    assert report.verdict()['runtime_persistence'] == 'NONE'
     with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
         ea.build_empirical_evidence_record(
-            execution={key: True for key in ea.EVIDENCE_BOOLEAN_KEYS},
-            commit=COMMIT, tree=TREE, deployment_id=DEPLOYMENT,
-            completed_at_utc=NOW, review_record_sha256='e' * 64)
-    assert exc.value.code == 'empirical_evidence_malformed'
+            execution=report, commit=COMMIT, tree=TREE,
+            deployment_id=DEPLOYMENT, completed_at_utc=NOW,
+            review_record_sha256='e' * 64)
+    assert exc.value.code == 'historical_evidence_issuance_closed'
 
 
-def test_evidence_controls_must_be_exactly_true(identity, sibling_digests):
-    base = all_true_execution(identity, sibling_digests)
+def test_relabeling_synthetic_object_does_not_establish_historical_execution(identity,
+                                                                             sibling_digests):
+    """R2-01 regression: a relabeled constructed object is not history."""
     trues = {key: True for key in ea.EVIDENCE_BOOLEAN_KEYS}
-    for key in ea.EVIDENCE_BOOLEAN_KEYS:
-        bad = ea.ExecutionControls.from_pipeline(**{**trues, key: False})
-        execution = ea.AuthenticatedExecution(
-            provenance=base.provenance, route=base.route,
-            identity=dict(base.identity), manifest_sha256=base.manifest_sha256,
-            sibling_sha256s=dict(base.sibling_sha256s),
-            tested_runtime=dict(base.tested_runtime),
-            checks=dict(base.checks), controls=bad,
-            authorization_id=base.authorization_id)
+    controls = ea.ExecutionControls(**trues)
+    base = dict(
+        route='empirical',
+        identity={key: identity[key] for key in ea.IDENTITY_KEYS},
+        manifest_sha256=identity['manifest_sha256'],
+        sibling_sha256s=dict(sibling_digests),
+        tested_runtime=dict(ea.CANDIDATE_PINS),
+        checks={'fixture_count': 4, 'fixtures': []}, controls=controls,
+        authorization_id=AUTHORIZATION_ID)
+    for relabeled in ('historical_artifact', 'HISTORICAL_ARTIFACT',
+                      'real_artifact', 'historical', ''):
         with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
-            ea.build_empirical_evidence_record(
-                execution=execution, commit=COMMIT, tree=TREE,
-                deployment_id=DEPLOYMENT, completed_at_utc=NOW,
-                review_record_sha256='e' * 64)
-        assert exc.value.code == 'empirical_evidence_failed'
+            ea.SyntheticExecutionReport(provenance=relabeled, **base)
+        assert exc.value.code == 'synthetic_execution_only'
+
+
+def test_caller_metadata_cannot_substitute_for_execution_identity(
+        synth_package, synth_captured, synth_identity, synth_siblings,
+        synth_context, monkeypatch):
+    """R2-01 regression: a caller-claimed source digest never reaches the report."""
+    monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
+                        lambda: dict(ea.CANDIDATE_PINS))
+    claimed = dict(synth_identity)
+    claimed['source_sha256'] = 'f' * 64  # caller-invented "source evidence"
+    auth = signed_authorization(claimed, synth_siblings)
+    result = ch.evaluate_conditional(
+        provenance='synthetic_fixture', identity=claimed, captured=synth_captured,
+        bundle_name=claimed['bundle_dir_name'],
+        signing_key=synth_package.signing_key, route='empirical',
+        authorization=auth, **auth_boundary(), synthetic_context=synth_context,
+        evidence_key=EVIDENCE_KEY)
+    assert result.identity['source_sha256'] == 'SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED'
 
 
 def test_evidence_from_pipeline_requires_exact_bools():
@@ -584,7 +639,7 @@ def test_evidence_from_pipeline_requires_exact_bools():
 
 
 def test_evidence_historical_literals_and_verdict(identity, sibling_digests):
-    record = json.loads(_canonical(build_evidence(identity, sibling_digests)))
+    record = json.loads(_canonical(_test_only_evidence_record(identity, sibling_digests)))
     for key, literal in ea.EVIDENCE_LITERALS.items():
         doc = dict(record); doc[key] = 'PROVEN' if key.startswith('historical') else 'X'
         with pytest.raises(ea.EmpiricalEvidenceRefusal):
@@ -592,7 +647,7 @@ def test_evidence_historical_literals_and_verdict(identity, sibling_digests):
 
 
 def test_evidence_rejects_extras_paths_and_oversize(identity, sibling_digests):
-    record = json.loads(_canonical(build_evidence(identity, sibling_digests)))
+    record = json.loads(_canonical(_test_only_evidence_record(identity, sibling_digests)))
     doc = dict(record); doc['note'] = 'x'
     with pytest.raises(ea.EmpiricalEvidenceRefusal):
         ea.parse_empirical_evidence_record(_canonical(doc))
@@ -604,14 +659,14 @@ def test_evidence_rejects_extras_paths_and_oversize(identity, sibling_digests):
 
 
 def test_evidence_boolean_is_exact(identity, sibling_digests):
-    record = json.loads(_canonical(build_evidence(identity, sibling_digests)))
+    record = json.loads(_canonical(_test_only_evidence_record(identity, sibling_digests)))
     doc = dict(record); doc['hmac_authenticated'] = 1
     with pytest.raises(ea.EmpiricalEvidenceRefusal):
         ea.parse_empirical_evidence_record(_canonical(doc))
 
 
 def test_evidence_deployment_binding_enforced(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
         ea.parse_empirical_evidence_record(
             _canonical(record), expected_identity=identity,
@@ -636,14 +691,18 @@ def parse_envelope(envelope, identity, sibling_digests, **overrides):
                 expected_deployment_id=DEPLOYMENT,
                 expected_identity=identity,
                 expected_sibling_sha256s=sibling_digests,
-                expected_review_record_sha256='e' * 64)
+                expected_review_record_sha256='e' * 64,
+                expected_reference_status='NOT_AVAILABLE')
     args.update(overrides)
     return ea.parse_evidence_envelope(_canonical(envelope), **args)
 
 
 def test_envelope_round_trip(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     envelope = build_envelope(record)
+    # The signed payload is the strict parser's output, never the caller's dict.
+    assert envelope['payload'] == ea.parse_empirical_evidence_record(
+        _canonical(record))
     assert envelope['attestation']['scheme'] == ea.ENVELOPE_ATTESTATION_SCHEME
     assert envelope['attestation']['key_id'] == hashlib.sha256(
         EVIDENCE_KEY).hexdigest()[:16]
@@ -651,8 +710,19 @@ def test_envelope_round_trip(identity, sibling_digests):
     assert parsed['verdict'] == 'PASS'
 
 
+def test_envelope_build_requires_parser_valid_record(identity, sibling_digests):
+    bad = _test_only_evidence_record(identity, sibling_digests)
+    bad['hmac_authenticated'] = False
+    with pytest.raises(ea.EmpiricalEvidenceRefusal):
+        build_envelope(bad)
+    bad2 = _test_only_evidence_record(identity, sibling_digests)
+    bad2['verdict'] = 'MAYBE'
+    with pytest.raises(ea.EmpiricalEvidenceRefusal):
+        build_envelope(bad2)
+
+
 def test_envelope_rejects_tampering_and_wrong_key(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     envelope = build_envelope(record)
     tampered = json.loads(_canonical(envelope))
     tampered['payload']['commit'] = '0' * 40
@@ -665,7 +735,7 @@ def test_envelope_rejects_tampering_and_wrong_key(identity, sibling_digests):
 
 
 def test_envelope_expected_bindings_enforced(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     envelope = build_envelope(record)
     with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
         parse_envelope(envelope, identity, sibling_digests,
@@ -686,22 +756,62 @@ def test_envelope_expected_bindings_enforced(identity, sibling_digests):
 
 
 def test_envelope_reference_expectation(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests,
-                            reference_status='AUTHENTICATED_MATCH',
-                            reference_evidence_sha256='f' * 64)
+    record = _test_only_evidence_record(identity, sibling_digests,
+                                        reference_status='AUTHENTICATED_MATCH',
+                                        reference_evidence_sha256='f' * 64)
     envelope = build_envelope(record)
     parsed = parse_envelope(envelope, identity, sibling_digests,
+                            expected_reference_status='AUTHENTICATED_MATCH',
                             expected_reference_evidence_sha256='f' * 64)
     assert parsed['reference_evidence_sha256'] == 'f' * 64
-    with pytest.raises(ea.EmpiricalEvidenceRefusal):
-        parse_envelope(envelope, identity, sibling_digests)  # UNSET expectation
-    with pytest.raises(ea.EmpiricalEvidenceRefusal):
+    # Missing expected identity / missing reference status are refused outright.
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        ea.parse_evidence_envelope(
+            _canonical(envelope), signing_key=EVIDENCE_KEY,
+            expected_authorization_id=AUTHORIZATION_ID,
+            expected_commit=COMMIT, expected_tree=TREE,
+            expected_deployment_id=DEPLOYMENT,
+            expected_sibling_sha256s=sibling_digests,
+            expected_review_record_sha256='e' * 64,
+            expected_reference_status='AUTHENTICATED_MATCH',
+            expected_reference_evidence_sha256='f' * 64)  # identity omitted
+    assert exc.value.code == 'empirical_evidence_conflict'
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
         parse_envelope(envelope, identity, sibling_digests,
+                       expected_reference_status='UNSET')
+    assert exc.value.code == 'empirical_evidence_conflict'
+    # Reference downgrade: a NOT_AVAILABLE expectation cannot dodge a digest.
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        parse_envelope(envelope, identity, sibling_digests,
+                       expected_reference_status='NOT_AVAILABLE',
+                       expected_reference_evidence_sha256=None)
+    assert exc.value.code == 'empirical_evidence_conflict'
+    # Reference upgrade/dodge: AUTHENTICATED_MATCH must carry the exact digest.
+    not_avail = _test_only_evidence_record(identity, sibling_digests)
+    env_na = build_envelope(not_avail)
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        parse_envelope(env_na, identity, sibling_digests,
+                       expected_reference_status='AUTHENTICATED_MATCH',
+                       expected_reference_evidence_sha256='f' * 64)
+    assert exc.value.code == 'empirical_evidence_conflict'
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        parse_envelope(env_na, identity, sibling_digests,
+                       expected_reference_status='NOT_AVAILABLE',
+                       expected_reference_evidence_sha256='f' * 64)
+    assert exc.value.code == 'empirical_evidence_conflict'
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        parse_envelope(envelope, identity, sibling_digests,
+                       expected_reference_status='AUTHENTICATED_MATCH')  # digest missing
+    assert exc.value.code == 'empirical_evidence_conflict'
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        parse_envelope(envelope, identity, sibling_digests,
+                       expected_reference_status='AUTHENTICATED_MATCH',
                        expected_reference_evidence_sha256='0' * 64)
+    assert exc.value.code == 'empirical_evidence_conflict'
 
 
 def test_envelope_build_rejects_bad_key_and_authorization(identity, sibling_digests):
-    record = build_evidence(identity, sibling_digests)
+    record = _test_only_evidence_record(identity, sibling_digests)
     with pytest.raises(ea.EmpiricalEvidenceRefusal):
         ea.build_evidence_envelope(record, authorization_id=AUTHORIZATION_ID,
                                    signing_key=b'short')
@@ -1051,7 +1161,7 @@ def test_genuine_synthetic_e2e_empirical_route(synth_package, synth_captured,
         signing_key=synth_package.signing_key, route='empirical',
         authorization=auth, **auth_boundary(), synthetic_context=synth_context,
         evidence_key=EVIDENCE_KEY)
-    assert isinstance(result, ea.AuthenticatedExecution)
+    assert isinstance(result, ea.SyntheticExecutionReport)
     assert result.provenance == 'synthetic_fixture' and result.route == 'empirical'
     assert result.manifest_sha256 == synth_identity['manifest_sha256']
     assert result.sibling_sha256s == synth_siblings
@@ -1175,7 +1285,7 @@ def test_genuine_synthetic_execution_cannot_mint_evidence(synth_package, synth_c
                                                           synth_siblings,
                                                           synth_context,
                                                           monkeypatch):
-    """Synthetic controls contain false values; evidence must refuse."""
+    """R2-01: even a real synthetic execution mints nothing — issuance is closed."""
     monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
                         lambda: dict(ea.CANDIDATE_PINS))
     auth = signed_authorization(synth_identity, synth_siblings)
@@ -1190,7 +1300,7 @@ def test_genuine_synthetic_execution_cannot_mint_evidence(synth_package, synth_c
             execution=result, commit=COMMIT, tree=TREE,
             deployment_id=DEPLOYMENT, completed_at_utc=NOW,
             review_record_sha256='e' * 64)
-    assert exc.value.code == 'empirical_evidence_failed'
+    assert exc.value.code == 'historical_evidence_issuance_closed'
 
 
 # --------------------------------------------------------------------------- #
@@ -1230,3 +1340,139 @@ def test_cli_admission_gates_unchanged():
     assert "Refusal('deserialization_custody_unproven')" in source
     assert "Refusal('verified_byte_loader_not_implemented')" in source
     assert 'conditional_historical' not in source
+
+
+# --------------------------------------------------------------------------- #
+# A1.2-R2-03: snapshot boundary, fixture inventory, synthetic source honesty
+# --------------------------------------------------------------------------- #
+
+def test_snapshot_rejects_non_byte_values():
+    from term1_ai_worker.captured_bundle import SIBLINGS, MANIFEST as MANIFEST_NAME
+    material = {MANIFEST_NAME: b'{}'}
+    for name in SIBLINGS:
+        material[name] = b'x'
+    material[MANIFEST_NAME] = 'not-bytes'
+    with pytest.raises(ch.Refusal) as exc:
+        ch.snapshot_captured(material)
+    assert exc.value.code == 'captured_not_bytes'
+    material[MANIFEST_NAME] = b'{}'
+    material[SIBLINGS[0]] = bytearray(b'x')
+    with pytest.raises(ch.Refusal) as exc:
+        ch.snapshot_captured(material)
+    assert exc.value.code == 'captured_not_bytes'
+
+
+def test_snapshot_rejects_oversize_and_aggregate():
+    from term1_ai_worker.captured_bundle import SIBLINGS, MANIFEST as MANIFEST_NAME, MAX_FILE, MAX_TOTAL
+    material = {MANIFEST_NAME: b'{}'}
+    for name in SIBLINGS:
+        material[name] = b'x'
+    oversized = dict(material)
+    oversized['protocol.md'] = b'x' * (MAX_FILE + 1)
+    with pytest.raises(ch.Refusal) as exc:
+        ch.snapshot_captured(oversized)
+    assert exc.value.code == 'captured_file_too_large'
+
+
+def test_snapshot_returns_caller_independent_copy():
+    from term1_ai_worker.captured_bundle import SIBLINGS
+    material = {'manifest.json': b'{}'}
+    for name in SIBLINGS:
+        material[name] = b'data'
+    snap = ch.snapshot_captured(material)
+    material['manifest.json'] = b'tampered'
+    material[SIBLINGS[0]] = b'tampered'
+    assert snap['manifest.json'] == b'{}'
+    assert snap[SIBLINGS[0]] == b'data'
+    assert set(snap) == set(material)
+
+
+def test_snapshot_unknown_inventory_and_quarantine_precedence():
+    from term1_ai_worker.captured_bundle import SIBLINGS
+    material = {'manifest.json': b'{}'}
+    for name in SIBLINGS:
+        material[name] = b'x'
+    material['stray.bin'] = b'x'
+    with pytest.raises(ch.Refusal) as exc:
+        ch.snapshot_captured(material)
+    assert exc.value.code == 'capture_inventory_unknown'
+    del material['stray.bin']
+    material['QUARANTINED_DO_NOT_TRUST.json'] = b'x'  # planted sentinel takes precedence
+    with pytest.raises(ch.Refusal) as exc:
+        ch.snapshot_captured(material)
+    assert exc.value.code == 'quarantine_sentinel_present'
+
+
+def test_expected_fixture_inventory_semantics():
+    good = {'fixture_count': 4, 'fixtures': [
+        {'status': 'VERIFIED', 'coalitions_evaluated': 32,
+         'max_abs_discrepancy': 0.0, 'repeatable': True, 'lime_status': 'WITHHELD'},
+        {'status': 'VERIFIED', 'coalitions_evaluated': 32,
+         'max_abs_discrepancy': 1e-9, 'repeatable': True, 'lime_status': 'WITHHELD'},
+        {'status': 'ABSTAINED_OPTIONAL_FIELD_MISSING'},
+        {'status': 'ABSTAINED_OPTIONAL_FIELD_MISSING'},
+    ]}
+    assert ch.expected_fixture_inventory(good) is True
+    # Vacuous or plausible-but-wrong inventories are rejected, never defaulted true.
+    for bad in (
+        {'fixture_count': 4, 'fixtures': []},
+        {'fixture_count': 4, 'fixtures': good['fixtures'][:2]},
+        {'fixture_count': 4, 'fixtures': [dict(f, extra='x') if f['status'] == 'VERIFIED' else f
+                                          for f in good['fixtures']]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], coalitions_evaluated=31), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], repeatable=1), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], max_abs_discrepancy=-0.1), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], max_abs_discrepancy=float('inf')), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], max_abs_discrepancy=0), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][0], lime_status=''), *good['fixtures'][1:]]},
+        {'fixture_count': 4, 'fixtures': [
+            dict(good['fixtures'][2], lime_status='WITHHELD'), good['fixtures'][3],
+            *good['fixtures'][:2]]},
+        {'fixture_count': 3, 'fixtures': good['fixtures']},
+        {'fixtures': good['fixtures']},
+        {},
+        {'fixture_count': 4, 'fixtures': 'not-a-list'},
+    ):
+        assert ch.expected_fixture_inventory(bad) is False
+
+
+def test_synthetic_report_marks_source_unauthenticated(synth_package, synth_captured,
+                                                        synth_identity, synth_siblings,
+                                                        synth_context, monkeypatch):
+    monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
+                        lambda: dict(ea.CANDIDATE_PINS))
+    auth = signed_authorization(synth_identity, synth_siblings)
+    result = ch.evaluate_conditional(
+        provenance='synthetic_fixture', identity=synth_identity,
+        captured=synth_captured, bundle_name=synth_identity['bundle_dir_name'],
+        signing_key=synth_package.signing_key, route='empirical',
+        authorization=auth, **auth_boundary(), synthetic_context=synth_context,
+        evidence_key=EVIDENCE_KEY)
+    assert isinstance(result, ea.SyntheticExecutionReport)
+    assert result.identity['source_sha256'] == 'SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED'
+    assert result.identity['source_sha256'] != synth_identity['source_sha256']
+
+
+def test_staged_handoff_snapshots_staged_mapping(synth_package, synth_captured,
+                                                 synth_identity, synth_siblings,
+                                                 synth_context, monkeypatch):
+    monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
+                        lambda: dict(ea.CANDIDATE_PINS))
+    auth = signed_authorization(synth_identity, synth_siblings)
+    staged = dict(synth_captured)
+    staged['manifest.json'] = synth_captured['manifest.json'].decode('latin1')  # str, not bytes
+    with pytest.raises(ch.Refusal) as exc:
+        ch.evaluate_conditional(
+            provenance='synthetic_fixture', identity=synth_identity,
+            captured=synth_captured, bundle_name=synth_identity['bundle_dir_name'],
+            signing_key=synth_package.signing_key, route='empirical',
+            staged=staged, expected_marker_sha256='a' * 64,
+            authorization=auth, **auth_boundary(), synthetic_context=synth_context,
+            evidence_key=EVIDENCE_KEY)
+    assert exc.value.code == 'captured_not_bytes'
