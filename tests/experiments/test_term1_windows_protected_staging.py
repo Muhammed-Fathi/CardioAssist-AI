@@ -971,6 +971,13 @@ def test_cli_refuses_password_environment_variable(monkeypatch, capsys) -> None:
 def test_f03_preflight_stale_report_and_validate_report_cli(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
+    # Isolate USERPROFILE to a synthetic directory outside `ws` and `fake_machine_py`
+    # before the first assertion so Windows %TEMP% (`%USERPROFILE%\AppData\Local\Temp`)
+    # enclosing pytest's `tmp_path` does not trigger workspace-inside-profile first.
+    fake_profile = tmp_path / "fake_userprofile"
+    fake_profile.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(fake_profile))
+
     ws = tmp_path / "clean_ws"
     ws.mkdir()
     fake_machine_py = tmp_path / "machine_py" / "python.exe"
@@ -1002,11 +1009,9 @@ def test_f03_preflight_stale_report_and_validate_report_cli(
         )
 
     # 3. Per-user Python install under %USERPROFILE% is refused!
-    fake_profile = tmp_path / "fake_userprofile"
     per_user_py = fake_profile / "AppData" / "Local" / "Programs" / "Python" / "python.exe"
     per_user_py.parent.mkdir(parents=True)
     per_user_py.write_bytes(b"MZ")
-    monkeypatch.setenv("USERPROFILE", str(fake_profile))
     with pytest.raises(ProtectedStagingError, match="worker_python_per_user_install"):
         run_preflight_checks(
             workspace_parent=ws,
@@ -1054,6 +1059,96 @@ def test_f03_preflight_stale_report_and_validate_report_cli(
     err_out = json.loads(capsys.readouterr().out)
     assert err_out["overall_status"] == "FAIL_CLOSED"
     assert err_out["code"] == "workflow_invariant_failed"
+
+
+def test_f04_preflight_regression_for_pytest_tmp_under_windows_userprofile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression for F04: pytest tmp_path located under %USERPROFILE%\\AppData\\Local\\Temp."""
+    host_profile = tmp_path / "Users" / "CustodianHost"
+    pytest_temp_under_profile = (
+        host_profile / "AppData" / "Local" / "Temp" / "pytest-of-custodian" / "pytest-0" / "case0"
+    )
+    ws = pytest_temp_under_profile / "clean_ws"
+    ws.mkdir(parents=True)
+    fake_machine_py = pytest_temp_under_profile / "machine_py" / "python.exe"
+    fake_machine_py.parent.mkdir(parents=True)
+    fake_machine_py.write_bytes(b"MZ_FAKE")
+    stale_rep = pytest_temp_under_profile / "stale_report.json"
+    stale_rep.write_text("{}", encoding="utf-8")
+
+    # Un-isolated USERPROFILE enclosing pytest temp directory MUST trigger production
+    # workspace_inside_userprofile_prohibited first (preserving security check ordering).
+    monkeypatch.setenv("USERPROFILE", str(host_profile))
+    with pytest.raises(ProtectedStagingError, match="workspace_inside_userprofile_prohibited"):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            report_out=stale_rep,
+            require_nt=False,
+        )
+
+    # Once isolated to a synthetic USERPROFILE outside `ws` and `fake_machine_py`,
+    # downstream stale-report, leftover-artifact, per-user-Python, and workspace-in-profile
+    # checks each fire deterministically even though `pytest_temp_under_profile` sits under
+    # `Users/CustodianHost/AppData/Local/Temp`.
+    isolated_profile = pytest_temp_under_profile / "synthetic_userprofile"
+    isolated_profile.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(isolated_profile))
+
+    with pytest.raises(ProtectedStagingError, match="stale_report_output_exists"):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            report_out=stale_rep,
+            require_nt=False,
+        )
+
+    leftover_dir = ws / "cai_a1_stage_leftover"
+    leftover_dir.mkdir()
+    try:
+        with pytest.raises(ProtectedStagingError, match="stale_workspace_artifacts_present"):
+            run_preflight_checks(
+                workspace_parent=ws,
+                worker_account="cai-a1-stage-worker",
+                worker_python=fake_machine_py,
+                report_out=pytest_temp_under_profile / "fresh_report.json",
+                require_nt=False,
+            )
+    finally:
+        leftover_dir.rmdir()
+
+    per_user_py = isolated_profile / "AppData" / "Local" / "Programs" / "Python" / "python.exe"
+    per_user_py.parent.mkdir(parents=True)
+    per_user_py.write_bytes(b"MZ")
+    with pytest.raises(ProtectedStagingError, match="worker_python_per_user_install"):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=per_user_py,
+            require_nt=False,
+        )
+
+    ws_inside_isolated = isolated_profile / "lab"
+    ws_inside_isolated.mkdir()
+    with pytest.raises(ProtectedStagingError, match="workspace_inside_userprofile_prohibited"):
+        run_preflight_checks(
+            workspace_parent=ws_inside_isolated,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            require_nt=False,
+        )
+
+    ok = run_preflight_checks(
+        workspace_parent=ws,
+        worker_account="cai-a1-stage-worker",
+        worker_python=fake_machine_py,
+        report_out=pytest_temp_under_profile / "fresh_report.json",
+        require_nt=False,
+    )
+    assert ok["preflight_status"] == "PASS"
 
 
 @pytest.mark.parametrize(
