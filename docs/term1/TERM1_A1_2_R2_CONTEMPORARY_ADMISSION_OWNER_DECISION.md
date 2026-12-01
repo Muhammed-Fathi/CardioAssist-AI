@@ -58,3 +58,35 @@ in the owner's decision record of choice (the A1.2 verification document's decis
 ## 4. Non-goals
 
 No historical artifact access; no historical deserialization; no inference activation; no database migration; no marker re-provenancement; no provisional approval of the ratification draft; no weakening of any refusal; no merge; no publication outside the assigned branch; no change to A2/A3/B/C3 status.
+
+---
+
+## 5. Owner decision of record — 2026-12-01 (additive; supersedes §0–§3 stasis only)
+
+Central Engineering records, from the owner's 2026-12-01 directive for this checkpoint, the
+following decision of record:
+
+- **`CONTEMPORARY_ADMISSION=DESIGN_COMMISSIONED`** (Option B) — **design-phase authorization only**.
+- **Commissioned:** preparation, in this repository, of ONE concise implementation-oriented
+  contemporary-admission design (`TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_DESIGN.md`), followed by
+  independent design review by Central Engineering.
+- **NOT commissioned, NOT granted, NOT inferred:** execution of any contemporary admission against
+  the real bundle; access to the historical bundle or any historical artifact; historical
+  deserialization; access to any real private key; issuance of any historical evidence record; A2;
+  A3; B; persistence; patient-visible display; merge; clinical deployment claim.
+- The design must reuse the accepted A1.1-R2 native custody implementation and the A1.2-R2/R3/R4
+  synthetic-verified conditional architecture — it must NOT rebuild or fork a second verification
+  architecture.
+- **Owner retains final ratification.** Central Engineering reviews the design independently; only
+  the owner can ratify it, and only the owner can later grant execution (a separate, explicit
+  grant, not given by this record). Publishing or reviewing the design is not ratification.
+- **Provenance stays UNRESOLVED.** Every artifact of the design and of any future execution must
+  carry this verbatim statement: `historical provenance: UNRESOLVED`, and may never assert, imply
+  or encode historical producer identity, historical reproducibility, historical marker validity,
+  clinical validity, A3, B or activation. `HISTORICAL_MARKER_PROVENANCE=UNRESOLVED`,
+  `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`, `HISTORICAL_REPRODUCIBILITY=UNPROVEN` remain in force.
+- `HISTORICAL_ADMISSION=CLOSED` remains in force in every environment. No code gate in
+  `term1_ai_worker/verify_local_bundle.py` was modified by this decision, and none may be modified
+  under design-phase authorization.
+- This decision does not reopen historical marker provenance discovery, does not re-litigate
+  A1.2-R3/R4 or the A1.1-R2 acceptance, and does not modify any historical record.
