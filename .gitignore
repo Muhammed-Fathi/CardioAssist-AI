@@ -21,6 +21,7 @@ venv/
 .venv-rh04/
 .venv-build/
 .venv-ocr-worker/
+.venv-ai-worker/
 .venv-backend-dev/
 mlruns/
 lightning_logs/

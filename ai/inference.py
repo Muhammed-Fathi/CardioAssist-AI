@@ -19,6 +19,9 @@ Architectural, security & scientific boundaries:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import hmac
+import io
 import json
 import math
 from pathlib import Path
@@ -56,6 +59,10 @@ from ai.lime_quality import (
 from ai.packaging import (
     CALIBRATION_FILENAME,
     MODEL_FILENAME,
+    MANIFEST_FILENAME,
+    REQUIRED_SIBLING_FILES,
+    MAX_BUNDLE_FILE_BYTES,
+    ATTESTATION_SCHEME,
     PREPROCESSING_FILENAME,
     SHAP_BG_FILENAME,
     VerifiedBundleDescriptor,
@@ -345,30 +352,97 @@ class ResearchCadPredictor:
                 "Refusing joblib.load on an unauthenticated bundle.",
             )
         root = verified.bundle_dir
-
-        prep_json = json.loads(
-            (root / PREPROCESSING_FILENAME).read_text(encoding="utf-8")
+        return cls._construct_from_sources(
+            verified,
+            lambda: json.loads((root / PREPROCESSING_FILENAME).read_text(encoding="utf-8")),
+            lambda: json.loads((root / CALIBRATION_FILENAME).read_text(encoding="utf-8")),
+            lambda: json.loads((root / SHAP_BG_FILENAME).read_text(encoding="utf-8")),
+            lambda: root / MODEL_FILENAME,
         )
-        preprocessor = FoldSafeClinicalPreprocessor.from_json_dict(
-            prep_json, expected_panel=verified.panel
-        )
 
-        cal_json = json.loads((root / CALIBRATION_FILENAME).read_text(encoding="utf-8"))
-        calibrator = OofLogisticCalibrator.from_json_dict(cal_json)
+    @classmethod
+    def from_verified_synthetic_bytes(
+        cls, bundle_dir: Path, *, trusted_local_root: Path, signing_key: bytes,
+        manifest_sha256: str, captured: Mapping[str, bytes],
+    ) -> "ResearchCadPredictor":
+        """Synthetic-only byte-loader experiment; never admits historical bundles.
 
-        bg_json = json.loads((root / SHAP_BG_FILENAME).read_text(encoding="utf-8"))
+        The existing trusted-local verifier is invoked internally, not supplied
+        as a descriptor or boolean. Caller-supplied buffers are immutable bytes,
+        independently authenticated against the exact pinned signed manifest and
+        all six signed sibling hashes before any deserialization. This API does
+        not prove native custody, quarantine stability or real-artifact identity;
+        non-synthetic admission is unconditionally refused.
+        """
+        if (type(signing_key) is not bytes or not 32 <= len(signing_key) <= 4096
+                or type(manifest_sha256) is not str or len(manifest_sha256) != 64
+                or any(c not in "0123456789abcdef" for c in manifest_sha256)
+                or type(captured) is not dict or set(captured) != {MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES}):
+            raise BundleIntegrityError("captured_bundle_invalid", "Invalid captured bundle.")
+        # Snapshot the mapping before verification; mutable bytearray is refused.
+        buffers = dict(captured)
+        if (any(type(v) is not bytes or len(v) > MAX_BUNDLE_FILE_BYTES for v in buffers.values())
+                or sum(map(len, buffers.values())) > 128 * 1024 * 1024):
+            raise BundleIntegrityError("captured_bundle_invalid", "Captured bundle exceeds its bounds.")
+        verified = verify_trusted_local_bundle(Path(bundle_dir), trusted_local_root=Path(trusted_local_root), signing_key=signing_key)
+        if (not verified.producer_authenticated or not verified.safe_for_pickle_deserialization
+                or verified.integrity_verified_only_not_authenticated):
+            raise BundleIntegrityError("bundle_not_authenticated_for_deserialization", "Bundle authentication failed.")
+        raw = buffers[MANIFEST_FILENAME]
+        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), manifest_sha256):
+            raise BundleIntegrityError("captured_manifest_mismatch", "Captured manifest digest mismatch.")
+        def unique(pairs):
+            output = {}
+            for key, value in pairs:
+                if key in output:
+                    raise ValueError("duplicate key")
+                output[key] = value
+            return output
+        def reject_constant(_value):
+            raise ValueError("nonfinite value")
+        try:
+            manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+            if type(manifest) is not dict or manifest != dict(verified.manifest):
+                raise ValueError("manifest substitution")
+            attestation = manifest["local_producer_attestation"]
+            core = {k: v for k, v in manifest.items() if k != "local_producer_attestation"}
+            canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+            if (attestation["scheme"] != ATTESTATION_SCHEME
+                    or not hmac.compare_digest(attestation["key_id"], hashlib.sha256(signing_key).hexdigest()[:16])
+                    or not hmac.compare_digest(attestation["hmac_sha256"], hmac.new(signing_key, canonical, hashlib.sha256).hexdigest())):
+                raise ValueError("manifest authentication")
+            if manifest["eligibility"].get("synthetic_only") is not True or manifest.get("research_authorization") is not None:
+                raise BundleIntegrityError("real_byte_admission_not_authorized", "Only synthetic bundles may use this seam.")
+            for name in REQUIRED_SIBLING_FILES:
+                data = buffers[name]
+                record = manifest["files"][name]
+                if (type(record["size_bytes"]) is not int or record["size_bytes"] != len(data)
+                        or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), record["sha256"])
+                        or verified.verified_files[name] != record["sha256"]):
+                    raise ValueError("sibling mismatch")
+            prep = json.loads(buffers[PREPROCESSING_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+            cal = json.loads(buffers[CALIBRATION_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+            bg = json.loads(buffers[SHAP_BG_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+        except BundleIntegrityError:
+            raise
+        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
+            raise BundleIntegrityError("captured_bundle_invalid", "Captured bundle verification failed.") from None
+        return cls._construct_from_sources(verified, lambda: prep, lambda: cal, lambda: bg, lambda: io.BytesIO(buffers[MODEL_FILENAME]))
+
+    @classmethod
+    def _construct_from_sources(cls, verified, prep_source, cal_source, bg_source, model_source):
+        """Shared existing predictor construction; no authorization is done here."""
+        preprocessor = FoldSafeClinicalPreprocessor.from_json_dict(prep_source(), expected_panel=verified.panel)
+        calibrator = OofLogisticCalibrator.from_json_dict(cal_source())
         is_authorized_real = (
             verified.manifest.get("research_authorization") is not None
             or verified.manifest.get("eligibility", {}).get("execution_mode") == "INTERNAL_EXPLORATORY_RESEARCH"
         )
         shap_bg = ShapBackgroundReference.from_json_dict(
-            bg_json,
-            preprocessor=preprocessor,
-            require_synthetic=True,
+            bg_source(), preprocessor=preprocessor, require_synthetic=True,
             is_authorized_research_bundle=is_authorized_real,
         )
-
-        container = joblib.load(root / MODEL_FILENAME)
+        container = joblib.load(model_source())
         if not isinstance(container, Mapping):
             raise BundleIntegrityError(
                 "invalid_model_container",
