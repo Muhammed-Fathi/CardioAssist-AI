@@ -192,6 +192,20 @@ def validate_synthetic_response_against_expected_identity(request, response_byte
                      expected_identity=expected_identity)
 
 
+def _reject_nonfinite(obj):
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError('invalid_response')
+        return
+    if isinstance(obj, dict):
+        for value in obj.values():
+            _reject_nonfinite(value)
+        return
+    if isinstance(obj, list):
+        for value in obj:
+            _reject_nonfinite(value)
+
+
 def _validate(request, response_bytes, *, trusted_sibling_sha256s, trusted_calibration, expected_identity):
     try:
         validated_request = validate_request(canonical(request))
@@ -200,6 +214,7 @@ def _validate(request, response_bytes, *, trusted_sibling_sha256s, trusted_calib
         doc = json.loads(response_bytes.decode('utf-8'), object_pairs_hook=_unique, parse_constant=_reject_constant)
         if type(doc) is not dict:
             raise ValueError('invalid_response')
+        _reject_nonfinite(doc)
         assert_response_binding(validated_request, doc)
         status = doc.get('status')
         if status in FAILURE_REASONS:

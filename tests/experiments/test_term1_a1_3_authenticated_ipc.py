@@ -75,14 +75,20 @@ def predictor(package, captured, manifest_sha):
 
 
 @pytest.fixture(scope='module')
-def run(package):
+def expected_binding(package):
+    return harness.authenticate_and_bind_development_capture(
+        package.bundle_dir, signing_key=package.signing_key)
+
+
+@pytest.fixture(scope='module')
+def run(package, expected_binding):
     from types import SimpleNamespace
     request = harness.build_request(inputs=INPUTS, units=UNITS, missing_reasons={})
     doc = harness.executor_handle(
         bundle_dir=package.bundle_dir, trusted_root=package.trusted_root,
         signing_key=package.signing_key,
         expected_source_sha256=harness.SYNTHETIC_ARTIFACT_SOURCE_SHA256,
-        request=request)
+        request=request, expected_binding=expected_binding)
     return SimpleNamespace(request=request, doc=doc)
 
 

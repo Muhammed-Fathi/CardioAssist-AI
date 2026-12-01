@@ -36,6 +36,21 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+def harness_unique_pairs(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise ValueError('duplicate key')
+        seen[key] = value
+    return seen
+
+
+def harness_reject_constant(_value):
+    raise ValueError('non-finite constant')
+
 
 MAX_BODY = 16 * 1024
 RESPONSE_CAP = 512 * 1024
@@ -53,6 +68,9 @@ class SyntheticIpcWorker(ThreadingHTTPServer):
         self.token = token
         self.context = dict(context)
         self.handled = 0
+        self.execution_lock = threading.Lock()
+        self.single_execution_claimed = False
+        self.execution_entries = 0
         super().__init__(('127.0.0.1', port), SyntheticHandler)
 
 
@@ -129,14 +147,26 @@ class SyntheticHandler(BaseHTTPRequestHandler):
             request = validate_request(bytes(body))
         except ValueError:
             return self._send_json(400, 'malformed_request')
-        self.server.handled += 1
+        # Test-only single-execution claim: exactly one request may obtain
+        # execution eligibility. Atomic across worker threads; precedes any
+        # artifact access. Not a completion ledger and not a production CAS.
+        with self.server.execution_lock:
+            if self.server.single_execution_claimed:
+                return self._send_json(409, 'single_execution_claimed')
+            self.server.single_execution_claimed = True
+            self.server.execution_entries += 1
+            if self.server.context.get('execution_claims_path'):
+                with open(self.server.context['execution_claims_path'], 'a', encoding='ascii') as handle:
+                    handle.write(f'claim {self.server.execution_entries}\n')
         try:
             document = harness.executor_handle(
                 bundle_dir=self.server.context['bundle_dir'],
                 trusted_root=self.server.context['trusted_root'],
                 signing_key=open(self.server.context['key_path'], 'rb').read(),
                 expected_source_sha256=self.server.context['expected_source_sha256'],
-                request=request)
+                request=request,
+                expected_binding=self.server.context['expected_binding'],
+                load_marker_path=self.server.context.get('load_marker_path'))
         except Exception:
             document = harness.failure_response(request, 'INFERENCE_ERROR', 'worker_error')
         try:
@@ -154,11 +184,32 @@ def main() -> int:
     parser.add_argument('--trusted-root', required=True)
     parser.add_argument('--key-path', required=True)
     parser.add_argument('--expected-source-sha256', required=True)
+    parser.add_argument('--expected-binding-path', required=True)
+    parser.add_argument('--load-marker-path', default=None)
+    parser.add_argument('--execution-claims-path', default=None)
     parser.add_argument('--port', type=int, default=0)
     args = parser.parse_args()
     token = os.environ.get('CARDIOASSIST_AI_SYNTHETIC_IPC_TOKEN', '')
     if len(token) != 64 or any(c not in '0123456789abcdef' for c in token):
         print('missing test-only token', flush=True)
+        return 2
+    # The immutable expected artifact binding is established by the trusted
+    # parent before spawn and verified by the executor BEFORE any
+    # deserialization. A substituted, independently valid and correctly
+    # HMAC-signed package is refused pre-load.
+    binding_bytes = Path(args.expected_binding_path).read_bytes()
+    if len(binding_bytes) > 64 * 1024:
+        print('expected artifact binding exceeds 64 KiB', flush=True)
+        return 2
+    try:
+        expected_binding = json.loads(binding_bytes.decode('utf-8'),
+                                      object_pairs_hook=harness_unique_pairs,
+                                      parse_constant=harness_reject_constant)
+    except Exception:
+        print('expected artifact binding is not strict JSON', flush=True)
+        return 2
+    if not isinstance(expected_binding, dict):
+        print('expected artifact binding must be a JSON object', flush=True)
         return 2
     watchdog = threading.Timer(DEADLINE_SECONDS + 5, lambda: os._exit(2))
     watchdog.daemon = True
@@ -168,6 +219,9 @@ def main() -> int:
         'trusted_root': args.trusted_root,
         'key_path': args.key_path,
         'expected_source_sha256': args.expected_source_sha256,
+        'expected_binding': expected_binding,
+        'load_marker_path': args.load_marker_path,
+        'execution_claims_path': args.execution_claims_path,
     })
     print(f'READY {server.server_address[1]}', flush=True)
     try:

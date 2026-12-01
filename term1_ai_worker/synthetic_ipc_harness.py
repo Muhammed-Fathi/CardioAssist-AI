@@ -155,26 +155,38 @@ def failure_response(request, status, reason_code):
     return doc
 
 
-def validate_wire_document(request, doc, *, sibling_sha256s, trusted_calibration,
-                           expected_identity=None):
-    """Validate a proposed response against caller-supplied trusted bindings.
+def validate_wire_bytes(request, raw_body, *, sibling_sha256s,
+                        trusted_calibration, expected_identity=None):
+    """Validate the ACTUAL received response bytes, with no normalization.
 
-    With ``expected_identity=None`` the legacy contract-literal boundary is
-    used (operational D-047 IDENTITY). With a caller-supplied boundary derived
-    from an independently authenticated capture, the isolated
-    expected-identity validator is used instead.
+    Duplicate keys (any depth), invalid UTF-8, non-finite constants and
+    non-canonical encodings are refused by the underlying byte-exact
+    validator. This is the path to use for bytes that crossed a transport.
     """
-    raw = canonical(doc)
     if expected_identity is None:
         return validate_synthetic_response(
-            request, raw, trusted_sibling_sha256s=sibling_sha256s,
+            request, raw_body, trusted_sibling_sha256s=sibling_sha256s,
             trusted_calibration=trusted_calibration)
     from backend.app.term1_c2.proposed_response import (
         validate_synthetic_response_against_expected_identity)
     return validate_synthetic_response_against_expected_identity(
-        request, raw, trusted_sibling_sha256s=sibling_sha256s,
+        request, raw_body, trusted_sibling_sha256s=sibling_sha256s,
         trusted_calibration=trusted_calibration,
         expected_identity=dict(expected_identity))
+
+
+def validate_wire_document(request, doc, *, sibling_sha256s, trusted_calibration,
+                           expected_identity=None):
+    """Validate a proposed response against caller-supplied trusted bindings.
+
+    Dict convenience for tests that build/mutate documents; re-encodes with
+    canonical() first. Never use this for bytes received over a transport —
+    use validate_wire_bytes instead.
+    """
+    return validate_wire_bytes(
+        request, canonical(doc), sibling_sha256s=sibling_sha256s,
+        trusted_calibration=trusted_calibration,
+        expected_identity=expected_identity)
 
 
 # --------------------------------------------------------------------------- #
@@ -410,6 +422,29 @@ def trusted_calibration_from_capture(captured):
                                               'fit_scope', 'development_prevalence')}
 
 
+def build_expected_artifact_binding(bundle_name, captured):
+    """Immutable expected binding derived from an AUTHENTICATED capture.
+
+    Callers must have run authenticate_synthetic_development_capture (or the
+    A1.2 INVENTORY route) on ``captured`` first. Produces the caller-supplied
+    expected identity plus independent calibration literals and the six sibling
+    digests, exactly as the response must echo them. Never trusts, re-labels or
+    re-signs anything.
+    """
+    return {**artifact_identity_from_capture(bundle_name, captured),
+            'calibration': trusted_calibration_from_capture(captured),
+            'sibling_sha256s': trusted_sibling_digests_from_capture(captured)}
+
+
+def authenticate_and_bind_development_capture(bundle_dir, *, signing_key):
+    """Parent-side: capture, mirror-authenticate and derive the immutable binding."""
+    captured = capture_development_inventory(bundle_dir)
+    authenticate_synthetic_development_capture(
+        captured, signing_key=signing_key,
+        expected_manifest_sha256=capture_sha256(captured, 'manifest.json'))
+    return build_expected_artifact_binding(Path(bundle_dir).name, captured)
+
+
 def trusted_sibling_digests_from_capture(captured):
     return {name: capture_sha256(captured, name) for name in SIBLINGS}
 
@@ -429,7 +464,8 @@ def load_artifact_predictor(bundle_dir, captured, *, signing_key, trusted_root,
 
 
 def executor_handle(*, bundle_dir, trusted_root, signing_key,
-                    expected_source_sha256, request):
+                    expected_source_sha256, request, expected_binding=None,
+                    load_marker_path=None):
     # expected_source_sha256 is accepted for CLI symmetry with the A1.2
     # accepted-INVENTORY route; the synthetic development inventory is
     # authenticated by manifest pin + HMAC + files table instead, and the
@@ -447,17 +483,27 @@ def executor_handle(*, bundle_dir, trusted_root, signing_key,
 
     bundle_dir = Path(bundle_dir)
     bundle_name = bundle_dir.name
+    if expected_binding is None:
+        raise ValueError('expected_artifact_binding_required')
     captured = capture_development_inventory(bundle_dir)
     manifest_sha = capture_sha256(captured, 'manifest.json')
     authenticate_synthetic_development_capture(
         captured, signing_key=signing_key, expected_manifest_sha256=manifest_sha)
     identity = artifact_identity_from_capture(bundle_name, captured)
     siblings = trusted_sibling_digests_from_capture(captured)
+    captured_binding = build_expected_artifact_binding(bundle_name, captured)
+    if captured_binding != expected_binding:
+        # Substitution control: an independently valid, correctly HMAC-signed
+        # package that differs from the parent-established expectation is
+        # refused BEFORE any deserialization occurs.
+        raise ValueError('expected_artifact_binding_mismatch')
     if request['missing_reasons']:
         return failure_response(request, 'INFERENCE_ABSTAINED', 'optional_panel_field_missing')
     predictor = load_artifact_predictor(bundle_dir, captured, signing_key=signing_key,
                                         trusted_root=trusted_root,
                                         manifest_sha256=manifest_sha)
+    if load_marker_path is not None:
+        Path(load_marker_path).write_text('{"loader_invoked": true}', encoding='utf-8')
     payload = {'synthetic': True, 'panel_id': PANEL_ID,
                'features': dict(request['inputs']), 'units': dict(request['units']),
                'missing_reasons': dict(request['missing_reasons'])}
@@ -545,6 +591,8 @@ def synthetic_post(port, payload, *, token, deadline_s=10.0):
                 headers[key] = value.strip()
             if 'transfer-encoding' in headers:
                 raise SyntheticIpcError('transfer_encoding_refused')
+            if headers.get('content-type') != 'application/json':
+                raise SyntheticIpcError('response_content_type_refused')
             length_field = headers.get('content-length', '')
             if (not length_field.isascii() or not length_field.isdigit()
                     or len(length_field) > 6 or int(length_field) > RESPONSE_CAP):
