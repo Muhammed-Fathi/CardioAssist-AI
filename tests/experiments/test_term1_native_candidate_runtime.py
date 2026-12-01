@@ -53,6 +53,7 @@ from tests.experiments.test_term1_conditional_historical import (  # noqa: E402
     synth_captured,
     synth_context,
     synth_identity,
+    synth_manifest,
     synth_package,
     synth_siblings,
 )

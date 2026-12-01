@@ -1,7 +1,7 @@
 # Term 1 A1.2-R3 — Final owner-native synthetic verification procedure (for the reviewed candidate; not executed here)
 
-- **Status:** `PREPARED_FOR_OWNER_EXECUTION` — Arena has not run this procedure, cannot run it (it requires the isolated Windows workstation), and nothing below authorizes it to run.
-- **Date:** 2026-12-01 (UTC) · **Branch:** `arena/86a17d3f-cardioassist-ai` · **Stage:** A1.2-R3 of the Candidate-A checkpoint
+- **Status:** `PREPARED_FOR_OWNER_EXECUTION` — Arena has not run this procedure, cannot run it (it requires the isolated Windows workstation), and nothing below authorizes it to run. A previous native attempt (A1.2-R3) FAILED at fixture setup and is preserved in `TERM1_A1_2_R3_NATIVE_EXECUTION_FIXTURE_FAILURE.md`; this procedure documents the corrected A1.2-R4 candidate.
+- **Date:** 2026-12-01 (UTC) · **Branch:** `arena/86a17d3f-cardioassist-ai` · **Stage:** A1.2-R4 of the Candidate-A checkpoint
 - **Scope:** synthetic fixtures only. **No historical bundle, no historical marker, no historical deserialization, no key material other than test-only keys, no database connection, no network.**
 
 This is the ONE final owner-native synthetic verification procedure for the A1.2-R3 candidate. It complements — and does not repeat — the accepted A1.1-R2 native procedure; it adds the A1.2-R3 native candidate-runtime acceptance selection.
@@ -10,7 +10,7 @@ This is the ONE final owner-native synthetic verification procedure for the A1.2
 
 ## Preconditions (all mandatory; stop on any failure)
 
-1. Candidate identity: on the owner's workstation, `git fetch`; record `git rev-parse HEAD 'HEAD^{tree}'`. Expected HEAD: the exact commit the A1.2-R3 publication message records; expected tree: its tree. `git status --porcelain --untracked-files=all` must be empty; ancestry check against the A1.2-R2 publication base `eae2fc973e2df715ae2790d3b5a758a6816a249b` must succeed.
+1. Candidate identity: on the owner's workstation, `git fetch`; record `git rev-parse HEAD 'HEAD^{tree}'`. Expected HEAD: the exact commit the A1.2-R4 publication message records; expected tree: its tree. `git status --porcelain --untracked-files=all` must be empty; ancestry check against the A1.2-R3 publication base `a7aefa072a702944b47e0341ece02dccfe65766d` (and the A1.2-R2 base `eae2fc973e2df715ae2790d3b5a758a6816a249b`) must succeed.
 2. Isolated environment: reuse — never recreate — `C:\Program Files\CardioAssist-A1-Python3129\python.exe` and the disposable worker venv per `TERM1_A1_1_R2_WINDOWS_PROTECTED_STAGING_RUNBOOK.md`; the environment must be the Python **3.12.9** candidate, not any other interpreter.
 3. `python -V` recorded verbatim; `python -c "import numpy, scipy, sklearn, joblib, threadpoolctl; print(numpy.__version__, scipy.__version__, sklearn.__version__, joblib.__version__, threadpoolctl.__version__)"` recorded verbatim and compared to the candidate pins (Python 3.12.9 · numpy 1.26.4 · scipy 1.15.3 · scikit-learn 1.6.1 · joblib 1.4.2 · threadpoolctl 3.6.0). Any deviation ⇒ **STOP**; record as blocked; no override.
 4. `pip check` in the protected worker environment ⇒ "No broken requirements found." Any other output ⇒ STOP.
@@ -29,13 +29,13 @@ This is the ONE final owner-native synthetic verification procedure for the A1.2
 
     python -m pytest tests/experiments/test_term1_conditional_historical.py -q
 
-- **Expected on the candidate runtime: `76 passed, 0 skipped`.** Every test in this module that monkeypatches `candidate_runtime()` is MOCKED-RUNTIME portable coverage (explicitly labelled as such in its docstrings); its pass here corroborates pipeline logic only and is **not** native-runtime evidence. (On Linux 3.11.2 the same selection is `76 passed, 5 skipped` — the native module is skipped there by design.)
+- **Expected on the candidate runtime: `77 passed, 0 skipped`.** This module includes the platform-independent fixture-registration regression `test_native_candidate_module_fixture_closure` (A1.2-R4), which verifies the native module's complete transitive fixture closure without running the native pipeline and is valid on any platform. Every test in this module that monkeypatches `candidate_runtime()` is MOCKED-RUNTIME portable coverage (explicitly labelled as such in its docstrings); its pass here corroborates pipeline logic only and is **not** native-runtime evidence. (On Linux 3.11.2 the same selection is `77 passed, 5 skipped` — the native module is skipped there by design; fixture resolution is verified independently by the closure regression.)
 
 ## Step 3 — Combined invocation (if both are run together)
 
     python -m pytest tests/experiments/test_term1_native_candidate_runtime.py tests/experiments/test_term1_conditional_historical.py -q
 
-- **Expected on the candidate runtime: `81 passed, 0 skipped`** (5 native + 76 portable).
+- **Expected on the candidate runtime: `82 passed, 0 skipped`** (5 native + 77 portable).
 - Any failure, error, warning-as-error tripwire propagating from the real synthetic seam load, or unexpected skip ⇒ STOP; record as NOT_RUN/blocked; do not patch around it.
 
 ## Step 4 — Record, verbatim and separately

@@ -1,9 +1,9 @@
 # Term 1 A1.2 — Conditional owner-local historical bundle verification architecture
 
-- **Status:** `A1_2=NATIVE_VERIFICATION_PENDING` — A1.2-R3 minimal native-readiness corrections implemented for independent review; **not accepted**; owner-native A1.2 execution pending
-- **Date:** 2026-12-01 (UTC) · A1.2-R3 revision (R3-01/R3-02) of the `eae2fc9` R2 publication
+- **Status:** `A1_2=NATIVE_VERIFICATION_BLOCKED_FIXTURE_SETUP` — A1.2-R4 minimal fixture-registration correction implemented for independent review; **not accepted**; owner-native A1.2 execution pending re-run
+- **Date:** 2026-12-01 (UTC) · A1.2-R4 revision (fixture-registration correction) of the `a7aefa0` R3 publication
 - **Branch:** `arena/86a17d3f-cardioassist-ai` (base HEAD for A1.2 work: `cfc4a0b1c74a8aaf98187e6617879cb2d230dfba`, tree `51322b15c4f9a092246c2425ec83fb8249baaeb8`)
-- **Stage:** A1.2 (A1.2-R3 corrections) of the Candidate-A execution checkpoint (A1 authorized; A2/A3/B not)
+- **Stage:** A1.2 (A1.2-R4 corrections) of the Candidate-A execution checkpoint (A1 authorized; A2/A3/B not)
 - **Independent review outcome:** Central Engineering rejected acceptance of the original A1.2 delivery (R1), then issued A1.2-R1's corrections; after reviewing the R1 publication (`9e408b5`), CE issued **A1.2-R2: Focused Evidence Boundary Closure**, confirming the evidence-provenance defect (test-only all-true controls could mint a PASS-shaped historical record) and the envelope-integrity/binding defects, and directing the snapshot, key/authority, marker, migration, verification and publication corrections recorded here. A1.1-R2 native synthetic acceptance remains accepted; A1.2 remains incomplete pending R2 review.
 - **A1 overall:** `A1=INCOMPLETE` · **A2:** `NOT_RUN` · **A3:** `NOT_AUTHORIZED` · **B:** `NOT_AUTHORIZED` · **C3:** `READINESS_ONLY`
 - **Historical marker provenance:** `UNRESOLVED` (`SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED`)
@@ -62,6 +62,12 @@ Central Engineering accepted the R2 historical evidence issuance closure and iss
 
 **R3-02 — Fail closed on invalid synthetic fixture outcomes.** Previously the pipeline computed `inventory_ok` for controls but `verdict()` unconditionally returned `SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED`. Fixed in two layers: the orchestrator now REFUSES with `fixture_inventory_mismatch` when the exact outcome inventory (two VERIFIED + two abstained; exact key sets; 32 coalitions; finite non-negative discrepancy; non-empty lime_status) is not satisfied — no successful report exists on malformed numerical results — and `SyntheticExecutionReport.verdict()` refuses with `synthetic_verification_failed` (naming the failed controls) unless every REQUIRED execution control (authentication, quarantine absence, byte-exact load, warnings-strict, fixtures, numerics, LIME, repeatability, missingness) is exactly true. The intentionally false out-of-scope controls (acceptance marker, native custody, refusal battery) never block the verdict and remain reported as false. Orchestrator-level regression: malformed/incomplete numerical payloads refuse before any report; verdict-level regression pins per-control refusal and out-of-scope non-blocking semantics. Registered numerical tolerance and LIME verdict semantics are unchanged.
 
+## 1C. A1.2-R4 correction summary (minimal fixture-registration correction)
+
+The A1.2-R3 candidate (`a7aefa0`) was executed owner-natively (Windows 11 build 22621; Python 3.12.9; NumPy 1.26.4; SciPy 1.15.3; Scikit-learn 1.6.1; Joblib 1.4.2; Threadpoolctl 3.6.0; REAL_CANDIDATE_RUNTIME=PASS; pip check PASS). Result: **2 passed, 3 setup errors, 0 skipped, exit 1, 6.11 s** — the wrapper stopped; subsequent portable and preservation suites were NOT_RUN. Preserved verbatim in `TERM1_A1_2_R3_NATIVE_EXECUTION_FIXTURE_FAILURE.md`. Root cause (Central Engineering, confirmed against the published source): the native module imported `synth_identity` but omitted its transitive dependency `synth_manifest` → `fixture 'synth_manifest' not found` on the three native E2E tests. A test-fixture registration defect — NOT a model, numerical, dependency, runtime or custody failure.
+
+R4 correction (tests-only; no production, dependency, pin, custody or architecture changes): `synth_manifest` imported in `tests/experiments/test_term1_native_candidate_runtime.py`; new platform-independent regression `test_native_candidate_module_fixture_closure` (portable module) verifies the native module's **complete transitive fixture closure** without running the native pipeline and independently of the off-candidate skip — it FAILS on the R3 source and PASSES on the R4 source (verified). Native module's five tests, real candidate-runtime verification and every numerical/refusal assertion are preserved unchanged; the native selection still contains zero monkeypatching. Full transitive closure (all module-scoped): `synth_package`, `synth_captured`, `synth_manifest`, `synth_identity`, `synth_siblings`, `synth_context` (+ pytest builtins). Native execution must be re-run against the R4 candidate before A1.2 can advance; Linux fixture-resolution evidence is separate from native execution.
+
 ## 2. Implementation — modules added (all synthetic-tested, none connected to admission)
 
 | Module | Role |
@@ -103,7 +109,8 @@ Python 3.12.9 · numpy 1.26.4 · scipy 1.15.3 · scikit-learn 1.6.1 · joblib 1.
 ## 4. Test evidence (Linux sandbox; Python 3.11.2 venv `/tmp/venv-ai-worker`, pins present)
 
 - A1.2-R2 focused suite: **67 passed, 0 failed, 0 skipped** (`tests/experiments/test_term1_conditional_historical.py`) — superseded by R3 counts below
-- A1.2-R3: `tests/experiments/test_term1_conditional_historical.py` **76 passed, 0 failed**; `tests/experiments/test_term1_native_candidate_runtime.py` **5 skipped (Linux 3.11.2, by design)** — on the native candidate runtime both modules together must report **81 passed, 0 skipped**; the Linux run records no Python 3.12.9 evidence
+- A1.2-R3: `tests/experiments/test_term1_conditional_historical.py` **76 passed, 0 failed**; `tests/experiments/test_term1_native_candidate_runtime.py` **5 skipped (Linux 3.11.2, by design)**
+- A1.2-R4: `tests/experiments/test_term1_conditional_historical.py` **77 passed, 0 failed** (incl. `test_native_candidate_module_fixture_closure`); `tests/experiments/test_term1_native_candidate_runtime.py` **5 skipped (Linux 3.11.2, by design)** — on the native candidate runtime both modules together must report **82 passed, 0 skipped**; the Linux run records no Python 3.12.9 evidence and no fixture-setup result for the native selection (resolution is verified by the closure regression instead). A1.2-R3 native execution outcome preserved (2 passed / 3 setup errors); NOT overwritten by R4.
 - Full `tests/experiments` preservation suite after the change: **1418 passed, 15 skipped, 0 failed**, 503.78 s (skips are the pre-accepted platform/conditional skips; the Linux run re-measured at the R2 commit)
 - `pip check`: **No broken requirements found** (re-verified at R2 commit)
 - Linux-sandbox results are a separate evidence class from native Windows results; this document makes no native-Windows claim for A1.2 code and **no claim of Python 3.12.9 execution**: the Linux Python is **3.11.2**, so the exact-candidate-runtime check is exercised via the established monkeypatch pattern and is recorded as exactly that; the native Windows candidate (Python 3.12.9) has NOT executed the A1.2 modules. One final owner-native synthetic verification procedure is prepared (`TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md`); it has NOT been executed.
@@ -278,6 +285,15 @@ review. When authorized, the exact sequence is:
 
 ## 9. Changed files (this workstream)
 
+A1.2-R4 corrections (fixture registration; building on `a7aefa0`):
+`tests/experiments/test_term1_native_candidate_runtime.py` (import `synth_manifest`;
+nothing else changed), `tests/experiments/test_term1_conditional_historical.py`
+(`test_native_candidate_module_fixture_closure` — platform-independent transitive
+fixture-registration regression), NEW `docs/term1/TERM1_A1_2_R3_NATIVE_EXECUTION_FIXTURE_FAILURE.md`
+(preserved owner-native failure record), `docs/term1/TERM1_A1_2_R2_OWNER_NATIVE_SYNTHETIC_VERIFICATION_PROCEDURE.md`
+(updated expected counts). No production Python, dependency, runtime pin, migration,
+custody or schema changes.
+
 A1.2-R3 corrections (R3-01/R3-02, building on `eae2fc9`):
 `term1_ai_worker/empirical_authorization.py` (`verdict()` refuses with
 `synthetic_verification_failed` unless every required execution control is exactly
@@ -341,7 +357,7 @@ Untouched, intentionally: `term1_ai_worker/verify_local_bundle.py`, `captured_bu
 
 ## 10. Governance snapshot (unchanged)
 
-`A1_1=ACCEPTED_SYNTHETIC_NATIVE` · `A1_2=NATIVE_VERIFICATION_PENDING` · `HISTORICAL_MARKER_PROVENANCE=UNRESOLVED` ·
+`A1_1=ACCEPTED_SYNTHETIC_NATIVE` · `A1_2=NATIVE_VERIFICATION_BLOCKED_FIXTURE_SETUP` · `HISTORICAL_MARKER_PROVENANCE=UNRESOLVED` ·
 `HISTORICAL_ADMISSION=CLOSED` · `A1=INCOMPLETE` · `A2=NOT_RUN` · `A3=NOT_AUTHORIZED` ·
 `B=NOT_AUTHORIZED` · `C3=READINESS_ONLY` · `A3_DDL=NOT_AUTHORIZED` · `CLINICAL_DEPLOYMENT=NOT_CLAIMED`.
 No historical artifact access; no operational deserialization; no inference activation; no database

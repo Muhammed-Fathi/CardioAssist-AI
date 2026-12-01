@@ -1618,3 +1618,81 @@ def test_synthetic_report_verdict_refuses_failed_required_controls(identity,
     assert verdict['status'] == 'SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED'
     for key in ea.OUT_OF_SCOPE_CONTROLS:
         assert verdict['controls'][key] is False
+
+
+# --------------------------------------------------------------------------- #
+# A1.2-R4-01 — native module fixture-registration regression (platform-independent)
+# --------------------------------------------------------------------------- #
+
+def test_native_candidate_module_fixture_closure():
+    """Every fixture the native module needs must resolve, transitively.
+
+    Platform-independent: this does NOT rely on the native module's off-candidate
+    skip, and does NOT run the pipeline. It inspects the native module's test
+    functions, resolves each parameter as a pytest fixture in the native module
+    namespace (imported fixtures are registered exactly like locally defined
+    ones), recurses through each fixture's own parameters, and asserts the full
+    transitive closure is resolvable. This is the regression control for the
+    A1.2-R3 native setup failure (`fixture 'synth_manifest' not found`).
+    """
+    import inspect as _inspect
+    import tests.experiments.test_term1_native_candidate_runtime as native
+
+    port = __import__('tests.experiments.test_term1_conditional_historical',
+                      fromlist=['x'])
+
+    def known_fixture_names(module):
+        return {attr for attr, obj in _inspect.getmembers(module, _inspect.isfunction)
+                if hasattr(obj, '_fixture_function_marker')}
+
+    pytest_builtins = {'tmp_path', 'tmp_path_factory', 'monkeypatch',
+                       'capsys', 'capfd', 'caplog', 'request', 'pytestconfig'}
+    known = known_fixture_names(port) | known_fixture_names(native) | pytest_builtins
+
+    def resolve(name):
+        obj = getattr(native, name, None)
+        if obj is None or not hasattr(obj, '_fixture_function_marker'):
+            return None
+        return obj
+
+    closure = {}
+    frontier = []
+    for attr, fn in _inspect.getmembers(native, _inspect.isfunction):
+        if attr.startswith('test_'):
+            for param in _inspect.signature(fn).parameters:
+                frontier.append((attr, param))
+
+    unresolved = []
+    while frontier:
+        owner, param = frontier.pop()
+        if param in closure:
+            continue
+        if param in pytest_builtins:
+            continue
+        obj = resolve(param)
+        if obj is None:
+            # A known project fixture missing from the native namespace, or an
+            # unknown parameter name — either way it cannot resolve on the runner.
+            if param in known or param not in pytest_builtins:
+                unresolved.append((owner, param))
+            continue
+        closure[param] = obj
+        for inner in _inspect.signature(obj).parameters:
+            frontier.append((param, inner))
+
+    assert unresolved == [], f'unresolvable fixtures in native module: {unresolved}'
+    # The exact three native E2E tests CE flagged must have complete closures.
+    required = {'test_native_synthetic_e2e_empirical_route',
+                'test_native_synthetic_e2e_producer_route',
+                'test_native_synthetic_fixtures_exact_inventory_and_numerics'}
+    native_tests = {attr for attr, _obj in _inspect.getmembers(native, _inspect.isfunction)
+                    if attr.startswith('test_')}
+    assert required <= native_tests
+    for test_name in required:
+        fn = getattr(native, test_name)
+        for param in _inspect.signature(fn).parameters:
+            assert resolve(param) is not None, (test_name, param)
+    # Explicitly pin the previously missing transitive dependency.
+    assert resolve('synth_manifest') is not None
+    assert 'synth_manifest' in closure
+    assert 'synth_identity' in closure
