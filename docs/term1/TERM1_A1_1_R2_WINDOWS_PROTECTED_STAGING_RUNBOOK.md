@@ -1,8 +1,8 @@
 # Term 1 A1.1-R2 — Native Windows Two-Account NTFS Protected Staging Runbook
 
-- **Implementation status:** `A1_1_IMPLEMENTATION=IMPLEMENTED_PENDING_CORRECTIONS_AND_NATIVE_VERIFICATION`
-- **Native Windows execution in Arena:** `A1_1_NATIVE_WINDOWS_VERIFICATION=PENDING_OWNER_RUN` (`NOT_RUN` in Linux sandbox)
-- **Native failure diagnostics (F05):** `AVAILABLE` — see section 6 (owner-local, bounded, sanitized, never authorizes a PASS gate); does **not** change the pending verification status
+- **Implementation status:** `A1_1_IMPLEMENTATION=IMPLEMENTED_AND_NATIVELY_ACCEPTED_SYNTHETIC_ONLY`
+- **Native Windows acceptance (2026-12-01):** `A1_1_NATIVE_SYNTHETIC_STAGING=ACCEPTED` at HEAD `cfc4a0b1c74a8aaf98187e6617879cb2d230dfba` / tree `51322b15c4f9a092246c2425ec83fb8249baaeb8`; see `docs/term1/TERM1_A1_1_R2_NATIVE_SYNTHETIC_ACCEPTANCE.md` for the durable record (192 passed, 4 deselected, 0 skipped; sanitized report SHA-256 `80bbf8c221daf827731cc565b1c29ef86f58d0d6c94e3bc65afca23f75fd45f5`). Linux-sandbox runs remain a separate evidence class and are reported separately.
+- **Native failure diagnostics (F05):** `AVAILABLE` — see section 6 (owner-local, bounded, sanitized, never authorizes a PASS gate)
 - **Overall gate statuses:** `A1=INCOMPLETE`, `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED`
 - **Historical admission & real deserialization:** `CLOSED` (`term1_ai_worker/verify_local_bundle.py` gates remain closed)
 - **Historical `POST_RUN_ACCEPTANCE.json` provenance:** `UNRESOLVED` (`SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED`)
