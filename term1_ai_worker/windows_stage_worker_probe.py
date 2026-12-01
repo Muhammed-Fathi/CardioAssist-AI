@@ -31,7 +31,7 @@ from pathlib import Path
 import re
 import struct
 import sys
-from typing import Any, Final, Mapping
+from typing import Any, Final, Mapping, Sequence
 
 WORKER_PROBE_SCHEMA_VERSION: Final[str] = (
     "cardioassist.a1_1_r2.worker_probe_report/v1"
@@ -225,6 +225,176 @@ _FORBIDDEN_MASK: Final[int] = (
 
 _HIGH_INTEGRITY_RID: Final[int] = 0x3000
 _NONCE_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{32,64}$")
+WORKER_DIAGNOSTIC_SCHEMA_VERSION: Final[str] = (
+    "cardioassist.a1_1_r2.worker_probe_diagnostic/v1"
+)
+DIAGNOSTIC_STOP_STAGES: Final[tuple[str, ...]] = (
+    "script_spec_access",
+    "token_inspection",
+    "effective_access",
+    "permitted_reads",
+    "positive_controls",
+    "denial_probes",
+)
+ALLOWED_DIAGNOSTIC_STOP_STAGES: Final[frozenset[str]] = frozenset(
+    DIAGNOSTIC_STOP_STAGES
+)
+ALLOWED_WORKER_EXECUTION_STAGES: Final[frozenset[str]] = frozenset(
+    (
+        "script_spec_access",
+        "token_inspection",
+        "protected_object_identity_verification",
+        "effective_access_verification",
+        "permitted_read_verification",
+        "positive_controls",
+        "denial_probes",
+    )
+)
+ALLOWED_WORKER_FAILURE_ITEMS: Final[frozenset[str]] = frozenset(
+    (
+        *REQUIRED_POSITIVE_CONTROLS,
+        *REQUIRED_DENIAL_PROBES,
+        *(f"token_information_class_{cls}" for cls in (1, 2, 3, 20, 25)),
+        "run_root",
+        "stage_parent",
+        "stage_dir",
+    )
+)
+ALLOWED_WORKER_FAILURE_CODES: Final[frozenset[str]] = frozenset(
+    (
+        "windows_required",
+        "invalid_spec_nonce",
+        "invalid_diagnostic_stop_stage",
+        "worker_get_process_times_failed",
+        "invalid_sid_bytes",
+        "truncated_sid_bytes",
+        "invalid_psid",
+        "worker_token_info_size_failed",
+        "worker_token_info_failed",
+        "protected_object_missing_or_unopenable",
+        "protected_object_info_failed",
+        "protected_object_reparse_or_type_mismatch",
+        "worker_open_token_failed",
+        "worker_duplicate_token_failed",
+        "worker_live_token_policy_violation",
+        "worker_pre_probe_identity_mismatch",
+        "worker_open_for_read_control_failed",
+        "worker_file_info_failed",
+        "worker_reparse_or_type_mismatch",
+        "worker_get_security_info_failed",
+        "worker_sd_control_failed",
+        "worker_make_self_relative_failed",
+        "worker_access_check_max_failed",
+        "worker_access_check_bit_failed",
+        "worker_observed_unexpected_inventory",
+        "worker_permitted_read_open_failed",
+        "worker_permitted_read_info_failed",
+        "worker_permitted_read_failed",
+        "worker_probe_exception",
+        "worker_protected_object_identity_mismatch",
+        "worker_effective_access_verification_failed",
+        "worker_permitted_read_verification_failed",
+        "worker_positive_control_failed",
+        "worker_denial_probe_not_denied",
+        "worker_probe_verification_failed",
+    )
+)
+ALLOWED_INSPECTION_REASONS: Final[frozenset[str]] = frozenset(
+    (
+        "report_bounds_exceeded",
+        "malformed_json",
+        "unsupported_probe_schema",
+        "diagnostic_report_rejected",
+        "unexpected_field_count",
+        "run_nonce_mismatch",
+        "worker_pid_mismatch",
+        "process_instance_mismatch",
+        "status_not_fail",
+        "unknown_error_code",
+        "unknown_stage",
+        "unknown_item",
+        "winerrors_invalid",
+    )
+)
+ALLOWED_DIAGNOSTIC_INSPECTION_REASONS: Final[frozenset[str]] = frozenset(
+    (
+        "report_bounds_exceeded",
+        "malformed_json",
+        "unsupported_diagnostic_schema",
+        "diagnostic_report_rejected",
+        "diagnostic_stage_mismatch",
+        "unknown_diagnostic_stage",
+        "diagnostic_completed_stages_invalid",
+        "run_nonce_mismatch",
+        "worker_pid_mismatch",
+        "process_instance_mismatch",
+        "status_not_diagnostic",
+        "unknown_error_code",
+        "unknown_stage",
+        "unknown_item",
+        "winerrors_invalid",
+    )
+)
+MAX_INSPECT_WINERRORS: Final[int] = 32
+MAX_REPORT_TOP_LEVEL_KEYS: Final[int] = 64
+_WINERROR_MAX: Final[int] = 0xFFFFFFFF
+_COMMITMENT_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{24}$")
+_DIAGNOSTIC_STAGE_PREFIX: Final[Mapping[str, tuple[str, ...]]] = {
+    "script_spec_access": ("script_spec_access",),
+    "token_inspection": ("script_spec_access", "token_inspection"),
+    "effective_access": (
+        "script_spec_access",
+        "token_inspection",
+        "protected_object_identity_verification",
+        "effective_access_verification",
+    ),
+    "permitted_reads": (
+        "script_spec_access",
+        "token_inspection",
+        "protected_object_identity_verification",
+        "effective_access_verification",
+        "permitted_read_verification",
+    ),
+    "positive_controls": (
+        "script_spec_access",
+        "token_inspection",
+        "protected_object_identity_verification",
+        "effective_access_verification",
+        "permitted_read_verification",
+        "positive_controls",
+    ),
+    "denial_probes": (
+        "script_spec_access",
+        "token_inspection",
+        "protected_object_identity_verification",
+        "effective_access_verification",
+        "permitted_read_verification",
+        "positive_controls",
+        "denial_probes",
+    ),
+}
+
+
+class _WorkerStageFailure(RuntimeError):
+    """Internal worker failure with a sanitized allowlisted code and Win32 errors."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        stage: str,
+        item: str | None = None,
+        winerrors: Sequence[int] = (),
+    ) -> None:
+        super().__init__(code)
+        self.code = code if code in ALLOWED_WORKER_FAILURE_CODES else "worker_probe_exception"
+        self.stage = stage if stage in ALLOWED_WORKER_EXECUTION_STAGES else "script_spec_access"
+        self.item = item if (item is None or item in ALLOWED_WORKER_FAILURE_ITEMS) else None
+        clean: list[int] = []
+        for winerror in list(winerrors)[:MAX_INSPECT_WINERRORS]:
+            if type(winerror) is int and -0x80000000 <= winerror <= _WINERROR_MAX:
+                clean.append(winerror & _WINERROR_MAX)
+        self.winerrors: tuple[int, ...] = tuple(clean)
 
 
 class WorkerProbeValidationError(ValueError):
@@ -244,7 +414,10 @@ def _strict_json_loads(raw_bytes: bytes) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in pairs:
             if k in out:
-                raise WorkerProbeValidationError("duplicate_json_key", f"Duplicate JSON key {k!r}.")
+                raise WorkerProbeValidationError(
+                    "duplicate_json_key",
+                    "JSON object contained a duplicate key.",
+                )
             out[k] = v
         return out
 
@@ -305,15 +478,26 @@ def validate_worker_probe_report(
 ) -> dict[str, Any]:
     """Strictly validate the cross-process worker probe report on the custodian side."""
     doc = _strict_json_loads(raw_bytes)
+    if doc.get("diagnostic_only") is not None or doc.get("diagnostic_stage") is not None:
+        raise WorkerProbeValidationError(
+            "diagnostic_report_rejected",
+            "Diagnostic worker reports never authorize probe validation.",
+        )
+    if len(doc) > MAX_REPORT_TOP_LEVEL_KEYS:
+        raise WorkerProbeValidationError(
+            "unexpected_field_count", "Report exceeds the field-count bound."
+        )
     if doc.get("schema_version") != WORKER_PROBE_SCHEMA_VERSION:
         raise WorkerProbeValidationError("unsupported_probe_schema", "Unexpected schema_version.")
     if not _NONCE_RE.match(expected_nonce) or doc.get("run_nonce") != expected_nonce:
         raise WorkerProbeValidationError("probe_nonce_mismatch", "Worker report run_nonce mismatch.")
     if doc.get("status") != "PASS":
-        raise WorkerProbeValidationError(
-            "worker_probe_reported_failure",
-            f"Worker probe reported status={doc.get('status')!r} error={doc.get('error_code')!r}.",
-        )
+        error_code = doc.get("error_code")
+        if type(error_code) is str and error_code in ALLOWED_WORKER_FAILURE_CODES:
+            detail = f"Worker probe reported a non-PASS status with allowlisted failure code '{error_code}'."
+        else:
+            detail = "Worker probe reported a non-PASS status; failure code missing or not allowlisted."
+        raise WorkerProbeValidationError("worker_probe_reported_failure", detail)
 
     worker_pid = doc.get("worker_pid")
     if type(worker_pid) is not int or worker_pid <= 0 or worker_pid == custodian_pid:
@@ -482,16 +666,657 @@ def validate_worker_probe_report(
 
 
 # --------------------------------------------------------------------------- #
+# Bounded Untrusted Failure-Report Inspection (F05)
+# --------------------------------------------------------------------------- #
+
+
+def _bounded_winerrors(value: Any) -> list[int] | None:
+    """Validate a worker-supplied Win32 error list; ``None`` on violation."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_INSPECT_WINERRORS:
+        return None
+    out: list[int] = []
+    for code in value:
+        if type(code) is not int or not (0 <= code <= _WINERROR_MAX):
+            return None
+        out.append(code)
+    return out
+
+
+def _derive_failure_from_verification_doc(
+    doc: Mapping[str, Any],
+) -> tuple[str, str | None, str | None, list[int]] | None:
+    """Best-effort derivation of failure fields from a non-compliant verification report.
+
+    Only allowlisted identifiers (control/probe names) and integer Win32 codes are ever
+    returned; arbitrary worker-controlled strings are never propagated.
+    """
+    identities = doc.get("protected_object_identities")
+    if isinstance(identities, dict) and (
+        identities.get("pre_probe_all_matched") is False
+        or identities.get("post_probe_all_matched") is False
+    ):
+        return (
+            "worker_protected_object_identity_mismatch",
+            "protected_object_identity_verification",
+            None,
+            [],
+        )
+    access = doc.get("handle_and_effective_access")
+    if isinstance(access, dict) and any(
+        access.get(key) is False
+        for key in (
+            "stage_parent_sd_verified",
+            "stage_dir_sd_verified",
+            "all_files_sd_verified",
+            "stage_parent_access_check_ok",
+            "stage_dir_access_check_ok",
+            "all_files_access_check_ok",
+        )
+    ):
+        return (
+            "worker_effective_access_verification_failed",
+            "effective_access_verification",
+            None,
+            [],
+        )
+    reads = doc.get("permitted_reads")
+    if isinstance(reads, dict) and (
+        reads.get("all_digests_and_sizes_matched") is False
+        or reads.get("all_non_reparse_single_link") is False
+    ):
+        return (
+            "worker_permitted_read_verification_failed",
+            "permitted_read_verification",
+            None,
+            [],
+        )
+    positive_controls = doc.get("positive_controls")
+    if isinstance(positive_controls, dict):
+        for name in REQUIRED_POSITIVE_CONTROLS:
+            entry = positive_controls.get(name)
+            if not isinstance(entry, dict) or entry.get("passed") is not True:
+                winerror = entry.get("winerror") if isinstance(entry, dict) else None
+                winerrors = (
+                    [winerror]
+                    if type(winerror) is int and 0 <= winerror <= _WINERROR_MAX
+                    else []
+                )
+                return (
+                    "worker_positive_control_failed",
+                    "positive_controls",
+                    name,
+                    winerrors,
+                )
+    denials = doc.get("prohibited_mutations")
+    if isinstance(denials, dict):
+        for name in REQUIRED_DENIAL_PROBES:
+            entry = denials.get(name)
+            if not isinstance(entry, dict) or entry.get("denied") is not True:
+                winerrors = _bounded_winerrors(
+                    entry.get("winerrors") if isinstance(entry, dict) else None
+                )
+                return (
+                    "worker_denial_probe_not_denied",
+                    "denial_probes",
+                    name,
+                    winerrors if winerrors is not None else [],
+                )
+    return None
+
+
+def _validate_optional_failure_field(
+    doc: Mapping[str, Any], key: str, allowed: frozenset[str], reason: str
+) -> tuple[str | None, str | None]:
+    value = doc.get(key)
+    if value is None:
+        return None, None
+    if not isinstance(value, str) or value not in allowed:
+        return None, reason
+    return value, None
+
+
+def inspect_untrusted_worker_failure_report(
+    raw_bytes: Any,
+    *,
+    expected_nonce: str,
+    custodian_pid: int,
+    expected_worker_pid: int,
+    expected_worker_creation_filetime: int,
+) -> dict[str, Any]:
+    """Classify a worker-generated failure report without ever trusting it.
+
+    Returns a bounded sanitized mapping with fixed allowlisted keys; never raises and
+    never echoes arbitrary worker-controlled strings, paths, SIDs, or messages.
+    """
+    summary: dict[str, Any] = {
+        "report_state": "malformed",
+        "status": None,
+        "error_code": None,
+        "stage": None,
+        "item": None,
+        "winerrors": [],
+        "worker_pid": None,
+        "process_instance_bound": False,
+        "reason": None,
+    }
+    try:
+        if raw_bytes is None:
+            summary["report_state"] = "absent"
+            return summary
+        if type(raw_bytes) is not bytes or len(raw_bytes) == 0:
+            summary["report_state"] = "absent"
+            return summary
+        if len(raw_bytes) > MAX_SPEC_OR_REPORT_BYTES:
+            summary["reason"] = "report_bounds_exceeded"
+            return summary
+        doc = _strict_json_loads(raw_bytes)
+    except WorkerProbeValidationError as exc:
+        summary["reason"] = exc.code if exc.code in ALLOWED_INSPECTION_REASONS else "malformed_json"
+        return summary
+    except Exception:  # noqa: BLE001 - fail closed on any parser defect
+        summary["reason"] = "malformed_json"
+        return summary
+
+    if len(doc) > MAX_REPORT_TOP_LEVEL_KEYS:
+        summary["reason"] = "unexpected_field_count"
+        return summary
+    if doc.get("diagnostic_only") is not None or doc.get("diagnostic_stage") is not None:
+        summary["reason"] = "diagnostic_report_rejected"
+        return summary
+    if doc.get("schema_version") != WORKER_PROBE_SCHEMA_VERSION:
+        summary["reason"] = "unsupported_probe_schema"
+        return summary
+
+    doc_nonce = doc.get("run_nonce")
+    if (
+        not isinstance(expected_nonce, str)
+        or not _NONCE_RE.match(expected_nonce)
+        or not isinstance(doc_nonce, str)
+        or not _NONCE_RE.match(doc_nonce)
+        or doc_nonce != expected_nonce
+    ):
+        summary["report_state"] = "substituted"
+        summary["reason"] = "run_nonce_mismatch"
+        return summary
+
+    worker_pid = doc.get("worker_pid")
+    if (
+        type(worker_pid) is not int
+        or worker_pid <= 0
+        or worker_pid == custodian_pid
+        or (expected_worker_pid > 0 and worker_pid != expected_worker_pid)
+    ):
+        summary["report_state"] = "substituted"
+        summary["reason"] = "worker_pid_mismatch"
+        return summary
+
+    commitment = doc.get("worker_process_instance_commitment")
+    if commitment is None:
+        bound = False
+    elif not isinstance(commitment, str) or not _COMMITMENT_RE.match(commitment):
+        summary["report_state"] = "malformed"
+        summary["reason"] = "process_instance_mismatch"
+        return summary
+    elif expected_worker_pid > 0 and expected_worker_creation_filetime > 0:
+        expected_commit = compute_process_instance_commitment(
+            expected_nonce, expected_worker_pid, expected_worker_creation_filetime
+        )
+        if commitment != expected_commit:
+            summary["report_state"] = "substituted"
+            summary["reason"] = "process_instance_mismatch"
+            return summary
+        bound = True
+    else:
+        bound = False
+
+    if doc.get("status") != "FAIL":
+        summary["report_state"] = "substituted"
+        summary["reason"] = "status_not_fail"
+        return summary
+
+    error_code, reason = _validate_optional_failure_field(
+        doc, "error_code", ALLOWED_WORKER_FAILURE_CODES, "unknown_error_code"
+    )
+    if reason is not None:
+        summary["reason"] = reason
+        return summary
+    stage, reason = _validate_optional_failure_field(
+        doc, "stage", ALLOWED_WORKER_EXECUTION_STAGES, "unknown_stage"
+    )
+    if reason is not None:
+        summary["reason"] = reason
+        return summary
+    item, reason = _validate_optional_failure_field(
+        doc, "item", ALLOWED_WORKER_FAILURE_ITEMS, "unknown_item"
+    )
+    if reason is not None:
+        summary["reason"] = reason
+        return summary
+    winerrors = _bounded_winerrors(doc.get("winerrors"))
+    if winerrors is None:
+        summary["reason"] = "winerrors_invalid"
+        return summary
+
+    if error_code is None:
+        derived = _derive_failure_from_verification_doc(doc)
+        if derived is not None:
+            error_code, derived_stage, derived_item, derived_winerrors = derived
+            stage = stage or derived_stage
+            item = item or derived_item
+            if not winerrors:
+                winerrors = derived_winerrors
+        else:
+            error_code = "worker_probe_verification_failed"
+
+    summary.update(
+        {
+            "report_state": "valid",
+            "status": "FAIL",
+            "error_code": error_code,
+            "stage": stage,
+            "item": item,
+            "winerrors": winerrors,
+            "worker_pid": worker_pid,
+            "process_instance_bound": bound,
+            "reason": None,
+        }
+    )
+    return summary
+
+
+_DIAGNOSTIC_COMPLETED_ALLOWED: Final[frozenset[str]] = ALLOWED_WORKER_EXECUTION_STAGES
+
+
+def validate_diagnostic_worker_probe_report(
+    raw_bytes: Any,
+    *,
+    expected_nonce: str,
+    custodian_pid: int,
+    expected_worker_pid: int,
+    expected_worker_creation_filetime: int,
+    expected_stage: str | None,
+) -> dict[str, Any]:
+    """Strictly validate an untrusted diagnostic-stop worker report (F05).
+
+    Diagnostic reports are evidence only: they never satisfy PASS invariants and are
+    rejected by ``validate_worker_probe_report`` / ``verify_expected_pass_report``.
+    """
+    doc = _strict_json_loads(raw_bytes)
+    if len(doc) > MAX_REPORT_TOP_LEVEL_KEYS:
+        raise WorkerProbeValidationError(
+            "unexpected_field_count", "Diagnostic report exceeds the field-count bound."
+        )
+    if doc.get("schema_version") != WORKER_DIAGNOSTIC_SCHEMA_VERSION:
+        raise WorkerProbeValidationError(
+            "unsupported_diagnostic_schema", "Unexpected diagnostic schema_version."
+        )
+    if doc.get("diagnostic_only") is not True:
+        raise WorkerProbeValidationError(
+            "diagnostic_report_rejected", "Diagnostic report missing diagnostic_only=true."
+        )
+    dstage = doc.get("diagnostic_stage")
+    if not isinstance(dstage, str) or dstage not in ALLOWED_DIAGNOSTIC_STOP_STAGES:
+        raise WorkerProbeValidationError(
+            "unknown_diagnostic_stage", "diagnostic_stage is not allowlisted."
+        )
+    if expected_stage is not None and dstage != expected_stage:
+        raise WorkerProbeValidationError(
+            "diagnostic_stage_mismatch", "diagnostic_stage did not match requested stop stage."
+        )
+
+    doc_nonce = doc.get("run_nonce")
+    if (
+        not isinstance(expected_nonce, str)
+        or not _NONCE_RE.match(expected_nonce)
+        or not isinstance(doc_nonce, str)
+        or not _NONCE_RE.match(doc_nonce)
+        or doc_nonce != expected_nonce
+    ):
+        raise WorkerProbeValidationError("probe_nonce_mismatch", "run_nonce mismatch.")
+
+    worker_pid = doc.get("worker_pid")
+    if (
+        type(worker_pid) is not int
+        or worker_pid <= 0
+        or worker_pid == custodian_pid
+        or (expected_worker_pid > 0 and worker_pid != expected_worker_pid)
+    ):
+        raise WorkerProbeValidationError(
+            "invalid_worker_pid", "Worker PID invalid or does not match launched child."
+        )
+
+    status = doc.get("status")
+    if status not in ("DIAGNOSTIC_PASS", "DIAGNOSTIC_FAIL"):
+        raise WorkerProbeValidationError(
+            "status_not_diagnostic", "status must be DIAGNOSTIC_PASS or DIAGNOSTIC_FAIL."
+        )
+
+    commitment = doc.get("worker_process_instance_commitment")
+    bound = False
+    if commitment is not None:
+        if not isinstance(commitment, str) or not _COMMITMENT_RE.match(commitment):
+            raise WorkerProbeValidationError(
+                "process_instance_mismatch", "Malformed process-instance commitment."
+            )
+        if expected_worker_pid > 0 and expected_worker_creation_filetime > 0:
+            expected_commit = compute_process_instance_commitment(
+                expected_nonce, expected_worker_pid, expected_worker_creation_filetime
+            )
+            if commitment != expected_commit:
+                raise WorkerProbeValidationError(
+                    "process_instance_mismatch",
+                    "Process-instance commitment did not match launched worker.",
+                )
+            bound = True
+    if status == "DIAGNOSTIC_PASS" and not bound:
+        raise WorkerProbeValidationError(
+            "process_instance_mismatch",
+            "DIAGNOSTIC_PASS requires a matching process-instance commitment.",
+        )
+
+    completed = doc.get("completed_stages")
+    if status == "DIAGNOSTIC_PASS":
+        expected_completed = list(_DIAGNOSTIC_STAGE_PREFIX[dstage])
+        if completed != expected_completed:
+            raise WorkerProbeValidationError(
+                "diagnostic_completed_stages_invalid",
+                "completed_stages did not match the exact diagnostic stop stage.",
+            )
+    else:
+        if not isinstance(completed, list) or any(
+            not isinstance(entry, str) or entry not in _DIAGNOSTIC_COMPLETED_ALLOWED
+            for entry in completed
+        ):
+            raise WorkerProbeValidationError(
+                "diagnostic_completed_stages_invalid",
+                "completed_stages contains a non-allowlisted stage.",
+            )
+        prefix = list(_DIAGNOSTIC_STAGE_PREFIX[dstage])
+        if len(completed) > len(prefix) or prefix[: len(completed)] != completed:
+            raise WorkerProbeValidationError(
+                "diagnostic_completed_stages_invalid",
+                "completed_stages is not a prefix of the diagnostic stage order.",
+            )
+
+    summary: dict[str, Any] = {
+        "status": status,
+        "diagnostic_stage": dstage,
+        "completed_stages": list(completed) if isinstance(completed, list) else [],
+        "worker_pid": worker_pid,
+        "process_instance_bound": bound,
+        "diagnostic_only": True,
+    }
+    if status == "DIAGNOSTIC_FAIL":
+        error_code = doc.get("error_code")
+        if not isinstance(error_code, str) or error_code not in ALLOWED_WORKER_FAILURE_CODES:
+            raise WorkerProbeValidationError(
+                "unknown_error_code", "error_code is not allowlisted."
+            )
+        stage = doc.get("stage")
+        if stage is not None and (
+            not isinstance(stage, str) or stage not in ALLOWED_WORKER_EXECUTION_STAGES
+        ):
+            raise WorkerProbeValidationError("unknown_stage", "stage is not allowlisted.")
+        item = doc.get("item")
+        if item is not None and (
+            not isinstance(item, str) or item not in ALLOWED_WORKER_FAILURE_ITEMS
+        ):
+            raise WorkerProbeValidationError("unknown_item", "item is not allowlisted.")
+        winerrors = _bounded_winerrors(doc.get("winerrors"))
+        if winerrors is None:
+            raise WorkerProbeValidationError(
+                "winerrors_invalid", "winerrors must be a bounded list of integers."
+            )
+        summary.update(
+            {
+                "error_code": error_code,
+                "stage": stage,
+                "item": item,
+                "winerrors": winerrors,
+            }
+        )
+    return summary
+
+
+# --------------------------------------------------------------------------- #
+# Worker-Side Report Builders (F05)
+# --------------------------------------------------------------------------- #
+
+
+def _current_process_instance_commitment(run_nonce: str) -> str | None:
+    """Best-effort ``(pid, creation_filetime)`` commitment for the current process."""
+    if os.name != "nt" or not isinstance(run_nonce, str) or not _NONCE_RE.match(run_nonce):
+        return None
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessTimes.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+            ctypes.POINTER(wintypes.FILETIME),
+        ]
+        kernel32.GetProcessTimes.restype = wintypes.BOOL
+        ft_c = wintypes.FILETIME()
+        ft_e = wintypes.FILETIME()
+        ft_k = wintypes.FILETIME()
+        ft_u = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            kernel32.GetCurrentProcess(),
+            ctypes.byref(ft_c),
+            ctypes.byref(ft_e),
+            ctypes.byref(ft_k),
+            ctypes.byref(ft_u),
+        ):
+            return None
+        creation_ft = (int(ft_c.dwHighDateTime) << 32) | int(ft_c.dwLowDateTime)
+        return compute_process_instance_commitment(run_nonce, os.getpid(), creation_ft)
+    except Exception:  # noqa: BLE001 - commitment is best-effort on the failure path
+        return None
+
+
+def _failure_report_fields(exc: BaseException) -> dict[str, Any]:
+    """Extract sanitized allowlisted failure fields from any worker exception."""
+    if isinstance(exc, _WorkerStageFailure):
+        fields: dict[str, Any] = {
+            "error_code": exc.code,
+            "stage": exc.stage,
+        }
+        if exc.item is not None:
+            fields["item"] = exc.item
+        if exc.winerrors:
+            fields["winerrors"] = list(exc.winerrors)
+        return fields
+    return {"error_code": "worker_probe_exception"}
+
+
+def _classify_worker_verification_failure(
+    *,
+    identity_ok: bool,
+    access_ok: bool,
+    reads_ok: bool,
+    positive_controls: Mapping[str, Mapping[str, Any]],
+    denials: Mapping[str, Mapping[str, Any]],
+) -> tuple[str, str | None, str | None, list[int]]:
+    """Map the first failing verification component to allowlisted failure fields."""
+    if not identity_ok:
+        return (
+            "worker_protected_object_identity_mismatch",
+            "protected_object_identity_verification",
+            None,
+            [],
+        )
+    if not access_ok:
+        return (
+            "worker_effective_access_verification_failed",
+            "effective_access_verification",
+            None,
+            [],
+        )
+    if not reads_ok:
+        return (
+            "worker_permitted_read_verification_failed",
+            "permitted_read_verification",
+            None,
+            [],
+        )
+    for name in REQUIRED_POSITIVE_CONTROLS:
+        entry = positive_controls.get(name)
+        if not isinstance(entry, Mapping) or entry.get("passed") is not True:
+            winerror = entry.get("winerror") if isinstance(entry, Mapping) else None
+            return (
+                "worker_positive_control_failed",
+                "positive_controls",
+                name,
+                [winerror] if type(winerror) is int and 0 <= winerror <= _WINERROR_MAX else [],
+            )
+    for name in REQUIRED_DENIAL_PROBES:
+        entry = denials.get(name)
+        if not isinstance(entry, Mapping) or entry.get("denied") is not True:
+            raw_winerrors = entry.get("winerrors") if isinstance(entry, Mapping) else []
+            winerrors = _bounded_winerrors(raw_winerrors) or []
+            return (
+                "worker_denial_probe_not_denied",
+                "denial_probes",
+                name,
+                winerrors,
+            )
+    return ("worker_probe_verification_failed", None, None, [])
+
+
+def _diagnostic_report(
+    *,
+    run_nonce: str,
+    diagnostic_stage: str,
+    completed_stages: Sequence[str],
+    creation_filetime: int,
+    status: str,
+    error_code: str | None = None,
+    stage: str | None = None,
+    item: str | None = None,
+    winerrors: Sequence[int] = (),
+) -> dict[str, Any]:
+    worker_pid = os.getpid()
+    report: dict[str, Any] = {
+        "schema_version": WORKER_DIAGNOSTIC_SCHEMA_VERSION,
+        "run_nonce": run_nonce,
+        "status": status,
+        "diagnostic_only": True,
+        "diagnostic_stage": diagnostic_stage,
+        "completed_stages": list(completed_stages),
+        "worker_pid": worker_pid,
+        "worker_process_instance_commitment": compute_process_instance_commitment(
+            run_nonce, worker_pid, creation_filetime
+        ),
+    }
+    if status == "DIAGNOSTIC_FAIL":
+        report["error_code"] = (
+            error_code if error_code in ALLOWED_WORKER_FAILURE_CODES else "worker_probe_verification_failed"
+        )
+        if stage in ALLOWED_WORKER_EXECUTION_STAGES:
+            report["stage"] = stage
+        if item in ALLOWED_WORKER_FAILURE_ITEMS:
+            report["item"] = item
+        bounded = _bounded_winerrors(list(winerrors))
+        if bounded:
+            report["winerrors"] = bounded
+    return report
+
+
+def _diagnostic_checkpoint(
+    *,
+    run_nonce: str,
+    diagnostic_stage: str | None,
+    checkpoint_stage: str,
+    completed_stages: Sequence[str],
+    creation_filetime: int,
+    ok: bool,
+    failure: tuple[str, str | None, str | None, list[int]] | None = None,
+) -> dict[str, Any] | None:
+    """Emit a diagnostic report only at the requested stop stage."""
+    if diagnostic_stage is None or diagnostic_stage != checkpoint_stage:
+        return None
+    if ok:
+        return _diagnostic_report(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stage,
+            completed_stages=completed_stages,
+            creation_filetime=creation_filetime,
+            status="DIAGNOSTIC_PASS",
+        )
+    code, stage, item, winerrors = failure or (
+        "worker_probe_verification_failed",
+        None,
+        None,
+        [],
+    )
+    return _diagnostic_report(
+        run_nonce=run_nonce,
+        diagnostic_stage=diagnostic_stage,
+        completed_stages=completed_stages,
+        creation_filetime=creation_filetime,
+        status="DIAGNOSTIC_FAIL",
+        error_code=code,
+        stage=stage,
+        item=item,
+        winerrors=winerrors,
+    )
+
+
+def _build_diagnostic_failure_report(
+    exc: BaseException, run_nonce: str, diagnostic_stage: str | None
+) -> dict[str, Any]:
+    """Diagnostic failure report for exceptions raised in diagnostic-stop mode."""
+    stop = diagnostic_stage if diagnostic_stage in ALLOWED_DIAGNOSTIC_STOP_STAGES else "script_spec_access"
+    report: dict[str, Any] = {
+        "schema_version": WORKER_DIAGNOSTIC_SCHEMA_VERSION,
+        "run_nonce": run_nonce,
+        "status": "DIAGNOSTIC_FAIL",
+        "diagnostic_only": True,
+        "diagnostic_stage": stop,
+        "completed_stages": [],
+        "worker_pid": os.getpid(),
+    }
+    fields = _failure_report_fields(exc)
+    report.update(fields)
+    commitment = _current_process_instance_commitment(run_nonce)
+    if commitment is not None:
+        report["worker_process_instance_commitment"] = commitment
+    return report
+
+
+def _build_failure_report(exc: BaseException, run_nonce: str) -> dict[str, Any]:
+    """Minimal sanitized failure report for the non-diagnostic exception path."""
+    report: dict[str, Any] = {
+        "schema_version": WORKER_PROBE_SCHEMA_VERSION,
+        "run_nonce": run_nonce,
+        "status": "FAIL",
+        "worker_pid": os.getpid(),
+    }
+    report.update(_failure_report_fields(exc))
+    commitment = _current_process_instance_commitment(run_nonce)
+    if commitment is not None:
+        report["worker_process_instance_commitment"] = commitment
+    return report
+
+
+# --------------------------------------------------------------------------- #
 # Native Windows Execution Inside Restricted Worker Process
 # --------------------------------------------------------------------------- #
 
 
 def _parse_binary_sid_local(raw_sid: bytes) -> str:
     if len(raw_sid) < 8 or raw_sid[0] != 1 or raw_sid[1] > 15:
-        raise RuntimeError("invalid_sid_bytes")
+        raise _WorkerStageFailure("invalid_sid_bytes", stage="token_inspection")
     sub_count = raw_sid[1]
     if len(raw_sid) < 8 + 4 * sub_count:
-        raise RuntimeError("truncated_sid_bytes")
+        raise _WorkerStageFailure("truncated_sid_bytes", stage="token_inspection")
     auth = int.from_bytes(raw_sid[2:8], "big")
     subs = struct.unpack_from(f"<{sub_count}I", raw_sid, 8)
     return f"S-1-{auth}" + ("" if not subs else "-" + "-".join(str(x) for x in subs))
@@ -499,8 +1324,15 @@ def _parse_binary_sid_local(raw_sid: bytes) -> str:
 
 def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     if os.name != "nt":
-        raise RuntimeError("windows_required")
+        raise _WorkerStageFailure("windows_required", stage="script_spec_access")
     from ctypes import wintypes
+
+    diagnostic_stop = spec.get("diagnostic_stop_after")
+    if diagnostic_stop is not None and diagnostic_stop not in ALLOWED_DIAGNOSTIC_STOP_STAGES:
+        raise _WorkerStageFailure(
+            "invalid_diagnostic_stop_stage", stage="script_spec_access"
+        )
+    completed_stages: list[str] = []
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
@@ -771,12 +1603,25 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ctypes.byref(ft_k),
         ctypes.byref(ft_u),
     ):
-        raise RuntimeError("worker_get_process_times_failed")
+        raise _WorkerStageFailure(
+            "worker_get_process_times_failed", stage="script_spec_access"
+        )
     creation_ft = (int(ft_c.dwHighDateTime) << 32) | int(ft_c.dwLowDateTime)
+    completed_stages.append("script_spec_access")
+    checkpoint = _diagnostic_checkpoint(
+        run_nonce=run_nonce,
+        diagnostic_stage=diagnostic_stop,
+        checkpoint_stage="script_spec_access",
+        completed_stages=completed_stages,
+        creation_filetime=creation_ft,
+        ok=True,
+    )
+    if checkpoint is not None:
+        return checkpoint
 
     def _sid_str(ptr: int | None) -> str:
         if not ptr or not advapi32.IsValidSid(ctypes.c_void_p(ptr)):
-            raise RuntimeError("invalid_psid")
+            raise _WorkerStageFailure("invalid_psid", stage="token_inspection")
         n = int(advapi32.GetLengthSid(ctypes.c_void_p(ptr)))
         return _parse_binary_sid_local(ctypes.string_at(ptr, n))
 
@@ -784,10 +1629,20 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         req = wintypes.DWORD(0)
         advapi32.GetTokenInformation(tok_h, cls_id, None, 0, ctypes.byref(req))
         if req.value == 0:
-            raise RuntimeError(f"token_info_size_failed_{cls_id}")
+            raise _WorkerStageFailure(
+                "worker_token_info_size_failed",
+                stage="token_inspection",
+                item=f"token_information_class_{cls_id}",
+                winerrors=(int(ctypes.get_last_error()),),
+            )
         b = ctypes.create_string_buffer(req.value)
         if not advapi32.GetTokenInformation(tok_h, cls_id, b, req.value, ctypes.byref(req)):
-            raise RuntimeError(f"token_info_failed_{cls_id}")
+            raise _WorkerStageFailure(
+                "worker_token_info_failed",
+                stage="token_inspection",
+                item=f"token_information_class_{cls_id}",
+                winerrors=(int(ctypes.get_last_error()),),
+            )
         return b
 
     def _query_object_identity(target: Path, *, is_dir: bool) -> tuple[int, int, int, int, int]:
@@ -797,14 +1652,25 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         )
         if h == invalid_handle or not h:
             err_id = int(ctypes.get_last_error())
-            raise RuntimeError(f"protected_object_missing_or_unopenable_{err_id}")
+            raise _WorkerStageFailure(
+                "protected_object_missing_or_unopenable",
+                stage="protected_object_identity_verification",
+                winerrors=(err_id,),
+            )
         try:
             fi = BY_HANDLE_FILE_INFORMATION()
             if not kernel32.GetFileInformationByHandle(h, ctypes.byref(fi)):
-                raise RuntimeError("protected_object_info_failed")
+                raise _WorkerStageFailure(
+                    "protected_object_info_failed",
+                    stage="protected_object_identity_verification",
+                    winerrors=(int(ctypes.get_last_error()),),
+                )
             attrs = int(fi.dwFileAttributes)
             if (attrs & 0x400) != 0 or bool(attrs & 0x10) != is_dir:
-                raise RuntimeError("protected_object_reparse_or_type_mismatch")
+                raise _WorkerStageFailure(
+                    "protected_object_reparse_or_type_mismatch",
+                    stage="protected_object_identity_verification",
+                )
             return (
                 int(fi.dwVolumeSerialNumber),
                 int(fi.nFileIndexHigh),
@@ -884,12 +1750,20 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     if not advapi32.OpenProcessToken(
         kernel32.GetCurrentProcess(), 0x0008 | 0x0002, ctypes.byref(h_tok)
     ):
-        raise RuntimeError("worker_open_token_failed")
+        raise _WorkerStageFailure(
+            "worker_open_token_failed",
+            stage="token_inspection",
+            winerrors=(int(ctypes.get_last_error()),),
+        )
 
     h_imp = wintypes.HANDLE()
     try:
         if not advapi32.DuplicateToken(h_tok, 1, ctypes.byref(h_imp)):
-            raise RuntimeError("worker_duplicate_token_failed")
+            raise _WorkerStageFailure(
+                "worker_duplicate_token_failed",
+                stage="token_inspection",
+                winerrors=(int(ctypes.get_last_error()),),
+            )
 
         u_buf = _tok_buf(h_tok, 1)
         tu = TOKEN_USER.from_buffer(u_buf)
@@ -967,12 +1841,29 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             or integrity_rid >= _HIGH_INTEGRITY_RID
             or dangerous_found
         ):
-            raise RuntimeError("worker_live_token_policy_violation")
+            raise _WorkerStageFailure(
+                "worker_live_token_policy_violation", stage="token_inspection"
+            )
+        completed_stages.append("token_inspection")
+        checkpoint = _diagnostic_checkpoint(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stop,
+            checkpoint_stage="token_inspection",
+            completed_stages=completed_stages,
+            creation_filetime=creation_ft,
+            ok=True,
+        )
+        if checkpoint is not None:
+            return checkpoint
 
         # 2. Pre-probe protected object existence & MFT identity verification!
         pre_identities_ok, pre_observed_identities = _verify_all_protected_identities()
         if not pre_identities_ok:
-            raise RuntimeError("worker_pre_probe_identity_mismatch")
+            raise _WorkerStageFailure(
+                "worker_pre_probe_identity_mismatch",
+                stage="protected_object_identity_verification",
+            )
+        completed_stages.append("protected_object_identity_verification")
 
         # 3. Handle-bound SD + live AccessCheck on stage_parent, stage_dir, and all files
         mapping = GENERIC_MAPPING(
@@ -994,13 +1885,24 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                 None,
             )
             if h == invalid_handle or not h:
-                raise RuntimeError("worker_open_for_read_control_failed")
+                raise _WorkerStageFailure(
+                    "worker_open_for_read_control_failed",
+                    stage="effective_access_verification",
+                    winerrors=(int(ctypes.get_last_error()),),
+                )
             try:
                 fi = BY_HANDLE_FILE_INFORMATION()
                 if not kernel32.GetFileInformationByHandle(h, ctypes.byref(fi)):
-                    raise RuntimeError("worker_file_info_failed")
+                    raise _WorkerStageFailure(
+                        "worker_file_info_failed",
+                        stage="effective_access_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                 if (fi.dwFileAttributes & 0x400) != 0 or bool(fi.dwFileAttributes & 0x10) != is_dir:
-                    raise RuntimeError("worker_reparse_or_type_mismatch")
+                    raise _WorkerStageFailure(
+                        "worker_reparse_or_type_mismatch",
+                        stage="effective_access_verification",
+                    )
 
                 o_ptr = ctypes.c_void_p()
                 g_ptr = ctypes.c_void_p()
@@ -1019,7 +1921,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     )
                 )
                 if rc != 0 or not sd_ptr.value:
-                    raise RuntimeError(f"worker_get_security_info_failed_{rc}")
+                    raise _WorkerStageFailure(
+                        "worker_get_security_info_failed",
+                        stage="effective_access_verification",
+                        winerrors=(rc,),
+                    )
                 try:
                     owner_sid = _sid_str(o_ptr.value)
                     ctrl = wintypes.WORD(0)
@@ -1027,7 +1933,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     if not advapi32.GetSecurityDescriptorControl(
                         sd_ptr, ctypes.byref(ctrl), ctypes.byref(rev)
                     ):
-                        raise RuntimeError("worker_sd_control_failed")
+                        raise _WorkerStageFailure(
+                        "worker_sd_control_failed",
+                        stage="effective_access_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                     sd_ok = (
                         owner_sid in {expected_custodian_sid, "S-1-5-18", "S-1-5-32-544"}
                         and owner_sid != worker_sid
@@ -1039,7 +1949,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     advapi32.MakeSelfRelativeSD(sd_ptr, None, ctypes.byref(sr_len))
                     sr_buf = ctypes.create_string_buffer(sr_len.value)
                     if not advapi32.MakeSelfRelativeSD(sd_ptr, sr_buf, ctypes.byref(sr_len)):
-                        raise RuntimeError("worker_make_self_relative_failed")
+                        raise _WorkerStageFailure(
+                        "worker_make_self_relative_failed",
+                        stage="effective_access_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                 finally:
                     kernel32.LocalFree(sd_ptr)
 
@@ -1057,7 +1971,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     ctypes.byref(granted),
                     ctypes.byref(ac_status),
                 ):
-                    raise RuntimeError("worker_access_check_max_failed")
+                    raise _WorkerStageFailure(
+                        "worker_access_check_max_failed",
+                        stage="effective_access_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                 g_mask = int(granted.value)
                 expected_mask = _WORKER_ALLOWED_DIR_MASK if is_dir else _WORKER_ALLOWED_FILE_MASK
                 ac_ok = bool(ac_status.value) and g_mask == expected_mask and (g_mask & _FORBIDDEN_MASK) == 0
@@ -1087,7 +2005,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                         ctypes.byref(r_g),
                         ctypes.byref(r_s),
                     ):
-                        raise RuntimeError("worker_access_check_bit_failed")
+                        raise _WorkerStageFailure(
+                            "worker_access_check_bit_failed",
+                            stage="effective_access_verification",
+                            winerrors=(int(ctypes.get_last_error()),),
+                        )
                     if bool(r_s.value):
                         ac_ok = False
                 return sd_ok, ac_ok, g_mask
@@ -1104,13 +2026,37 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             files_sd_ok = files_sd_ok and f_sd
             files_ac_ok = files_ac_ok and f_ac
             sample_file_mask = f_mask
+        access_sd_ok = parent_sd_ok and dir_sd_ok and files_sd_ok
+        access_ok = parent_ac_ok and dir_ac_ok and files_ac_ok
+        completed_stages.append("effective_access_verification")
+        effective_access_failure = _classify_worker_verification_failure(
+            identity_ok=True,
+            access_ok=access_sd_ok and access_ok,
+            reads_ok=True,
+            positive_controls={},
+            denials={},
+        )
+        checkpoint = _diagnostic_checkpoint(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stop,
+            checkpoint_stage="effective_access",
+            completed_stages=completed_stages,
+            creation_filetime=creation_ft,
+            ok=access_sd_ok and access_ok,
+            failure=effective_access_failure,
+        )
+        if checkpoint is not None:
+            return checkpoint
 
         # 4. Permitted read verification of every staged file
         verified_reads = 0
         all_digests_ok = True
         all_single_link_non_reparse = True
         if set(os.listdir(stage_dir)) != set(expected_files):
-            raise RuntimeError("worker_observed_unexpected_inventory")
+            raise _WorkerStageFailure(
+                "worker_observed_unexpected_inventory",
+                stage="permitted_read_verification",
+            )
 
         for fname, meta in sorted(expected_files.items()):
             fpath = stage_dir / fname
@@ -1118,11 +2064,19 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                 str(fpath), _GENERIC_READ, 0x1, None, 3, 0x00200000, None
             )
             if h == invalid_handle or not h:
-                raise RuntimeError("worker_permitted_read_open_failed")
+                raise _WorkerStageFailure(
+                    "worker_permitted_read_open_failed",
+                    stage="permitted_read_verification",
+                    winerrors=(int(ctypes.get_last_error()),),
+                )
             try:
                 fi = BY_HANDLE_FILE_INFORMATION()
                 if not kernel32.GetFileInformationByHandle(h, ctypes.byref(fi)):
-                    raise RuntimeError("worker_permitted_read_info_failed")
+                    raise _WorkerStageFailure(
+                        "worker_permitted_read_info_failed",
+                        stage="permitted_read_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                 if (fi.dwFileAttributes & 0x400) != 0 or (fi.dwFileAttributes & 0x10) != 0 or fi.nNumberOfLinks != 1:
                     all_single_link_non_reparse = False
                 data = bytearray()
@@ -1130,7 +2084,11 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                 while True:
                     cnt = wintypes.DWORD(0)
                     if not kernel32.ReadFile(h, buf, len(buf), ctypes.byref(cnt), None):
-                        raise RuntimeError("worker_permitted_read_failed")
+                        raise _WorkerStageFailure(
+                        "worker_permitted_read_failed",
+                        stage="permitted_read_verification",
+                        winerrors=(int(ctypes.get_last_error()),),
+                    )
                     if cnt.value == 0:
                         break
                     data.extend(buf.raw[: cnt.value])
@@ -1143,6 +2101,30 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     verified_reads += 1
             finally:
                 kernel32.CloseHandle(h)
+
+        reads_ok = (
+            verified_reads == len(expected_files)
+            and all_digests_ok
+            and all_single_link_non_reparse
+        )
+        completed_stages.append("permitted_read_verification")
+        checkpoint = _diagnostic_checkpoint(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stop,
+            checkpoint_stage="permitted_reads",
+            completed_stages=completed_stages,
+            creation_filetime=creation_ft,
+            ok=reads_ok,
+            failure=_classify_worker_verification_failure(
+                identity_ok=True,
+                access_ok=True,
+                reads_ok=reads_ok,
+                positive_controls={},
+                denials={},
+            ),
+        )
+        if checkpoint is not None:
+            return checkpoint
 
         # 5. Execute all 13 positive controls inside worker_scratch_dir/positive_controls
         #    proving the exact Win32 APIs work cleanly when permitted!
@@ -1430,6 +2412,27 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             "passed": pos_j_detected,
             "winerror": 0 if pos_j_detected else int(ctypes.get_last_error()) or -1,
         }
+        positive_controls_ok = all(
+            entry.get("passed") is True for entry in positive_controls.values()
+        ) and set(positive_controls) == set(REQUIRED_POSITIVE_CONTROLS)
+        completed_stages.append("positive_controls")
+        checkpoint = _diagnostic_checkpoint(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stop,
+            checkpoint_stage="positive_controls",
+            completed_stages=completed_stages,
+            creation_filetime=creation_ft,
+            ok=positive_controls_ok,
+            failure=_classify_worker_verification_failure(
+                identity_ok=True,
+                access_ok=True,
+                reads_ok=True,
+                positive_controls=positive_controls,
+                denials={},
+            ),
+        )
+        if checkpoint is not None:
+            return checkpoint
 
         # 6. Execute all 15 empirical prohibited mutation probes with strict error checking!
         primary_target_name = (
@@ -1731,6 +2734,32 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             [priv_e1, priv_e2],
             target_verified=(run_root_id_ok and priv_present_in_run_root),
         )
+        denials_ok = (
+            set(denials) == set(REQUIRED_DENIAL_PROBES)
+            and all(entry.get("denied") is True for entry in denials.values())
+            and denials["deny_junction_or_reparse_substitution"].get(
+                "reparse_detected_on_external_junction"
+            )
+            is True
+        )
+        completed_stages.append("denial_probes")
+        checkpoint = _diagnostic_checkpoint(
+            run_nonce=run_nonce,
+            diagnostic_stage=diagnostic_stop,
+            checkpoint_stage="denial_probes",
+            completed_stages=completed_stages,
+            creation_filetime=creation_ft,
+            ok=denials_ok,
+            failure=_classify_worker_verification_failure(
+                identity_ok=True,
+                access_ok=True,
+                reads_ok=True,
+                positive_controls={},
+                denials=denials,
+            ),
+        )
+        if checkpoint is not None:
+            return checkpoint
 
         # 7. Post-probe re-verification of all protected object MFT identities!
         post_identities_ok, post_observed_identities = _verify_all_protected_identities()
@@ -1755,7 +2784,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             and all(entry["denied"] is True for entry in denials.values())
         )
 
-        return {
+        report = {
             "schema_version": WORKER_PROBE_SCHEMA_VERSION,
             "run_nonce": run_nonce,
             "status": "PASS" if overall_ok else "FAIL",
@@ -1802,6 +2831,31 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             "positive_controls": positive_controls,
             "prohibited_mutations": denials,
         }
+        if not overall_ok:
+            access_sd_ok = parent_sd_ok and dir_sd_ok and files_sd_ok
+            access_ok = access_sd_ok and parent_ac_ok and dir_ac_ok and files_ac_ok
+            reads_ok = (
+                verified_reads == len(expected_files)
+                and all_digests_ok
+                and all_single_link_non_reparse
+            )
+            failure_code, failure_stage, failure_item, failure_winerrors = (
+                _classify_worker_verification_failure(
+                    identity_ok=identities_unchanged,
+                    access_ok=access_ok,
+                    reads_ok=reads_ok,
+                    positive_controls=positive_controls,
+                    denials=denials,
+                )
+            )
+            report["error_code"] = failure_code
+            if failure_stage is not None:
+                report["stage"] = failure_stage
+            if failure_item is not None:
+                report["item"] = failure_item
+            if failure_winerrors:
+                report["winerrors"] = failure_winerrors
+        return report
     finally:
         if h_imp.value:
             kernel32.CloseHandle(h_imp)
@@ -1818,23 +2872,25 @@ def main(argv: list[str] | None = None) -> int:
     spec_path = Path(args.spec_file)
     report_path = Path(args.report_file)
     run_nonce = "unknown"
+    diagnostic_stop: str | None = None
     try:
         spec = _strict_json_loads(spec_path.read_bytes())
         run_nonce = str(spec.get("run_nonce", "unknown"))
         if not _NONCE_RE.match(run_nonce):
-            raise RuntimeError("invalid_spec_nonce")
+            raise _WorkerStageFailure("invalid_spec_nonce", stage="script_spec_access")
+        raw_stop = spec.get("diagnostic_stop_after")
+        if raw_stop is not None:
+            if not isinstance(raw_stop, str) or raw_stop not in ALLOWED_DIAGNOSTIC_STOP_STAGES:
+                raise _WorkerStageFailure(
+                    "invalid_diagnostic_stop_stage", stage="script_spec_access"
+                )
+            diagnostic_stop = raw_stop
         report = _execute_windows_worker_probe(spec)
     except Exception as exc:  # noqa: BLE001
-        code = exc.args[0] if exc.args and isinstance(exc.args[0], str) else "worker_probe_exception"
-        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", code):
-            code = "worker_probe_exception"
-        report = {
-            "schema_version": WORKER_PROBE_SCHEMA_VERSION,
-            "run_nonce": run_nonce,
-            "status": "FAIL",
-            "error_code": code,
-            "worker_pid": os.getpid(),
-        }
+        if diagnostic_stop is not None:
+            report = _build_diagnostic_failure_report(exc, run_nonce, diagnostic_stop)
+        else:
+            report = _build_failure_report(exc, run_nonce)
 
     encoded = (
         json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
@@ -1842,7 +2898,8 @@ def main(argv: list[str] | None = None) -> int:
     tmp_report = report_path.parent / (report_path.name + ".tmp")
     tmp_report.write_bytes(encoded)
     os.replace(tmp_report, report_path)
-    return 0 if report.get("status") == "PASS" else 1
+    status = report.get("status")
+    return 0 if status in ("PASS", "DIAGNOSTIC_PASS") else 1
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 - **Implementation status:** `A1_1_IMPLEMENTATION=IMPLEMENTED_PENDING_CORRECTIONS_AND_NATIVE_VERIFICATION`
 - **Native Windows execution in Arena:** `A1_1_NATIVE_WINDOWS_VERIFICATION=PENDING_OWNER_RUN` (`NOT_RUN` in Linux sandbox)
+- **Native failure diagnostics (F05):** `AVAILABLE` — see section 6 (owner-local, bounded, sanitized, never authorizes a PASS gate); does **not** change the pending verification status
 - **Overall gate statuses:** `A1=INCOMPLETE`, `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED`
 - **Historical admission & real deserialization:** `CLOSED` (`term1_ai_worker/verify_local_bundle.py` gates remain closed)
 - **Historical `POST_RUN_ACCEPTANCE.json` provenance:** `UNRESOLVED` (`SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED`)
@@ -126,3 +127,140 @@ Native verification passes **only** if all of the following hold simultaneously:
    - `worker_created_suspended == true`, `worker_job_bound == true`, `worker_job_bound_before_resume == true`, `worker_descendants_cleaned_verified == true`, `active_job_processes_remaining == 0`, `open_handles_remaining == 0`, `run_root_removed_verified == true`, `source_holder_removed_verified == true`
    - All **8** named `adversarial_checks` `PASS` with `refusal_code == expected_code`
    - `joblib_deserialization_invoked == false`, `historical_admission_status == "CLOSED"`, `real_deserialization_status == "CLOSED"`, `marker_provenance_status == "SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED"`, and zero leaked paths, SIDs, usernames, hostnames, or secrets.
+
+---
+
+## 6. Owner-Local Native Diagnostic Procedure (F05)
+
+This section is the executable procedure for isolating a native `FAIL_CLOSED` (for example the `worker_process_nonzero_exit` refusal observed on the live two-account run) on the **existing** owner environment. It does **not** create, recreate, or modify any account, lab directory, interpreter, or checkout, and it never relaxes any DACL, Job Object, positive-control, identity-verification, or cleanup guarantee.
+
+**Reused environment (do not recreate):**
+- Checkout: `E:\CardioAssist-A1-Windows-4d1b7a8` (clean tree at the reviewed commit)
+- Workspace parent: `E:\CardioAssist-A1-R2-Lab` (fixed local NTFS volume, outside the checkout and outside `%USERPROFILE%`)
+- Worker interpreter: `C:\Program Files\CardioAssist-A1-Python3129\python.exe` (official Python 3.12.9 embeddable, machine-wide)
+- Worker account: `.\cai-a1-stage-worker` (disposable, non-admin; never `cai-backend` / `cai-ocr`)
+- Custodian: the interactive non-admin custodian session that ran the failing verification
+
+**What the diagnostic path is and is not:**
+- It launches the **real** restricted worker (`CreateProcessWithLogonW`, `CREATE_SUSPENDED`, Job Object containment) against the same **synthetic vertical fixture** used by the normal run, with a worker-side `diagnostic_stop_after` stop stage, or with the full probe for `report_validation`.
+- Every diagnostic output is marked `diagnostic_only: true`, uses a distinct schema version, is **refused** by `verify_expected_pass_report`, is **never** written to `--report-out`, and therefore **never authorizes loading and never satisfies a PASS gate**.
+- Worker-generated failure reports are treated as untrusted input: they are read with a bounded byte cap, validated against a strict schema (nonce and process-instance commitment binding, allowlisted codes/stages/items, bounded numeric winerrors), and never printed verbatim. Only allowlisted identifiers are emitted.
+- Diagnostics are captured in memory **before** disposable-tree cleanup and attached to the refusal with verified containment and cleanup status. Cleanup guarantees are identical to the normal path; no directory is retained.
+- Diagnostic stdout contains no worker exception text, no paths, no SIDs, no usernames, no hostnames, no passwords, no environment contents, and no artifact bytes. The printed JSON is run through `assert_sanitized_report` before emission.
+- A diagnostic failure is evidence of *where* the run failed, never a reason to skip, waive, or downgrade the full gate.
+
+**General rules:**
+1. Prefer the focused **vertical** workflow first (all `--diagnostic-stage` runs use the vertical synthetic fixture; `integrated_synthetic_bundle_staging` is not diagnosable in isolation).
+2. Run stages in the order below; the first failing stage is the isolation point. Do not proceed to later stages past an unexplained earlier failure.
+3. Type the worker password at the interactive prompt (or pipe via `--password-stdin` from a scripted harness). Never pass it as `--password`, never set a `CARDIOASSIST*PASSWORD*` environment variable — both are refused with exit code `2`.
+4. `--diagnostic-stage` **refuses `--report-out`** with exit code `2` and `code == "diagnostic_report_out_prohibited"`. Do not attempt to persist diagnostic output as a verification report.
+5. Exit codes: `0` = `DIAGNOSTIC_PASS`, `1` = `DIAGNOSTIC_FAIL` or `FAIL_CLOSED`, `2` = invocation refusal (prohibited report path, prohibited password source, invalid stage).
+6. Do not weaken anything to make a stage pass. A `DIAGNOSTIC_FAIL` is a bug report against this checkout, not a reason to touch DACLs, the worker spec, or the account.
+
+**Invocation template** (run from the checkout as the custodian, one stage at a time; replace `<STAGE>`):
+
+```powershell
+cd E:\CardioAssist-A1-Windows-4d1b7a8
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging `
+    --diagnostic-stage <STAGE> `
+    --workspace-parent 'E:\CardioAssist-A1-R2-Lab' `
+    --worker-account '.\cai-a1-stage-worker' `
+    --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+```
+
+Preflight (`--preflight-only`) runs automatically before each stage; a preflight failure prints `FAIL_CLOSED` with the preflight refusal code and exits `1` before any worker is launched.
+
+**Reading the sanitized output:** every stage prints a single JSON object. On `DIAGNOSTIC_FAIL` it contains `code` (allowlisted machine code), `diagnostics` with the subset of `workflow`, `stage`, `worker_exit_code`, `worker_report_state` (`absent` | `malformed` | `substituted` | `valid` | `present_but_invalid`), `failure_code` (allowlisted worker failure code), `failing_item` (allowlisted control/probe name), `failing_stage` implied by `stage`, `process_instance_bound`, `containment` (created-suspended / Job Object bound / before-resume / descendants-terminated / remaining counts), and `cleanup` (`pinned_handles_closed`, `open_handles_remaining`, `disposable_tree_removed_verified`, `cleanup_ok`), plus `winerrors` (bounded numeric Win32 codes). It never contains free-form worker text.
+
+### 6.1 Stage isolation order and commands
+
+| # | Stage (`--diagnostic-stage`) | Isolates | Worker stop point |
+|---|---|---|---|
+| 1 | `interpreter_startup` | Restricted-account interpreter startup: can `.\cai-a1-stage-worker` start `C:\Program Files\CardioAssist-A1-Python3129\python.exe -I -B` and read the probe spec at all? | stops at `script_spec_access` checkpoint |
+| 2 | `token_containment` | Worker logon, token inspection, distinctness, least-privilege checks, CREATE_SUSPENDED launch, Job Object bind, resume | stops at `token_inspection` checkpoint |
+| 3 | `script_spec_access` | Protected probe script and spec accessibility under the worker identity (pinned handles, staged bytes, `FILE_SHARE_READ`) | stops at `script_spec_access` checkpoint |
+| 4 | `effective_access` | Live kernel `AccessCheck` on staged objects from the worker token (read-only expected) | stops at `effective_access` checkpoint |
+| 5 | `permitted_reads` | Permitted staged-file reads + SHA-256 verification under `FILE_SHARE_READ` pinning | stops at `permitted_reads` checkpoint |
+| 6 | `positive_controls` | All 13 positive controls in `worker_scratch_dir` (write/append/create/delete/rename/DACL/owner/hardlink/junction controls must all succeed) | stops at `positive_controls` checkpoint |
+| 7 | `denial_probes` | All 15 prohibited-operation denial probes with operation-specific Win32 codes (`5`, `32`, `1314`) | stops at `denial_probes` checkpoint |
+| 8 | `report_validation` | Worker report creation and custodian-side strict validation: bounds, schema, nonce + process-instance commitment, PID match, SID commitments, full report invariants | full probe, custodian-side validation only |
+
+Run each in order:
+
+```powershell
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage interpreter_startup --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage token_containment --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage script_spec_access --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage effective_access --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage permitted_reads --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage positive_controls --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage denial_probes --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+.\.venv-ai-worker\Scripts\python.exe -m term1_ai_worker.windows_protected_staging --diagnostic-stage report_validation --workspace-parent 'E:\CardioAssist-A1-R2-Lab' --worker-account '.\cai-a1-stage-worker' --worker-python 'C:\Program Files\CardioAssist-A1-Python3129\python.exe'
+```
+
+### 6.2 Expected sanitized outputs per stage
+
+A **passing** stage prints (exit `0`; field order may differ):
+
+```json
+{
+  "diagnostic_only": true,
+  "overall_status": "DIAGNOSTIC_PASS",
+  "schema_version": "<diagnostic-schema>",
+  "stage": "<stage-name>",
+  "workflow": "diagnostic_<stage-name>",
+  "worker_report_state": "valid",
+  "containment": { "active_job_processes_remaining": 0, "cleanup_ok": true, "...": "..." }
+}
+```
+
+`report_validation` on success additionally carries `"worker_report_validation": "PASS"`.
+
+A **failing** stage prints (exit `1`):
+
+```json
+{
+  "code": "<allowlisted_code>",
+  "diagnostic_only": true,
+  "diagnostics": {
+    "cleanup": { "cleanup_ok": true, "disposable_tree_removed_verified": true, "open_handles_remaining": 0 },
+    "containment": { "active_job_processes_remaining": 0, "job_bound": true, "verified": true },
+    "failing_item": "<allowlisted control or probe name, when applicable>",
+    "failure_code": "<allowlisted worker failure code, when applicable>",
+    "stage": "<allowlisted stage label>",
+    "worker_exit_code": 1,
+    "worker_report_state": "absent|malformed|substituted|valid|present_but_invalid",
+    "workflow": "diagnostic_<stage-name>"
+  },
+  "overall_status": "DIAGNOSTIC_FAIL",
+  "schema_version": "<diagnostic-schema>",
+  "stage": "<stage-name>",
+  "winerrors": [ 5 ]
+}
+```
+
+`winerrors` is omitted when no numeric Win32 code was captured. `failing_item` is omitted unless a specific positive control or denial probe failed. A preflight refusal prints `{"overall_status": "FAIL_CLOSED", "code": "<preflight_code>", ...}` and performs no worker launch.
+
+### 6.3 Isolation matrix for the observed `worker_process_nonzero_exit` symptom
+
+| Symptom in output | Meaning | Next step |
+|---|---|---|
+| `interpreter_startup` stage: `DIAGNOSTIC_FAIL`, `worker_report_state: absent`, no `failure_code`, `worker_exit_code != 0` | Worker interpreter never produced a report (startup crash, blocked machine-wide interpreter, `-I -B` isolated import failure, or unreadable probe script) | Verify `C:\Program Files\CardioAssist-A1-Python3129\python.exe` launches as the worker from a user shell; check ACL read/execute for `cai-a1-stage-worker` on that path and its ancestors; do **not** switch to a per-user interpreter |
+| `interpreter_startup`: `DIAGNOSTIC_FAIL`, `failure_code: invalid_spec_nonce` | Interpreter started; spec binding failed before first checkpoint | Report a checkout defect with the commit/tree; do not edit the spec writer |
+| `token_containment`: `DIAGNOSTIC_FAIL`, `failure_code: worker_token_policy_failed` (or `worker_logon_failed`) | Logon succeeded but the live token failed distinctness / least-privilege inspection, or logon itself failed | Re-check worker group membership (`Users` only, no `Administrators`), dangerous privileges, integrity level; never add privileges to "fix" this |
+| `token_containment`: `FAIL_CLOSED`, `code: worker_launch_containment*` / `job_object_*` / `assign_process_*` | CREATE_SUSPENDED launch, Job Object creation/assignment, or resume verification failed | Check `seclogon` service state; ensure no AppLocker/WDAC policy blocks the interpreter for the worker; capture `winerrors` from output |
+| `script_spec_access`: `DIAGNOSTIC_FAIL`, `failure_code: worker_permitted_read_verification_failed` style codes or stage `script_spec_access` | Worker could not read the staged probe script/spec or its pinned identity mismatched | Inspect staged-file ACLs and pinning; check for base AV/EDR interference with CREATE_SUSPENDED processes |
+| `effective_access`: `DIAGNOSTIC_FAIL`, `failure_code: worker_effective_access_verification_failed` | Kernel `AccessCheck` did not grant expected read-only rights to the worker token | Inspect SDDL of staged objects from the custodian side; check for deny ACEs or group-membership surprises; do not edit DACLs outside the implementation |
+| `permitted_reads`: `DIAGNOSTIC_FAIL`, `failure_code: worker_permitted_read_verification_failed` | Read bytes or digest mismatch under pinning | Check for antivirus/ransomware-rollback interference; verify file system is NTFS; re-stage |
+| `positive_controls`: `DIAGNOSTIC_FAIL`, `failing_item: <name>`, `failure_code: worker_positive_control_failed` | A control that must succeed as the worker failed (write/create/delete/DACL/owner/hardlink/junction in scratch dir) | Check worker's write access to its `worker_scratch_dir`, free disk space, and Developer Mode / junction policy; `winerrors` shows the OS code |
+| `denial_probes`: `DIAGNOSTIC_FAIL`, `failing_item: <probe>`, `failure_code: worker_denial_probe_not_denied` | A prohibited operation was unexpectedly permitted, or the observed Win32 code was outside the operation-specific allowlist | Treat as a security regression; preserve the output JSON (sanitized) and the commit/tree; **do not** weaken any denial probe |
+| `report_validation`: `DIAGNOSTIC_FAIL`, `code: worker_probe_reported_failure` (or `present_but_invalid`) | Worker ran but its report failed strict custodian validation (bounds/schema/nonce/commitment/PID/identity commitments) | Diff `worker_report_state`; `substituted` means nonce/PID/commitment binding failed; `malformed` means bytes/schema failed; both are defects, not ACL problems |
+| Any stage: `worker_report_state: absent` **with** stage got past the worker stage | Report file missing after worker exit | Check report-path writability of the stage parent for the worker, disk quota, and cleanup race; capture `winerrors` |
+
+`substituted` at any stage means the report did not bind to this run's nonce and `(worker_pid, creation_filetime)` commitment — treat as a stale or foreign report, never as a pass. `malformed` means strict schema/bounds rejection. Neither is ever accepted by the normal PASS gate.
+
+### 6.4 After diagnosis
+
+1. If all applicable stages return `DIAGNOSTIC_PASS`, the defect is **not** reproducible at the component level; rerun the full native wrapper (`scripts/verify_a1_1_windows_protected_staging.ps1`) and capture its output. Any still-`FAIL_CLOSED` full run with all diagnostics passing indicates a defect in the aggregate path — report it with the exact `HEAD`/`^{tree}` and both outputs.
+2. If any stage fails, report: the exact `HEAD` and `^{tree}`, the failing stage, the allowlisted `code` / `failure_code` / `failing_item`, `worker_report_state`, `winerrors`, and `containment`/`cleanup` blocks, plus the Windows build and Python build. Never paste console dumps containing paths, SIDs, usernames, or passwords; the sanitized JSON is sufficient by construction.
+3. No diagnostic result authorizes operational deserialization, real bundle admission, `A2`, `A3`, or `B` work. `A1=INCOMPLETE`, `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED` remain in effect until the full gate passes natively and is accepted by the owner.

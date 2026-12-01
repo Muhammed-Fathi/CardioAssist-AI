@@ -96,11 +96,15 @@ from .windows_stage_security import (
     write_exclusive_protected_file,
 )
 from .windows_stage_worker_probe import (
+    ALLOWED_DIAGNOSTIC_STOP_STAGES,
+    MAX_SPEC_OR_REPORT_BYTES,
     REQUIRED_DENIAL_PROBES,
     REQUIRED_POSITIVE_CONTROLS,
     WorkerProbeValidationError,
     _strict_json_loads,
     compute_protected_identities_commitment,
+    inspect_untrusted_worker_failure_report,
+    validate_diagnostic_worker_probe_report,
     validate_worker_probe_report,
 )
 
@@ -112,6 +116,44 @@ WORKER_PROBE_SOURCE_PATH: Final[Path] = (
 AGGREGATE_REPORT_SCHEMA_VERSION: Final[str] = (
     "cardioassist.a1_1_r2.protected_staging_report/v1"
 )
+DIAGNOSTIC_REPORT_SCHEMA_VERSION: Final[str] = (
+    "cardioassist.a1_1_r2.diagnostic_report/v1"
+)
+DIAGNOSTIC_STAGE_NAMES: Final[tuple[str, ...]] = (
+    "interpreter_startup",
+    "token_containment",
+    "script_spec_access",
+    "effective_access",
+    "permitted_reads",
+    "positive_controls",
+    "denial_probes",
+    "report_validation",
+)
+DIAGNOSTIC_STAGE_WORKER_STOP: Final[Mapping[str, str | None]] = {
+    "interpreter_startup": "script_spec_access",
+    "token_containment": "token_inspection",
+    "script_spec_access": "script_spec_access",
+    "effective_access": "effective_access",
+    "permitted_reads": "permitted_reads",
+    "positive_controls": "positive_controls",
+    "denial_probes": "denial_probes",
+    "report_validation": None,
+}
+ALLOWED_DIAGNOSTIC_STAGES: Final[frozenset[str]] = frozenset(
+    (
+        "session_entry",
+        "session_setup",
+        "token_containment",
+        "worker_launch_containment",
+        "worker_execution",
+        "worker_report_validation",
+        "post_worker_verification",
+        "cleanup",
+        "report_emission",
+        "unknown",
+    )
+)
+_DIAGNOSTIC_CODE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 MARKER_PROVENANCE_STATUS: Final[str] = (
     "SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED"
 )
@@ -172,12 +214,215 @@ class WorkerExecutionResult:
     descendants_terminated_verified: bool
     active_job_processes_remaining: int
     raw_report_bytes: bytes
+    report_present: bool = True
 
 
 WorkerLauncherFn = Callable[
     [Path, Path, Path, Path],  # (python_exe, probe_script, spec_file, report_file)
     WorkerExecutionResult,
 ]
+
+
+def _read_untrusted_report_bytes_bounded(path: Path) -> tuple[bool, bytes]:
+    """Best-effort bounded read of an untrusted worker report file.
+
+    Never raises; returns ``(present, raw_bytes)`` where ``raw_bytes`` is at most
+    ``MAX_SPEC_OR_REPORT_BYTES + 1`` long. The bytes are untrusted input and are only
+    ever consumed by strict schema validation, never printed or logged.
+    """
+    try:
+        report_path = Path(path)
+        if not report_path.is_file() or is_reparse_or_symlink(report_path):
+            return False, b""
+        with open(report_path, "rb") as handle:
+            return True, handle.read(MAX_SPEC_OR_REPORT_BYTES + 1)
+    except OSError:
+        return False, b""
+
+
+def _sanitize_diagnostic_value(value: Any) -> Any:
+    """Recursively reduce diagnostics to bounded JSON-safe allowlisted values."""
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is int:
+        return value if -0x80000000 <= value <= 0xFFFFFFFF else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if re.match(r"(?i)^S-1-", stripped):
+            return None
+        if re.fullmatch(r"[A-Za-z0-9_.:\-]{1,64}", stripped):
+            return stripped
+        return None
+    if isinstance(value, Mapping):
+        clean: dict[str, Any] = {}
+        for key, entry in list(value.items())[:32]:
+            if not isinstance(key, str) or re.fullmatch(r"[a-z0-9_]{1,48}", key) is None:
+                continue
+            clean[key] = _sanitize_diagnostic_value(entry)
+        return clean
+    if isinstance(value, (list, tuple)):
+        return [
+            entry
+            for entry in (_sanitize_diagnostic_value(item) for item in list(value)[:32])
+            if entry is not None
+        ]
+    return None
+
+
+def _bounded_diagnostics(diag: Mapping[str, Any]) -> dict[str, Any]:
+    sanitized = _sanitize_diagnostic_value(diag)
+    if isinstance(sanitized, dict):
+        return sanitized
+    return {}
+
+
+def _stage_for_error_code(code: Any) -> str:
+    """Map a refusal code to a fixed allowlisted diagnostic stage label."""
+    if not isinstance(code, str) or not _DIAGNOSTIC_CODE_RE.match(code):
+        return "unknown"
+    table = {
+        "windows_required": "session_entry",
+        "empty_worker_password": "session_entry",
+        "invalid_mode": "session_entry",
+        "invalid_workspace_parent_path": "session_setup",
+        "workspace_inside_repository_prohibited": "session_setup",
+        "invalid_stage_dir_name": "session_setup",
+        "invalid_fixture_map": "session_setup",
+        "invalid_diagnostic_stop_stage": "session_setup",
+        "token_policy_failed": "token_containment",
+        "identical_custodian_and_worker_account": "token_containment",
+        "worker_logon_failed": "token_containment",
+        "worker_containment_unverified": "worker_launch_containment",
+        "worker_process_nonzero_exit": "worker_execution",
+        "probe_script_tampered": "post_worker_verification",
+        "post_worker_inventory_changed": "post_worker_verification",
+        "post_worker_directory_identity_changed": "post_worker_verification",
+        "post_worker_directory_sd_changed": "post_worker_verification",
+        "post_worker_file_identity_or_link_changed": "post_worker_verification",
+        "post_worker_file_sd_changed": "post_worker_verification",
+        "post_worker_bytes_modified": "post_worker_verification",
+        "stage_cleanup_failed": "cleanup",
+        "unsanitized_report_path_leak": "report_emission",
+        "unsanitized_report_sid_leak": "report_emission",
+        "unsanitized_report_identity_or_secret_leak": "report_emission",
+        "diagnostic_report_failed_sanitization": "report_emission",
+    }
+    if code in table:
+        return table[code]
+    stage_setup_prefixes = (
+        "invalid_",
+        "preseal_",
+        "stage_",
+        "stage_file_",
+        "stage_inventory_",
+        "stage_dir_",
+        "stage_parent_",
+        "custodian_worker_",
+        "ntfs_",
+        "stale_",
+        "worker_python_",
+    )
+    launch_prefixes = (
+        "job_object_",
+        "create_process",
+        "assign_process_",
+        "resume_thread_",
+        "create_startup_",
+        "open_process_token_failed",
+        "query_job_",
+        "set_job_",
+        "wait_for_",
+    )
+    worker_report_prefixes = (
+        "worker_",
+        "prohibited_mutation",
+        "probe_",
+        "junction_reparse_detection_missing",
+        "protected_object_identity_mismatch",
+        "missing_",
+        "unsupported_",
+        "unexpected_or_inconclusive_winerror",
+        "report_bounds_exceeded",
+        "malformed_json",
+        "nonfinite_json",
+        "duplicate_json_key",
+    )
+    if code.startswith(stage_setup_prefixes):
+        return "session_setup"
+    if code.startswith(launch_prefixes):
+        return "worker_launch_containment"
+    if code.startswith(worker_report_prefixes):
+        return "worker_report_validation"
+    return "unknown"
+
+
+def _containment_diagnostics(exec_res: "WorkerExecutionResult | None") -> dict[str, Any]:
+    if exec_res is None:
+        return {
+            "verified": False,
+            "created_suspended": None,
+            "job_bound": None,
+            "job_bound_before_resume": None,
+            "descendants_terminated_verified": None,
+            "active_job_processes_remaining": None,
+        }
+    verified = bool(
+        exec_res.created_suspended
+        and exec_res.job_bound
+        and exec_res.job_bound_before_resume
+        and exec_res.descendants_terminated_verified
+        and exec_res.active_job_processes_remaining == 0
+    )
+    return {
+        "verified": verified,
+        "created_suspended": bool(exec_res.created_suspended),
+        "job_bound": bool(exec_res.job_bound),
+        "job_bound_before_resume": bool(exec_res.job_bound_before_resume),
+        "descendants_terminated_verified": bool(exec_res.descendants_terminated_verified),
+        "active_job_processes_remaining": int(exec_res.active_job_processes_remaining),
+    }
+
+
+def _worker_failure_diagnostics(
+    workflow_id: str,
+    exec_res: "WorkerExecutionResult | None",
+    inspection: Mapping[str, Any] | None,
+    *,
+    stage_hint: str | None,
+) -> dict[str, Any]:
+    failure_code = None
+    stage = stage_hint
+    item = None
+    report_state = "unknown"
+    if inspection is not None:
+        report_state = str(inspection.get("report_state", "malformed"))
+        code = inspection.get("error_code")
+        if isinstance(code, str) and _DIAGNOSTIC_CODE_RE.match(code):
+            failure_code = code
+        ins_stage = inspection.get("stage")
+        if isinstance(ins_stage, str) and re.fullmatch(r"[a-z0-9_]{1,48}", ins_stage):
+            stage = ins_stage
+        ins_item = inspection.get("item")
+        if isinstance(ins_item, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", ins_item):
+            item = ins_item
+    elif exec_res is not None:
+        report_state = "absent" if not exec_res.report_present else "present"
+    diagnostics: dict[str, Any] = {
+        "workflow": workflow_id,
+        "stage": stage or "unknown",
+        "worker_exit_code": exec_res.exit_code if exec_res is not None else None,
+        "worker_report_state": report_state,
+        "containment": _containment_diagnostics(exec_res),
+    }
+    if failure_code is not None:
+        diagnostics["failure_code"] = failure_code
+    if item is not None:
+        diagnostics["failing_item"] = item
+    if inspection is not None:
+        bound = inspection.get("process_instance_bound")
+        if bound is not None:
+            diagnostics["process_instance_bound"] = bool(bound)
+    return _bounded_diagnostics(diagnostics)
 
 
 def _assert_workspace_outside_repo(workspace_parent: Path) -> Path:
@@ -261,6 +506,8 @@ def execute_protected_stage_session(
     pre_worker_stage_hook: Callable[[dict[str, bytes]], None] | None = None,
     post_worker_stage_hook: Callable[[dict[str, bytes]], None] | None = None,
     cleanup_fault_injector: Callable[[Path], None] | None = None,
+    workflow_id: str = "vertical_synthetic_staging",
+    diagnostic_stop_after: str | None = None,
 ) -> dict[str, Any]:
     """Execute one complete custodian -> cross-process worker -> post-verify -> cleanup session."""
     require_windows_nt()
@@ -272,6 +519,12 @@ def execute_protected_stage_session(
         raise ProtectedStagingError("invalid_fixture_map", "Fixture files must be non-empty dict[str, bytes].")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}", stage_dir_name):
         raise ProtectedStagingError("invalid_stage_dir_name", "Unsafe stage directory basename.")
+    if not isinstance(workflow_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", workflow_id) is None:
+        raise ProtectedStagingError("invalid_workflow_id", "Workflow identifier is not allowlisted.")
+    if diagnostic_stop_after is not None and diagnostic_stop_after not in ALLOWED_DIAGNOSTIC_STOP_STAGES:
+        raise ProtectedStagingError(
+            "invalid_diagnostic_stop_stage", "diagnostic_stop_after is not allowlisted."
+        )
 
     ws_parent = _assert_workspace_outside_repo(workspace_parent)
     vol_serial = verify_ntfs_volume_and_ancestors(ws_parent)
@@ -311,6 +564,8 @@ def execute_protected_stage_session(
     probe_source_sha256 = hashlib.sha256(probe_source_bytes).hexdigest()
 
     created_run_root = False
+    exec_res: WorkerExecutionResult | None = None
+    diagnostic_result: dict[str, Any] | None = None
     try:
         # 1. Create fresh protected run_root, custodian_private, stage_parent, and
         #    custodian-only stage_dir (explicit SECURITY_ATTRIBUTES at creation!).
@@ -560,6 +815,8 @@ def execute_protected_stage_session(
             "expected_files": expected_files_spec,
             "expected_object_identities": expected_object_identities,
         }
+        if diagnostic_stop_after is not None:
+            spec_payload["diagnostic_stop_after"] = diagnostic_stop_after
         spec_bytes = (
             json.dumps(spec_payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
         ).encode("utf-8")
@@ -591,122 +848,236 @@ def execute_protected_stage_session(
             raise ProtectedStagingError(
                 "worker_containment_unverified",
                 "Worker process failed mandatory CREATE_SUSPENDED + Job Object containment.",
+                diagnostics=_worker_failure_diagnostics(
+                    workflow_id, exec_res, None, stage_hint="worker_launch_containment"
+                ),
             )
-        if exec_res.exit_code != 0:
-            raise ProtectedStagingError(
-                "worker_process_nonzero_exit",
-                f"Worker process exited with status {exec_res.exit_code}.",
-            )
-
-        try:
-            validated_probe = validate_worker_probe_report(
-                exec_res.raw_report_bytes,
-                expected_nonce=run_nonce,
-                custodian_pid=custodian_pid,
-                expected_worker_pid=exec_res.worker_pid,
-                expected_worker_creation_filetime=exec_res.worker_creation_filetime,
-                custodian_sid=custodian_sid,
-                expected_worker_sid=worker_sid,
-                expected_file_count=len(fixture_files),
-                expected_identities_commitment=expected_identities_commitment,
-            )
-        except WorkerProbeValidationError as exc:
-            raise ProtectedStagingError(exc.code, exc.detail) from exc
-
-        # Verify staged probe script bytes were never altered.
-        post_probe_script_bytes = read_all_bytes_from_pinned_handle(h_probe_script)
-        if (
-            hashlib.sha256(post_probe_script_bytes).hexdigest() != probe_source_sha256
-        ):
-            raise ProtectedStagingError(
-                "probe_script_tampered", "Staged worker probe script digest changed."
-            )
-
-        # 6. Post-worker Custodian verification on all pinned handles!
-        if set(os.listdir(stage_dir)) != set(fixture_files):
-            raise ProtectedStagingError(
-                "post_worker_inventory_changed",
-                "Stage directory inventory changed after worker execution.",
-            )
-
-        post_parent_ident = query_handle_file_identity(h_stage_parent)
-        post_dir_ident = query_handle_file_identity(h_stage_dir)
-        post_priv_dir_ident = query_handle_file_identity(h_priv_dir)
-        post_priv_file_ident = query_handle_file_identity(h_priv_file)
-        if (
-            post_parent_ident.file_id_tuple != parent_ident.file_id_tuple
-            or post_dir_ident.file_id_tuple != stage_ident.file_id_tuple
-            or post_priv_dir_ident.file_id_tuple != priv_dir_ident.file_id_tuple
-            or post_priv_file_ident.file_id_tuple != priv_file_ident.file_id_tuple
-            or not hmac.compare_digest(
-                read_all_bytes_from_pinned_handle(h_priv_file), custodian_secret_bytes
-            )
-        ):
-            raise ProtectedStagingError(
-                "post_worker_directory_identity_changed",
-                "Stage, parent, or custodian-private MFT identity changed.",
-            )
-
-        for chk_h in (h_stage_parent, h_stage_dir):
-            post_sd = inspect_handle_security_descriptor(chk_h)
-            if not evaluate_stage_handle_dacl_policy(
-                post_sd,
-                custodian_sid=custodian_sid,
-                worker_sid=worker_sid,
-                is_directory=True,
-                allow_worker_read=True,
-            ).ok:
+        if diagnostic_stop_after is not None:
+            diag_raw = exec_res.raw_report_bytes if exec_res.report_present else None
+            try:
+                diagnostic_result = validate_diagnostic_worker_probe_report(
+                    diag_raw,
+                    expected_nonce=run_nonce,
+                    custodian_pid=custodian_pid,
+                    expected_worker_pid=exec_res.worker_pid,
+                    expected_worker_creation_filetime=exec_res.worker_creation_filetime,
+                    expected_stage=diagnostic_stop_after,
+                )
+            except WorkerProbeValidationError as exc:
+                report_state = "absent" if diag_raw is None else "malformed"
                 raise ProtectedStagingError(
-                    "post_worker_directory_sd_changed",
-                    "Directory handle security descriptor failed post-worker check.",
+                    "worker_diagnostic_report_invalid",
+                    "Worker diagnostic report failed strict validation.",
+                    diagnostics=_worker_failure_diagnostics(
+                        workflow_id,
+                        exec_res,
+                        None,
+                        stage_hint="worker_report_validation",
+                    )
+                    | {
+                        "worker_report_state": report_state,
+                        "failure_code": exc.code
+                        if _DIAGNOSTIC_CODE_RE.match(exc.code)
+                        else "malformed_json",
+                    },
+                ) from exc
+            pinned_handles_opened = len(pinned_handles)
+        else:
+            if exec_res.exit_code != 0:
+                inspection = (
+                    inspect_untrusted_worker_failure_report(
+                        exec_res.raw_report_bytes,
+                        expected_nonce=run_nonce,
+                        custodian_pid=custodian_pid,
+                        expected_worker_pid=exec_res.worker_pid,
+                        expected_worker_creation_filetime=exec_res.worker_creation_filetime,
+                    )
+                    if exec_res.report_present
+                    else {
+                        "report_state": "absent",
+                        "error_code": None,
+                        "stage": None,
+                        "item": None,
+                        "winerrors": [],
+                        "process_instance_bound": False,
+                    }
+                )
+                winerrors = inspection.get("winerrors") or ()
+                raise ProtectedStagingError(
+                    "worker_process_nonzero_exit",
+                    f"Worker process exited with status {exec_res.exit_code}.",
+                    winerrors=winerrors,
+                    diagnostics=_worker_failure_diagnostics(
+                        workflow_id, exec_res, inspection, stage_hint="worker_execution"
+                    ),
                 )
 
-        post_worker_staged_bytes: dict[str, bytes] = {}
-        for fname, (h_f, initial_ident) in sorted(pinned_files.items()):
-            curr_ident = query_handle_file_identity(h_f)
+            try:
+                validated_probe = validate_worker_probe_report(
+                    exec_res.raw_report_bytes,
+                    expected_nonce=run_nonce,
+                    custodian_pid=custodian_pid,
+                    expected_worker_pid=exec_res.worker_pid,
+                    expected_worker_creation_filetime=exec_res.worker_creation_filetime,
+                    custodian_sid=custodian_sid,
+                    expected_worker_sid=worker_sid,
+                    expected_file_count=len(fixture_files),
+                    expected_identities_commitment=expected_identities_commitment,
+                )
+            except WorkerProbeValidationError as exc:
+                validation_stage = "worker_report_validation"
+                raise ProtectedStagingError(
+                    exc.code,
+                    exc.detail,
+                    diagnostics=_worker_failure_diagnostics(
+                        workflow_id,
+                        exec_res,
+                        None,
+                        stage_hint=validation_stage,
+                    )
+                    | {
+                        "worker_report_state": "absent"
+                        if not exec_res.report_present
+                        else "present_but_invalid",
+                        "failure_code": exc.code
+                        if _DIAGNOSTIC_CODE_RE.match(exc.code)
+                        else "malformed_json",
+                    },
+                ) from exc
+
+        if diagnostic_stop_after is None:
+            # Verify staged probe script bytes were never altered.
+            post_probe_script_bytes = read_all_bytes_from_pinned_handle(h_probe_script)
             if (
-                curr_ident.file_id_tuple != initial_ident.file_id_tuple
-                or curr_ident.link_count != 1
-                or curr_ident.is_reparse_point
-                or curr_ident.size_bytes != initial_ident.size_bytes
+                hashlib.sha256(post_probe_script_bytes).hexdigest() != probe_source_sha256
             ):
                 raise ProtectedStagingError(
-                    "post_worker_file_identity_or_link_changed",
-                    f"File identity or link count changed for {fname}.",
+                    "probe_script_tampered", "Staged worker probe script digest changed."
                 )
-            f_post_sd = inspect_handle_security_descriptor(h_f)
-            if not evaluate_stage_handle_dacl_policy(
-                f_post_sd,
-                custodian_sid=custodian_sid,
-                worker_sid=worker_sid,
-                is_directory=False,
-                allow_worker_read=True,
-            ).ok:
-                raise ProtectedStagingError(
-                    "post_worker_file_sd_changed",
-                    f"File security descriptor failed post-worker check for {fname}.",
-                )
-            after_bytes = read_all_bytes_from_pinned_handle(h_f)
-            if not hmac.compare_digest(after_bytes, fixture_files[fname]):
-                raise ProtectedStagingError(
-                    "post_worker_bytes_modified",
-                    f"Pinned handle bytes changed after worker run for {fname}.",
-                )
-            post_worker_staged_bytes[fname] = after_bytes
 
-        if post_worker_stage_hook is not None:
-            post_worker_stage_hook(dict(post_worker_staged_bytes))
+            # 6. Post-worker Custodian verification on all pinned handles!
+            if set(os.listdir(stage_dir)) != set(fixture_files):
+                raise ProtectedStagingError(
+                    "post_worker_inventory_changed",
+                    "Stage directory inventory changed after worker execution.",
+                )
 
-        pinned_handles_opened = len(pinned_handles)
-    except BaseException:
-        for h in reversed(pinned_handles):
-            close_win32_handle(h)
-        pinned_handles.clear()
+            post_parent_ident = query_handle_file_identity(h_stage_parent)
+            post_dir_ident = query_handle_file_identity(h_stage_dir)
+            post_priv_dir_ident = query_handle_file_identity(h_priv_dir)
+            post_priv_file_ident = query_handle_file_identity(h_priv_file)
+            if (
+                post_parent_ident.file_id_tuple != parent_ident.file_id_tuple
+                or post_dir_ident.file_id_tuple != stage_ident.file_id_tuple
+                or post_priv_dir_ident.file_id_tuple != priv_dir_ident.file_id_tuple
+                or post_priv_file_ident.file_id_tuple != priv_file_ident.file_id_tuple
+                or not hmac.compare_digest(
+                    read_all_bytes_from_pinned_handle(h_priv_file), custodian_secret_bytes
+                )
+            ):
+                raise ProtectedStagingError(
+                    "post_worker_directory_identity_changed",
+                    "Stage, parent, or custodian-private MFT identity changed.",
+                )
+
+            for chk_h in (h_stage_parent, h_stage_dir):
+                post_sd = inspect_handle_security_descriptor(chk_h)
+                if not evaluate_stage_handle_dacl_policy(
+                    post_sd,
+                    custodian_sid=custodian_sid,
+                    worker_sid=worker_sid,
+                    is_directory=True,
+                    allow_worker_read=True,
+                ).ok:
+                    raise ProtectedStagingError(
+                        "post_worker_directory_sd_changed",
+                        "Directory handle security descriptor failed post-worker check.",
+                    )
+
+            post_worker_staged_bytes: dict[str, bytes] = {}
+            for fname, (h_f, initial_ident) in sorted(pinned_files.items()):
+                curr_ident = query_handle_file_identity(h_f)
+                if (
+                    curr_ident.file_id_tuple != initial_ident.file_id_tuple
+                    or curr_ident.link_count != 1
+                    or curr_ident.is_reparse_point
+                    or curr_ident.size_bytes != initial_ident.size_bytes
+                ):
+                    raise ProtectedStagingError(
+                        "post_worker_file_identity_or_link_changed",
+                        f"File identity or link count changed for {fname}.",
+                    )
+                f_post_sd = inspect_handle_security_descriptor(h_f)
+                if not evaluate_stage_handle_dacl_policy(
+                    f_post_sd,
+                    custodian_sid=custodian_sid,
+                    worker_sid=worker_sid,
+                    is_directory=False,
+                    allow_worker_read=True,
+                ).ok:
+                    raise ProtectedStagingError(
+                        "post_worker_file_sd_changed",
+                        f"File security descriptor failed post-worker check for {fname}.",
+                    )
+                after_bytes = read_all_bytes_from_pinned_handle(h_f)
+                if not hmac.compare_digest(after_bytes, fixture_files[fname]):
+                    raise ProtectedStagingError(
+                        "post_worker_bytes_modified",
+                        f"Pinned handle bytes changed after worker run for {fname}.",
+                    )
+                post_worker_staged_bytes[fname] = after_bytes
+
+            if post_worker_stage_hook is not None:
+                post_worker_stage_hook(dict(post_worker_staged_bytes))
+
+            pinned_handles_opened = len(pinned_handles)
+    except BaseException as exc:
+        closed_handles = 0
+        try:
+            for h in reversed(pinned_handles):
+                close_win32_handle(h)
+                closed_handles += 1
+        finally:
+            pinned_handles.clear()
+        cleanup_ok: bool | None = None
+        cleanup_error_count = 0
+        disposable_tree_removed_verified: bool | None = None
         if created_run_root:
-            safe_remove_disposable_tree(run_root, custodian_sid=custodian_sid)
+            try:
+                removal_ok, cleanup_errors = safe_remove_disposable_tree(
+                    run_root, custodian_sid=custodian_sid
+                )
+                cleanup_ok = bool(removal_ok)
+                cleanup_error_count = len(cleanup_errors)
+                disposable_tree_removed_verified = not run_root.exists()
+            except Exception:  # noqa: BLE001 - cleanup must not mask the original failure
+                cleanup_ok = False
+                disposable_tree_removed_verified = run_root.exists() is False
+        if isinstance(exc, ProtectedStagingError):
+            diagnostics = dict(exc.diagnostics)
+            diagnostics["workflow"] = workflow_id
+            diagnostics.setdefault("stage", _stage_for_error_code(exc.code))
+            diagnostics["worker_exit_code"] = (
+                exec_res.exit_code if exec_res is not None else None
+            )
+            if exec_res is not None:
+                diagnostics["containment"] = _containment_diagnostics(exec_res)
+                diagnostics.setdefault(
+                    "worker_report_state",
+                    "absent" if not exec_res.report_present else "present_but_invalid",
+                )
+            diagnostics["cleanup"] = {
+                "pinned_handles_closed": closed_handles,
+                "open_handles_remaining": len(pinned_handles),
+                "disposable_tree_removed_verified": disposable_tree_removed_verified,
+                "cleanup_ok": cleanup_ok,
+                "cleanup_error_count": cleanup_error_count,
+            }
+            exc.diagnostics = _bounded_diagnostics(diagnostics)
         raise
 
     # 7. Deterministic resource release & junction-safe cleanup (failing closed on error!)
+    pinned_handles_closed = len(pinned_handles)
     for h in reversed(pinned_handles):
         close_win32_handle(h)
     pinned_handles.clear()
@@ -722,9 +1093,48 @@ def execute_protected_stage_session(
     if not cleanup_ok or not run_root_removed:
         raise ProtectedStagingError(
             "stage_cleanup_failed",
-            "Failed to completely remove disposable staging tree; surviving paths resealed to custodian-only: "
-            + ",".join(cleanup_errors),
+            "Failed to completely remove disposable staging tree; surviving entries were resealed to custodian-only.",
+            diagnostics={
+                "workflow": workflow_id,
+                "stage": "cleanup",
+                "worker_exit_code": exec_res.exit_code if exec_res is not None else None,
+                "containment": _containment_diagnostics(exec_res),
+                "cleanup": {
+                    "pinned_handles_closed": pinned_handles_closed,
+                    "open_handles_remaining": open_handles_remaining,
+                    "disposable_tree_removed_verified": run_root_removed,
+                    "cleanup_ok": bool(cleanup_ok),
+                    "cleanup_error_count": len(cleanup_errors),
+                },
+            },
         )
+
+    if diagnostic_stop_after is not None:
+        assert diagnostic_result is not None  # set on the diagnostic branch above
+        assert exec_res is not None
+        diagnostic_ok = diagnostic_result.get("status") == "DIAGNOSTIC_PASS"
+        stage_report = dict(diagnostic_result)
+        stage_report["diagnostic_only"] = True
+        return {
+            "schema_version": DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+            "status": "DIAGNOSTIC_PASS" if diagnostic_ok else "DIAGNOSTIC_FAIL",
+            "overall_status": "DIAGNOSTIC_PASS" if diagnostic_ok else "DIAGNOSTIC_FAIL",
+            "diagnostic_only": True,
+            "diagnostic_stage": diagnostic_stop_after,
+            "workflow": workflow_id,
+            "stage_report": stage_report,
+            "resource_and_cleanup": {
+                "pinned_handles_opened": pinned_handles_opened,
+                "open_handles_remaining": open_handles_remaining,
+                "worker_created_suspended": exec_res.created_suspended,
+                "worker_job_bound": exec_res.job_bound,
+                "worker_job_bound_before_resume": exec_res.job_bound_before_resume,
+                "worker_descendants_cleaned_verified": exec_res.descendants_terminated_verified,
+                "active_job_processes_remaining": exec_res.active_job_processes_remaining,
+                "run_root_removed_verified": run_root_removed,
+                "cleanup_ok": cleanup_ok,
+            },
+        }
 
     denials_summary = {
         name: bool(validated_probe["prohibited_mutations"][name]["denied"])
@@ -1103,6 +1513,7 @@ def run_integrated_synthetic_bundle_staging_workflow(
                     worker_python_exe=worker_python_exe,
                     pre_worker_stage_hook=_check_pre_worker,
                     post_worker_stage_hook=_check_post_worker,
+                    workflow_id="integrated_synthetic_bundle_staging",
                 )
         finally:
             joblib.load = orig_joblib_load
@@ -1539,6 +1950,60 @@ def run_preflight_checks(
     }
 
 
+def _build_worker_launcher(
+    *,
+    domain: str,
+    username: str,
+    pw_buf: "ctypes.Array[ctypes.c_wchar]",
+    timeout_seconds: float,
+) -> WorkerLauncherFn:
+    """Bind a restricted-worker launcher with bounded untrusted report capture."""
+
+    def _launcher(
+        py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
+    ) -> WorkerExecutionResult:
+        scratch = report_file.parent / "scratch"
+        clean_env = _build_clean_worker_env(scratch)
+        containment = run_process_with_logon(
+            domain=domain,
+            username=username,
+            password_buf=pw_buf,
+            executable=py_exe,
+            arguments=[
+                "-I",
+                "-B",
+                str(probe_script),
+                "--spec-file",
+                str(spec_file),
+                "--report-file",
+                str(report_file),
+            ],
+            working_directory=scratch,
+            clean_env=clean_env,
+            timeout_seconds=timeout_seconds,
+        )
+        report_present, raw_report_bytes = _read_untrusted_report_bytes_bounded(
+            report_file
+        )
+        return WorkerExecutionResult(
+            exit_code=containment.exit_code,
+            worker_pid=containment.worker_pid,
+            worker_creation_filetime=containment.worker_creation_filetime,
+            created_suspended=containment.created_suspended,
+            job_bound=(
+                containment.job_bound_before_resume
+                and containment.job_kill_on_close_configured
+            ),
+            job_bound_before_resume=containment.job_bound_before_resume,
+            descendants_terminated_verified=containment.descendants_terminated_verified,
+            active_job_processes_remaining=containment.active_job_processes_remaining,
+            raw_report_bytes=raw_report_bytes,
+            report_present=report_present,
+        )
+
+    return _launcher
+
+
 def run_all_protected_staging_verifications(
     *,
     workspace_parent: Path,
@@ -1580,48 +2045,12 @@ def run_all_protected_staging_verifications(
             h_worker_token, explicit_worker_python=worker_python
         )
 
-        def _launcher(
-            py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
-        ) -> WorkerExecutionResult:
-            scratch = report_file.parent / "scratch"
-            clean_env = _build_clean_worker_env(scratch)
-            containment = run_process_with_logon(
-                domain=domain,
-                username=username,
-                password_buf=pw_buf,
-                executable=py_exe,
-                arguments=[
-                    "-I",
-                    "-B",
-                    str(probe_script),
-                    "--spec-file",
-                    str(spec_file),
-                    "--report-file",
-                    str(report_file),
-                ],
-                working_directory=scratch,
-                clean_env=clean_env,
-                timeout_seconds=timeout_seconds,
-            )
-            if not report_file.is_file():
-                raise ProtectedStagingError(
-                    "worker_report_missing",
-                    f"Worker process (exit={containment.exit_code}) produced no report JSON.",
-                )
-            return WorkerExecutionResult(
-                exit_code=containment.exit_code,
-                worker_pid=containment.worker_pid,
-                worker_creation_filetime=containment.worker_creation_filetime,
-                created_suspended=containment.created_suspended,
-                job_bound=(
-                    containment.job_bound_before_resume
-                    and containment.job_kill_on_close_configured
-                ),
-                job_bound_before_resume=containment.job_bound_before_resume,
-                descendants_terminated_verified=containment.descendants_terminated_verified,
-                active_job_processes_remaining=containment.active_job_processes_remaining,
-                raw_report_bytes=report_file.read_bytes(),
-            )
+        _launcher = _build_worker_launcher(
+            domain=domain,
+            username=username,
+            pw_buf=pw_buf,
+            timeout_seconds=timeout_seconds,
+        )
 
         workflows: dict[str, Any] = {}
         adversarial_checks: list[dict[str, Any]] = []
@@ -1636,6 +2065,7 @@ def run_all_protected_staging_verifications(
                 worker_primary_token_handle=h_worker_token,
                 worker_launcher=_launcher,
                 worker_python_exe=resolved_worker_py,
+                workflow_id="vertical_synthetic_staging",
             )
 
         if mode in ("all", "bundle"):
@@ -1712,9 +2142,129 @@ def run_all_protected_staging_verifications(
         close_win32_handle(h_worker_token)
 
 
+def run_diagnostic_stage(
+    *,
+    stage: str,
+    workspace_parent: Path,
+    worker_account: str,
+    worker_password: str,
+    worker_python: Path | None = None,
+    timeout_seconds: float = 90.0,
+) -> dict[str, Any]:
+    """Execute one bounded owner-local diagnostic stage (F05/F06).
+
+    Runs the real restricted worker against the synthetic vertical fixture with a
+    worker-side ``diagnostic_stop_after`` stop stage (except ``report_validation``,
+    which runs the full probe and validates the report). The returned report is a
+    diagnostic artifact: it is ``DIAGNOSTIC_PASS`` / ``DIAGNOSTIC_FAIL`` /
+    ``FAIL_CLOSED``, is explicitly marked ``diagnostic_only``, is rejected by
+    ``verify_expected_pass_report``, and is never written to ``--report-out``.
+    """
+    require_windows_nt()
+    if not isinstance(stage, str) or stage not in DIAGNOSTIC_STAGE_NAMES:
+        raise ProtectedStagingError(
+            "invalid_diagnostic_stage", "Unsupported diagnostic stage."
+        )
+    if not isinstance(worker_password, str) or not worker_password:
+        raise ProtectedStagingError(
+            "empty_worker_password", "Interactive worker password must be non-empty."
+        )
+
+    domain, username = split_windows_account_spec(worker_account)
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+    verify_ntfs_volume_and_ancestors(ws_parent)
+    run_preflight_checks(
+        workspace_parent=ws_parent,
+        worker_account=worker_account,
+        worker_python=worker_python,
+        report_out=None,
+    )
+
+    stop_after = DIAGNOSTIC_STAGE_WORKER_STOP[stage]
+    workflow_id = f"diagnostic_{stage}"
+    pw_buf = ctypes.create_unicode_buffer(worker_password)
+    # Drop caller string reference locally and scrub pw_buf in finally!
+    del worker_password
+    h_worker_token = None
+    try:
+        custodian_tok = inspect_current_process_token()
+        h_worker_token = logon_worker_token_for_inspection(domain, username, pw_buf)
+        worker_tok = inspect_token_handle(h_worker_token)
+
+        tok_pol = evaluate_custodian_and_worker_tokens(custodian_tok, worker_tok)
+        if not tok_pol.ok:
+            raise ProtectedStagingError(
+                tok_pol.code or "token_policy_failed", tok_pol.detail
+            )
+
+        resolved_worker_py = _resolve_worker_python_executable(
+            h_worker_token, explicit_worker_python=worker_python
+        )
+        launcher = _build_worker_launcher(
+            domain=domain,
+            username=username,
+            pw_buf=pw_buf,
+            timeout_seconds=timeout_seconds,
+        )
+        session = execute_protected_stage_session(
+            workspace_parent=ws_parent,
+            stage_dir_name="synthetic_diagnostic_stage_v1",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=h_worker_token,
+            worker_launcher=launcher,
+            worker_python_exe=resolved_worker_py,
+            workflow_id=workflow_id,
+            diagnostic_stop_after=stop_after,
+        )
+        if stop_after is None:
+            diagnostic_ok = session.get("status") == "PASS"
+        else:
+            diagnostic_ok = session.get("status") == "DIAGNOSTIC_PASS"
+        report: dict[str, Any] = {
+            "schema_version": DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+            "overall_status": "DIAGNOSTIC_PASS" if diagnostic_ok else "DIAGNOSTIC_FAIL",
+            "stage": stage,
+            "diagnostic_only": True,
+            "workflow": workflow_id,
+            "worker_report_state": "valid" if diagnostic_ok else "failed",
+            "session": session,
+            "containment": session.get("resource_and_cleanup"),
+        }
+        if stage == "report_validation":
+            report["worker_report_validation"] = "PASS" if diagnostic_ok else "FAIL"
+        return report
+    except ProtectedStagingError as exc:
+        code = exc.code if _DIAGNOSTIC_CODE_RE.match(exc.code or "") else "diagnostic_stage_failed"
+        residual = {
+            "workflow": workflow_id,
+            "stage": _stage_for_error_code(code),
+        }
+        diagnostics = _bounded_diagnostics({**residual, **dict(exc.diagnostics)})
+        return {
+            "schema_version": DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+            "overall_status": "DIAGNOSTIC_FAIL",
+            "stage": stage,
+            "diagnostic_only": True,
+            "workflow": workflow_id,
+            "code": code,
+            "diagnostics": diagnostics,
+            "winerrors": list(exc.winerrors),
+        }
+    finally:
+        _zero_wchar_buffer(pw_buf)
+        close_win32_handle(h_worker_token)
+
+
 def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all") -> None:
     """Verify exact pass/fail invariants on a sanitized aggregate report."""
     assert_sanitized_report(report)
+    if report.get("diagnostic_only") is not None or report.get("diagnostic_stage") is not None:
+        raise ProtectedStagingError(
+            "diagnostic_report_rejected",
+            "Diagnostic reports never satisfy the PASS gate.",
+        )
     if report.get("schema_version") != AGGREGATE_REPORT_SCHEMA_VERSION:
         raise ProtectedStagingError("report_schema_mismatch", "Unexpected report schema.")
     if report.get("overall_status") != "PASS":
@@ -1879,6 +2429,61 @@ def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all")
         raise ProtectedStagingError("report_summary_mismatch", "Aggregate summary counts invalid.")
 
 
+def _forbidden_report_literals(args: argparse.Namespace) -> list[str]:
+    """Local identities/hostnames that must never appear in a printed report."""
+    literals: list[str] = []
+    account = getattr(args, "worker_account", None)
+    if isinstance(account, str):
+        leaf = account.replace("/", "\\").rsplit("\\", 1)[-1].strip()
+        if len(leaf) >= 3:
+            literals.append(leaf)
+    for env_key in ("USERNAME", "COMPUTERNAME", "USERDOMAIN"):
+        value = os.environ.get(env_key, "").strip()
+        if len(value) >= 3:
+            literals.append(value)
+    try:
+        node = platform.node().strip()
+        if len(node) >= 3:
+            literals.append(node)
+    except Exception:  # noqa: BLE001 - hostname lookup must never crash reporting
+        pass
+    return literals
+
+
+def _build_fail_closed_output(
+    exc: ProtectedStagingError, forbidden_literals: Sequence[str]
+) -> dict[str, Any]:
+    """Build the bounded sanitized FAIL_CLOSED output for a raised refusal."""
+    code = exc.code if _DIAGNOSTIC_CODE_RE.match(exc.code or "") else "protected_staging_failure"
+    failure: dict[str, Any] = {
+        "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+        "overall_status": "FAIL_CLOSED",
+        "code": code,
+    }
+    diagnostics = _bounded_diagnostics(exc.diagnostics) if exc.diagnostics else {}
+    if diagnostics:
+        failure["diagnostics"] = diagnostics
+    if exc.winerrors:
+        failure["winerrors"] = list(exc.winerrors)
+    try:
+        assert_sanitized_report(failure, forbidden_literals=forbidden_literals)
+    except ProtectedStagingError:
+        failure = {
+            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+            "overall_status": "FAIL_CLOSED",
+            "code": "diagnostic_report_failed_sanitization",
+        }
+    return failure
+
+
+def _read_worker_password(args: argparse.Namespace) -> str:
+    if args.password_stdin:
+        return sys.stdin.readline().rstrip("\r\n")
+    return getpass.getpass(
+        f"Enter password for disposable non-admin worker '{args.worker_account}' (not echoed/logged): "
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     for token in raw_argv:
@@ -1960,6 +2565,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional fresh non-existent path outside the repository to write the sanitized JSON report.",
     )
     parser.add_argument(
+        "--diagnostic-stage",
+        choices=DIAGNOSTIC_STAGE_NAMES,
+        default=None,
+        help=(
+            "Execute one bounded owner-local native diagnostic stage (interpreter_startup, "
+            "token_containment, script_spec_access, effective_access, permitted_reads, "
+            "positive_controls, denial_probes, report_validation) and exit. Diagnostic "
+            "reports are never written to --report-out and never satisfy a PASS gate."
+        ),
+    )
+    parser.add_argument(
         "--timeout-seconds",
         type=float,
         default=90.0,
@@ -1989,6 +2605,50 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--workspace-parent and --worker-account are required.",
             )
 
+        if args.diagnostic_stage is not None:
+            if args.report_out is not None:
+                refusal = {
+                    "schema_version": DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+                    "overall_status": "FAIL_CLOSED",
+                    "diagnostic_only": True,
+                    "stage": args.diagnostic_stage,
+                    "code": "diagnostic_report_out_prohibited",
+                }
+                print(json.dumps(refusal, sort_keys=True))
+                return 2
+            run_preflight_checks(
+                workspace_parent=args.workspace_parent,
+                worker_account=args.worker_account,
+                worker_python=args.worker_python,
+                report_out=None,
+            )
+            pw = _read_worker_password(args)
+            try:
+                diag_report = run_diagnostic_stage(
+                    stage=args.diagnostic_stage,
+                    workspace_parent=args.workspace_parent,
+                    worker_account=args.worker_account,
+                    worker_password=pw,
+                    worker_python=args.worker_python,
+                    timeout_seconds=args.timeout_seconds,
+                )
+            finally:
+                del pw
+            try:
+                assert_sanitized_report(
+                    diag_report, forbidden_literals=_forbidden_report_literals(args)
+                )
+            except ProtectedStagingError:
+                diag_report = {
+                    "schema_version": DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+                    "overall_status": "FAIL_CLOSED",
+                    "diagnostic_only": True,
+                    "stage": args.diagnostic_stage,
+                    "code": "diagnostic_report_failed_sanitization",
+                }
+            print(json.dumps(diag_report, sort_keys=True))
+            return 0 if diag_report.get("overall_status") == "DIAGNOSTIC_PASS" else 1
+
         if args.preflight_only:
             pre = run_preflight_checks(
                 workspace_parent=args.workspace_parent,
@@ -2011,12 +2671,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report_out=fresh_out_path,
         )
 
-        if args.password_stdin:
-            pw = sys.stdin.readline().rstrip("\r\n")
-        else:
-            pw = getpass.getpass(
-                f"Enter password for disposable non-admin worker '{args.worker_account}' (not echoed/logged): "
-            )
+        pw = _read_worker_password(args)
         report = run_all_protected_staging_verifications(
             workspace_parent=args.workspace_parent,
             worker_account=args.worker_account,
@@ -2044,11 +2699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(encoded)
         return 0
     except ProtectedStagingError as exc:
-        failure = {
-            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
-            "overall_status": "FAIL_CLOSED",
-            "code": exc.code,
-        }
+        failure = _build_fail_closed_output(exc, _forbidden_report_literals(args))
         print(json.dumps(failure, sort_keys=True))
         return 1
     except Exception:  # noqa: BLE001

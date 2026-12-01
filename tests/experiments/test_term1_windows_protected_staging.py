@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import io
 import json
 import os
 from pathlib import Path
@@ -47,6 +48,9 @@ from term1_ai_worker.verify_local_bundle import (
 )
 from term1_ai_worker.windows_protected_staging import (
     AGGREGATE_REPORT_SCHEMA_VERSION,
+    DIAGNOSTIC_REPORT_SCHEMA_VERSION,
+    DIAGNOSTIC_STAGE_NAMES,
+    DIAGNOSTIC_STAGE_WORKER_STOP,
     EXPECTED_ADVERSARIAL_CHECK_NAMES,
     MARKER_PROVENANCE_STATUS,
     REPO_ROOT,
@@ -56,6 +60,7 @@ from term1_ai_worker.windows_protected_staging import (
     execute_protected_stage_session,
     main as staging_cli_main,
     run_all_protected_staging_verifications,
+    run_diagnostic_stage,
     run_integrated_synthetic_bundle_staging_workflow,
     run_preflight_checks,
     verify_expected_pass_report,
@@ -106,11 +111,14 @@ from term1_ai_worker.windows_stage_worker_probe import (
     REQUIRED_POSITIVE_CONTROLS,
     WINERROR_ACCESS_DENIED,
     WINERROR_SHARING_VIOLATION,
+    WORKER_DIAGNOSTIC_SCHEMA_VERSION,
     WORKER_PROBE_SCHEMA_VERSION,
     WorkerProbeValidationError,
     compute_process_instance_commitment,
     compute_protected_identities_commitment,
+    inspect_untrusted_worker_failure_report,
     main as worker_probe_main,
+    validate_diagnostic_worker_probe_report,
     validate_worker_probe_report,
 )
 
@@ -2135,3 +2143,1095 @@ def test_native_windows_bundle_capture_and_protected_stage_copy(tmp_path: Path) 
             close_win32_handle(h)
         safe_remove_disposable_tree(stage_dir, custodian_sid=tok.user_sid)
         safe_remove_disposable_tree(fixture["root"], custodian_sid=tok.user_sid)
+
+
+# --------------------------------------------------------------------------- #
+# F05: Bounded Untrusted Worker Failure Diagnostics (absent/malformed/
+#      substituted/valid) & Owner-Local Diagnostic Staging Isolation
+# --------------------------------------------------------------------------- #
+
+
+def _install_simulated_ntfs_fakes(monkeypatch):
+    """Install cross-platform fakes emulating the simulated NTFS boundary."""
+    import term1_ai_worker.windows_protected_staging as wps
+    from term1_ai_worker.windows_stage_security import (
+        EffectiveAccessCheckResult,
+        HandleFileIdentity,
+    )
+
+    path_sddls: dict[Path, str] = {}
+    open_handles: dict[int, tuple[Path, bool]] = {}
+    state = {"next_handle": 100}
+
+    def _sddl_to_snapshot(sddl: str, is_dir: bool) -> HandleSecuritySnapshot:
+        has_worker = WORKER_SID in sddl
+        w_mask = WORKER_ALLOWED_DIR_MASK if is_dir else WORKER_ALLOWED_FILE_MASK
+        return _make_sealed_sd(
+            is_directory=is_dir,
+            include_worker=has_worker,
+            worker_mask=w_mask,
+        )
+
+    def _ident(p: Path, is_dir: bool) -> HandleFileIdentity:
+        st = p.lstat()
+        return HandleFileIdentity(
+            attributes=0x10 if is_dir else 0x01,
+            volume_serial=0xCAFE1234,
+            size_bytes=0 if is_dir else int(st.st_size),
+            link_count=int(st.st_nlink),
+            file_index_high=0,
+            file_index_low=int(st.st_ino),
+        )
+
+    def fake_mkdir(p: Path, sddl: str) -> None:
+        p.mkdir(parents=False, exist_ok=False)
+        path_sddls[p.resolve()] = sddl
+
+    def fake_write_file(
+        p: Path,
+        data: bytes,
+        *,
+        creation_sddl: str,
+        sealed_sddl: str,
+        expected_volume_serial: int,
+    ) -> HandleFileIdentity:
+        assert not p.exists()
+        p.write_bytes(data)
+        path_sddls[p.resolve()] = sealed_sddl
+        return _ident(p, False)
+
+    def fake_open_pin(
+        p: Path,
+        *,
+        is_directory: bool,
+        expected_volume_serial: int | None = None,
+        allow_write_dac: bool = False,
+    ) -> tuple[int, HandleFileIdentity]:
+        state["next_handle"] += 1
+        handle = state["next_handle"]
+        open_handles[handle] = (p.resolve(), is_directory)
+        return handle, _ident(p, is_directory)
+
+    def fake_close(h: Any) -> None:
+        if isinstance(h, int):
+            open_handles.pop(h, None)
+
+    def fake_inspect_sd(h: int) -> HandleSecuritySnapshot:
+        p, is_dir = open_handles[h]
+        return _sddl_to_snapshot(path_sddls[p], is_dir)
+
+    def fake_apply_sddl(h: int, sddl: str) -> None:
+        p, _ = open_handles[h]
+        path_sddls[p] = sddl
+
+    def fake_query_ident(h: int) -> HandleFileIdentity:
+        p, is_dir = open_handles[h]
+        return _ident(p, is_dir)
+
+    def fake_read_bytes(h: int) -> bytes:
+        p, _ = open_handles[h]
+        return p.read_bytes()
+
+    def fake_access_check(
+        raw_sd: bytes, worker_tok: Any, *, is_directory: bool
+    ) -> EffectiveAccessCheckResult:
+        m = WORKER_ALLOWED_DIR_MASK if is_directory else WORKER_ALLOWED_FILE_MASK
+        return EffectiveAccessCheckResult(
+            ok=True, granted_mask=m, denied_rights_verified=("all_forbidden_bits",)
+        )
+
+    def fake_junction(junc: Path, target: Path) -> None:
+        junc.symlink_to(target, target_is_directory=True)
+
+    monkeypatch.setattr(wps, "require_windows_nt", lambda: None)
+    monkeypatch.setattr(wps, "verify_ntfs_volume_and_ancestors", lambda p: 0xCAFE1234)
+    monkeypatch.setattr(wps, "create_fresh_protected_directory", fake_mkdir)
+    monkeypatch.setattr(wps, "write_exclusive_protected_file", fake_write_file)
+    monkeypatch.setattr(wps, "open_pinned_readonly_handle", fake_open_pin)
+    monkeypatch.setattr(wps, "close_win32_handle", fake_close)
+    monkeypatch.setattr(wps, "inspect_handle_security_descriptor", fake_inspect_sd)
+    monkeypatch.setattr(wps, "apply_sddl_to_handle", fake_apply_sddl)
+    monkeypatch.setattr(wps, "query_handle_file_identity", fake_query_ident)
+    monkeypatch.setattr(wps, "read_all_bytes_from_pinned_handle", fake_read_bytes)
+    monkeypatch.setattr(wps, "check_effective_access_with_token", fake_access_check)
+    monkeypatch.setattr(wps, "create_ntfs_junction", fake_junction)
+    return open_handles
+
+
+def _simulated_tokens() -> tuple[TokenIdentitySnapshot, TokenIdentitySnapshot]:
+    custodian_tok = _make_token(sid=CUSTODIAN_SID, account="LABHOST\\custodian-owner")
+    worker_tok = _make_token(sid=WORKER_SID, account="LABHOST\\cai-a1-stage-worker")
+    return custodian_tok, worker_tok
+
+
+def _failure_report_doc(
+    nonce: str,
+    *,
+    pid: int = DEFAULT_WORKER_PID,
+    creation_ft: int = DEFAULT_CREATION_FT,
+    error_code: str = "worker_live_token_policy_violation",
+    stage: str | None = "token_inspection",
+    item: str | None = None,
+    winerrors: tuple[int, ...] = (5,),
+    status: str = "FAIL",
+    commitment: str | None = None,
+) -> dict[str, Any]:
+    doc: dict[str, Any] = {
+        "schema_version": WORKER_PROBE_SCHEMA_VERSION,
+        "run_nonce": nonce,
+        "status": status,
+        "error_code": error_code,
+        "worker_pid": pid,
+        "winerrors": list(winerrors),
+        "worker_process_instance_commitment": (
+            commitment
+            if commitment is not None
+            else compute_process_instance_commitment(nonce, pid, creation_ft)
+        ),
+    }
+    if stage is not None:
+        doc["stage"] = stage
+    if item is not None:
+        doc["item"] = item
+    return doc
+
+
+def test_f05_untrusted_failure_report_classification() -> None:
+    nonce = "ab" * 24
+    base = dict(
+        expected_nonce=nonce,
+        custodian_pid=999,
+        expected_worker_pid=DEFAULT_WORKER_PID,
+        expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+    )
+    # Absent report is explicit, never silently ignored.
+    for raw in (None, b""):
+        summary = inspect_untrusted_worker_failure_report(raw, **base)
+        assert summary["report_state"] == "absent"
+    # Bounded size enforcement.
+    summary = inspect_untrusted_worker_failure_report(
+        b" " * 262_145, **base
+    )
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "report_bounds_exceeded"
+    # Garbage and non-object JSON.
+    for raw in (b"\x00\x01not-json", b"[1,2,3]", b'"string"'):
+        summary = inspect_untrusted_worker_failure_report(raw, **base)
+        assert summary["report_state"] == "malformed"
+    # Oversized nested payload with duplicate keys is rejected as malformed.
+    summary = inspect_untrusted_worker_failure_report(b'{"a":1,' + b'"b":2' * 20000 + b"}", **base)
+    assert summary["report_state"] in ("malformed",)
+    # Substituted: wrong nonce.
+    doc = _failure_report_doc(nonce)
+    doc["run_nonce"] = "cd" * 24
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "substituted"
+    assert summary["reason"] == "run_nonce_mismatch"
+    # Substituted: wrong launched PID binding.
+    doc = _failure_report_doc(nonce, pid=DEFAULT_WORKER_PID + 1, commitment=None)
+    doc["worker_process_instance_commitment"] = compute_process_instance_commitment(
+        nonce, DEFAULT_WORKER_PID + 1, DEFAULT_CREATION_FT
+    )
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "substituted"
+    # Substituted: wrong commitment for right PID.
+    doc = _failure_report_doc(nonce, commitment="0" * 24)
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "substituted"
+    assert summary["reason"] == "process_instance_mismatch"
+    # Substituted: PASS status under nonzero exit.
+    doc = _failure_report_doc(nonce, status="PASS")
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "substituted"
+    # Valid failure report with full process-instance binding.
+    doc = _failure_report_doc(nonce, winerrors=(5, 32))
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "valid"
+    assert summary["error_code"] == "worker_live_token_policy_violation"
+    assert summary["stage"] == "token_inspection"
+    assert summary["winerrors"] == [5, 32]
+    assert summary["process_instance_bound"] is True
+    # Commitment absent (worker could not compute it) still yields a valid but unbound report.
+    doc = _failure_report_doc(nonce)
+    del doc["worker_process_instance_commitment"]
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "valid"
+    assert summary["process_instance_bound"] is False
+    # Unknown allowlist violations are malformed, never echoed.
+    doc = _failure_report_doc(nonce, error_code="totally_made_up")
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "unknown_error_code"
+    doc = _failure_report_doc(nonce, stage="untrusted_stage")
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "unknown_stage"
+    doc = _failure_report_doc(nonce, item="not_an_allowed_item")
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "unknown_item"
+    # Win32 errors out of range are malformed.
+    doc = _failure_report_doc(nonce, winerrors=(-1,))
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "winerrors_invalid"
+    # Diagnostic markers are never accepted as probe failure reports.
+    doc = _failure_report_doc(nonce)
+    doc["diagnostic_only"] = True
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "malformed"
+    assert summary["reason"] == "diagnostic_report_rejected"
+
+
+def test_f05_failure_report_derives_failing_control_and_probe() -> None:
+    nonce = "cd" * 24
+    base = dict(
+        expected_nonce=nonce,
+        custodian_pid=999,
+        expected_worker_pid=DEFAULT_WORKER_PID,
+        expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+    )
+    doc, _ = _make_valid_worker_probe_doc(
+        nonce, worker_pid=DEFAULT_WORKER_PID, creation_ft=DEFAULT_CREATION_FT
+    )
+    doc["status"] = "FAIL"
+    doc["positive_controls"]["control_write_file"] = {"passed": False, "winerror": 87}
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "valid"
+    assert summary["error_code"] == "worker_positive_control_failed"
+    assert summary["stage"] == "positive_controls"
+    assert summary["item"] == "control_write_file"
+    assert summary["winerrors"] == [87]
+
+    doc, _ = _make_valid_worker_probe_doc(
+        nonce, worker_pid=DEFAULT_WORKER_PID, creation_ft=DEFAULT_CREATION_FT
+    )
+    doc["status"] = "FAIL"
+    doc["prohibited_mutations"]["deny_delete_staged_file"] = {
+        **doc["prohibited_mutations"]["deny_delete_staged_file"],
+        "denied": False,
+        "winerrors": [WINERROR_SHARING_VIOLATION, WINERROR_SHARING_VIOLATION],
+    }
+    summary = inspect_untrusted_worker_failure_report(json.dumps(doc).encode(), **base)
+    assert summary["report_state"] == "valid"
+    assert summary["error_code"] == "worker_denial_probe_not_denied"
+    assert summary["stage"] == "denial_probes"
+    assert summary["item"] == "deny_delete_staged_file"
+    assert summary["winerrors"] == [WINERROR_SHARING_VIOLATION, WINERROR_SHARING_VIOLATION]
+
+
+def test_f05_worker_probe_main_failure_reports_are_bounded_and_sanitized(
+    tmp_path: Path,
+) -> None:
+    nonce = "ef" * 24
+    spec_file = tmp_path / "spec.json"
+    rep_file = tmp_path / "rep.json"
+    spec_file.write_text(json.dumps({"run_nonce": nonce}), encoding="utf-8")
+    assert worker_probe_main(["--spec-file", str(spec_file), "--report-file", str(rep_file)]) == 1
+    normal = json.loads(rep_file.read_text(encoding="utf-8"))
+    assert normal["status"] == "FAIL"
+    assert str(tmp_path) not in rep_file.read_text(encoding="utf-8")
+    assert "\\" not in rep_file.read_text(encoding="utf-8")
+
+    diagnostic_spec = {"run_nonce": nonce, "diagnostic_stop_after": "denial_probes"}
+    spec_file.write_text(json.dumps(diagnostic_spec), encoding="utf-8")
+    assert worker_probe_main(["--spec-file", str(spec_file), "--report-file", str(rep_file)]) == 1
+    diag = json.loads(rep_file.read_text(encoding="utf-8"))
+    assert diag["schema_version"] == WORKER_DIAGNOSTIC_SCHEMA_VERSION
+    assert diag["diagnostic_only"] is True
+    assert diag["diagnostic_stage"] == "denial_probes"
+    assert diag["status"] == "DIAGNOSTIC_FAIL"
+    assert str(tmp_path) not in rep_file.read_text(encoding="utf-8")
+
+
+def test_f05_diagnostic_worker_report_validation_is_strict() -> None:
+    nonce = "12" * 24
+    prefix = ["script_spec_access", "token_inspection"]
+    good = {
+        "schema_version": WORKER_DIAGNOSTIC_SCHEMA_VERSION,
+        "run_nonce": nonce,
+        "status": "DIAGNOSTIC_PASS",
+        "diagnostic_only": True,
+        "diagnostic_stage": "token_inspection",
+        "completed_stages": prefix,
+        "worker_pid": DEFAULT_WORKER_PID,
+        "worker_process_instance_commitment": compute_process_instance_commitment(
+            nonce, DEFAULT_WORKER_PID, DEFAULT_CREATION_FT
+        ),
+    }
+    base = dict(
+        expected_nonce=nonce,
+        custodian_pid=999,
+        expected_worker_pid=DEFAULT_WORKER_PID,
+        expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+        expected_stage="token_inspection",
+    )
+    summary = validate_diagnostic_worker_probe_report(json.dumps(good).encode(), **base)
+    assert summary["status"] == "DIAGNOSTIC_PASS"
+    assert summary["process_instance_bound"] is True
+
+    with pytest.raises(WorkerProbeValidationError, match="diagnostic_stage_mismatch"):
+        validate_diagnostic_worker_probe_report(
+            json.dumps(good).encode(), **{**base, "expected_stage": "denial_probes"}
+        )
+    bad_completed = copy.deepcopy(good)
+    bad_completed["completed_stages"] = ["script_spec_access"]
+    with pytest.raises(WorkerProbeValidationError, match="diagnostic_completed_stages_invalid"):
+        validate_diagnostic_worker_probe_report(json.dumps(bad_completed).encode(), **base)
+    bad_commit = copy.deepcopy(good)
+    bad_commit["worker_process_instance_commitment"] = "0" * 24
+    with pytest.raises(WorkerProbeValidationError, match="process_instance_mismatch"):
+        validate_diagnostic_worker_probe_report(json.dumps(bad_commit).encode(), **base)
+    missing_commit = copy.deepcopy(good)
+    del missing_commit["worker_process_instance_commitment"]
+    with pytest.raises(WorkerProbeValidationError, match="process_instance_mismatch"):
+        validate_diagnostic_worker_probe_report(json.dumps(missing_commit).encode(), **base)
+    bad_code = {
+        **good,
+        "status": "DIAGNOSTIC_FAIL",
+        "completed_stages": [],
+        "error_code": "made_up_code",
+    }
+    with pytest.raises(WorkerProbeValidationError, match="unknown_error_code"):
+        validate_diagnostic_worker_probe_report(json.dumps(bad_code).encode(), **base)
+    bad_winerrors = {
+        **good,
+        "status": "DIAGNOSTIC_FAIL",
+        "completed_stages": [],
+        "error_code": "worker_denial_probe_not_denied",
+        "winerrors": [2**40],
+    }
+    with pytest.raises(WorkerProbeValidationError, match="winerrors_invalid"):
+        validate_diagnostic_worker_probe_report(json.dumps(bad_winerrors).encode(), **base)
+
+    # A diagnostic report is never a PASS probe report.
+    with pytest.raises(WorkerProbeValidationError, match="diagnostic_report_rejected"):
+        validate_worker_probe_report(
+            json.dumps(good).encode(),
+            expected_nonce=nonce,
+            custodian_pid=999,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment="0" * 24,
+        )
+
+
+def test_f05_diagnostic_aggregate_never_satisfies_pass_gate() -> None:
+    agg = _make_valid_aggregate_report()
+    agg["diagnostic_only"] = True
+    with pytest.raises(ProtectedStagingError, match="diagnostic_report_rejected"):
+        verify_expected_pass_report(agg, mode="all")
+    agg2 = _make_valid_aggregate_report()
+    agg2["diagnostic_stage"] = "denial_probes"
+    with pytest.raises(ProtectedStagingError, match="diagnostic_report_rejected"):
+        verify_expected_pass_report(agg2, mode="all")
+
+
+def test_f05_diagnostic_stage_map_covers_required_protocol() -> None:
+    assert DIAGNOSTIC_STAGE_NAMES == (
+        "interpreter_startup",
+        "token_containment",
+        "script_spec_access",
+        "effective_access",
+        "permitted_reads",
+        "positive_controls",
+        "denial_probes",
+        "report_validation",
+    )
+    assert set(DIAGNOSTIC_STAGE_WORKER_STOP) == set(DIAGNOSTIC_STAGE_NAMES)
+    assert DIAGNOSTIC_STAGE_WORKER_STOP["report_validation"] is None
+    assert DIAGNOSTIC_STAGE_WORKER_STOP["interpreter_startup"] == "script_spec_access"
+    for stage, stop in DIAGNOSTIC_STAGE_WORKER_STOP.items():
+        assert stop is None or stop in {
+            "script_spec_access",
+            "token_inspection",
+            "effective_access",
+            "permitted_reads",
+            "positive_controls",
+            "denial_probes",
+        }
+
+
+def test_f05_session_nonzero_exit_produces_sanitized_diagnostics_and_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    open_handles = _install_simulated_ntfs_fakes(monkeypatch)
+    custodian_tok, worker_tok = _simulated_tokens()
+
+    def failing_launcher(py_exe, probe_script, spec_file, report_file):
+        spec = json.loads(spec_file.read_text("utf-8"))
+        nonce = spec["run_nonce"]
+        raw = json.dumps(
+            _failure_report_doc(nonce, winerrors=(5,))
+        ).encode("utf-8")
+        report_file.write_bytes(raw)
+        return wps.WorkerExecutionResult(
+            exit_code=3,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=True,
+            job_bound_before_resume=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=raw,
+        )
+
+    with pytest.raises(ProtectedStagingError) as exc_info:
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_f05",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=failing_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+        )
+    exc = exc_info.value
+    assert exc.code == "worker_process_nonzero_exit"
+    assert exc.winerrors == (5,)
+    diag = exc.diagnostics
+    assert diag["workflow"] == "vertical_synthetic_staging"
+    assert diag["stage"] == "token_inspection"
+    assert diag["failure_code"] == "worker_live_token_policy_violation"
+    assert diag["worker_exit_code"] == 3
+    assert diag["worker_report_state"] == "valid"
+    assert diag["process_instance_bound"] is True
+    assert diag["containment"]["verified"] is True
+    assert diag["cleanup"]["open_handles_remaining"] == 0
+    assert diag["cleanup"]["pinned_handles_closed"] >= 1
+    assert diag["cleanup"]["disposable_tree_removed_verified"] is True
+    assert diag["cleanup"]["cleanup_ok"] is True
+    assert diag["cleanup"]["cleanup_error_count"] == 0
+    assert open_handles == {}
+    assert not list(tmp_path.glob("cai_a1_stage_*"))
+    serialized = json.dumps(diag, sort_keys=True)
+    assert str(tmp_path) not in serialized
+    assert "S-1-5-21" not in serialized
+
+
+def test_f05_session_missing_and_substituted_report_diagnostics(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    open_handles = _install_simulated_ntfs_fakes(monkeypatch)
+    custodian_tok, worker_tok = _simulated_tokens()
+
+    def missing_report_launcher(py_exe, probe_script, spec_file, report_file):
+        return wps.WorkerExecutionResult(
+            exit_code=1,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=True,
+            job_bound_before_resume=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=b"",
+            report_present=False,
+        )
+
+    with pytest.raises(ProtectedStagingError) as exc_info:
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_f05_missing",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=missing_report_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+        )
+    diag = exc_info.value.diagnostics
+    assert exc_info.value.code == "worker_process_nonzero_exit"
+    assert diag["worker_report_state"] == "absent"
+    assert "failure_code" not in diag
+    assert diag["cleanup"]["disposable_tree_removed_verified"] is True
+    assert open_handles == {}
+
+    def substituted_launcher(py_exe, probe_script, spec_file, report_file):
+        spec = json.loads(spec_file.read_text("utf-8"))
+        raw = json.dumps(_failure_report_doc("ff" * 24)).encode("utf-8")
+        report_file.write_bytes(raw)
+        return wps.WorkerExecutionResult(
+            exit_code=1,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=True,
+            job_bound_before_resume=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=raw,
+        )
+
+    with pytest.raises(ProtectedStagingError) as exc_info:
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_f05_subst",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=substituted_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+        )
+    diag = exc_info.value.diagnostics
+    assert diag["worker_report_state"] == "substituted"
+    assert "failure_code" not in diag
+    assert diag["cleanup"]["disposable_tree_removed_verified"] is True
+    assert open_handles == {}
+
+
+def test_f05_diagnostic_session_pass_fail_and_garbage(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    open_handles = _install_simulated_ntfs_fakes(monkeypatch)
+    custodian_tok, worker_tok = _simulated_tokens()
+    stop = "script_spec_access"
+
+    def make_diag_launcher(status: str, fields: Mapping[str, Any]):
+        def _launcher(py_exe, probe_script, spec_file, report_file):
+            spec = json.loads(spec_file.read_text("utf-8"))
+            nonce = spec["run_nonce"]
+            assert spec.get("diagnostic_stop_after") == stop
+            doc = {
+                "schema_version": WORKER_DIAGNOSTIC_SCHEMA_VERSION,
+                "run_nonce": nonce,
+                "status": status,
+                "diagnostic_only": True,
+                "diagnostic_stage": stop,
+                "completed_stages": (
+                    ["script_spec_access"] if status == "DIAGNOSTIC_PASS" else []
+                ),
+                "worker_pid": DEFAULT_WORKER_PID,
+                "worker_process_instance_commitment": compute_process_instance_commitment(
+                    nonce, DEFAULT_WORKER_PID, DEFAULT_CREATION_FT
+                ),
+            }
+            doc.update(fields)
+            raw = json.dumps(doc).encode("utf-8")
+            report_file.write_bytes(raw)
+            return wps.WorkerExecutionResult(
+                exit_code=0 if status == "DIAGNOSTIC_PASS" else 1,
+                worker_pid=DEFAULT_WORKER_PID,
+                worker_creation_filetime=DEFAULT_CREATION_FT,
+                created_suspended=True,
+                job_bound=True,
+                job_bound_before_resume=True,
+                descendants_terminated_verified=True,
+                active_job_processes_remaining=0,
+                raw_report_bytes=raw,
+            )
+
+        return _launcher
+
+    res = execute_protected_stage_session(
+        workspace_parent=tmp_path,
+        stage_dir_name="sim_stage_f05_diag_ok",
+        fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+        custodian_token=custodian_tok,
+        worker_token_snapshot=worker_tok,
+        worker_primary_token_handle=999,
+        worker_launcher=make_diag_launcher("DIAGNOSTIC_PASS", {}),
+        worker_python_exe=Path("/usr/bin/python3"),
+        workflow_id="diagnostic_script_spec_access",
+        diagnostic_stop_after=stop,
+    )
+    assert res["status"] == "DIAGNOSTIC_PASS"
+    assert res["diagnostic_only"] is True
+    assert res["diagnostic_stage"] == stop
+    assert res["resource_and_cleanup"]["cleanup_ok"] is True
+    assert res["resource_and_cleanup"]["open_handles_remaining"] == 0
+    assert "prohibited_mutations" not in json.dumps(res)
+    with pytest.raises(ProtectedStagingError, match="diagnostic_report_rejected"):
+        verify_expected_pass_report(res, mode="all")
+
+    res2 = execute_protected_stage_session(
+        workspace_parent=tmp_path,
+        stage_dir_name="sim_stage_f05_diag_fail",
+        fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+        custodian_token=custodian_tok,
+        worker_token_snapshot=worker_tok,
+        worker_primary_token_handle=999,
+        worker_launcher=make_diag_launcher(
+            "DIAGNOSTIC_FAIL",
+            {
+                "error_code": "worker_denial_probe_not_denied",
+                "stage": "denial_probes",
+                "item": "deny_delete_staged_file",
+                "winerrors": [WINERROR_ACCESS_DENIED, WINERROR_SHARING_VIOLATION],
+            },
+        ),
+        worker_python_exe=Path("/usr/bin/python3"),
+        workflow_id="diagnostic_script_spec_access",
+        diagnostic_stop_after=stop,
+    )
+    assert res2["status"] == "DIAGNOSTIC_FAIL"
+    assert res2["diagnostic_only"] is True
+    assert res2["stage_report"]["error_code"] == "worker_denial_probe_not_denied"
+    assert res2["stage_report"]["item"] == "deny_delete_staged_file"
+    assert res2["stage_report"]["winerrors"] == [
+        WINERROR_ACCESS_DENIED,
+        WINERROR_SHARING_VIOLATION,
+    ]
+    assert res2["resource_and_cleanup"]["cleanup_ok"] is True
+    assert open_handles == {}
+
+    def garbage_launcher(py_exe, probe_script, spec_file, report_file):
+        report_file.write_bytes(b"\x00not-a-report")
+        return wps.WorkerExecutionResult(
+            exit_code=1,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=True,
+            job_bound_before_resume=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=b"\x00not-a-report",
+        )
+
+    with pytest.raises(ProtectedStagingError) as exc_info:
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_f05_diag_garbage",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=garbage_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+            workflow_id="diagnostic_script_spec_access",
+            diagnostic_stop_after=stop,
+        )
+    assert exc_info.value.code == "worker_diagnostic_report_invalid"
+    assert exc_info.value.diagnostics["worker_report_state"] == "malformed"
+    assert exc_info.value.diagnostics["cleanup"]["disposable_tree_removed_verified"] is True
+    assert open_handles == {}
+
+
+def test_f05_containment_failure_diagnostics_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    open_handles = _install_simulated_ntfs_fakes(monkeypatch)
+    custodian_tok, worker_tok = _simulated_tokens()
+
+    def uncontained_launcher(py_exe, probe_script, spec_file, report_file):
+        spec = json.loads(spec_file.read_text("utf-8"))
+        nonce = spec["run_nonce"]
+        doc, _ = _make_valid_worker_probe_doc(
+            nonce,
+            file_count=len(spec["expected_files"]),
+            identities=spec["expected_object_identities"],
+        )
+        raw = json.dumps(doc).encode("utf-8")
+        report_file.write_bytes(raw)
+        return wps.WorkerExecutionResult(
+            exit_code=0,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=False,
+            job_bound_before_resume=False,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=raw,
+        )
+
+    with pytest.raises(ProtectedStagingError) as exc_info:
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_f05_uncontained",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=uncontained_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+        )
+    exc = exc_info.value
+    assert exc.code == "worker_containment_unverified"
+    assert exc.diagnostics["stage"] == "worker_launch_containment"
+    assert exc.diagnostics["containment"]["verified"] is False
+    assert exc.diagnostics["containment"]["job_bound"] is False
+    assert exc.diagnostics["cleanup"]["disposable_tree_removed_verified"] is True
+    assert open_handles == {}
+
+
+def test_f05_fail_closed_cli_output_includes_only_sanitized_diagnostics(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    monkeypatch.setattr(wps, "run_preflight_checks", lambda **kw: {"preflight_status": "PASS"})
+    monkeypatch.setenv("USERNAME", "zzqyywxxx")
+    monkeypatch.setenv("COMPUTERNAME", "qqwnnxzzz")
+    monkeypatch.setattr(wps.platform, "node", lambda: "nnnwwqzzzz")
+
+    secret_detail = r"secret detail C:\Users\custodian-owner\AppData\secret.txt S-1-5-21-111-222-333-1001"
+
+    def boom(**kw):
+        raise ProtectedStagingError(
+            "worker_process_nonzero_exit",
+            secret_detail,
+            diagnostics={
+                "workflow": "vertical_synthetic_staging",
+                "stage": "worker_execution",
+                "worker_exit_code": 4,
+                "worker_report_state": "absent",
+                "containment": {
+                    "verified": True,
+                    "created_suspended": True,
+                    "job_bound": True,
+                    "job_bound_before_resume": True,
+                    "descendants_terminated_verified": True,
+                    "active_job_processes_remaining": 0,
+                },
+                "cleanup": {
+                    "pinned_handles_closed": 12,
+                    "open_handles_remaining": 0,
+                    "disposable_tree_removed_verified": True,
+                    "cleanup_ok": True,
+                    "cleanup_error_count": 0,
+                },
+            },
+            winerrors=(5,),
+        )
+
+    monkeypatch.setattr(wps, "run_all_protected_staging_verifications", boom)
+    monkeypatch.setattr("sys.stdin", io.StringIO("not-echoed-password\n"))
+    rc = staging_cli_main(
+        [
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "LABHOST\\custodian-owner",
+            "--worker-python",
+            str(tmp_path / "python.exe"),
+            "--password-stdin",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    parsed = json.loads(out)
+    assert parsed["overall_status"] == "FAIL_CLOSED"
+    assert parsed["code"] == "worker_process_nonzero_exit"
+    assert parsed["diagnostics"]["worker_exit_code"] == 4
+    assert parsed["diagnostics"]["worker_report_state"] == "absent"
+    assert parsed["diagnostics"]["containment"]["verified"] is True
+    assert parsed["diagnostics"]["cleanup"]["disposable_tree_removed_verified"] is True
+    assert parsed["winerrors"] == [5]
+    # The worker-controlled/detail text and machine-identifying literals never print.
+    assert "secret detail" not in out
+    assert "AppData" not in out
+    assert "S-1-5-21" not in out
+    assert "custodian-owner" not in out
+    assert "not-echoed-password" not in out
+
+
+def test_f05_fail_closed_cli_falls_back_when_diagnostics_unsanitizable(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    monkeypatch.setattr(wps, "run_preflight_checks", lambda **kw: {"preflight_status": "PASS"})
+    monkeypatch.setenv("USERNAME", "zzqyywxxx")
+    monkeypatch.setenv("COMPUTERNAME", "qqwnnxzzz")
+    monkeypatch.setattr(wps.platform, "node", lambda: "nnnwwqzzzz")
+
+    def boom(**kw):
+        raise ProtectedStagingError(
+            "worker_process_nonzero_exit",
+            "detail",
+            diagnostics={"failing_item": "custodian-owner"},
+        )
+
+    monkeypatch.setattr(wps, "run_all_protected_staging_verifications", boom)
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    rc = staging_cli_main(
+        [
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "LABHOST\\custodian-owner",
+            "--password-stdin",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    parsed = json.loads(out)
+    assert parsed["overall_status"] == "FAIL_CLOSED"
+    assert parsed["code"] == "diagnostic_report_failed_sanitization"
+    assert "custodian-owner" not in out
+
+
+def test_f05_fail_closed_cli_minimal_without_diagnostics(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    monkeypatch.setattr(wps, "run_preflight_checks", lambda **kw: {"preflight_status": "PASS"})
+
+    def boom(**kw):
+        raise ProtectedStagingError("preexisting_code", "detail that must not print")
+
+    monkeypatch.setattr(wps, "run_all_protected_staging_verifications", boom)
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    rc = staging_cli_main(
+        [
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "cai-a1-stage-worker",
+            "--password-stdin",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 1
+    parsed = json.loads(out)
+    assert parsed == {
+        "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+        "overall_status": "FAIL_CLOSED",
+        "code": "preexisting_code",
+    }
+    assert "detail that must not print" not in out
+
+
+def test_f05_diagnostic_cli_refuses_report_out(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    out_path = tmp_path / "must_not_exist.json"
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    rc = staging_cli_main(
+        [
+            "--diagnostic-stage",
+            "interpreter_startup",
+            "--report-out",
+            str(out_path),
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "cai-a1-stage-worker",
+            "--password-stdin",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    assert out["code"] == "diagnostic_report_out_prohibited"
+    assert out["diagnostic_only"] is True
+    assert not out_path.exists()
+
+
+def test_f05_diagnostic_cli_fails_closed_without_windows(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    if os.name == "nt":
+        pytest.skip("non-Windows refusal check only")
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    rc = staging_cli_main(
+        [
+            "--diagnostic-stage",
+            "token_containment",
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "cai-a1-stage-worker",
+            "--password-stdin",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert out["overall_status"] == "FAIL_CLOSED"
+    assert out["code"] == "windows_required"
+
+
+def test_f05_run_diagnostic_stage_mapping_and_fail_closed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    monkeypatch.setattr(wps, "require_windows_nt", lambda: None)
+    monkeypatch.setattr(wps, "verify_ntfs_volume_and_ancestors", lambda p: 0xCAFE1234)
+    monkeypatch.setattr(wps, "run_preflight_checks", lambda **kw: {"preflight_status": "PASS"})
+    monkeypatch.setattr(
+        wps,
+        "inspect_current_process_token",
+        lambda: _make_token(sid=CUSTODIAN_SID, account="LABHOST\\custodian-owner"),
+    )
+    monkeypatch.setattr(wps, "close_win32_handle", lambda h: None)
+    monkeypatch.setattr(
+        wps, "logon_worker_token_for_inspection", lambda d, u, pw: object()
+    )
+    monkeypatch.setattr(
+        wps,
+        "inspect_token_handle",
+        lambda h: _make_token(sid=WORKER_SID, account="LABHOST\\cai-a1-stage-worker"),
+    )
+    monkeypatch.setattr(
+        wps,
+        "evaluate_custodian_and_worker_tokens",
+        lambda c, w: type("TokDecision", (), {"ok": True, "code": None, "detail": ""})(),
+    )
+    monkeypatch.setattr(
+        wps,
+        "_resolve_worker_python_executable",
+        lambda h, explicit_worker_python=None: Path("/fake/machine-wide/python.exe"),
+    )
+    called: dict[str, Any] = {}
+
+    def fake_session(**kwargs):
+        called.update(kwargs)
+        if kwargs.get("diagnostic_stop_after") is None:
+            return {
+                "status": "PASS",
+                "resource_and_cleanup": {"cleanup_ok": True, "open_handles_remaining": 0},
+            }
+        return {
+            "status": "DIAGNOSTIC_PASS",
+            "diagnostic_only": True,
+            "resource_and_cleanup": {"cleanup_ok": True, "open_handles_remaining": 0},
+        }
+
+    monkeypatch.setattr(wps, "execute_protected_stage_session", fake_session)
+    res = run_diagnostic_stage(
+        stage="permitted_reads",
+        workspace_parent=tmp_path,
+        worker_account="cai-a1-stage-worker",
+        worker_password="pw",
+    )
+    assert res["overall_status"] == "DIAGNOSTIC_PASS"
+    assert res["diagnostic_only"] is True
+    assert res["stage"] == "permitted_reads"
+    assert res["schema_version"] == DIAGNOSTIC_REPORT_SCHEMA_VERSION
+    assert called["diagnostic_stop_after"] == "permitted_reads"
+    assert called["workflow_id"] == "diagnostic_permitted_reads"
+
+    res2 = run_diagnostic_stage(
+        stage="report_validation",
+        workspace_parent=tmp_path,
+        worker_account="cai-a1-stage-worker",
+        worker_password="pw",
+    )
+    assert called["diagnostic_stop_after"] is None
+    assert res2["overall_status"] == "DIAGNOSTIC_PASS"
+    assert called["workflow_id"] == "diagnostic_report_validation"
+
+    def boom_session(**kwargs):
+        raise ProtectedStagingError(
+            "worker_process_nonzero_exit",
+            "detail that must not leak",
+            diagnostics={
+                "workflow": "diagnostic_denial_probes",
+                "stage": "worker_execution",
+                "worker_exit_code": 3,
+                "worker_report_state": "valid",
+                "failure_code": "worker_denial_probe_not_denied",
+                "failing_item": "deny_delete_staged_file",
+                "containment": {"verified": True},
+                "cleanup": {"disposable_tree_removed_verified": True, "cleanup_ok": True},
+            },
+            winerrors=(5,),
+        )
+
+    monkeypatch.setattr(wps, "execute_protected_stage_session", boom_session)
+    res3 = run_diagnostic_stage(
+        stage="denial_probes",
+        workspace_parent=tmp_path,
+        worker_account="cai-a1-stage-worker",
+        worker_password="pw",
+    )
+    assert res3["overall_status"] == "DIAGNOSTIC_FAIL"
+    assert res3["diagnostic_only"] is True
+    assert res3["code"] == "worker_process_nonzero_exit"
+    assert res3["winerrors"] == [5]
+    assert res3["diagnostics"]["failing_item"] == "deny_delete_staged_file"
+    assert res3["diagnostics"]["cleanup"]["disposable_tree_removed_verified"] is True
+    assert "detail that must not leak" not in json.dumps(res3, sort_keys=True)
+
+
+def test_f05_diagnostic_cli_runs_stage_and_sanitizes(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import term1_ai_worker.windows_protected_staging as wps
+
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    monkeypatch.setattr(wps, "require_windows_nt", lambda: None)
+    monkeypatch.setattr(wps, "verify_ntfs_volume_and_ancestors", lambda p: 0xCAFE1234)
+    monkeypatch.setattr(wps, "run_preflight_checks", lambda **kw: {"preflight_status": "PASS"})
+    monkeypatch.setattr(
+        wps,
+        "inspect_current_process_token",
+        lambda: _make_token(sid=CUSTODIAN_SID, account="LABHOST\\custodian-owner"),
+    )
+    monkeypatch.setattr(wps, "close_win32_handle", lambda h: None)
+    monkeypatch.setattr(wps, "logon_worker_token_for_inspection", lambda d, u, pw: object())
+    monkeypatch.setattr(
+        wps,
+        "inspect_token_handle",
+        lambda h: _make_token(sid=WORKER_SID, account="LABHOST\\cai-a1-stage-worker"),
+    )
+    monkeypatch.setattr(
+        wps,
+        "evaluate_custodian_and_worker_tokens",
+        lambda c, w: type("TokDecision", (), {"ok": True, "code": None, "detail": ""})(),
+    )
+    monkeypatch.setattr(
+        wps,
+        "_resolve_worker_python_executable",
+        lambda h, explicit_worker_python=None: Path("/fake/python.exe"),
+    )
+
+    def fake_session(**kwargs):
+        return {
+            "status": "DIAGNOSTIC_PASS",
+            "diagnostic_only": True,
+            "diagnostic_stage": "token_inspection",
+            "resource_and_cleanup": {"cleanup_ok": True, "open_handles_remaining": 0},
+        }
+
+    monkeypatch.setattr(wps, "execute_protected_stage_session", fake_session)
+    monkeypatch.setenv("USERNAME", "zzqyywxxx")
+    monkeypatch.setenv("COMPUTERNAME", "qqwnnxzzz")
+    monkeypatch.setattr(wps.platform, "node", lambda: "nnnwwqzzzz")
+    monkeypatch.setattr("sys.stdin", io.StringIO("pw\n"))
+    rc = staging_cli_main(
+        [
+            "--diagnostic-stage",
+            "token_containment",
+            "--workspace-parent",
+            str(ws),
+            "--worker-account",
+            "cai-a1-stage-worker",
+            "--password-stdin",
+        ]
+    )
+    out = capsys.readouterr().out
+    parsed = json.loads(out)
+    assert rc == 0
+    assert parsed["overall_status"] == "DIAGNOSTIC_PASS"
+    assert parsed["diagnostic_only"] is True
+    assert parsed["stage"] == "token_containment"
+    assert "cai-a1-stage-worker" not in out

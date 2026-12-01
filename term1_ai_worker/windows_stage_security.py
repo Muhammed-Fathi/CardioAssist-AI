@@ -214,12 +214,25 @@ IO_REPARSE_TAG_MOUNT_POINT: Final[int] = 0xA0000003
 
 
 class ProtectedStagingError(RuntimeError):
-    """Fail-closed error carrying a stable machine-readable refusal code."""
+    """Fail-closed error carrying a stable machine-readable refusal code and sanitized diagnostics."""
 
-    def __init__(self, code: str, detail: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        detail: str = "",
+        *,
+        diagnostics: Mapping[str, Any] | None = None,
+        winerrors: Sequence[int] = (),
+    ) -> None:
         super().__init__(f"{code}: {detail}" if detail else code)
         self.code = code
         self.detail = detail or code
+        self.winerrors: tuple[int, ...] = tuple(
+            int(w)
+            for w in winerrors
+            if type(w) is int and -0x80000000 <= w <= 0xFFFFFFFF
+        )[:32]
+        self.diagnostics: dict[str, Any] = dict(diagnostics) if diagnostics else {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1338,10 +1351,11 @@ def inspect_current_process_token() -> TokenIdentitySnapshot:
         TOKEN_QUERY | TOKEN_DUPLICATE,
         ctypes.byref(token),
     ):
-        err = ctypes.get_last_error()
+        err = _last_winerror()
         raise ProtectedStagingError(
             "open_process_token_failed",
             f"OpenProcessToken failed (winerr={err}).",
+            winerrors=(err,),
         )
     try:
         return inspect_token_handle(token)
@@ -1371,10 +1385,11 @@ def logon_worker_token_for_inspection(
             ctypes.byref(token),
         ):
             return token
-    err = ctypes.get_last_error()
+    err = _last_winerror()
     raise ProtectedStagingError(
         "worker_logon_failed",
         f"LogonUserW failed for restricted worker identity (winerr={err}).",
+        winerrors=(err,),
     )
 
 
@@ -2204,6 +2219,7 @@ def run_process_with_logon(
         raise ProtectedStagingError(
             "job_object_create_failed",
             f"CreateJobObjectW failed (winerr={err}).",
+            winerrors=(err,),
         )
 
     pi = api["PROCESS_INFORMATION"]()
@@ -2224,6 +2240,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "job_accounting_query_failed",
                 f"QueryInformationJobObject failed (winerr={err_q}).",
+                winerrors=(err_q,),
             )
         return int(acct.TotalProcesses), int(acct.ActiveProcesses)
 
@@ -2247,6 +2264,7 @@ def run_process_with_logon(
                 raise ProtectedStagingError(
                     "job_terminate_failed",
                     f"TerminateJobObject failed (winerr={err_tj}).",
+                    winerrors=(err_tj,),
                 )
         if process_created and pi.hProcess:
             if kernel32.WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0:
@@ -2276,6 +2294,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "job_object_config_failed",
                 f"SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (winerr={err}).",
+                winerrors=(err,),
             )
 
         # 2. Launch worker with CREATE_SUSPENDED so it cannot execute before Job assignment.
@@ -2315,10 +2334,12 @@ def run_process_with_logon(
                     "seclogon_service_disabled",
                     "Windows Secondary Logon service (seclogon) is disabled (winerr=1058); "
                     "enable seclogon ('sc.exe config seclogon start= demand').",
+                    winerrors=(1058,),
                 )
             raise ProtectedStagingError(
                 "worker_process_launch_failed",
                 f"CreateProcessWithLogonW(CREATE_SUSPENDED) failed (winerr={last_err}).",
+                winerrors=(last_err,),
             )
 
         child_pid = int(pi.dwProcessId)
@@ -2345,6 +2366,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "worker_process_times_failed",
                 f"GetProcessTimes failed on suspended worker (winerr={err}).",
+                winerrors=(err,),
             )
         creation_filetime = (
             (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
@@ -2357,6 +2379,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "job_object_assign_failed",
                 f"AssignProcessToJobObject failed on suspended worker (winerr={err}).",
+                winerrors=(err,),
             )
         job_assigned = True
 
@@ -2376,6 +2399,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "worker_thread_resume_failed",
                 f"ResumeThread failed after Job assignment (winerr={err}).",
+                winerrors=(err,),
             )
         if prev_suspend != 1:
             _terminate_and_verify_cleanup(126)
@@ -2392,6 +2416,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "worker_process_timeout",
                 f"Restricted worker process timed out after {timeout_seconds}s; job terminated and verified.",
+                winerrors=(WAIT_TIMEOUT,),
             )
         if wait_rc != WAIT_OBJECT_0:
             err = _last_winerror()
@@ -2399,6 +2424,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "worker_process_wait_failed",
                 f"WaitForSingleObject returned {wait_rc} (winerr={err}).",
+                winerrors=(err,),
             )
 
         exit_code = wintypes.DWORD(1)
@@ -2408,6 +2434,7 @@ def run_process_with_logon(
             raise ProtectedStagingError(
                 "worker_exit_code_unavailable",
                 f"GetExitCodeProcess failed (winerr={err}).",
+                winerrors=(err,),
             )
 
         # Ensure any descendant processes spawned inside the job are terminated and drained!
@@ -2418,6 +2445,7 @@ def run_process_with_logon(
                 raise ProtectedStagingError(
                     "job_terminate_failed",
                     f"TerminateJobObject for lingering descendants failed (winerr={err}).",
+                    winerrors=(err,),
                 )
             total_procs, active_procs = _wait_job_drained()
 
