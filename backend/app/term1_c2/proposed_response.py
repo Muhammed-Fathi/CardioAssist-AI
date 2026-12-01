@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 
 from .worker import FIELDS, HEX, _reject_constant, _unique, validate_request
 from .worker_client import BINDING_FIELDS, RESPONSE_CAP, assert_response_binding
@@ -122,13 +123,76 @@ def _scientific(doc):
         raise ValueError('invalid_response')
 
 
+DIR_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{1,127}\Z')
+
+
+def _expected_identity_shape(expected_identity):
+    """Shape check for caller-supplied expected identity boundaries.
+
+    Never relaxes the operational historical boundary: the operational validator
+    pins the exact IDENTITY literals. This check exists so a caller may supply
+    an isolated expected-identity boundary derived from an independently
+    authenticated artifact (for example the A1.3 synthetic actual-artifact
+    integration boundary). It enforces only structural invariants and the two
+    literals that are never negotiable; every other field is compared exactly
+    against the caller's boundary.
+    """
+    if type(expected_identity) is not dict or set(expected_identity) != set(IDENTITY):
+        raise ValueError('invalid_expected_identity')
+    if expected_identity['serving_eligibility'] != IDENTITY['serving_eligibility']:
+        raise ValueError('invalid_expected_identity')  # RESEARCH_ONLY only, ever
+    if expected_identity['clinical_use_authorized'] is not False:
+        raise ValueError('invalid_expected_identity')  # False only, ever
+    for field in ('model_id', 'model_version', 'protocol_id', 'execution_profile',
+                  'bundle_dir_name', 'manifest_sha256', 'source_sha256'):
+        if type(expected_identity[field]) is not str or not expected_identity[field]:
+            raise ValueError('invalid_expected_identity')
+    for field in ('manifest_sha256', 'source_sha256'):
+        if not HEX.fullmatch(expected_identity[field]):
+            raise ValueError('invalid_expected_identity')
+    if DIR_NAME.fullmatch(expected_identity['bundle_dir_name']) is None:
+        raise ValueError('invalid_expected_identity')
+    return expected_identity
+
+
 def validate_synthetic_response(request, response_bytes, *, trusted_sibling_sha256s, trusted_calibration):
     """Validate proposed wire response and map result fields; never authorize.
 
     request must originate from a locally verified stored snapshot and live CAS
     state; this pure function cannot check DB snapshot, consent, lease or replay.
     Caller must recheck all those atomically at completion if ever authorized.
+
+    Operational historical boundary: pins the exact IDENTITY literals (D-047
+    0.2.0 / CAI-D047-CLEVELAND-EXPLORATORY-V1). Callers proving artifact EVIDENCE
+    for any other artifact must use validate_synthetic_response_against_expected_identity
+    with a boundary derived from an independently authenticated capture — never
+    by weakening this validator.
     """
+    return _validate(request, response_bytes,
+                     trusted_sibling_sha256s=trusted_sibling_sha256s,
+                     trusted_calibration=trusted_calibration,
+                     expected_identity=IDENTITY)
+
+
+def validate_synthetic_response_against_expected_identity(request, response_bytes, *, trusted_sibling_sha256s,
+                                                          trusted_calibration, expected_identity):
+    """Isolated expected-identity boundary for actual artifact integration.
+
+    Identical validation semantics to the operational validator, except the
+    expected artifact identity (bundle name, manifest/source digests, model
+    id/version, protocol, execution profile) is caller-supplied and strict-shaped
+    via _expected_identity_shape. The caller is responsible for deriving every
+    value from an independently authenticated capture; this function neither
+    loads nor authenticates anything by itself.
+    """
+    _expected_identity_shape(expected_identity)
+    return _validate(request, response_bytes,
+                     trusted_sibling_sha256s=trusted_sibling_sha256s,
+                     trusted_calibration=trusted_calibration,
+                     expected_identity=expected_identity)
+
+
+def _validate(request, response_bytes, *, trusted_sibling_sha256s, trusted_calibration, expected_identity):
     try:
         validated_request = validate_request(canonical(request))
         if type(response_bytes) is not bytes or len(response_bytes) > RESPONSE_CAP:
@@ -150,7 +214,7 @@ def validate_synthetic_response(request, response_bytes, *, trusted_sibling_sha2
             raise ValueError('invalid_response')
         if status != 'PENDING_REVIEW' or doc['reason_code'] is not None:
             raise ValueError('invalid_response')
-        for field, expected in IDENTITY.items():
+        for field, expected in expected_identity.items():
             if type(doc[field]) is not type(expected) or doc[field] != expected:
                 raise ValueError('invalid_response')
         _keys(trusted_sibling_sha256s, SIBLINGS)
@@ -164,7 +228,7 @@ def validate_synthetic_response(request, response_bytes, *, trusted_sibling_sha2
                for key, value in trusted_calibration.items()):
             raise ValueError('invalid_response')
         stored = {key: validated_request[key] for key in BINDING_FIELDS if key not in ('fence_token', 'worker_id')}
-        stored.update({key: doc[key] for key in IDENTITY})
+        stored.update({key: doc[key] for key in IDENTITY})  # keys identical across boundaries
         stored.update({key: doc[key] for key in SCORES})
         stored.update({target: doc[source] for source, target in RENAMED.items()})
         stored['lime_status'] = doc['lime_status']

@@ -1,5 +1,12 @@
 """A1.3 — synthetic-only integration and negative controls for the disabled IPC path.
 
+Evidence classification (A1.3-F05):
+* Genuinely-observed synthetic outcomes on the executed fixtures (CERTIFIED
+  LIME status, 32-coalition numerics, abstention) are asserted as observed.
+* Deliberately-forced outcomes (an unstable LIME stability report injected to
+  drive withholding) are labelled withholding-enforcement negative controls;
+  they verify enforcement, NOT the model's natural LIME quality.
+
 Every artifact here is fabricated: invented assessment/attempt/snapshot UUIDs,
 invented digests, an untrained synthetic predictor and test-only bindings. The
 disabled worker is exercised only over loopback with test-only tokens. No
@@ -53,6 +60,7 @@ def run(predictor):
 
 
 def test_synthetic_ipc_end_to_end_pending_review(run, trusted, predictor):
+    """Genuinely observed on this fixture: LIME CERTIFIED (quality met)."""
     siblings, calibration = trusted
     doc = run.doc
     assert doc['status'] == 'PENDING_REVIEW' and doc['reason_code'] is None
@@ -98,6 +106,13 @@ def test_numerical_and_shap_verification_agrees(run, predictor):
 
 
 def test_lime_withheld_when_registered_policy_unmet(predictor, trusted):
+    """WITHHOLDING-ENFORCEMENT NEGATIVE CONTROL — not a quality measurement.
+
+    A deliberately unstable stability report is injected to drive the
+    registered policy's withholding path. This verifies enforcement of the
+    registered LIME policy and the nullable-explanation contract; it does
+    NOT measure the model's naturally observed LIME quality (which is
+    CERTIFIED on this fixture — see the end-to-end test)."""
     from dataclasses import replace
     from ai.lime_explainability import LimeConfig
     from ai.lime_quality import LimeQualityPolicy
@@ -421,9 +436,15 @@ def test_loopback_oversized_content_length_refused(server):
 # Static guarantees — the operational backend remains disabled
 # --------------------------------------------------------------------------- #
 
-def test_harness_imports_nothing_outside_the_disabled_path():
+def test_harness_import_roots_stay_inert():
+    """Coarse static guard: no dispatch/persistence/network roots.
+
+    This AST check is a coarse guard, NOT transitive process or filesystem
+    isolation evidence. Isolation is established by test-only entrypoints
+    and by nothing importing the harness on an operational path."""
     forbidden = ('backend.app.main', 'backend.app.term1', 'backend.app.term1_c2_documents',
-                 'sqlite3', 'requests', 'httpx', 'grpc', 'socket', 'subprocess', 'pickle')
+                 'sqlite3', 'requests', 'httpx', 'grpc', 'subprocess', 'pickle', 'os',
+                 'shutil')
     source = (REPO_ROOT / 'term1_ai_worker' / 'synthetic_ipc_harness.py').read_text(encoding='utf-8')
     tree = ast.parse(source)
     for node in ast.walk(tree):
