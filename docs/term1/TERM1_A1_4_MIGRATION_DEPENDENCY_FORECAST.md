@@ -1,161 +1,103 @@
-# Term 1 A1.4 — Migration dependency forecast vs Arena 2 C3 (readiness only)
+# Term 1 A1.4 — Migration dependency forecast vs Arena 2 C3 (readiness only) · A1.2-R1 revised
 
 - **Date:** 2026-12-01 (UTC) · **Branch:** `arena/86a17d3f-cardioassist-ai`
-- **Status:** `FORECAST_ONLY` — authorizes nothing, reserves nothing, implements nothing
-- **Source of Arena 2 state:** `arena/4cda2423-cardioassist-ai`, FETCH_HEAD `409f1401065aba19e1ed5f0a6aa6731f472d9937`
-  (`docs: publish C3 readiness CP01-R1`, the only commit ahead of the accepted C2 baseline
-  `070aff26aaadf58757c10b2902f655d8feae26b7`); C2 baseline tree `68d238dea2a1ad01adc1768e9f5c75029712a559`.
-  This forecast reads the published CP01-R1 readiness packet only; it does not edit it, and it does
-  not inspect C3 candidate code beyond the published contract/schema inventory. C3 implementation
-  remains unauthorized (`READINESS_ONLY`).
-- **Purpose:** give Central Engineering the A1-side facts needed to answer CP01-R1 open decision
-  **CE-C3-R1-04 — order C3 migration against future A1 activation/persistence DDL**, and to
-  pre-agree the linear chain and ownership boundaries before either side authors any revision.
+- **Status:** `FORECAST_ONLY` — authorizes nothing, reserves nothing, implements nothing. **Supersedes the 2026-12-01 A1.2 publication's Scenario-N-as-default recommendation, which Central Engineering declined to accept (A1.2-R1/F07).**
+- **Source of Arena 2 state:** `arena/4cda2423-cardioassist-ai`, FETCH_HEAD `409f1401065aba19e1ed5f0a6aa6731f472d9937`; C3 remains `READINESS_ONLY`.
+- **Verified against:** this repository's `backend/app/storage/database.py` (read for A1.2-R1/F07) and the accepted, uneditable migrations `20261017_01` … `20261128_08` (single head).
 
 ---
 
-## 1. Direct answer
+## 0. Why this revision exists
 
-1. **The A1 workstream as it exists today requires NO Alembic revision.** A1.1 (all rounds) and the
-   A1.2 conditional architecture are pure verification code: no new tables, columns, constraints or
-   triggers; no reads or writes of any database; runtime persistence is `NONE`. PR #150's path
-   inventory contains no `backend/migrations/**` path (consistent with the C3 packet's CE-C3-R1-09
-   observation, which the owner re-verified at `a43c063bc8cbc48cc053dcd403a66e632ead5e61`).
-2. **Durable activation/publication for A3 is, under the currently leading proposal (R3), NOT an
-   Alembic revision at all.** `TERM1_A1_R3_EXACT_ACTIVATION_PROPOSAL.md` §"Exact proposed state DDL
-   and triggers" creates `a3_activation_state` + its guard triggers and replaces
-   `tr_result_insert_forbidden` with `tr_result_insert_a3_guard` **inside the offline, explicit,
-   separately authorized activation transaction** — never via `alembic upgrade`, startup, HTTP, or
-   any normal application path. If CE ratifies that design, the Alembic graph is unchanged by A3.
-3. **A different, explicitly unratified alternative exists** in
-   `TERM1_A1_PRODUCER_EVIDENCE_AMENDMENT_PROPOSED.md` ("Publication / exact-tree issue"): a dormant,
-   additive Alembic revision authored and reviewed in the *same tree* as the A2 candidate, applied
-   only by the separately authorized offline A3 activation. If CE/owner select that alternative
-   instead, then exactly **one** new revision is required and it must precede C3 (§3 below).
-4. Therefore: **no Alembic revision is required by current A1 scope; whether A3 ever consumes a
-   revision is an open CE decision between two published proposals. No revision number is reserved
-   here or by the A1 workstream. `20261129_09_c3_clinical_workflow` remains provisional exactly as
-   CP01-R1 states; C3 readiness is not blocked by A1 on schema grounds today.**
+The A1.2 publication argued Scenario N (activation "outside Alembic") with "`alembic check` semantics unchanged despite adding `a3_activation_state` outside Alembic." Central Engineering verified `backend/app/storage/database.py` and rejected that argument: startup verification performs an **Alembic autogenerate metadata comparison (`compare_metadata`, `compare_type=True`) plus exact trigger checks plus exact primary-key checks plus Alembic head comparison against `ScriptDirectory`-derived expected heads**. Any live-database object not present in the ORM metadata is reported as an `add_table`/`add_column` difference and startup fails closed; any Alembic revision added to `versions/` changes the expected head and invalidates databases at `08`. Scenario N, as stated, was **not established** and is **not adopted** here. This revision replaces the recommendation with the honest comparison CE asked for.
+
+## 1. Direct answer (revised)
+
+1. **The A1 workstream as it exists today requires NO Alembic revision.** A1.1 (all rounds) and A1.2-R1 are pure verification code: no tables, columns, constraints or triggers; no database reads/writes; runtime persistence `NONE`. PR #150's path inventory contains no `backend/migrations/**` path.
+2. **`alembic check` semantics are NOT unchanged in any scenario that adds `a3_activation_state` while the current startup verifier remains as written.** Established by reading `database.py`:
+   - `_expected_migration_heads()` derives expected heads from the migration script directory at startup — adding any revision moves the expected head.
+   - `compare_metadata(..., compare_type=True)` against `Base.metadata` (plus term1 and c2-documents metadata) reports any live object absent from metadata — including a runtime-created `a3_activation_state` in Scenario N — as a schema difference, and startup raises `RuntimeError`.
+   - `_verify_c2_triggers` fails on missing/modified expected triggers (extra triggers are tolerated — see §3).
+3. **CE's stated preference** — a single linear, reviewed, **dormant activation scaffold Alembic revision BEFORE C3**, subject to a complete integration design — is the leading candidate and is developed in §3 (Scenario M′). Scenario N remains documented for comparison (§3, Scenario N′) but is **not** the recommendation.
+4. **A dormant schema is not an activated system.** Creating a dormant `a3_activation_state` (zero rows, barrier `tr_result_insert_forbidden` untouched) authorizes nothing: no activation, no publication, no persistence, no A3. Activation remains a separate, offline, explicitly authorized transaction under a separate grant.
+5. **No revision number is reserved by this document** (`20261129_09` remains provisional exactly as CP01-R1 states and is presumed wrong). No migration is authored here. Final design subject to independent approval.
 
 ## 2. Current migration chain (unmodified, verified)
 
-`20261017_01_monitoring_persistence` → `20261126_02_identity_auth` → `20261126_03_visit_invitation` →
-`20261126_04_assignment_consent` → `20261126_05_enrollment_redemption` → `20261126_06_pepper_binding`
-→ `20261128_07_c2_clinical_intake_inference` → `20261128_08_c2_documents_ocr` (single head).
+`20261017_01_monitoring_persistence` → `20261126_02_identity_auth` → `20261126_03_visit_invitation` → `20261126_04_assignment_consent` → `20261126_05_enrollment_redemption` → `20261126_06_pepper_binding` → `20261128_07_c2_clinical_intake_inference` → `20261128_08_c2_documents_ocr` (single head). Protected, uneditable. `tr_result_insert_forbidden` byte-exact in every non-activated database.
 
-Protected, uneditable: `01`–`08` (all of them), including the SAFE_SCOPE barrier
-`tr_result_insert_forbidden` on `inference_result` (migration 07; unchanged by 08, which only
-replaces the assessment-scope and attempt-insert guards and appends document/OCR triggers).
+## 3. Scenario comparison (revised)
 
-## 3. Affected tables, constraints and triggers — per scenario
+### Scenario N′ — "outside Alembic entirely" (comparison only; NOT adopted, NOT recommended)
 
-### Scenario N (no A1 DDL — R3 offline activation; current leading proposal)
+What actually happens under the current startup verifier, without changing it:
+- Offline activation creates `a3_activation_state` + guards in the live DB. Next startup: `compare_metadata` reports `add_table a3_activation_state` (+ guard triggers are tolerated as extras, but the table is not) → **startup refuses**. The application cannot start until `verify_schema` is extended to a three-state (disabled/active/revoked) exact-object check **and** that extension is reviewed and merged.
+- Implies: Scenario N is **not** "Alembic unchanged"; it relocates equivalent review surface into (i) an unreviewed-at-migration-time out-of-band DDL transaction and (ii) a mandatory core-integration verifier change. It also places schema creation on the *activation authorization* path, coupling the highest-risk transaction to unreviewed DDL semantics.
+- Populated databases: activation transaction must preserve rows; recovery from a mid-activation crash is by backup restore; nothing about the current verifier or runbook covers this today.
+- Verdict: feasible only with the same class of integration work Scenario M′ requires, plus a DDL-in-activation-transaction pattern this repository's append-only migration policy otherwise avoids. **Not selected. Retained for completeness only.**
 
-- Schema after activation: base schema **plus** `a3_activation_state` (singleton CHECK(singleton=1);
-  state `ACTIVE|REVOKED`; deployment/grant ids; grant/a2-evidence digests; commit/tree; manifest/
-  source SHA-256; `allowed_sources_json`; `sibling_sha256s_json`; monotonic `revocation_epoch`;
-  freshness digest/deadline; grant expiry) and triggers `tr_a3_state_no_delete`,
-  `tr_a3_state_guard`, and exactly one of `tr_result_insert_a3_guard` (ACTIVE) **or** the
-  byte-for-byte accepted unconditional `tr_result_insert_forbidden` (REVOKED/disabled).
-- `assessment` / `inference_attempt` / `inference_result` rows: **no column or constraint changes**;
-  only the single INSERT barrier on `inference_result` is swapped, transactionally, with the state
-  table in the same `BEGIN IMMEDIATE`. All v1 immutability/pointer/no-delete triggers remain exact.
-- 15 C2 triggers (07) + 14 document triggers / replaced guards (08) are untouched. No data
-  backfill. Rollback policy: offline restore from verified backup, never auto-downgrade; populated
-  DBs refuse downgrade (RB-C1 policy preserved).
-- Alembic: **zero revisions**; `alembic check` semantics unchanged; startup schema verification
-  gains a three-state (disabled/active/revoked) exact-object check with fail-closed startup; this is
-  application code, not a migration.
-- **Ordering impact on C3: none.** C3 may be authored as the next revision after 08.
+### Scenario M′ — single linear dormant scaffold revision BEFORE C3 (CE-preferred; subject to complete integration design)
 
-### Scenario M (dormant additive A1 migration selected by CE — unratified alternative)
+Illustrative only: `20261202_09_a1_activation_scaffold.py` (**number illustrative; NOT reserved**). Content limited to:
+1. `a3_activation_state` (singleton CHECK(singleton=1); `state IN ('DISABLED')` at creation — zero rows at rest; deployment/grant/digest columns as proposed; monotonic `revocation_epoch DEFAULT 0`).
+2. Guard triggers `tr_a3_state_no_delete`, `tr_a3_state_guard` (insert only the singleton row; no delete; monotone epoch; activation fields immutable once ACTIVE — exact semantics to be fixed in the integration design, not here).
+3. **Not** `tr_result_insert_forbidden` (untouched, byte-exact), **no** swap, **no** backfill, **no** data migration.
 
-- Exactly one revision, e.g. `20261129_09_a1_activation_scaffold.py` (number illustrative, **not
-  reserved**): creates the dormant `a3_activation_state` and its guard triggers **only**, does not
-  swap `tr_result_insert_forbidden`, is never applied by upgrade paths (offline activation only).
-  No other DDL. Downgrade restores exact 08 state; populated DB refuses loss.
-- **Ordering impact on C3: mandatory.** Chain must become
-  `08 → A1 scaffold → C3`. C3's provisional `20261129_09` is then wrong in number *and* parent and
-  must be re-dated/re-parented at integration review; it may not be kept.
-- One Alembic head only; the two revisions share migration ownership and must be reviewed as one
-  unit; no parallel heads.
+Required integration-design decisions (all open; none taken here):
 
-### Common to both scenarios
+- **ORM metadata parity.** Either (i) `a3_activation_state` is added to `Base.metadata` with exact columns/constraints and mandatory models↔migration parity tests, or (ii) the table is kept raw-SQL and `verify_schema` gains an explicit, narrow, exact-object verifier for it (columns, types, CHECK, triggers) — never a silent skip or a permissive superset. compare_metadata is not optional either way: with the revision in place and the table absent from metadata, every scaffold-upgraded database fails startup (`add_table`); with the table in metadata and a pre-scaffold database, every such database fails (`remove_table`). Both fail-closed behaviors are desirable *only if deliberate* and must be designed, not stumbled into.
+- **Alembic head consistency.** Adding the scaffold moves `ScriptDirectory` expected heads `08 → scaffold`; **every existing revision-08 database refuses startup until an explicit operator `alembic upgrade head`**. This is explicit, not silent, drift detection; it must be documented in the upgrade runbook, executed under change control, and the accepted revision-08 database's preservation verified by test (§3.x populated-upgrade).
+- **Explicit schema-transition ownership.** The scaffold revision and the startup-verifier evolution and the trigger-inventory extension land in ONE reviewed unit under one named migration owner; 08 stays untouched; single head at all times; no parallel heads.
+- **SAFE_SCOPE preservation before authorization.** `tr_result_insert_forbidden` present and byte-exact in the upgraded (dormant) database, enforced by the extended verifier as an exact-object requirement — not tolerated-extra. Scaffold downgrade refuses loudly if any `a3_activation_state` row exists or `revocation_epoch != 0`; otherwise downgrade restores the exact 08 state (drop state table + guards) and 08 verification passes again.
+- **No activation caused by migration alone.** `alembic upgrade head` creates the dormant structure only; `a3_activation_state` has zero rows; no barrier swap; no authorization minted; `A3` stays unauthorized; application behavior in dormant state is byte-for-byte the 08 behavior plus the dormant table.
+- **Exact candidate-tree binding.** The scaffold revision is pinned to the exact reviewed candidate commit/tree at integration review (same discipline as A1.1/A1.2); revision ID frozen only at integration; content hash-stable thereafter; changes after freeze = new review.
+- **Offline authorization and atomic publication boundaries.** Activation remains a separate, offline, explicitly authorized transaction (swap barrier ↔ `tr_result_insert_a3_guard`) under a separate A3 grant — never `upgrade head`, never startup/HTTP/CLI. The scaffold only makes the dormant objects exist; the activation grant owns their semantics.
+- **Populated-database upgrade preservation.** Upgrade 08→scaffold on a *restored, synthetic populated fixture* (never a real backup) must prove: C2 tables row-count identical, all expected triggers present/normalized, PKs intact, `integrity_check ok`, `foreign_key_check` clean, `alembic_version = scaffold id`. This test is mandatory in the integration design; it does not exist today.
+- **Downgrade/refusal policy.** See SAFE_SCOPE above; downgrade with activation history = hard refusal + restore-backup instruction; never automatic.
+- **Revocation and crash recovery.** Monotone `revocation_epoch`; activation is one `BEGIN IMMEDIATE` covering state row insert + barrier swap; crash before commit leaves dormant structure (safe); crash after commit leaves fully activated state with both objects consistent (safe); no intermediate committed state exists; recovery = backup restore + verifier, never partial repair.
+- **Impact on C3's future migration.** With the scaffold in place, C3's provisional `20261129_09` is wrong in number and parent and **must be re-dated/re-parented** at integration review (`08 → 09 A1 scaffold → 10 C3`). C3 may not claim a revision ID until the scaffold ordering decision lands; both migrate as one reviewed sequence; single head; C3's D3/D4 tests may not fabricate rows to bypass `tr_result_insert_forbidden` (dormant or active).
+- **How the accepted revision-08 database and the future dormant schema are verified without silent drift.** Three explicit states, each exact-object verified at startup: (i) `08` pre-scaffold — current verifier, unchanged behavior; (ii) scaffold-dormant — verifier extended to require {exact 08 inventory} ∪ {dormant state table, empty} ∪ {`tr_a3_state_guard`, `tr_a3_state_no_delete`} ∪ {`tr_result_insert_forbidden`}; (iii) activated — only under the separate A3 grant (out of scope here). Any other combination refuses. There is no "superset tolerance" for the state machine.
+- **Creating a dormant schema ≠ authorizing operational activation**, and neither is an A2/A3 grant. `A2=NOT_RUN`, `A3=NOT_AUTHORIZED` unchanged by any scenario in this document.
+- **`compare_metadata` limitation acknowledged**: it does not inspect triggers; trigger verification remains the explicit `_verify_c2_triggers` mechanism, extended exactly as above.
+- **Final migration design subject to independent approval.** Nothing here opens or closes it.
 
-- No existing table is altered in place (SQLite batch rebuild concerns stay with C3's assessment
-  review-state work per CE-C3-R1-03, not with A1).
-- `tr_result_insert_forbidden` must remain present and byte-exact in every non-activated database
-  state; neither A1 nor C3 may weaken it, and C3's D3/D4 tests may not fabricate results to bypass
-  it.
-- A2 evidence is **outside** the database: no DDL, no rows; `runtime_persistence=NONE`.
+### Scenario M vs N scorecard (for the CE decision)
 
-## 4. Proposed affected shared-integration files (both scenarios)
+| Criterion | N′ outside-Alembic | M′ dormant scaffold |
+|---|---|---|
+| Append-only migration history preserved | violated (out-of-band DDL) | preserved |
+| Startup verifier evolution required | yes, equally | yes, equally |
+| Populated-DB upgrade path | untested, no natural home | designed upgrade + test |
+| Drift detection | silent until activation (fail at worst time) | loud at upgrade time (08 refuses new code) |
+| C3 ordering friction | hidden until late | explicit re-parenting of C3 revision |
+| Atomicity of activation | DDL inside activation transaction | structure pre-created; activation only swaps barrier |
+| Reviewability | poor (DDL rides the grant) | good (structure reviewed as code, activation separately) |
+| Fit with repo policy (migrations only, never at startup) | poor | good |
 
-| File | Scenario N | Scenario M | Notes |
-|---|---|---|---|
-| `backend/migrations/versions/20261129_*` | none | one new dormant revision | Scenario M only; single migration owner |
-| `backend/migrations/env.py` | unchanged | unchanged (offline command path, not alembic) | |
-| `backend/app/term1/triggers.py` | startup verifier gains state-machine acceptance of exactly one barrier + state table | same | core integration owner, sole editor |
-| `backend/app/storage/database.py` | `verify_schema` extension for the three states | same | core integration owner |
-| `backend/app/term1/models.py` | none (state table read via raw SQL/state module, not ORM, or ORM parity review if added) | same | if ORM added, models/migration parity tests mandatory |
-| `backend/app/main.py` | startup verification wiring | same | core integration owner |
-| `backend/app/term1/assessments.py` / `c2_authz.py` / `idempotency.py` / `audit.py` | none | none | A1 does not touch dispatch/authz |
-| `shared/contracts/**` | none | none | A3 contract = envelope specs + startup SQL, not OpenAPI |
-| `tests/backend/c2_core/test_c2_schema.py`, `tests/backend/c1/test_c1_migrations.py` | assert state-machine acceptance alongside the barrier | assert dormant revision chain 08→A1 | never delete/weaken SAFE_SCOPE assertions |
-| `tests/backend/a3/` (new) | activation-state/trigger/crash/race tests | extension of the above | owner of A3 scope — not authorized yet |
+## 4. Affected tables/triggers/files
 
-A1.2 adds **no** file in any of these rows; it is confined to `term1_ai_worker/` + `tests/experiments/` + `docs/term1/`.
+Unchanged from the A1.2 publication except where this revision supersedes it: no A1 table changes; `tr_result_insert_forbidden` untouched in all scenarios pre-A3; C2 trigger sets (07 core + 08 replacements + DOC triggers) must remain exactly present; `backend/app/storage/database.py` verifier evolution + `backend/app/term1/triggers.py` (exact inventory extension) + `backend/app/term1/models.py` or raw-SQL state module + migration file are the integration-design surface, owned by the single named migration owner + core integration owner; **A1.2-R1 touches none of these**.
 
-## 5. Recommended linear migration order (both worlds, future)
+## 5. Recommended linear migration order (future, post-approval)
 
 ```
-01 monitoring ─ 02 identity_auth ─ 03 visit_invitation ─ 04 assignment_consent ─
-05 enrollment_redemption ─ 06 pepper_binding ─ 07 c2_clinical_intake_inference ─
-08 c2_documents_ocr ─┬─ Scenario N: ── 09 C3 (only with separate C3 grant+CE ordering decision)
-                     └─ Scenario M: ── 09 A1 scaffold (dormant; never auto-applied) ── 10 C3
+01 … 08 (accepted, protected) → 09 A1 dormant activation scaffold (dormant; explicit operator upgrade; zero rows) → 10 C3 (re-dated/re-parented provisional 09)
 ```
+Then, only under a separate A3 grant, the offline activation transaction performs the barrier swap without touching the Alembic graph. C4/C5 downstream and unproposed here.
 
-Then, only under a separate A3 grant, the offline activation transaction swaps the barrier in place
-without touching the Alembic graph (both scenarios). C4/C5 remain downstream and unproposed here.
+## 6. Ownership boundaries
 
-## 6. Exact ownership boundaries (aligned with CP01-R1 §8)
+Unchanged: A1 owns `ai/`, `term1_ai_worker/`, A1 docs/tests; C3 owns its own paths; single migration owner for scaffold+C3 as one reviewed sequence; single core integration owner for shared seams; Central Engineering selects the scenario and freezes revision IDs at integration. This forecast expresses analysis, not a decision.
 
-- **Arena 1 / A1 owner:** `ai/`, `term1_ai_worker/`, A1 docs/tests, any *future* A1 activation
-  mechanism (R3 offline command or the Scenario M scaffold) under a separate A3/CE decision. A1 does
-  not own C3 paths and must not create/reserve revisions today.
-- **Arena 2 / C3:** `backend/app/term1_c3/`, `shared/contracts/term1/` (new C3 modules),
-  `tests/backend/c3/`, DOC8/DOC9 narrow extensions, and (after the ordering decision) the single C3
-  revision. C3 does not own A1 paths and must not edit `ai/`, `term1_ai_worker/`, or migrations 01–08.
-- **Single migration owner (named by CE):** the one C3 revision, or (Scenario M) the A1 scaffold
-  **and** C3 revisions as one reviewed unit; owns ORM/migration parity, populated-upgrade preservation
-  and downgrade restoration.
-- **Single core integration owner (named by CE):** `main.py`, `term1/models.py`, `constants.py`,
-  `errors.py`, `audit.py`, `openapi.py`, `triggers.py`, `assessments.py`, `c2_authz.py`,
-  `idempotency.py`, `storage/database.py`, `migrations/env.py`, error/operation inventories — the
-  shared seams both sides will touch; serialized edits only, after re-fetching both heads.
-- **Central Engineering:** selects Scenario N vs M (resolves CE-C3-R1-04), names the migration owner
-  and integrator, freezes revision IDs at integration time. This forecast expresses a recommendation,
-  not a decision.
+## 7. Explicit non-actions of this forecast
 
-## 7. Recommendation (for CE decision; not executed)
+No migration files created; no revision IDs allocated or reserved; no C3 code/contract/test paths touched beyond the published CP01-R1 packet; no startup-verifier edits; no models edits; no A1 implementation beyond the A1.2-R1 commits; no merge, no activation, no publication path opened, no A2/A3 consequence.
 
-Adopt **Scenario N** (R3 offline activation, no Alembic revision) as the default ordering decision:
-it keeps migration history append-only, preserves "no automatic migration during A1/A2", satisfies
-the SAFE_SCOPE exact-tree constraint for the A2/A3 boundary, and unblocks C3 at `09` without waiting
-on A3. Scenario M remains viable but strictly ordered and strictly dormant; if selected, C3 slips
-behind it by construction. Either way:
+## 8. Open CE decisions this forecast depends on
 
-1. C3 may proceed to contract/schema freeze documentation only, per CP01-R1;
-2. no revision is authored or reserved by either side before the CE ordering decision;
-3. at integration, both exact heads are re-fetched, ancestry-verified and inventoried before any
-   numbering or parent assignment; a second Alembic head is a hard stop;
-4. neither side weakens `tr_result_insert_forbidden`, the C2 trigger inventory, or the pre-C3
-   34-operation allowlist;
-5. A2 remains `NOT_RUN`; A3 and B remain unauthorized; C3 remains `READINESS_ONLY`.
-
-## 8. Explicit non-actions of this forecast
-
-No migration files created; no revision IDs allocated (`20261129_09` referenced, not reserved); no
-C3 code/contract/test paths touched or inspected beyond the published CP01-R1 packet and the
-accepted 01–08 chain; no A1 implementation beyond the A1.2 commit it accompanies; no merge, no
-activation, no publication path opened.
+1. Scenario selection (N′ vs M′) — CE prefers M′ subject to the complete integration design; this document recommends **M′ or a direct rejection of both**; it does not recommend N′.
+2. ORM-metadata vs raw-SQL ownership of `a3_activation_state` in the verifier.
+3. Named migration owner + core integration owner for the scaffold/verifier/tests unit.
+4. C3 revision re-dating/parenting at integration.
+5. Populated-database upgrade verification scope (synthetic fixture restore procedure).
+6. Whether the accepted revision-08 database receives the explicit scaffold upgrade at all before C3, or the scaffold ships with C3 as one reviewed integration.
