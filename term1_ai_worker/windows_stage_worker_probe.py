@@ -224,6 +224,11 @@ _FORBIDDEN_MASK: Final[int] = (
 )
 
 _HIGH_INTEGRITY_RID: Final[int] = 0x3000
+SE_SELF_RELATIVE: Final[int] = 0x8000
+SE_DACL_PRESENT: Final[int] = 0x0004
+ERROR_INSUFFICIENT_BUFFER: Final[int] = 122
+# Hard upper bound for any security descriptor we copy and hand to AccessCheck.
+MAX_SELF_RELATIVE_SD_BYTES: Final[int] = 65536
 _NONCE_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{32,64}$")
 WORKER_DIAGNOSTIC_SCHEMA_VERSION: Final[str] = (
     "cardioassist.a1_1_r2.worker_probe_diagnostic/v1"
@@ -284,6 +289,8 @@ ALLOWED_WORKER_FAILURE_CODES: Final[frozenset[str]] = frozenset(
         "worker_get_security_info_failed",
         "worker_sd_control_failed",
         "worker_make_self_relative_failed",
+        "worker_sd_size_query_unexpected_error",
+        "worker_self_relative_sd_invalid",
         "worker_access_check_max_failed",
         "worker_access_check_bit_failed",
         "worker_observed_unexpected_inventory",
@@ -668,6 +675,195 @@ def validate_worker_probe_report(
 # --------------------------------------------------------------------------- #
 # Bounded Untrusted Failure-Report Inspection (F05)
 # --------------------------------------------------------------------------- #
+
+
+def _last_winerror() -> int:
+    getter = getattr(ctypes, "get_last_error", None)
+    return int(getter()) if callable(getter) else 0
+
+
+def _self_relative_sd_bytes(
+    advapi32: Any,
+    wintypes: Any,
+    sd_ptr: Any,
+    control: int,
+    *,
+    max_bytes: int = MAX_SELF_RELATIVE_SD_BYTES,
+) -> bytes:
+    """Return validated self-relative security descriptor bytes for ``sd_ptr``.
+
+    ``sd_ptr`` must come from ``GetSecurityInfo`` and remain valid until this
+    function returns; the caller must ``LocalFree`` it afterwards. Returned bytes
+    are copied into freshly allocated Python-owned storage, so subsequent
+    ``AccessCheck`` calls never reference freed memory.
+
+    Fails closed with ``_WorkerStageFailure`` on any empty, oversized, truncated,
+    incorrectly formatted, or inconsistently converted descriptor. No unconditional
+    fallback is applied: an already self-relative descriptor is copied as-is after
+    validation; an absolute descriptor goes through the documented two-step
+    ``MakeSelfRelativeSD`` conversion; the source-format decision comes from the
+    actual ``SE_SELF_RELATIVE`` control flag.
+    """
+
+    def _bind() -> None:
+        # Idempotent argtype binding so the helper is self-sufficient on any input.
+        def _set(name, argtypes, restype):
+            func = getattr(advapi32, name)
+            target = getattr(func, "__func__", func)
+            target.argtypes = argtypes
+            target.restype = restype
+
+        _set("GetSecurityDescriptorLength", [ctypes.c_void_p], wintypes.DWORD)
+        _set(
+            "GetSecurityDescriptorControl",
+            [
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.WORD),
+                ctypes.POINTER(wintypes.DWORD),
+            ],
+            wintypes.BOOL,
+        )
+        _set(
+            "GetSecurityDescriptorDacl",
+            [
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.BOOL),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(wintypes.BOOL),
+            ],
+            wintypes.BOOL,
+        )
+        _set("IsValidSecurityDescriptor", [ctypes.c_void_p], wintypes.BOOL)
+        _set(
+            "MakeSelfRelativeSD",
+            [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.DWORD),
+            ],
+            wintypes.BOOL,
+        )
+
+    _bind()
+    stage = "effective_access_verification"
+    control_value = int(control) & 0xFFFF
+    if (control_value & SE_SELF_RELATIVE) != 0:
+        sd_len = int(advapi32.GetSecurityDescriptorLength(sd_ptr))
+        if sd_len <= 0 or sd_len > max_bytes:
+            raise _WorkerStageFailure(
+                "worker_self_relative_sd_invalid",
+                stage=stage,
+                winerrors=(),
+            )
+        _val = getattr(sd_ptr, "value", None)
+        if _val is not None:
+            raw_ptr = int(_val)
+        elif isinstance(sd_ptr, int):
+            raw_ptr = sd_ptr
+        else:
+            raw_ptr = ctypes.addressof(sd_ptr)
+        raw = ctypes.string_at(raw_ptr, sd_len)
+        if len(raw) != sd_len:
+            raise _WorkerStageFailure(
+                "worker_self_relative_sd_invalid",
+                stage=stage,
+                winerrors=(),
+            )
+    else:
+        # Documented two-step conversion for an absolute-format descriptor.
+        size_probe = wintypes.DWORD(0)
+        advapi32.MakeSelfRelativeSD(sd_ptr, None, ctypes.byref(size_probe))
+        size_err = _last_winerror()
+        # The sizing call MUST fail with ERROR_INSUFFICIENT_BUFFER; any other
+        # result (including ERROR_BAD_DESCRIPTOR_FORMAT 1361) means the descriptor
+        # was not absolute or could not be sized, so fail closed instead of
+        # trusting it.
+        if size_err != ERROR_INSUFFICIENT_BUFFER or size_probe.value == 0:
+            raise _WorkerStageFailure(
+                "worker_sd_size_query_unexpected_error",
+                stage=stage,
+                winerrors=(size_err,),
+            )
+        sr_len = int(size_probe.value)
+        if sr_len > max_bytes:
+            raise _WorkerStageFailure(
+                "worker_self_relative_sd_invalid",
+                stage=stage,
+                winerrors=(),
+            )
+        sr_buf = ctypes.create_string_buffer(sr_len)
+        sr_size = wintypes.DWORD(sr_len)
+        if not advapi32.MakeSelfRelativeSD(sd_ptr, sr_buf, ctypes.byref(sr_size)):
+            err = _last_winerror()
+            raise _WorkerStageFailure(
+                "worker_make_self_relative_failed",
+                stage=stage,
+                winerrors=(err,),
+            )
+        written = int(sr_size.value)
+        if written <= 0 or written > sr_len:
+            raise _WorkerStageFailure(
+                "worker_self_relative_sd_invalid",
+                stage=stage,
+                winerrors=(),
+            )
+        raw = sr_buf.raw[:written]
+
+    if not raw:
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid", stage=stage, winerrors=()
+        )
+
+    # Validate the exact bytes that will be handed to AccessCheck.
+    buf = ctypes.create_string_buffer(raw, len(raw))
+    if not advapi32.IsValidSecurityDescriptor(buf):
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid", stage=stage, winerrors=()
+        )
+    check_ctrl = wintypes.WORD(0)
+    check_rev = wintypes.DWORD(0)
+    if not advapi32.GetSecurityDescriptorControl(
+        buf, ctypes.byref(check_ctrl), ctypes.byref(check_rev)
+    ):
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid",
+            stage=stage,
+            winerrors=(_last_winerror(),),
+        )
+    check_value = int(check_ctrl.value)
+    if (check_value & SE_SELF_RELATIVE) == 0 or (check_value & SE_DACL_PRESENT) == 0:
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid", stage=stage, winerrors=()
+        )
+    dacl_present = wintypes.BOOL(0)
+    dacl_ptr = ctypes.c_void_p()
+    dacl_defaulted = wintypes.BOOL(0)
+    if not advapi32.GetSecurityDescriptorDacl(
+        buf,
+        ctypes.byref(dacl_present),
+        ctypes.byref(dacl_ptr),
+        ctypes.byref(dacl_defaulted),
+    ):
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid",
+            stage=stage,
+            winerrors=(_last_winerror(),),
+        )
+    if not dacl_present.value or not dacl_ptr.value:
+        raise _WorkerStageFailure(
+            "worker_self_relative_sd_invalid", stage=stage, winerrors=()
+        )
+    return raw
+
+
+def _validate_sd_group_sid(advapi32: Any, group_ptr: Any) -> None:
+    """Validate the GROUP_SECURITY_INFORMATION PSID returned by GetSecurityInfo."""
+    value = getattr(group_ptr, "value", None)
+    if value is None or int(value) == 0 or not advapi32.IsValidSid(ctypes.c_void_p(int(value))):
+        raise _WorkerStageFailure(
+            "invalid_psid",
+            stage="effective_access_verification",
+        )
 
 
 def _bounded_winerrors(value: Any) -> list[int] | None:
@@ -1510,6 +1706,10 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ctypes.POINTER(wintypes.BOOL),
     ]
     advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorLength.argtypes = [ctypes.c_void_p]
+    advapi32.GetSecurityDescriptorLength.restype = wintypes.DWORD
+    advapi32.IsValidSecurityDescriptor.argtypes = [ctypes.c_void_p]
+    advapi32.IsValidSecurityDescriptor.restype = wintypes.BOOL
     advapi32.LookupAccountSidW.argtypes = [
         wintypes.LPCWSTR,
         ctypes.c_void_p,
@@ -1928,6 +2128,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                     )
                 try:
                     owner_sid = _sid_str(o_ptr.value)
+                    _validate_sd_group_sid(advapi32, g_ptr)
                     ctrl = wintypes.WORD(0)
                     rev = wintypes.DWORD(0)
                     if not advapi32.GetSecurityDescriptorControl(
@@ -1945,17 +2146,13 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                         and (int(ctrl.value) & 0x1000) != 0
                         and bool(d_ptr.value)
                     )
-                    sr_len = wintypes.DWORD(0)
-                    advapi32.MakeSelfRelativeSD(sd_ptr, None, ctypes.byref(sr_len))
-                    sr_buf = ctypes.create_string_buffer(sr_len.value)
-                    if not advapi32.MakeSelfRelativeSD(sd_ptr, sr_buf, ctypes.byref(sr_len)):
-                        raise _WorkerStageFailure(
-                        "worker_make_self_relative_failed",
-                        stage="effective_access_verification",
-                        winerrors=(int(ctypes.get_last_error()),),
+                    sr_bytes = _self_relative_sd_bytes(
+                        advapi32, wintypes, sd_ptr, int(ctrl.value)
                     )
                 finally:
                     kernel32.LocalFree(sd_ptr)
+
+                sr_buf = ctypes.create_string_buffer(sr_bytes, len(sr_bytes))
 
                 priv_set = ctypes.create_string_buffer(256)
                 ps_len = wintypes.DWORD(256)

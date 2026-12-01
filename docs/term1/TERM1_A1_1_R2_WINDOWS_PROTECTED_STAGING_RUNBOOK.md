@@ -264,3 +264,25 @@ A **failing** stage prints (exit `1`):
 1. If all applicable stages return `DIAGNOSTIC_PASS`, the defect is **not** reproducible at the component level; rerun the full native wrapper (`scripts/verify_a1_1_windows_protected_staging.ps1`) and capture its output. Any still-`FAIL_CLOSED` full run with all diagnostics passing indicates a defect in the aggregate path — report it with the exact `HEAD`/`^{tree}` and both outputs.
 2. If any stage fails, report: the exact `HEAD` and `^{tree}`, the failing stage, the allowlisted `code` / `failure_code` / `failing_item`, `worker_report_state`, `winerrors`, and `containment`/`cleanup` blocks, plus the Windows build and Python build. Never paste console dumps containing paths, SIDs, usernames, or passwords; the sanitized JSON is sufficient by construction.
 3. No diagnostic result authorizes operational deserialization, real bundle admission, `A2`, `A3`, or `B` work. `A1=INCOMPLETE`, `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED` remain in effect until the full gate passes natively and is accepted by the owner.
+
+---
+
+## 7. F06 — Native Security-Descriptor Correction (format-aware handling)
+
+**Defect (confirmed by F05 native evidence):** the live two-account vertical run failed closed with `worker_process_nonzero_exit`, `failure_code: worker_make_self_relative_failed`, `winerrors: [1361]` (`ERROR_BAD_DESCRIPTOR_FORMAT`), stage `effective_access_verification`. The worker called `GetSecurityInfo` (which returns self-relative descriptors) and then passed the result unconditionally to `MakeSelfRelativeSD`, which accepts only absolute descriptors. The size-query call's error was never inspected and the descriptor format was never checked.
+
+Microsoft contract references:
+- Absolute vs self-relative formats and the `SE_SELF_RELATIVE` flag via `GetSecurityDescriptorControl`: absolute-and-self-relative-security-descriptors
+- `MakeSelfRelativeSD` accepts an absolute descriptor and reports `ERROR_INSUFFICIENT_BUFFER` (122) on the sizing call: securitybaseapi/nf-securitybaseapi-makeselfrelativesd
+
+**Correction (both `term1_ai_worker/windows_stage_worker_probe.py` and `term1_ai_worker/windows_stage_security.py`):**
+1. The source format is decided from the actual `SE_SELF_RELATIVE` control flag returned by `GetSecurityDescriptorControl` — never assumed.
+2. Already self-relative descriptors are copied byte-exactly (`GetSecurityDescriptorLength` bounded to 64 KiB) and validated — `MakeSelfRelativeSD` is **not** called, so 1361 can no longer occur on this path.
+3. Absolute descriptors go through the documented two-step conversion: `MakeSelfRelativeSD(sd, NULL, &len)` must fail with **exactly** `ERROR_INSUFFICIENT_BUFFER` (122) and a nonzero bounded size; any other error (including 1361) fails closed before any conversion is attempted. The conversion call must succeed and report a consistent byte count.
+4. The exact bytes handed to `AccessCheck` are validated on a fresh Python-owned buffer: `IsValidSecurityDescriptor`, `SE_SELF_RELATIVE` + `SE_DACL_PRESENT` re-check, and non-null DACL via `GetSecurityDescriptorDacl`. Owner SID allowlist, group SID validity, DACL presence, non-null DACL and the `SE_DACL_PROTECTED` protection invariant are all enforced (worker additionally rejects an invalid/null GROUP SID).
+5. `LocalFree(sd_ptr)` happens after the copy and strictly before any `AccessCheck` consumes the bytes; copied bytes are Python-owned and outlive the source pointer. Descriptor memory ownership is therefore explicit across `LocalFree` and `AccessCheck`.
+6. The custodian-side `inspect_handle_security_descriptor` had the related defect of copying bytes when the sizing result was zero without proving the source was self-relative; it now uses the same validated helper.
+
+**Regression coverage (`tests/experiments/test_term1_windows_protected_staging.py`):** already-self-relative copy path (no conversion calls), absolute two-step conversion, sizing-call error 1361 and other unexpected errors fail closed before conversion, zero/excessive descriptor length, invalid/inconsistent/lossy descriptors, null/absent DACL on the copy, group-SID validation, copied-bytes-outlive-`LocalFree` lifetime, actual `AccessCheck` results and expected granted masks, and a `@native_win` roundtrip over real Win32 APIs (including root-cause confirmation that `MakeSelfRelativeSD` on a self-relative descriptor returns 1361). Native Windows coverage exercises real security-descriptor APIs; Linux runs the same logic against scripted fakes.
+
+**Expected selected native pytest count after F06:** `193 passed` (3 deselected POSIX-only non-Windows refusal tests) in the `scripts/verify_a1_1_windows_protected_staging.ps1` step 5 gate. Gate statuses unchanged: `A1=INCOMPLETE`, `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED`.

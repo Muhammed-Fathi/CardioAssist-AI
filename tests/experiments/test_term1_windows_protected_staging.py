@@ -24,6 +24,7 @@ import ctypes
 import io
 import json
 import os
+import struct
 from pathlib import Path
 from typing import Any, Mapping
 from unittest.mock import patch
@@ -3235,3 +3236,634 @@ def test_f05_diagnostic_cli_runs_stage_and_sanitizes(
     assert parsed["diagnostic_only"] is True
     assert parsed["stage"] == "token_containment"
     assert "cai-a1-stage-worker" not in out
+
+
+# --------------------------------------------------------------------------- #
+# F06: Format-aware security-descriptor handling (no unconditional MakeSelfRelativeSD)
+# --------------------------------------------------------------------------- #
+SE_SELF_RELATIVE_BIT = 0x8000
+SE_DACL_PRESENT_BIT = 0x0004
+SE_DACL_PROTECTED_BIT = 0x1000
+ERROR_INSUFFICIENT_BUFFER_CODE = 122
+ERROR_BAD_DESCRIPTOR_FORMAT_CODE = 1361
+MAX_SD_BYTES_FOR_TEST = 65536
+_SD_SOURCE_CTRL = SE_SELF_RELATIVE_BIT | SE_DACL_PRESENT_BIT | SE_DACL_PROTECTED_BIT
+_SD_ABSOLUTE_CTRL = SE_DACL_PRESENT_BIT | SE_DACL_PROTECTED_BIT
+
+
+def _generic_mapping_cls():
+    import ctypes as _ct
+
+    class GENERIC_MAPPING(_ct.Structure):
+        _fields_ = [
+            ("GenericRead", _ct.c_ulong),
+            ("GenericWrite", _ct.c_ulong),
+            ("GenericExecute", _ct.c_ulong),
+            ("GenericAll", _ct.c_ulong),
+        ]
+
+    return GENERIC_MAPPING
+
+
+def _wintypes_module():
+    import ctypes.wintypes as wintypes
+
+    return wintypes
+
+
+def _ptr_value(obj) -> int:
+    if isinstance(obj, int):
+        return obj
+    value = getattr(obj, "value", None)
+    if isinstance(value, int):
+        return value
+    return ctypes.addressof(obj)
+
+
+class _FakeAdvApi32:
+    """Scripted advapi32 stand-in exercising the exact production helper code.
+
+    The source ``sd_ptr`` points at a real (backing) byte buffer so
+    ``ctypes.string_at`` works exactly as in production. Source-descriptor calls
+    are distinguished from copied-validation-buffer calls by pointer identity.
+    """
+
+    def __init__(
+        self,
+        *,
+        source_bytes: bytes,
+        source_ctrl: int,
+        self_relative_length: int | None = None,
+        sizing_err: int = ERROR_INSUFFICIENT_BUFFER_CODE,
+        sizing_size: int | None = None,
+        convert_ok: bool = True,
+        convert_err: int = 0,
+        converted_bytes: bytes | None = None,
+        convert_written_back: int | None = None,
+        is_valid_sd: bool = True,
+        copy_control: int | None = None,
+        copy_dacl_present: bool = True,
+        copy_dacl_null: bool = False,
+        dacl_query_ok: bool = True,
+    ) -> None:
+        self.source_bytes = source_bytes
+        self.source_ctrl = source_ctrl
+        self.self_relative_length = (
+            len(source_bytes) if self_relative_length is None else self_relative_length
+        )
+        self.sizing_err = sizing_err
+        self.sizing_size = sizing_size
+        self.convert_ok = convert_ok
+        self.convert_err = convert_err
+        self.converted_bytes = (
+            converted_bytes if converted_bytes is not None else b"\x01" + source_bytes
+        )
+        self.convert_written_back = convert_written_back
+        self.is_valid_sd = is_valid_sd
+        self.copy_control = copy_control
+        self.copy_dacl_present = copy_dacl_present
+        self.copy_dacl_null = copy_dacl_null
+        self.dacl_query_ok = dacl_query_ok
+        self.calls: list[str] = []
+        self.last_error = 0
+        self._backing = ctypes.create_string_buffer(source_bytes, len(source_bytes))
+        self.sd_ptr = ctypes.c_void_p(ctypes.addressof(self._backing))
+
+    def GetSecurityDescriptorLength(self, sd_ptr):
+        self.calls.append("GetSecurityDescriptorLength")
+        return self.self_relative_length
+
+    def MakeSelfRelativeSD(self, sd_ptr, dest, size_ref):
+        if dest is None:
+            self.calls.append("MakeSelfRelativeSD_size")
+            size_ref._obj.value = (
+                len(self.converted_bytes)
+                if self.sizing_size is None
+                else self.sizing_size
+            )
+            self.last_error = self.sizing_err
+            return 0  # documented: sizing call fails with ERROR_INSUFFICIENT_BUFFER
+        self.calls.append("MakeSelfRelativeSD_convert")
+        self.last_error = self.convert_err
+        if not self.convert_ok:
+            return 0
+        sr_size = size_ref._obj
+        n = min(len(self.converted_bytes), sr_size.value)
+        ctypes.memmove(dest, self.converted_bytes, n)
+        sr_size.value = (
+            len(self.converted_bytes) if self.convert_written_back is None else self.convert_written_back
+        )
+        return 1
+
+    def IsValidSecurityDescriptor(self, buf):
+        self.calls.append("IsValidSecurityDescriptor")
+        return 1 if self.is_valid_sd else 0
+
+    def GetSecurityDescriptorControl(self, sd_ptr, ctrl_ref, rev_ref):
+        self.calls.append("GetSecurityDescriptorControl")
+        is_source = _ptr_value(sd_ptr) == int(self.sd_ptr.value)
+        if is_source:
+            ctrl_ref._obj.value = self.source_ctrl
+        else:
+            ctrl_ref._obj.value = (
+                self.copy_control if self.copy_control is not None else _SD_SOURCE_CTRL
+            )
+        rev_ref._obj.value = 1
+        return 1
+
+    def GetSecurityDescriptorDacl(self, sd_ptr, present_ref, dacl_ref, defaulted_ref):
+        self.calls.append("GetSecurityDescriptorDacl")
+        if not self.dacl_query_ok:
+            return 0
+        is_source = _ptr_value(sd_ptr) == int(self.sd_ptr.value)
+        if is_source:
+            present_ref._obj.value = 1
+            dacl_ref._obj.value = 0xDEADBEEF00
+        else:
+            present_ref._obj.value = 1 if self.copy_dacl_present else 0
+            dacl_ref._obj.value = 0 if self.copy_dacl_null else 0xDEADBEEF00
+        defaulted_ref._obj.value = 0
+        return 1
+
+
+def _fake_advapi_with_error(monkeypatch, fake: _FakeAdvApi32) -> None:
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: fake.last_error, raising=False)
+
+
+def _run_security_helper(monkeypatch, fake: _FakeAdvApi32) -> bytes:
+    from term1_ai_worker import windows_stage_security as wss
+
+    _fake_advapi_with_error(monkeypatch, fake)
+    return wss._self_relative_sd_bytes(fake, _wintypes_module(), fake.sd_ptr, fake.source_ctrl)
+
+
+def _run_probe_helper(monkeypatch, fake: _FakeAdvApi32) -> bytes:
+    from term1_ai_worker import windows_stage_worker_probe as wsp
+
+    _fake_advapi_with_error(monkeypatch, fake)
+    return wsp._self_relative_sd_bytes(fake, _wintypes_module(), fake.sd_ptr, fake.source_ctrl)
+
+
+_RUNNERS = (_run_security_helper, _run_probe_helper)
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_already_self_relative_descriptor_copied_without_conversion(
+    monkeypatch, runner
+) -> None:
+    src_bytes = b"\x01\x00\x04\x80" + b"\xAA" * 40
+    fake = _FakeAdvApi32(source_bytes=src_bytes, source_ctrl=_SD_SOURCE_CTRL)
+    raw = runner(monkeypatch, fake)
+    assert raw == src_bytes
+    assert "MakeSelfRelativeSD_size" not in fake.calls
+    assert "MakeSelfRelativeSD_convert" not in fake.calls
+    assert "GetSecurityDescriptorLength" in fake.calls
+    assert "IsValidSecurityDescriptor" in fake.calls
+    assert "GetSecurityDescriptorControl" in fake.calls
+    assert "GetSecurityDescriptorDacl" in fake.calls
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_absolute_descriptor_uses_documented_two_step_conversion(
+    monkeypatch, runner
+) -> None:
+    src_bytes = b"\x01\x00\x04\x00" + b"\xBB" * 32
+    converted = b"\x01\x00\x04\x80" + b"\xCC" * 40
+    fake = _FakeAdvApi32(
+        source_bytes=src_bytes,
+        source_ctrl=_SD_ABSOLUTE_CTRL,
+        sizing_err=ERROR_INSUFFICIENT_BUFFER_CODE,
+        converted_bytes=converted,
+    )
+    raw = runner(monkeypatch, fake)
+    assert raw == converted
+    assert fake.calls.count("MakeSelfRelativeSD_size") == 1
+    assert fake.calls.count("MakeSelfRelativeSD_convert") == 1
+    assert fake.calls.index("MakeSelfRelativeSD_size") < fake.calls.index(
+        "MakeSelfRelativeSD_convert"
+    )
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_sizing_call_error_1361_fails_closed(monkeypatch, runner) -> None:
+    fake = _FakeAdvApi32(
+        source_bytes=b"\x01\x00\x04\x00" + b"\xBB" * 16,
+        source_ctrl=_SD_ABSOLUTE_CTRL,
+        sizing_err=ERROR_BAD_DESCRIPTOR_FORMAT_CODE,
+        sizing_size=0,
+    )
+    with pytest.raises(Exception) as exc_info:
+        runner(monkeypatch, fake)
+    assert "MakeSelfRelativeSD_convert" not in fake.calls
+    if runner is _run_security_helper:
+        assert isinstance(exc_info.value, ProtectedStagingError)
+        assert exc_info.value.code == "sd_conversion_size_unexpected"
+        assert ERROR_BAD_DESCRIPTOR_FORMAT_CODE in exc_info.value.winerrors
+    else:
+        import term1_ai_worker.windows_stage_worker_probe as wsp
+
+        assert isinstance(exc_info.value, wsp._WorkerStageFailure)
+        assert exc_info.value.code == "worker_sd_size_query_unexpected_error"
+        assert ERROR_BAD_DESCRIPTOR_FORMAT_CODE in exc_info.value.winerrors
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_sizing_call_arbitrary_unexpected_error_fails_closed(
+    monkeypatch, runner
+) -> None:
+    for bad_err in (5, 87, 1337, ERROR_BAD_DESCRIPTOR_FORMAT_CODE):
+        fake = _FakeAdvApi32(
+            source_bytes=b"\x01\x00\x04\x00" + b"\xBB" * 16,
+            source_ctrl=_SD_ABSOLUTE_CTRL,
+            sizing_err=bad_err,
+            sizing_size=128,  # plausible size, wrong error code: still fail closed
+        )
+        with pytest.raises(Exception):
+            runner(monkeypatch, fake)
+        assert "MakeSelfRelativeSD_convert" not in fake.calls
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_zero_or_excessive_descriptor_length_rejected(monkeypatch, runner) -> None:
+    cases = [
+        dict(source_ctrl=_SD_SOURCE_CTRL, self_relative_length=0),
+        dict(source_ctrl=_SD_SOURCE_CTRL, self_relative_length=MAX_SD_BYTES_FOR_TEST + 1),
+        dict(
+            source_ctrl=_SD_ABSOLUTE_CTRL,
+            sizing_err=ERROR_INSUFFICIENT_BUFFER_CODE,
+            sizing_size=0,
+        ),
+        dict(
+            source_ctrl=_SD_ABSOLUTE_CTRL,
+            sizing_err=ERROR_INSUFFICIENT_BUFFER_CODE,
+            sizing_size=MAX_SD_BYTES_FOR_TEST + 1,
+        ),
+    ]
+    for kwargs in cases:
+        fake = _FakeAdvApi32(
+            source_bytes=b"\x01\x00\x04\x80" + b"\xAA" * 32,
+            **kwargs,
+        )
+        with pytest.raises(Exception):
+            runner(monkeypatch, fake)
+
+
+@pytest.mark.parametrize("runner", _RUNNERS, ids=["security", "worker_probe"])
+def test_f06_invalid_or_inconsistent_descriptor_rejected(monkeypatch, runner) -> None:
+    # Case 1: IsValidSecurityDescriptor rejects the copied bytes.
+    fake = _FakeAdvApi32(
+        source_bytes=b"\x01\x00\x04\x80" + b"\xAA" * 32,
+        source_ctrl=_SD_SOURCE_CTRL,
+        is_valid_sd=False,
+    )
+    with pytest.raises(Exception):
+        runner(monkeypatch, fake)
+    # Case 2: conversion claims it wrote more bytes than the buffer holds.
+    fake = _FakeAdvApi32(
+        source_bytes=b"\x01\x00\x04\x00" + b"\xBB" * 32,
+        source_ctrl=_SD_ABSOLUTE_CTRL,
+        sizing_size=64,
+        converted_bytes=b"\x01" + b"\xCC" * 63,
+        convert_written_back=10_000,
+    )
+    with pytest.raises(Exception):
+        runner(monkeypatch, fake)
+    # Case 3: copied bytes lose self-relative or DACL-present flags.
+    for bad_copy_control in (SE_DACL_PRESENT_BIT, SE_SELF_RELATIVE_BIT, 0x0000):
+        fake = _FakeAdvApi32(
+            source_bytes=b"\x01\x00\x04\x80" + b"\xAA" * 32,
+            source_ctrl=_SD_SOURCE_CTRL,
+            copy_control=bad_copy_control,
+        )
+        with pytest.raises(Exception):
+            runner(monkeypatch, fake)
+    # Case 4: copied bytes carry a null or absent DACL.
+    for kwargs in (dict(copy_dacl_present=False), dict(copy_dacl_null=True)):
+        fake = _FakeAdvApi32(
+            source_bytes=b"\x01\x00\x04\x80" + b"\xAA" * 32,
+            source_ctrl=_SD_SOURCE_CTRL,
+            **kwargs,
+        )
+        with pytest.raises(Exception):
+            runner(monkeypatch, fake)
+    # Case 5: conversion call fails with an OS error.
+    fake = _FakeAdvApi32(
+        source_bytes=b"\x01\x00\x04\x00" + b"\xBB" * 32,
+        source_ctrl=_SD_ABSOLUTE_CTRL,
+        sizing_size=64,
+        convert_ok=False,
+        convert_err=ERROR_BAD_DESCRIPTOR_FORMAT_CODE,
+    )
+    with pytest.raises(Exception) as exc_info:
+        runner(monkeypatch, fake)
+    if runner is _run_security_helper:
+        assert exc_info.value.code == "self_relative_sd_failed"
+        assert ERROR_BAD_DESCRIPTOR_FORMAT_CODE in exc_info.value.winerrors
+    else:
+        import term1_ai_worker.windows_stage_worker_probe as wsp
+
+        assert isinstance(exc_info.value, wsp._WorkerStageFailure)
+        assert exc_info.value.code == "worker_make_self_relative_failed"
+        assert ERROR_BAD_DESCRIPTOR_FORMAT_CODE in exc_info.value.winerrors
+
+
+def test_f06_inspect_handle_security_descriptor_end_to_end_fake(monkeypatch) -> None:
+    """Full custodian SD inspection path with a scripted Win32 boundary."""
+    import term1_ai_worker.windows_stage_security as wss
+
+    src_bytes = b"\x01\x00\x04\x80" + b"\xAA" * 32
+    fake = _FakeAdvApi32(source_bytes=src_bytes, source_ctrl=_SD_SOURCE_CTRL)
+    _fake_advapi_with_error(monkeypatch, fake)
+
+    # Real backing ACL buffer: inspect_handle_security_descriptor reads 8 header
+    # bytes from the DACL pointer and must find acl_size >= 8.
+    acl_backing = ctypes.create_string_buffer(struct.pack("<BBHHH", 2, 0, 16, 0, 0), 16)
+    sid_backing = ctypes.create_string_buffer(b"\x01\x04\x00\x00", 4)
+
+    def fake_get_security_info(h, obj_type, sec_info, o_ptr, g_ptr, d_ptr, s_ptr, sd_ptr):
+        o_ptr._obj.value = ctypes.addressof(sid_backing)
+        g_ptr._obj.value = ctypes.addressof(sid_backing)
+        d_ptr._obj.value = ctypes.addressof(acl_backing)
+        sd_ptr._obj.value = int(fake.sd_ptr.value)
+        return 0
+
+    fake.GetSecurityInfo = fake_get_security_info
+    api_bundle = {
+        "kernel32": type("Kernel32", (), {"LocalFree": staticmethod(lambda p: None)})(),
+        "advapi32": fake,
+        "wintypes": _wintypes_module(),
+        "GENERIC_MAPPING": wss._win32()["GENERIC_MAPPING"] if False else _generic_mapping_cls(),
+    }
+    monkeypatch.setattr(wss, "_win32", lambda: api_bundle)
+    monkeypatch.setattr(
+        wss, "_sid_ptr_to_string", lambda advapi32, sid_ptr: CUSTODIAN_SID
+    )
+    monkeypatch.setattr(wss, "parse_windows_acl_bytes", lambda raw: ())
+
+    snapshot = wss.inspect_handle_security_descriptor(123)
+    assert snapshot.dacl_present is True
+    assert snapshot.dacl_protected is True
+    assert snapshot.dacl_is_null is False
+    assert snapshot.self_relative_sd == src_bytes
+    assert "MakeSelfRelativeSD_size" not in fake.calls
+
+
+def test_f06_accesscheck_receives_copied_bytes_not_sd_pointer(
+    monkeypatch,
+) -> None:
+    """AccessCheck must consume Python-owned bytes, not the GetSecurityInfo pointer."""
+    import term1_ai_worker.windows_stage_security as wss
+
+    src_bytes = b"\x01\x00\x04\x80" + b"\xAA" * 32
+    fake = _FakeAdvApi32(source_bytes=src_bytes, source_ctrl=_SD_SOURCE_CTRL)
+    _fake_advapi_with_error(monkeypatch, fake)
+
+    seen_pointers: list[int] = []
+
+    def fake_access_check(sd_buf, imp_token, desired, mapping_ref, priv_buf, priv_len_ref, granted_ref, status_ref):
+        seen_pointers.append(ctypes.addressof(sd_buf) if hasattr(sd_buf, "_b_base_") else int(sd_buf))
+        if desired == wss.MAXIMUM_ALLOWED_ACCESS:
+            granted_ref._obj.value = WORKER_ALLOWED_FILE_MASK
+            status_ref._obj.value = 1
+        else:
+            # Worker must NOT be granted any forbidden right bit.
+            granted_ref._obj.value = 0
+            status_ref._obj.value = 0
+        return 1
+
+    def fake_duplicate_token(primary, level, imp_ref):
+        imp_ref._obj.value = primary + 1000
+        return 1
+
+    def fake_map_generic_mask(des_ref, mapping_ref):
+        return None
+
+    fake.DuplicateToken = fake_duplicate_token
+    fake.AccessCheck = fake_access_check
+    fake.MapGenericMask = fake_map_generic_mask
+
+    api_bundle = {
+        "kernel32": type("Kernel32", (), {
+            "LocalFree": staticmethod(lambda p: None),
+            "CloseHandle": staticmethod(lambda h: 1),
+        })(),
+        "advapi32": fake,
+        "wintypes": _wintypes_module(),
+        "GENERIC_MAPPING": _generic_mapping_cls(),
+    }
+    monkeypatch.setattr(wss, "_win32", lambda: api_bundle)
+    monkeypatch.setattr(
+        wss, "evaluate_effective_worker_mask", lambda mask, is_directory: type("D", (), {"ok": True, "detail": ""})()
+    )
+
+    result = wss.check_effective_access_with_token(
+        src_bytes, 4242, is_directory=False
+    )
+    assert result.ok is True
+    assert result.granted_mask == WORKER_ALLOWED_FILE_MASK
+    assert len(result.denied_rights_verified) == 8
+    assert seen_pointers, "AccessCheck was never called"
+    assert int(fake.sd_ptr.value) not in seen_pointers
+
+
+@pytest.mark.parametrize(
+    "output_ok",
+    [True, False],
+    ids=["valid_group", "null_or_invalid_group"],
+)
+def test_f06_group_sid_validation_fails_closed(output_ok: bool) -> None:
+    import term1_ai_worker.windows_stage_worker_probe as wsp
+
+    class _FakeSidApi:
+        def IsValidSid(self, sid):
+            return 1 if output_ok else 0
+
+    class _Ptr:
+        value = 0x0000CAFE if output_ok else 0
+
+    if output_ok:
+        wsp._validate_sd_group_sid(_FakeSidApi(), _Ptr())
+    else:
+        with pytest.raises(wsp._WorkerStageFailure) as exc_info:
+            wsp._validate_sd_group_sid(_FakeSidApi(), _Ptr())
+        assert exc_info.value.code == "invalid_psid"
+        assert exc_info.value.stage == "effective_access_verification"
+
+
+def test_f06_group_sid_invalid_pointer_fails_closed() -> None:
+    import term1_ai_worker.windows_stage_worker_probe as wsp
+
+    class _FakeSidApi:
+        def IsValidSid(self, sid):
+            return 0  # not a valid SID
+
+    class _Ptr:
+        value = 0x0000CAFE
+
+    with pytest.raises(wsp._WorkerStageFailure):
+        wsp._validate_sd_group_sid(_FakeSidApi(), _Ptr())
+
+
+@native_win
+def test_native_windows_f06_self_relative_sd_helpers_roundtrip(tmp_path: Path) -> None:
+    """Real Win32 SD APIs: GetSecurityInfo -> format-aware copy -> LocalFree -> AccessCheck."""
+    import ctypes.wintypes
+
+    import term1_ai_worker.windows_stage_security as wss
+    import term1_ai_worker.windows_stage_worker_probe as wsp
+
+    tok = wss.inspect_current_process_token()
+    vol = wss.verify_ntfs_volume_and_ancestors(tmp_path)
+    stage = tmp_path / "f06_native_stage"
+    sddl = build_custodian_only_sddl(tok.user_sid, inherit_children=False)
+    wss.create_fresh_protected_directory(stage, sddl)
+    try:
+        fpath = stage / "fixture.bin"
+        wss.write_exclusive_protected_file(
+            fpath,
+            b"f06_native_synthetic_fixture",
+            creation_sddl=sddl,
+            sealed_sddl=sddl,
+            expected_volume_serial=vol,
+        )
+        h_file, _ = wss.open_pinned_readonly_handle(
+            fpath, is_directory=False, expected_volume_serial=vol
+        )
+        api = wss._win32()
+        kernel32 = api["kernel32"]
+        advapi32 = api["advapi32"]
+        wintypes = api["wintypes"]
+        try:
+            owner_ptr = ctypes.c_void_p()
+            group_ptr = ctypes.c_void_p()
+            dacl_ptr = ctypes.c_void_p()
+            sd_ptr = ctypes.c_void_p()
+            rc = int(
+                advapi32.GetSecurityInfo(
+                    h_file,
+                    wss.SE_FILE_OBJECT,
+                    wss.OWNER_SECURITY_INFORMATION
+                    | wss.GROUP_SECURITY_INFORMATION
+                    | wss.DACL_SECURITY_INFORMATION,
+                    ctypes.byref(owner_ptr),
+                    ctypes.byref(group_ptr),
+                    ctypes.byref(dacl_ptr),
+                    None,
+                    ctypes.byref(sd_ptr),
+                )
+            )
+            assert rc == 0 and sd_ptr.value
+            assert owner_ptr.value and group_ptr.value and dacl_ptr.value
+            ctrl = wintypes.WORD(0)
+            rev = wintypes.DWORD(0)
+            assert advapi32.GetSecurityDescriptorControl(
+                sd_ptr, ctypes.byref(ctrl), ctypes.byref(rev)
+            )
+            ctrl_int = int(ctrl.value)
+            # GetSecurityInfo returns self-relative descriptors (documented); both
+            # duplicated helpers must copy those bytes without calling MakeSelfRelativeSD.
+            assert (ctrl_int & wss.SE_SELF_RELATIVE) != 0
+            raw_security = wss._self_relative_sd_bytes(advapi32, wintypes, sd_ptr, ctrl_int)
+            raw_probe = wsp._self_relative_sd_bytes(advapi32, wintypes, sd_ptr, ctrl_int)
+            assert raw_security == raw_probe
+            assert 0 < len(raw_security) == int(
+                advapi32.GetSecurityDescriptorLength(sd_ptr)
+            )
+            # Root-cause confirmation (F06): MakeSelfRelativeSD on a self-relative
+            # descriptor fails with ERROR_BAD_DESCRIPTOR_FORMAT (1361), which is the
+            # exact winerror the native worker reported before this correction.
+            sr_probe = wintypes.DWORD(0)
+            if not advapi32.MakeSelfRelativeSD(sd_ptr, None, ctypes.byref(sr_probe)):
+                assert int(kernel32.GetLastError()) == 1361
+            else:  # pragma: no cover - defensive; documents an OS behavior change
+                raise AssertionError("MakeSelfRelativeSD unexpectedly succeeded on self-relative SD")
+        finally:
+            kernel32.LocalFree(sd_ptr)
+            wss.close_win32_handle(h_file)
+
+        # The copied bytes must remain fully valid after the source SD is freed.
+        buf = ctypes.create_string_buffer(raw_security, len(raw_security))
+        assert advapi32.IsValidSecurityDescriptor(buf)
+        ctrl2 = wintypes.WORD(0)
+        rev2 = wintypes.DWORD(0)
+        assert advapi32.GetSecurityDescriptorControl(
+            buf, ctypes.byref(ctrl2), ctypes.byref(rev2)
+        )
+        assert (int(ctrl2.value) & wss.SE_SELF_RELATIVE) != 0
+        dacl_present = wintypes.BOOL(0)
+        dacl_copy = ctypes.c_void_p()
+        dacl_defaulted = wintypes.BOOL(0)
+        assert advapi32.GetSecurityDescriptorDacl(
+            buf,
+            ctypes.byref(dacl_present),
+            ctypes.byref(dacl_copy),
+            ctypes.byref(dacl_defaulted),
+        )
+        assert dacl_present.value and dacl_copy.value
+
+        advapi32.OpenProcessToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenProcessToken.restype = wintypes.BOOL
+        advapi32.AccessCheck.argtypes = [
+            ctypes.c_void_p,
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            ctypes.POINTER(api["GENERIC_MAPPING"]),
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.BOOL),
+        ]
+        advapi32.AccessCheck.restype = wintypes.BOOL
+        # Real kernel AccessCheck consumes the copied bytes with a real
+        # identification-level duplicate of the current process token. The worker
+        # least-privilege policy itself is exercised by the two-account workflow,
+        # not by this test.
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        TOKEN_QUERY = 0x0008
+        TOKEN_DUPLICATE = 0x0002
+        SECURITY_IDENTIFICATION = 1
+        h_token = wintypes.HANDLE()
+        assert advapi32.OpenProcessToken(
+            kernel32.GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE,
+            ctypes.byref(h_token),
+        )
+        imp = wintypes.HANDLE()
+        mapping = api["GENERIC_MAPPING"](
+            GenericRead=WORKER_ALLOWED_FILE_MASK,
+            GenericWrite=0x00120116,
+            GenericExecute=0x001200A0,
+            GenericAll=0x001F01FF,
+        )
+        try:
+            assert advapi32.DuplicateToken(
+                h_token, SECURITY_IDENTIFICATION, ctypes.byref(imp)
+            )
+            priv_buf = ctypes.create_string_buffer(256)
+            priv_len = wintypes.DWORD(256)
+            granted = wintypes.DWORD(0)
+            status = wintypes.BOOL(0)
+            sd_buf = ctypes.create_string_buffer(raw_security, len(raw_security))
+            assert advapi32.AccessCheck(
+                sd_buf,
+                imp,
+                0x02000000,  # MAXIMUM_ALLOWED
+                ctypes.byref(mapping),
+                priv_buf,
+                ctypes.byref(priv_len),
+                ctypes.byref(granted),
+                ctypes.byref(status),
+            )
+            assert status.value == 1
+            assert granted.value != 0
+        finally:
+            if imp:
+                kernel32.CloseHandle(imp)
+            kernel32.CloseHandle(h_token)
+    finally:
+        ok, errs = safe_remove_disposable_tree(stage, custodian_sid=tok.user_sid)
+        assert ok and not errs and not stage.exists()
