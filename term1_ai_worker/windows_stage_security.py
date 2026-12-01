@@ -199,10 +199,13 @@ LOGON32_LOGON_INTERACTIVE: Final[int] = 2
 LOGON32_LOGON_NETWORK: Final[int] = 3
 LOGON32_PROVIDER_DEFAULT: Final[int] = 0
 LOGON_WITH_PROFILE: Final[int] = 0x00000001
+CREATE_SUSPENDED: Final[int] = 0x00000004
 CREATE_UNICODE_ENVIRONMENT: Final[int] = 0x00000400
 CREATE_NO_WINDOW: Final[int] = 0x08000000
 WAIT_OBJECT_0: Final[int] = 0x00000000
 WAIT_TIMEOUT: Final[int] = 0x00000102
+RESUME_THREAD_FAILED_DWORD: Final[int] = 0xFFFFFFFF
+JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: Final[int] = 1
 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: Final[int] = 9
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Final[int] = 0x00002000
 
@@ -298,6 +301,21 @@ class PolicyDecision:
     ok: bool
     code: str | None = None
     detail: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessContainmentResult:
+    """Verified Job Object containment, process identity, and cleanup outcome."""
+
+    exit_code: int
+    worker_pid: int
+    worker_creation_filetime: int
+    created_suspended: bool
+    job_bound_before_resume: bool
+    job_kill_on_close_configured: bool
+    descendants_terminated_verified: bool
+    total_job_processes_observed: int
+    active_job_processes_remaining: int
 
 
 # --------------------------------------------------------------------------- #
@@ -842,6 +860,18 @@ def _win32() -> dict[str, Any]:
             ("PeakJobMemoryUsed", ctypes.c_size_t),
         ]
 
+    class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
     # kernel32 prototypes
     kernel32.GetCurrentProcess.argtypes = []
     kernel32.GetCurrentProcess.restype = wintypes.HANDLE
@@ -945,8 +975,28 @@ def _win32() -> dict[str, Any]:
         wintypes.DWORD,
     ]
     kernel32.SetInformationJobObject.restype = wintypes.BOOL
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
+    kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+    kernel32.ResumeThread.restype = wintypes.DWORD
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.GetExitCodeProcess.argtypes = [
@@ -1121,6 +1171,7 @@ def _win32() -> dict[str, Any]:
         "STARTUPINFOW": STARTUPINFOW,
         "PROCESS_INFORMATION": PROCESS_INFORMATION,
         "JOBOBJECT_EXTENDED_LIMIT_INFORMATION": JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        "JOBOBJECT_BASIC_ACCOUNTING_INFORMATION": JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
         "INVALID_HANDLE_VALUE": wintypes.HANDLE(-1).value,
     }
     return _STAGE_WIN32_CACHE
@@ -2107,6 +2158,11 @@ def _quote_win32_arg(arg: str) -> str:
     return arg
 
 
+def _last_winerror() -> int:
+    getter = getattr(ctypes, "get_last_error", None)
+    return int(getter()) if callable(getter) else 0
+
+
 def run_process_with_logon(
     *,
     domain: str,
@@ -2117,109 +2173,275 @@ def run_process_with_logon(
     working_directory: Path,
     clean_env: Mapping[str, str],
     timeout_seconds: float = 60.0,
-) -> tuple[int, int, bool]:
-    """Launch a process under ``domain\\username`` via ``CreateProcessWithLogonW``.
+    cleanup_wait_ms: int = 5000,
+) -> ProcessContainmentResult:
+    """Launch a restricted process under ``domain\\username`` with race-free Job containment.
 
-    Binds the child process to a ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` Job
-    Object when supported by the host session, waits up to ``timeout_seconds``,
-    and guarantees process termination and handle closure before returning
-    ``(exit_code, child_pid, job_bound_and_closed)``.
+    Containment protocol (no best-effort fallback):
+    1. Create and configure a ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` Job Object
+       (with zero breakaway flags) BEFORE spawning the worker.
+    2. Spawn the worker via ``CreateProcessWithLogonW`` with ``CREATE_SUSPENDED``
+       so zero instructions execute outside the Job Object.
+    3. Query ``GetProcessTimes`` for exact process-instance binding, assign
+       ``pi.hProcess`` to the Job Object via ``AssignProcessToJobObject``, and
+       confirm ``ActiveProcesses >= 1`` via ``QueryInformationJobObject``
+       BEFORE calling ``ResumeThread``.
+    4. Require ``ResumeThread`` to return previous suspend count ``1``.
+    5. On any Job creation/configuration/assignment/resume/timeout failure,
+       explicitly terminate the suspended or running process and any job
+       descendants, verify process exit (``WAIT_OBJECT_0``) and job draining
+       (``ActiveProcesses == 0``), close handles, and fail closed.
     """
     api = _win32()
     wintypes = api["wintypes"]
     kernel32 = api["kernel32"]
     advapi32 = api["advapi32"]
 
-    cmd_str = " ".join(_quote_win32_arg(x) for x in [str(executable), *arguments])
-    env_block = _encode_unicode_environment_block(clean_env)
-
-    si = api["STARTUPINFOW"]()
-    si.cb = ctypes.sizeof(api["STARTUPINFOW"])
-    pi = api["PROCESS_INFORMATION"]()
-
-    launched = False
-    last_err = 0
-    for logon_flags in (LOGON_WITH_PROFILE, 0):
-        cmd_buf = ctypes.create_unicode_buffer(cmd_str)
-        if advapi32.CreateProcessWithLogonW(
-            username,
-            domain,
-            password_buf,
-            logon_flags,
-            str(executable),
-            cmd_buf,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
-            ctypes.cast(env_block, ctypes.c_void_p),
-            str(working_directory),
-            ctypes.byref(si),
-            ctypes.byref(pi),
-        ):
-            launched = True
-            break
-        last_err = ctypes.get_last_error()
-
-    if not launched:
-        if last_err == 1058:  # ERROR_SERVICE_DISABLED (seclogon)
-            raise ProtectedStagingError(
-                "seclogon_service_disabled",
-                "Windows Secondary Logon service (seclogon) is disabled (winerr=1058); "
-                "enable seclogon ('sc.exe config seclogon start= demand') or use external worker launch.",
-            )
+    # 1. Establish kill-on-close Job Object BEFORE process creation.
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle or job_handle == api["INVALID_HANDLE_VALUE"]:
+        err = _last_winerror()
         raise ProtectedStagingError(
-            "worker_process_launch_failed",
-            f"CreateProcessWithLogonW failed (winerr={last_err}).",
+            "job_object_create_failed",
+            f"CreateJobObjectW failed (winerr={err}).",
         )
 
-    job_handle = kernel32.CreateJobObjectW(None, None)
-    job_bound = False
-    if job_handle and job_handle != api["INVALID_HANDLE_VALUE"]:
+    pi = api["PROCESS_INFORMATION"]()
+    process_created = False
+    job_assigned = False
+
+    def _query_job_accounting() -> tuple[int, int]:
+        acct = api["JOBOBJECT_BASIC_ACCOUNTING_INFORMATION"]()
+        ret_len = wintypes.DWORD(0)
+        if not kernel32.QueryInformationJobObject(
+            job_handle,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+            ctypes.byref(acct),
+            ctypes.sizeof(acct),
+            ctypes.byref(ret_len),
+        ):
+            err_q = _last_winerror()
+            raise ProtectedStagingError(
+                "job_accounting_query_failed",
+                f"QueryInformationJobObject failed (winerr={err_q}).",
+            )
+        return int(acct.TotalProcesses), int(acct.ActiveProcesses)
+
+    def _wait_job_drained() -> tuple[int, int]:
+        deadline = time.monotonic() + max(0.2, cleanup_wait_ms / 1000.0)
+        total_seen, active_now = _query_job_accounting()
+        while active_now > 0 and time.monotonic() < deadline:
+            time.sleep(0.02)
+            total_seen, active_now = _query_job_accounting()
+        if active_now != 0:
+            raise ProtectedStagingError(
+                "job_descendant_cleanup_unverified",
+                f"Job Object retained {active_now} active process(es) after termination.",
+            )
+        return total_seen, active_now
+
+    def _terminate_and_verify_cleanup(exit_status: int) -> None:
+        if job_assigned:
+            if not kernel32.TerminateJobObject(job_handle, exit_status):
+                err_tj = _last_winerror()
+                raise ProtectedStagingError(
+                    "job_terminate_failed",
+                    f"TerminateJobObject failed (winerr={err_tj}).",
+                )
+        if process_created and pi.hProcess:
+            if kernel32.WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0:
+                term_ok = bool(kernel32.TerminateProcess(pi.hProcess, exit_status))
+                wait_after = int(
+                    kernel32.WaitForSingleObject(pi.hProcess, max(200, cleanup_wait_ms))
+                )
+                if wait_after != WAIT_OBJECT_0:
+                    raise ProtectedStagingError(
+                        "worker_suspended_cleanup_unverified",
+                        f"Failed to terminate and verify cleanup of worker process "
+                        f"(term_ok={term_ok}, wait_rc={wait_after}).",
+                    )
+        if job_assigned:
+            _wait_job_drained()
+
+    try:
         ext = api["JOBOBJECT_EXTENDED_LIMIT_INFORMATION"]()
         ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if kernel32.SetInformationJobObject(
+        if not kernel32.SetInformationJobObject(
             job_handle,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
             ctypes.byref(ext),
             ctypes.sizeof(ext),
         ):
-            job_bound = bool(kernel32.AssignProcessToJobObject(job_handle, pi.hProcess))
+            err = _last_winerror()
+            raise ProtectedStagingError(
+                "job_object_config_failed",
+                f"SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (winerr={err}).",
+            )
 
-    child_pid = int(pi.dwProcessId)
-    try:
-        timeout_ms = max(1000, int(timeout_seconds * 1000))
+        # 2. Launch worker with CREATE_SUSPENDED so it cannot execute before Job assignment.
+        cmd_str = " ".join(_quote_win32_arg(x) for x in [str(executable), *arguments])
+        env_block = _encode_unicode_environment_block(clean_env)
+        si = api["STARTUPINFOW"]()
+        si.cb = ctypes.sizeof(api["STARTUPINFOW"])
+
+        creation_flags = (
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW
+        )
+        launched = False
+        last_err = 0
+        for logon_flags in (LOGON_WITH_PROFILE, 0):
+            cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+            if advapi32.CreateProcessWithLogonW(
+                username,
+                domain,
+                password_buf,
+                logon_flags,
+                str(executable),
+                cmd_buf,
+                creation_flags,
+                ctypes.cast(env_block, ctypes.c_void_p),
+                str(working_directory),
+                ctypes.byref(si),
+                ctypes.byref(pi),
+            ):
+                launched = True
+                process_created = True
+                break
+            last_err = _last_winerror()
+
+        if not launched:
+            if last_err == 1058:  # ERROR_SERVICE_DISABLED (seclogon)
+                raise ProtectedStagingError(
+                    "seclogon_service_disabled",
+                    "Windows Secondary Logon service (seclogon) is disabled (winerr=1058); "
+                    "enable seclogon ('sc.exe config seclogon start= demand').",
+                )
+            raise ProtectedStagingError(
+                "worker_process_launch_failed",
+                f"CreateProcessWithLogonW(CREATE_SUSPENDED) failed (winerr={last_err}).",
+            )
+
+        child_pid = int(pi.dwProcessId)
+        if child_pid <= 0 or not pi.hProcess or not pi.hThread:
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "worker_process_invalid_handles",
+                "CreateProcessWithLogonW returned invalid PID or process/thread handles.",
+            )
+
+        ft_create = wintypes.FILETIME()
+        ft_exit = wintypes.FILETIME()
+        ft_kernel = wintypes.FILETIME()
+        ft_user = wintypes.FILETIME()
+        if not kernel32.GetProcessTimes(
+            pi.hProcess,
+            ctypes.byref(ft_create),
+            ctypes.byref(ft_exit),
+            ctypes.byref(ft_kernel),
+            ctypes.byref(ft_user),
+        ):
+            err = _last_winerror()
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "worker_process_times_failed",
+                f"GetProcessTimes failed on suspended worker (winerr={err}).",
+            )
+        creation_filetime = (
+            (int(ft_create.dwHighDateTime) << 32) | int(ft_create.dwLowDateTime)
+        )
+
+        # 3. Require Job Object assignment BEFORE ResumeThread.
+        if not kernel32.AssignProcessToJobObject(job_handle, pi.hProcess):
+            err = _last_winerror()
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "job_object_assign_failed",
+                f"AssignProcessToJobObject failed on suspended worker (winerr={err}).",
+            )
+        job_assigned = True
+
+        init_total, init_active = _query_job_accounting()
+        if init_total < 1 or init_active < 1:
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "job_accounting_verification_failed",
+                f"Job Object did not report active suspended worker (total={init_total}, active={init_active}).",
+            )
+
+        # 4. Resume primary thread ONLY after verified Job Object containment.
+        prev_suspend = int(kernel32.ResumeThread(pi.hThread))
+        if prev_suspend == RESUME_THREAD_FAILED_DWORD:
+            err = _last_winerror()
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "worker_thread_resume_failed",
+                f"ResumeThread failed after Job assignment (winerr={err}).",
+            )
+        if prev_suspend != 1:
+            _terminate_and_verify_cleanup(126)
+            raise ProtectedStagingError(
+                "worker_unexpected_suspend_count",
+                f"ResumeThread returned unexpected previous suspend count {prev_suspend} (expected 1).",
+            )
+
+        # 5. Wait for bounded completion; reap job & descendants on timeout or lingering children.
+        timeout_ms = max(200, int(timeout_seconds * 1000))
         wait_rc = int(kernel32.WaitForSingleObject(pi.hProcess, timeout_ms))
         if wait_rc == WAIT_TIMEOUT:
-            kernel32.TerminateProcess(pi.hProcess, 124)
-            kernel32.WaitForSingleObject(pi.hProcess, 5000)
+            _terminate_and_verify_cleanup(124)
             raise ProtectedStagingError(
                 "worker_process_timeout",
-                f"Restricted worker process timed out after {timeout_seconds}s.",
+                f"Restricted worker process timed out after {timeout_seconds}s; job terminated and verified.",
             )
         if wait_rc != WAIT_OBJECT_0:
-            err = ctypes.get_last_error()
-            kernel32.TerminateProcess(pi.hProcess, 125)
-            kernel32.WaitForSingleObject(pi.hProcess, 5000)
+            err = _last_winerror()
+            _terminate_and_verify_cleanup(125)
             raise ProtectedStagingError(
                 "worker_process_wait_failed",
                 f"WaitForSingleObject returned {wait_rc} (winerr={err}).",
             )
+
         exit_code = wintypes.DWORD(1)
         if not kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code)):
-            err = ctypes.get_last_error()
+            err = _last_winerror()
+            _terminate_and_verify_cleanup(125)
             raise ProtectedStagingError(
                 "worker_exit_code_unavailable",
                 f"GetExitCodeProcess failed (winerr={err}).",
             )
-        return int(exit_code.value), child_pid, job_bound
+
+        # Ensure any descendant processes spawned inside the job are terminated and drained!
+        total_procs, active_procs = _query_job_accounting()
+        if active_procs > 0:
+            if not kernel32.TerminateJobObject(job_handle, 125):
+                err = _last_winerror()
+                raise ProtectedStagingError(
+                    "job_terminate_failed",
+                    f"TerminateJobObject for lingering descendants failed (winerr={err}).",
+                )
+            total_procs, active_procs = _wait_job_drained()
+
+        return ProcessContainmentResult(
+            exit_code=int(exit_code.value),
+            worker_pid=child_pid,
+            worker_creation_filetime=creation_filetime,
+            created_suspended=True,
+            job_bound_before_resume=True,
+            job_kill_on_close_configured=True,
+            descendants_terminated_verified=(active_procs == 0),
+            total_job_processes_observed=total_procs,
+            active_job_processes_remaining=active_procs,
+        )
     finally:
-        # Ensure child is terminated before closing handles, then close job to
-        # reap any descendant processes opened inside the job.
-        if kernel32.WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0:
-            kernel32.TerminateProcess(pi.hProcess, 125)
-            kernel32.WaitForSingleObject(pi.hProcess, 3000)
-        close_win32_handle(pi.hThread)
-        close_win32_handle(pi.hProcess)
-        if job_handle and job_handle != api["INVALID_HANDLE_VALUE"]:
-            close_win32_handle(job_handle)
+        if process_created and pi.hProcess:
+            if kernel32.WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0:
+                if job_assigned:
+                    kernel32.TerminateJobObject(job_handle, 125)
+                kernel32.TerminateProcess(pi.hProcess, 125)
+                kernel32.WaitForSingleObject(pi.hProcess, max(200, cleanup_wait_ms))
+            close_win32_handle(pi.hThread)
+            close_win32_handle(pi.hProcess)
+        close_win32_handle(job_handle)
 
 
 def safe_remove_disposable_tree(

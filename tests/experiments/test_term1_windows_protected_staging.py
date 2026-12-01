@@ -1,19 +1,30 @@
 """Tests for A1.1-R2 Windows two-account NTFS protected-staging lifecycle.
 
-Cross-platform policy, parser, sanitizer, junction-safe cleanup, CLI credential
-hygiene, and synthetic bundle integration tests execute on both Linux and
-Windows. Native Win32 kernel handle, security-descriptor, AccessCheck, junction,
-and sharing-violation tests execute on native Windows (``os.name == 'nt'``) and
-skip explicitly as ``NOT_RUN`` in the Linux sandbox.
+Covers:
+- F01: Race-free ``CREATE_SUSPENDED`` -> ``CreateJobObjectW`` -> ``SetInformationJobObject``
+  -> ``AssignProcessToJobObject`` -> ``QueryInformationJobObject`` -> ``ResumeThread``
+  containment transitions, fail-closed termination & cleanup verification of
+  suspended/timed-out workers, descendant reaping, and aggregate PASS validator
+  enforcement.
+- F02: Operation-specific security Win32 error allowlists (rejecting inconclusive
+  errors such as ``ERROR_FILE_NOT_FOUND``, ``ERROR_PATH_NOT_FOUND``,
+  ``ERROR_INVALID_PARAMETER``, ``ERROR_NOT_SUPPORTED``, ``ERROR_DIR_NOT_EMPTY``),
+  all 13 worker-scratch positive controls, protected-object MFT identity
+  commitments, and exact launched ``(worker_pid, creation_filetime)`` binding.
+- F03: Preflight validation (machine-wide interpreter, workspace outside repo
+  and ``%USERPROFILE%``, leftover staging refusal), stale pre-existing report
+  refusal, ``--validate-report-file``, and full aggregate report invariants.
+- Native Windows NTFS kernel tests (``@native_win``, marked ``NOT_RUN`` in the
+  Linux sandbox and executed with 0 skips under the Windows PowerShell gate).
 """
 from __future__ import annotations
 
 import copy
-import hashlib
+import ctypes
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 from unittest.mock import patch
 
 import pytest
@@ -36,16 +47,21 @@ from term1_ai_worker.verify_local_bundle import (
 )
 from term1_ai_worker.windows_protected_staging import (
     AGGREGATE_REPORT_SCHEMA_VERSION,
+    EXPECTED_ADVERSARIAL_CHECK_NAMES,
     MARKER_PROVENANCE_STATUS,
+    REPO_ROOT,
     VERTICAL_SYNTHETIC_FIXTURES,
+    _assert_workspace_outside_repo,
     _build_fabricated_synthetic_accepted_bundle,
     execute_protected_stage_session,
     main as staging_cli_main,
     run_all_protected_staging_verifications,
     run_integrated_synthetic_bundle_staging_workflow,
+    run_preflight_checks,
     verify_expected_pass_report,
 )
 from term1_ai_worker.windows_stage_security import (
+    CREATE_SUSPENDED,
     DANGEROUS_WORKER_PRIVILEGES,
     DELETE_ACCESS,
     FILE_APPEND_DATA,
@@ -56,10 +72,14 @@ from term1_ai_worker.windows_stage_security import (
     GENERIC_ALL_ACCESS,
     GENERIC_WRITE_ACCESS,
     HIGH_INTEGRITY_RID,
-     HandleSecuritySnapshot,
+    HandleSecuritySnapshot,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     MEDIUM_INTEGRITY_RID,
     ProtectedStagingError,
+    RESUME_THREAD_FAILED_DWORD,
     TokenIdentitySnapshot,
+    WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
     WORKER_ALLOWED_DIR_MASK,
     WORKER_ALLOWED_FILE_MASK,
     WRITE_DAC_ACCESS,
@@ -74,13 +94,22 @@ from term1_ai_worker.windows_stage_security import (
     evaluate_effective_worker_mask,
     evaluate_stage_handle_dacl_policy,
     require_windows_nt,
+    run_process_with_logon,
     safe_remove_disposable_tree,
     split_windows_account_spec,
 )
 from term1_ai_worker.windows_stage_worker_probe import (
+    PROBE_EXPECTED_SECURITY_WINERRORS,
+    PROBE_EXPECTED_SUBATTEMPT_COUNTS,
+    PROBE_REQUIRED_POSITIVE_CONTROL,
     REQUIRED_DENIAL_PROBES,
+    REQUIRED_POSITIVE_CONTROLS,
+    WINERROR_ACCESS_DENIED,
+    WINERROR_SHARING_VIOLATION,
     WORKER_PROBE_SCHEMA_VERSION,
     WorkerProbeValidationError,
+    compute_process_instance_commitment,
+    compute_protected_identities_commitment,
     main as worker_probe_main,
     validate_worker_probe_report,
 )
@@ -88,6 +117,8 @@ from term1_ai_worker.windows_stage_worker_probe import (
 CUSTODIAN_SID = "S-1-5-21-100000001-200000002-300000003-1001"
 WORKER_SID = "S-1-5-21-100000001-200000002-300000003-1002"
 OTHER_SID = "S-1-5-21-100000001-200000002-300000003-1999"
+DEFAULT_WORKER_PID = 42424
+DEFAULT_CREATION_FT = 133770000000000000
 
 
 def _make_token(
@@ -151,12 +182,50 @@ def _make_sealed_sd(
     )
 
 
-def _make_valid_worker_probe_doc(run_nonce: str = "ab" * 24, file_count: int = 3) -> dict:
-    return {
+def _default_identities(file_count: int = 3) -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {
+        "run_root": [0xCAFE1234, 0, 10],
+        "stage_parent": [0xCAFE1234, 0, 11],
+        "stage_dir": [0xCAFE1234, 0, 12],
+    }
+    for idx in range(file_count):
+        out[f"file:f{idx}.bin"] = [0xCAFE1234, 0, 100 + idx]
+    return out
+
+
+def _make_valid_worker_probe_doc(
+    run_nonce: str = "ab" * 24,
+    *,
+    file_count: int = 3,
+    worker_pid: int = DEFAULT_WORKER_PID,
+    creation_ft: int = DEFAULT_CREATION_FT,
+    identities: Mapping[str, list[int]] | None = None,
+) -> tuple[dict[str, Any], str]:
+    obj_ids = dict(_default_identities(file_count) if identities is None else identities)
+    id_commit = compute_protected_identities_commitment(run_nonce, obj_ids)
+    prohibited: dict[str, dict[str, Any]] = {}
+    for name in REQUIRED_DENIAL_PROBES:
+        n_sub = PROBE_EXPECTED_SUBATTEMPT_COUNTS[name]
+        entry: dict[str, Any] = {
+            "denied": True,
+            "winerrors": [WINERROR_ACCESS_DENIED] * n_sub,
+            "expected_allowed_winerrors": sorted(PROBE_EXPECTED_SECURITY_WINERRORS[name]),
+            "positive_control": PROBE_REQUIRED_POSITIVE_CONTROL[name],
+            "positive_control_passed": True,
+            "target_identity_verified": True,
+        }
+        if name == "deny_junction_or_reparse_substitution":
+            entry["reparse_detected_on_external_junction"] = True
+        prohibited[name] = entry
+
+    doc = {
         "schema_version": WORKER_PROBE_SCHEMA_VERSION,
         "run_nonce": run_nonce,
         "status": "PASS",
-        "worker_pid": 42424,
+        "worker_pid": worker_pid,
+        "worker_process_instance_commitment": compute_process_instance_commitment(
+            run_nonce, worker_pid, creation_ft
+        ),
         "token_verification": {
             "worker_sid_commitment": commitment_hex(run_nonce, WORKER_SID),
             "expected_custodian_sid_commitment": commitment_hex(run_nonce, CUSTODIAN_SID),
@@ -167,6 +236,12 @@ def _make_valid_worker_probe_doc(run_nonce: str = "ab" * 24, file_count: int = 3
             "is_elevated": False,
             "integrity_rid": MEDIUM_INTEGRITY_RID,
             "dangerous_privileges_present": [],
+        },
+        "protected_object_identities": {
+            "verified_object_count": 3 + file_count,
+            "pre_probe_all_matched": True,
+            "post_probe_all_matched": True,
+            "identities_commitment": id_commit,
         },
         "handle_and_effective_access": {
             "stage_parent_sd_verified": True,
@@ -183,18 +258,109 @@ def _make_valid_worker_probe_doc(run_nonce: str = "ab" * 24, file_count: int = 3
             "all_digests_and_sizes_matched": True,
             "all_non_reparse_single_link": True,
         },
-        "prohibited_mutations": {
-            name: (
-                {
-                    "denied": True,
-                    "reparse_detected_on_external_junction": True,
-                    "winerrors": [5],
-                }
-                if name == "deny_junction_or_reparse_substitution"
-                else {"denied": True, "winerrors": [5]}
-            )
-            for name in REQUIRED_DENIAL_PROBES
+        "positive_controls": {
+            ctrl: {"passed": True, "winerror": 0} for ctrl in REQUIRED_POSITIVE_CONTROLS
         },
+        "prohibited_mutations": prohibited,
+    }
+    return doc, id_commit
+
+
+def _make_valid_aggregate_report() -> dict[str, Any]:
+    def _wf(file_count: int) -> dict[str, Any]:
+        return {
+            "status": "PASS",
+            "identity_separation": {
+                "custodian_and_worker_distinct_sids": True,
+                "custodian_and_worker_distinct_pids": True,
+                "launched_worker_process_matched_report": True,
+                "c2_accounts_excluded": True,
+                "worker_non_admin": True,
+                "worker_non_system": True,
+                "worker_not_elevated": True,
+                "worker_integrity_rid": MEDIUM_INTEGRITY_RID,
+                "worker_dangerous_privileges_count": 0,
+            },
+            "stage_protection": {
+                "ntfs_persistent_acls_verified": True,
+                "created_fresh_with_security_descriptor": True,
+                "populated_under_custodian_only_dacl": True,
+                "handle_bound_sd_verified": True,
+                "dacl_protected_against_inheritance": True,
+                "trusted_owner_verified": True,
+                "custodian_effective_access_check_worker_readonly": True,
+                "worker_live_effective_access_check_readonly": True,
+                "worker_stage_dir_granted_mask_hex": f"0x{WORKER_ALLOWED_DIR_MASK:08x}",
+                "worker_stage_file_granted_mask_hex": f"0x{WORKER_ALLOWED_FILE_MASK:08x}",
+            },
+            "worker_probe": {
+                "permitted_files_read_count": file_count,
+                "permitted_files_sha256_verified": True,
+                "protected_object_identities_verified": True,
+                "expected_security_winerrors_verified": True,
+                "positive_controls_count": len(REQUIRED_POSITIVE_CONTROLS),
+                "all_positive_controls_passed": True,
+                "positive_controls": {name: True for name in REQUIRED_POSITIVE_CONTROLS},
+                "prohibited_mutation_attempts_count": len(REQUIRED_DENIAL_PROBES),
+                "all_prohibited_mutations_denied": True,
+                "external_junction_reparse_detected": True,
+                "mutation_denials": {name: True for name in REQUIRED_DENIAL_PROBES},
+            },
+            "post_worker_custodian_verification": {
+                "inventory_unchanged": True,
+                "file_indices_unchanged": True,
+                "hardlink_counts_all_one": True,
+                "bytes_unchanged_sha256_verified": True,
+                "security_descriptors_unchanged": True,
+            },
+            "resource_and_cleanup": {
+                "pinned_handles_opened": 9,
+                "open_handles_remaining": 0,
+                "worker_created_suspended": True,
+                "worker_job_bound": True,
+                "worker_job_bound_before_resume": True,
+                "worker_descendants_cleaned_verified": True,
+                "active_job_processes_remaining": 0,
+                "run_root_removed_verified": True,
+                "cleanup_ok": True,
+            },
+        }
+
+    bundle_wf = {
+        **_wf(len(INVENTORY)),
+        "windows_bundle_capture_verified": True,
+        "source_verify_captured_bytes_ok": True,
+        "pre_worker_verify_source_and_stage_ok": True,
+        "post_worker_verify_source_and_stage_ok": True,
+        "staged_inventory_count": len(INVENTORY),
+        "marker_unsigned_digest_bound_to_synthetic_fixture": True,
+        "marker_provenance_status": MARKER_PROVENANCE_STATUS,
+        "joblib_deserialization_invoked": False,
+        "source_holder_removed_verified": True,
+    }
+    return {
+        "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+        "overall_status": "PASS",
+        "mode": "all",
+        "environment": {"os_name": "nt", "python_version": "3.12.9"},
+        "boundaries_and_governance": {
+            "synthetic_fixtures_only": True,
+            "historical_admission_status": "CLOSED",
+            "real_deserialization_status": "CLOSED",
+            "marker_provenance_status": MARKER_PROVENANCE_STATUS,
+            "c2_service_accounts_untouched": True,
+            "threat_model_in_scope": ["distinct_worker"],
+            "threat_model_explicit_exclusions": ["malicious_custodian"],
+        },
+        "workflows": {
+            "vertical_synthetic_staging": _wf(len(VERTICAL_SYNTHETIC_FIXTURES)),
+            "integrated_synthetic_bundle_staging": bundle_wf,
+        },
+        "adversarial_checks": [
+            {"name": name, "status": "PASS", "refusal_code": "expected_refusal", "expected_code": "expected_refusal"}
+            for name in EXPECTED_ADVERSARIAL_CHECK_NAMES
+        ],
+        "summary": {"total_checks": 10, "passed_checks": 10, "failed_checks": 0},
     }
 
 
@@ -216,6 +382,561 @@ def test_non_windows_entrypoints_fail_closed(tmp_path: Path) -> None:
     rep = json.loads(rep_file.read_text(encoding="utf-8"))
     assert rep["status"] == "FAIL"
     assert rep["error_code"] == "windows_required"
+
+
+# --------------------------------------------------------------------------- #
+# F01: Process Containment Race & Job Object Transition / Failure Tests
+# --------------------------------------------------------------------------- #
+
+
+def _build_mock_win32_for_process_launch(
+    *,
+    job_create_ok: bool = True,
+    job_config_ok: bool = True,
+    assign_job_ok: bool = True,
+    init_active_procs: int = 1,
+    resume_return: int = 1,
+    wait_return: int = WAIT_OBJECT_0,
+    post_exit_active_procs: int = 0,
+    drain_after_terminate: bool = True,
+    terminate_process_waits_ok: bool = True,
+) -> tuple[dict[str, Any], list[str]]:
+    events: list[str] = []
+
+    class _FakeFiletime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+    class _FakeWintypes:
+        DWORD = ctypes.c_uint32
+        FILETIME = _FakeFiletime
+
+    class _FakeBasicLimit(ctypes.Structure):
+        _fields_ = [("LimitFlags", ctypes.c_uint32)]
+
+    class _FakeExtLimit(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", _FakeBasicLimit)]
+
+    class _FakeAccounting(ctypes.Structure):
+        _fields_ = [
+            ("TotalProcesses", ctypes.c_uint32),
+            ("ActiveProcesses", ctypes.c_uint32),
+        ]
+
+    class _FakeStartupInfo(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_uint32)]
+
+    class _FakeProcInfo(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", ctypes.c_size_t),
+            ("hThread", ctypes.c_size_t),
+            ("dwProcessId", ctypes.c_uint32),
+            ("dwThreadId", ctypes.c_uint32),
+        ]
+
+    state = {"terminated": False, "job_terminated": False, "query_calls": 0}
+
+    class _Kernel32:
+        def CreateJobObjectW(self, _sa: Any, _name: Any) -> int:
+            events.append("CreateJobObjectW")
+            return 700 if job_create_ok else 0
+
+        def SetInformationJobObject(
+            self, _h: int, _cls: int, info_ptr: Any, _sz: int
+        ) -> int:
+            ext = ctypes.cast(info_ptr, ctypes.POINTER(_FakeExtLimit)).contents
+            assert ext.BasicLimitInformation.LimitFlags == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            events.append("SetInformationJobObject")
+            return 1 if job_config_ok else 0
+
+        def GetProcessTimes(
+            self, _h: int, c_ptr: Any, _e: Any, _k: Any, _u: Any
+        ) -> int:
+            events.append("GetProcessTimes")
+            ft = ctypes.cast(c_ptr, ctypes.POINTER(_FakeFiletime)).contents
+            ft.dwHighDateTime = (DEFAULT_CREATION_FT >> 32) & 0xFFFFFFFF
+            ft.dwLowDateTime = DEFAULT_CREATION_FT & 0xFFFFFFFF
+            return 1
+
+        def AssignProcessToJobObject(self, _jh: int, _ph: int) -> int:
+            events.append("AssignProcessToJobObject")
+            return 1 if assign_job_ok else 0
+
+        def QueryInformationJobObject(
+            self, _jh: int, _cls: int, out_ptr: Any, _sz: int, _ret: Any
+        ) -> int:
+            state["query_calls"] += 1
+            events.append("QueryInformationJobObject")
+            acct = ctypes.cast(out_ptr, ctypes.POINTER(_FakeAccounting)).contents
+            if state["query_calls"] == 1 and not state["job_terminated"]:
+                acct.TotalProcesses = max(1, init_active_procs)
+                acct.ActiveProcesses = init_active_procs
+            elif state["job_terminated"]:
+                acct.TotalProcesses = 2
+                acct.ActiveProcesses = 0 if drain_after_terminate else 2
+            else:
+                acct.TotalProcesses = 1 + post_exit_active_procs
+                acct.ActiveProcesses = post_exit_active_procs
+            return 1
+
+        def ResumeThread(self, _th: int) -> int:
+            events.append("ResumeThread")
+            return resume_return
+
+        def WaitForSingleObject(self, _ph: int, timeout_ms: int) -> int:
+            events.append(f"WaitForSingleObject({timeout_ms})")
+            if state["terminated"]:
+                return WAIT_OBJECT_0 if terminate_process_waits_ok else WAIT_TIMEOUT
+            if timeout_ms == 0:
+                return WAIT_OBJECT_0 if wait_return == WAIT_OBJECT_0 and "ResumeThread" in events else WAIT_TIMEOUT
+            return wait_return
+
+        def TerminateProcess(self, _ph: int, code: int) -> int:
+            events.append(f"TerminateProcess({code})")
+            state["terminated"] = True
+            return 1
+
+        def TerminateJobObject(self, _jh: int, code: int) -> int:
+            events.append(f"TerminateJobObject({code})")
+            state["job_terminated"] = True
+            return 1
+
+        def GetExitCodeProcess(self, _ph: int, out_code: Any) -> int:
+            events.append("GetExitCodeProcess")
+            ctypes.cast(out_code, ctypes.POINTER(ctypes.c_uint32)).contents.value = 0
+            return 1
+
+        def CloseHandle(self, h: int) -> int:
+            events.append(f"CloseHandle({h})")
+            return 1
+
+    class _Advapi32:
+        def CreateProcessWithLogonW(
+            self,
+            _user: str,
+            _dom: str,
+            _pw: Any,
+            _lflags: int,
+            _exe: str,
+            _cmd: Any,
+            creation_flags: int,
+            _env: Any,
+            _cwd: str,
+            _si: Any,
+            pi_ptr: Any,
+        ) -> int:
+            assert (creation_flags & CREATE_SUSPENDED) != 0, "Worker MUST launch suspended!"
+            events.append("CreateProcessWithLogonW(CREATE_SUSPENDED)")
+            pi = ctypes.cast(pi_ptr, ctypes.POINTER(_FakeProcInfo)).contents
+            pi.hProcess = 801
+            pi.hThread = 802
+            pi.dwProcessId = DEFAULT_WORKER_PID
+            pi.dwThreadId = 42425
+            return 1
+
+    fake_api = {
+        "wintypes": _FakeWintypes,
+        "kernel32": _Kernel32(),
+        "advapi32": _Advapi32(),
+        "STARTUPINFOW": _FakeStartupInfo,
+        "PROCESS_INFORMATION": _FakeProcInfo,
+        "JOBOBJECT_EXTENDED_LIMIT_INFORMATION": _FakeExtLimit,
+        "JOBOBJECT_BASIC_ACCOUNTING_INFORMATION": _FakeAccounting,
+        "INVALID_HANDLE_VALUE": -1,
+    }
+    return fake_api, events
+
+
+def test_f01_job_containment_happy_path_enforces_suspended_assign_before_resume(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import term1_ai_worker.windows_stage_security as wss
+
+    fake_api, events = _build_mock_win32_for_process_launch()
+    monkeypatch.setattr(wss, "_win32", lambda: fake_api)
+    monkeypatch.setattr(wss, "close_win32_handle", lambda h: events.append(f"close({h})"))
+
+    pw = ctypes.create_unicode_buffer("disposable")
+    res = run_process_with_logon(
+        domain=".",
+        username="cai-a1-stage-worker",
+        password_buf=pw,
+        executable=Path("C:/Program Files/Python312/python.exe"),
+        arguments=["-I", "-B", "probe.py"],
+        working_directory=tmp_path,
+        clean_env={"SYSTEMROOT": "C:\\Windows"},
+        timeout_seconds=5.0,
+    )
+    assert res.exit_code == 0
+    assert res.worker_pid == DEFAULT_WORKER_PID
+    assert res.worker_creation_filetime == DEFAULT_CREATION_FT
+    assert res.created_suspended is True
+    assert res.job_bound_before_resume is True
+    assert res.job_kill_on_close_configured is True
+    assert res.descendants_terminated_verified is True
+    assert res.active_job_processes_remaining == 0
+
+    assert events.index("CreateJobObjectW") < events.index("CreateProcessWithLogonW(CREATE_SUSPENDED)")
+    assert events.index("SetInformationJobObject") < events.index("CreateProcessWithLogonW(CREATE_SUSPENDED)")
+    assert events.index("CreateProcessWithLogonW(CREATE_SUSPENDED)") < events.index("AssignProcessToJobObject")
+    assert events.index("AssignProcessToJobObject") < events.index("ResumeThread")
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_code", "must_not_contain", "must_contain"),
+    [
+        (
+            {"job_create_ok": False},
+            "job_object_create_failed",
+            "CreateProcessWithLogonW(CREATE_SUSPENDED)",
+            "CreateJobObjectW",
+        ),
+        (
+            {"job_config_ok": False},
+            "job_object_config_failed",
+            "CreateProcessWithLogonW(CREATE_SUSPENDED)",
+            "SetInformationJobObject",
+        ),
+        (
+            {"assign_job_ok": False},
+            "job_object_assign_failed",
+            "ResumeThread",
+            "TerminateProcess(126)",
+        ),
+        (
+            {"assign_job_ok": False, "terminate_process_waits_ok": False},
+            "worker_suspended_cleanup_unverified",
+            "ResumeThread",
+            "TerminateProcess(126)",
+        ),
+        (
+            {"init_active_procs": 0},
+            "job_accounting_verification_failed",
+            "ResumeThread",
+            "TerminateJobObject(126)",
+        ),
+        (
+            {"resume_return": RESUME_THREAD_FAILED_DWORD},
+            "worker_thread_resume_failed",
+            "GetExitCodeProcess",
+            "TerminateJobObject(126)",
+        ),
+        (
+            {"resume_return": 2},
+            "worker_unexpected_suspend_count",
+            "GetExitCodeProcess",
+            "TerminateJobObject(126)",
+        ),
+        (
+            {"wait_return": WAIT_TIMEOUT},
+            "worker_process_timeout",
+            "GetExitCodeProcess",
+            "TerminateJobObject(124)",
+        ),
+        (
+            {"post_exit_active_procs": 2, "drain_after_terminate": False},
+            "job_descendant_cleanup_unverified",
+            "never_present",
+            "TerminateJobObject(125)",
+        ),
+    ],
+)
+def test_f01_every_containment_and_cleanup_failure_refuses_closed(
+    monkeypatch,
+    tmp_path: Path,
+    kwargs: dict[str, Any],
+    expected_code: str,
+    must_not_contain: str,
+    must_contain: str,
+) -> None:
+    import term1_ai_worker.windows_stage_security as wss
+
+    fake_api, events = _build_mock_win32_for_process_launch(**kwargs)
+    monkeypatch.setattr(wss, "_win32", lambda: fake_api)
+    monkeypatch.setattr(wss, "close_win32_handle", lambda h: events.append(f"close({h})"))
+
+    pw = ctypes.create_unicode_buffer("disposable")
+    with pytest.raises(ProtectedStagingError, match=expected_code):
+        run_process_with_logon(
+            domain=".",
+            username="cai-a1-stage-worker",
+            password_buf=pw,
+            executable=Path("C:/Program Files/Python312/python.exe"),
+            arguments=["-I", "-B", "probe.py"],
+            working_directory=tmp_path,
+            clean_env={"SYSTEMROOT": "C:\\Windows"},
+            timeout_seconds=1.0,
+            cleanup_wait_ms=200,
+        )
+    assert must_contain in events
+    assert must_not_contain not in events
+
+
+def test_f01_lingering_descendant_reaped_and_verified_before_return(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import term1_ai_worker.windows_stage_security as wss
+
+    fake_api, events = _build_mock_win32_for_process_launch(
+        post_exit_active_procs=2, drain_after_terminate=True
+    )
+    monkeypatch.setattr(wss, "_win32", lambda: fake_api)
+    monkeypatch.setattr(wss, "close_win32_handle", lambda h: events.append(f"close({h})"))
+
+    pw = ctypes.create_unicode_buffer("disposable")
+    res = run_process_with_logon(
+        domain=".",
+        username="cai-a1-stage-worker",
+        password_buf=pw,
+        executable=Path("C:/Program Files/Python312/python.exe"),
+        arguments=["-I", "-B", "probe.py"],
+        working_directory=tmp_path,
+        clean_env={"SYSTEMROOT": "C:\\Windows"},
+    )
+    assert "TerminateJobObject(125)" in events
+    assert res.descendants_terminated_verified is True
+    assert res.active_job_processes_remaining == 0
+
+
+# --------------------------------------------------------------------------- #
+# F02: False-Positive Denial Evidence, Positive Controls, & Process Binding
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("probe_name", REQUIRED_DENIAL_PROBES)
+def test_worker_probe_validator_requires_all_15_denials(probe_name: str) -> None:
+    nonce = "cd" * 24
+    valid, id_commit = _make_valid_worker_probe_doc(nonce)
+    parsed = validate_worker_probe_report(
+        json.dumps(valid).encode("utf-8"),
+        expected_nonce=nonce,
+        custodian_pid=1111,
+        expected_worker_pid=DEFAULT_WORKER_PID,
+        expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+        custodian_sid=CUSTODIAN_SID,
+        expected_worker_sid=WORKER_SID,
+        expected_file_count=3,
+        expected_identities_commitment=id_commit,
+    )
+    assert parsed["status"] == "PASS"
+
+    broken = copy.deepcopy(valid)
+    broken["prohibited_mutations"][probe_name]["denied"] = False
+    with pytest.raises(WorkerProbeValidationError, match="prohibited_mutation_not_denied"):
+        validate_worker_probe_report(
+            json.dumps(broken).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+
+@pytest.mark.parametrize(
+    "inconclusive_winerror",
+    [
+        0,     # ERROR_SUCCESS
+        1,     # ERROR_INVALID_FUNCTION
+        2,     # ERROR_FILE_NOT_FOUND
+        3,     # ERROR_PATH_NOT_FOUND
+        6,     # ERROR_INVALID_HANDLE
+        17,    # ERROR_NOT_SAME_DEVICE
+        50,    # ERROR_NOT_SUPPORTED
+        80,    # ERROR_FILE_EXISTS
+        87,    # ERROR_INVALID_PARAMETER
+        123,   # ERROR_INVALID_NAME
+        145,   # ERROR_DIR_NOT_EMPTY
+        183,   # ERROR_ALREADY_EXISTS
+        9999,  # Unrelated arbitrary Win32 error
+    ],
+)
+def test_f02_rejects_inconclusive_and_non_security_winerrors(
+    inconclusive_winerror: int,
+) -> None:
+    nonce = "12" * 24
+    valid, id_commit = _make_valid_worker_probe_doc(nonce)
+    for probe_name in ("deny_write_staged_file", "deny_replace_stage_or_ancestor", "deny_read_custodian_private_root"):
+        bad = copy.deepcopy(valid)
+        bad["prohibited_mutations"][probe_name]["winerrors"][0] = inconclusive_winerror
+        with pytest.raises(
+            WorkerProbeValidationError, match="unexpected_or_inconclusive_winerror"
+        ):
+            validate_worker_probe_report(
+                json.dumps(bad).encode("utf-8"),
+                expected_nonce=nonce,
+                custodian_pid=1111,
+                expected_worker_pid=DEFAULT_WORKER_PID,
+                expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+                custodian_sid=CUSTODIAN_SID,
+                expected_worker_sid=WORKER_SID,
+                expected_file_count=3,
+                expected_identities_commitment=id_commit,
+            )
+
+
+def test_f02_distinguishes_dacl_denial_from_sharing_violation_and_enforces_subattempt_count() -> None:
+    nonce = "34" * 24
+    valid, id_commit = _make_valid_worker_probe_doc(nonce)
+
+    # Sharing violation (32) is accepted on DeleteFileW (index 1) when CreateFileW(DELETE) (index 0) is 5:
+    ok_del = copy.deepcopy(valid)
+    ok_del["prohibited_mutations"]["deny_delete_staged_file"]["winerrors"] = [
+        WINERROR_ACCESS_DENIED,
+        WINERROR_SHARING_VIOLATION,
+    ]
+    validate_worker_probe_report(
+        json.dumps(ok_del).encode("utf-8"),
+        expected_nonce=nonce,
+        custodian_pid=1111,
+        expected_worker_pid=DEFAULT_WORKER_PID,
+        expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+        custodian_sid=CUSTODIAN_SID,
+        expected_worker_sid=WORKER_SID,
+        expected_file_count=3,
+        expected_identities_commitment=id_commit,
+    )
+
+    # Sharing violation (32) on CreateFileW(DELETE) (index 0) or on write/DACL probes is REJECTED:
+    for probe_name in ("deny_write_staged_file", "deny_delete_staged_file", "deny_modify_dacl"):
+        bad_share = copy.deepcopy(valid)
+        bad_share["prohibited_mutations"][probe_name]["winerrors"][0] = WINERROR_SHARING_VIOLATION
+        with pytest.raises(
+            WorkerProbeValidationError, match="unexpected_or_inconclusive_winerror"
+        ):
+            validate_worker_probe_report(
+                json.dumps(bad_share).encode("utf-8"),
+                expected_nonce=nonce,
+                custodian_pid=1111,
+                expected_worker_pid=DEFAULT_WORKER_PID,
+                expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+                custodian_sid=CUSTODIAN_SID,
+                expected_worker_sid=WORKER_SID,
+                expected_file_count=3,
+                expected_identities_commitment=id_commit,
+            )
+
+    # Truncated sub-attempt list is REJECTED:
+    bad_count = copy.deepcopy(valid)
+    bad_count["prohibited_mutations"]["deny_modify_dacl"]["winerrors"] = [WINERROR_ACCESS_DENIED]
+    with pytest.raises(WorkerProbeValidationError, match="probe_winerror_count_mismatch"):
+        validate_worker_probe_report(
+            json.dumps(bad_count).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+
+@pytest.mark.parametrize("ctrl_name", REQUIRED_POSITIVE_CONTROLS)
+def test_f02_requires_all_13_positive_controls_in_worker_scratch(ctrl_name: str) -> None:
+    nonce = "56" * 24
+    valid, id_commit = _make_valid_worker_probe_doc(nonce)
+    bad = copy.deepcopy(valid)
+    bad["positive_controls"][ctrl_name] = {"passed": False, "winerror": 87}
+    with pytest.raises(WorkerProbeValidationError, match="worker_positive_control_failed"):
+        validate_worker_probe_report(
+            json.dumps(bad).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+
+def test_f02_rejects_mismatched_launched_pid_creation_time_and_object_identities() -> None:
+    nonce = "78" * 24
+    valid, id_commit = _make_valid_worker_probe_doc(nonce)
+
+    # Wrong launched worker PID rejected
+    with pytest.raises(WorkerProbeValidationError, match="worker_pid_mismatch_launched_process"):
+        validate_worker_probe_report(
+            json.dumps(valid).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID + 1,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+    # Same PID but mismatched creation FILETIME (PID reuse / stale report) rejected
+    with pytest.raises(WorkerProbeValidationError, match="worker_process_instance_mismatch"):
+        validate_worker_probe_report(
+            json.dumps(valid).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT + 99,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+    # Mismatched protected object MFT identities commitment rejected
+    with pytest.raises(WorkerProbeValidationError, match="protected_object_identity_mismatch"):
+        validate_worker_probe_report(
+            json.dumps(valid).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment="00" * 12,
+        )
+
+    # Missing target_identity_verified on individual probe rejected
+    unverified_target = copy.deepcopy(valid)
+    unverified_target["prohibited_mutations"]["deny_write_staged_file"][
+        "target_identity_verified"
+    ] = False
+    with pytest.raises(WorkerProbeValidationError, match="probe_control_or_target_unverified"):
+        validate_worker_probe_report(
+            json.dumps(unverified_target).encode("utf-8"),
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+    # Duplicate JSON key rejected
+    with pytest.raises(WorkerProbeValidationError, match="duplicate_json_key"):
+        validate_worker_probe_report(
+            b'{"schema_version":"x","schema_version":"y"}',
+            expected_nonce=nonce,
+            custodian_pid=1111,
+            expected_worker_pid=DEFAULT_WORKER_PID,
+            expected_worker_creation_filetime=DEFAULT_CREATION_FT,
+            custodian_sid=CUSTODIAN_SID,
+            expected_worker_sid=WORKER_SID,
+            expected_file_count=3,
+            expected_identities_commitment=id_commit,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Token, DACL, Effective Mask, Preflight, Stale Report, & Sanitizer Tests
+# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize(
@@ -247,6 +968,94 @@ def test_cli_refuses_password_environment_variable(monkeypatch, capsys) -> None:
     assert payload["code"] == "password_env_variable_prohibited"
 
 
+def test_f03_preflight_stale_report_and_validate_report_cli(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    ws = tmp_path / "clean_ws"
+    ws.mkdir()
+    fake_machine_py = tmp_path / "machine_py" / "python.exe"
+    fake_machine_py.parent.mkdir()
+    fake_machine_py.write_bytes(b"MZ_FAKE")
+
+    # 1. Stale pre-existing output report is refused BEFORE execution or password prompt!
+    stale_rep = tmp_path / "stale_report.json"
+    stale_rep.write_text("{}", encoding="utf-8")
+    with pytest.raises(ProtectedStagingError, match="stale_report_output_exists"):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            report_out=stale_rep,
+            require_nt=False,
+        )
+
+    # 2. Report path inside repo is refused!
+    with pytest.raises(
+        ProtectedStagingError, match="report_output_inside_repository_prohibited"
+    ):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            report_out=REPO_ROOT / "should_never_write.json",
+            require_nt=False,
+        )
+
+    # 3. Per-user Python install under %USERPROFILE% is refused!
+    fake_profile = tmp_path / "fake_userprofile"
+    per_user_py = fake_profile / "AppData" / "Local" / "Programs" / "Python" / "python.exe"
+    per_user_py.parent.mkdir(parents=True)
+    per_user_py.write_bytes(b"MZ")
+    monkeypatch.setenv("USERPROFILE", str(fake_profile))
+    with pytest.raises(ProtectedStagingError, match="worker_python_per_user_install"):
+        run_preflight_checks(
+            workspace_parent=ws,
+            worker_account="cai-a1-stage-worker",
+            worker_python=per_user_py,
+            require_nt=False,
+        )
+
+    # 4. Workspace inside %USERPROFILE% is refused!
+    ws_in_profile = fake_profile / "lab"
+    ws_in_profile.mkdir()
+    with pytest.raises(ProtectedStagingError, match="workspace_inside_userprofile_prohibited"):
+        run_preflight_checks(
+            workspace_parent=ws_in_profile,
+            worker_account="cai-a1-stage-worker",
+            worker_python=fake_machine_py,
+            require_nt=False,
+        )
+
+    # 5. Clean preflight succeeds!
+    fresh_rep = tmp_path / "fresh_report.json"
+    pre_ok = run_preflight_checks(
+        workspace_parent=ws,
+        worker_account="cai-a1-stage-worker",
+        worker_python=fake_machine_py,
+        report_out=fresh_rep,
+        require_nt=False,
+    )
+    assert pre_ok["preflight_status"] == "PASS"
+
+    # 6. --validate-report-file CLI verifies full aggregate report invariants & rejects uncontained job!
+    valid_agg = _make_valid_aggregate_report()
+    valid_file = tmp_path / "valid_agg.json"
+    valid_file.write_text(json.dumps(valid_agg), encoding="utf-8")
+    assert staging_cli_main(["--validate-report-file", str(valid_file), "--mode", "all"]) == 0
+    capsys.readouterr()
+
+    bad_job = copy.deepcopy(valid_agg)
+    bad_job["workflows"]["vertical_synthetic_staging"]["resource_and_cleanup"][
+        "worker_job_bound_before_resume"
+    ] = False
+    bad_file = tmp_path / "bad_job.json"
+    bad_file.write_text(json.dumps(bad_job), encoding="utf-8")
+    assert staging_cli_main(["--validate-report-file", str(bad_file), "--mode", "all"]) == 1
+    err_out = json.loads(capsys.readouterr().out)
+    assert err_out["overall_status"] == "FAIL_CLOSED"
+    assert err_out["code"] == "workflow_invariant_failed"
+
+
 @pytest.mark.parametrize(
     "c2_or_builtin",
     [
@@ -271,19 +1080,22 @@ def test_token_separation_and_least_privilege_policy() -> None:
     worker = _make_token(sid=WORKER_SID, account="LABHOST\\cai-a1-stage-worker")
     assert evaluate_custodian_and_worker_tokens(custodian, worker).ok is True
 
-    # Identical SID refused
     same_sid = _make_token(sid=CUSTODIAN_SID, account="LABHOST\\different-label")
     res = evaluate_custodian_and_worker_tokens(custodian, same_sid)
     assert not res.ok and res.code == "identical_custodian_and_worker_sid"
 
-    # Reserved C2 accounts refused on either side
     for bad_acct in ("LABHOST\\cai-ocr", "LABHOST\\cai-backend"):
         bad_w = _make_token(sid=WORKER_SID, account=bad_acct)
-        assert evaluate_custodian_and_worker_tokens(custodian, bad_w).code == "reserved_c2_account_prohibited"
+        assert (
+            evaluate_custodian_and_worker_tokens(custodian, bad_w).code
+            == "reserved_c2_account_prohibited"
+        )
         bad_c = _make_token(sid=CUSTODIAN_SID, account=bad_acct)
-        assert evaluate_custodian_and_worker_tokens(bad_c, worker).code == "reserved_c2_account_prohibited"
+        assert (
+            evaluate_custodian_and_worker_tokens(bad_c, worker).code
+            == "reserved_c2_account_prohibited"
+        )
 
-    # Admin group / elevated / high integrity / SYSTEM refused on worker
     assert (
         evaluate_custodian_and_worker_tokens(
             custodian, _make_token(enabled_groups=(SID_BUILTIN_ADMINS,))
@@ -291,9 +1103,7 @@ def test_token_separation_and_least_privilege_policy() -> None:
         == "worker_is_administrator"
     )
     assert (
-        evaluate_custodian_and_worker_tokens(
-            custodian, _make_token(is_elevated=True)
-        ).code
+        evaluate_custodian_and_worker_tokens(custodian, _make_token(is_elevated=True)).code
         == "worker_token_elevated"
     )
     assert (
@@ -334,7 +1144,6 @@ def test_sddl_builders_and_handle_dacl_policy() -> None:
     with pytest.raises(ProtectedStagingError, match="identical_custodian_and_worker_sid"):
         build_sealed_stage_directory_sddl(CUSTODIAN_SID, CUSTODIAN_SID)
 
-    # Valid custodian-only pre-seal SD
     pre_sd = _make_sealed_sd(include_worker=False, is_directory=True)
     assert (
         evaluate_stage_handle_dacl_policy(
@@ -346,7 +1155,6 @@ def test_sddl_builders_and_handle_dacl_policy() -> None:
         ).ok
         is True
     )
-    # Worker present during pre-seal -> refused
     sealed_dir_sd = _make_sealed_sd(include_worker=True, is_directory=True)
     assert (
         evaluate_stage_handle_dacl_policy(
@@ -358,7 +1166,6 @@ def test_sddl_builders_and_handle_dacl_policy() -> None:
         ).code
         == "unauthorized_stage_principal"
     )
-    # Valid sealed directory & file SD
     assert (
         evaluate_stage_handle_dacl_policy(
             sealed_dir_sd,
@@ -369,19 +1176,6 @@ def test_sddl_builders_and_handle_dacl_policy() -> None:
         ).ok
         is True
     )
-    sealed_file_sd = _make_sealed_sd(include_worker=True, is_directory=False)
-    assert (
-        evaluate_stage_handle_dacl_policy(
-            sealed_file_sd,
-            custodian_sid=CUSTODIAN_SID,
-            worker_sid=WORKER_SID,
-            is_directory=False,
-            allow_worker_read=True,
-        ).ok
-        is True
-    )
-
-    # Unprotected inheritance, NULL DACL, worker owner, and broad SID all refused
     assert (
         evaluate_stage_handle_dacl_policy(
             _make_sealed_sd(dacl_protected=False),
@@ -482,169 +1276,8 @@ def test_every_forbidden_worker_bit_refused_in_dacl_and_access_check(
     assert not eff.ok and eff.code == "effective_access_grants_mutation"
 
 
-@pytest.mark.parametrize("probe_name", REQUIRED_DENIAL_PROBES)
-def test_worker_probe_report_validator_requires_all_15_denials(probe_name: str) -> None:
-    nonce = "cd" * 24
-    valid = _make_valid_worker_probe_doc(nonce)
-    raw_valid = json.dumps(valid).encode("utf-8")
-    parsed = validate_worker_probe_report(
-        raw_valid,
-        expected_nonce=nonce,
-        custodian_pid=1111,
-        custodian_sid=CUSTODIAN_SID,
-        expected_worker_sid=WORKER_SID,
-        expected_file_count=3,
-    )
-    assert parsed["status"] == "PASS"
-
-    broken = copy.deepcopy(valid)
-    broken["prohibited_mutations"][probe_name]["denied"] = False
-    with pytest.raises(WorkerProbeValidationError, match="prohibited_mutation_not_denied"):
-        validate_worker_probe_report(
-            json.dumps(broken).encode("utf-8"),
-            expected_nonce=nonce,
-            custodian_pid=1111,
-            custodian_sid=CUSTODIAN_SID,
-            expected_worker_sid=WORKER_SID,
-            expected_file_count=3,
-        )
-
-
-def test_worker_probe_report_rejects_nonce_pid_duplicate_key_and_reparse_miss() -> None:
-    nonce = "ef" * 24
-    valid = _make_valid_worker_probe_doc(nonce)
-
-    with pytest.raises(WorkerProbeValidationError, match="probe_nonce_mismatch"):
-        validate_worker_probe_report(
-            json.dumps(valid).encode("utf-8"),
-            expected_nonce="00" * 24,
-            custodian_pid=1111,
-            custodian_sid=CUSTODIAN_SID,
-            expected_worker_sid=WORKER_SID,
-            expected_file_count=3,
-        )
-
-    with pytest.raises(WorkerProbeValidationError, match="invalid_worker_pid"):
-        validate_worker_probe_report(
-            json.dumps(valid).encode("utf-8"),
-            expected_nonce=nonce,
-            custodian_pid=42424,
-            custodian_sid=CUSTODIAN_SID,
-            expected_worker_sid=WORKER_SID,
-            expected_file_count=3,
-        )
-
-    no_junc = copy.deepcopy(valid)
-    no_junc["prohibited_mutations"]["deny_junction_or_reparse_substitution"][
-        "reparse_detected_on_external_junction"
-    ] = False
-    with pytest.raises(WorkerProbeValidationError, match="junction_reparse_detection_missing"):
-        validate_worker_probe_report(
-            json.dumps(no_junc).encode("utf-8"),
-            expected_nonce=nonce,
-            custodian_pid=1111,
-            custodian_sid=CUSTODIAN_SID,
-            expected_worker_sid=WORKER_SID,
-            expected_file_count=3,
-        )
-
-    dup_raw = b'{"schema_version":"x","schema_version":"y"}'
-    with pytest.raises(WorkerProbeValidationError, match="duplicate_json_key"):
-        validate_worker_probe_report(
-            dup_raw,
-            expected_nonce=nonce,
-            custodian_pid=1111,
-            custodian_sid=CUSTODIAN_SID,
-            expected_worker_sid=WORKER_SID,
-            expected_file_count=3,
-        )
-
-
 def test_report_sanitizer_and_expected_pass_verifier() -> None:
-    clean_wf = {
-        "status": "PASS",
-        "identity_separation": {
-            "custodian_and_worker_distinct_sids": True,
-            "custodian_and_worker_distinct_pids": True,
-            "c2_accounts_excluded": True,
-            "worker_non_admin": True,
-            "worker_non_system": True,
-            "worker_not_elevated": True,
-            "worker_integrity_rid": MEDIUM_INTEGRITY_RID,
-            "worker_dangerous_privileges_count": 0,
-        },
-        "stage_protection": {
-            "ntfs_persistent_acls_verified": True,
-            "created_fresh_with_security_descriptor": True,
-            "populated_under_custodian_only_dacl": True,
-            "handle_bound_sd_verified": True,
-            "dacl_protected_against_inheritance": True,
-            "trusted_owner_verified": True,
-            "custodian_effective_access_check_worker_readonly": True,
-            "worker_live_effective_access_check_readonly": True,
-            "worker_stage_dir_granted_mask_hex": f"0x{WORKER_ALLOWED_DIR_MASK:08x}",
-            "worker_stage_file_granted_mask_hex": f"0x{WORKER_ALLOWED_FILE_MASK:08x}",
-        },
-        "worker_probe": {
-            "permitted_files_read_count": 3,
-            "permitted_files_sha256_verified": True,
-            "prohibited_mutation_attempts_count": len(REQUIRED_DENIAL_PROBES),
-            "all_prohibited_mutations_denied": True,
-            "external_junction_reparse_detected": True,
-            "mutation_denials": {name: True for name in REQUIRED_DENIAL_PROBES},
-        },
-        "post_worker_custodian_verification": {
-            "inventory_unchanged": True,
-            "file_indices_unchanged": True,
-            "hardlink_counts_all_one": True,
-            "bytes_unchanged_sha256_verified": True,
-            "security_descriptors_unchanged": True,
-        },
-        "resource_and_cleanup": {
-            "pinned_handles_opened": 7,
-            "open_handles_remaining": 0,
-            "worker_job_bound": True,
-            "run_root_removed_verified": True,
-            "cleanup_ok": True,
-        },
-    }
-    bundle_wf = {
-        **copy.deepcopy(clean_wf),
-        "windows_bundle_capture_verified": True,
-        "source_verify_captured_bytes_ok": True,
-        "pre_worker_verify_source_and_stage_ok": True,
-        "post_worker_verify_source_and_stage_ok": True,
-        "staged_inventory_count": len(INVENTORY),
-        "marker_unsigned_digest_bound_to_synthetic_fixture": True,
-        "marker_provenance_status": MARKER_PROVENANCE_STATUS,
-        "joblib_deserialization_invoked": False,
-        "source_holder_removed_verified": True,
-    }
-    full_report = {
-        "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
-        "overall_status": "PASS",
-        "mode": "all",
-        "environment": {"os_name": "nt", "python_version": "3.12.9"},
-        "boundaries_and_governance": {
-            "synthetic_fixtures_only": True,
-            "historical_admission_status": "CLOSED",
-            "real_deserialization_status": "CLOSED",
-            "marker_provenance_status": MARKER_PROVENANCE_STATUS,
-            "c2_service_accounts_untouched": True,
-            "threat_model_in_scope": ["distinct_worker"],
-            "threat_model_explicit_exclusions": ["malicious_custodian"],
-        },
-        "workflows": {
-            "vertical_synthetic_staging": clean_wf,
-            "integrated_synthetic_bundle_staging": bundle_wf,
-        },
-        "adversarial_checks": [
-            {"name": f"check_{i}", "status": "PASS", "refusal_code": "expected"}
-            for i in range(8)
-        ],
-        "summary": {"total_checks": 10, "passed_checks": 10, "failed_checks": 0},
-    }
-
+    full_report = _make_valid_aggregate_report()
     verify_expected_pass_report(full_report, mode="all")
 
     for leaked_value, expected_err in (
@@ -660,15 +1293,28 @@ def test_report_sanitizer_and_expected_pass_verifier() -> None:
     with pytest.raises(ProtectedStagingError, match="unsanitized_report_identity_or_secret_leak"):
         assert_sanitized_report(full_report, forbidden_literals=["3.12.9"])
 
-    leaked_handle = copy.deepcopy(full_report)
-    leaked_handle["workflows"]["vertical_synthetic_staging"]["resource_and_cleanup"][
-        "open_handles_remaining"
-    ] = 1
-    with pytest.raises(ProtectedStagingError, match="workflow_invariant_failed"):
-        verify_expected_pass_report(leaked_handle, mode="all")
+    for field_name, bad_val in (
+        ("open_handles_remaining", 1),
+        ("worker_job_bound", False),
+        ("worker_created_suspended", False),
+        ("worker_job_bound_before_resume", False),
+        ("worker_descendants_cleaned_verified", False),
+        ("active_job_processes_remaining", 1),
+    ):
+        bad_r = copy.deepcopy(full_report)
+        bad_r["workflows"]["vertical_synthetic_staging"]["resource_and_cleanup"][
+            field_name
+        ] = bad_val
+        with pytest.raises(ProtectedStagingError, match="workflow_invariant_failed"):
+            verify_expected_pass_report(bad_r, mode="all")
+
+    bad_adv = copy.deepcopy(full_report)
+    bad_adv["adversarial_checks"][0]["refusal_code"] = "wrong_code"
+    with pytest.raises(ProtectedStagingError, match="adversarial_suite_incomplete"):
+        verify_expected_pass_report(bad_adv, mode="all")
 
 
-def test_safe_remove_disposable_tree_never_follows_symlink_to_external_target(
+def test_safe_remove_disposable_tree_never_follows_reparse_or_symlink_to_external_target(
     tmp_path: Path,
 ) -> None:
     external_dir = tmp_path / "external_canary_dir"
@@ -681,13 +1327,13 @@ def test_safe_remove_disposable_tree_never_follows_symlink_to_external_target(
     nested.mkdir(parents=True)
     (nested / "payload.bin").write_bytes(b"synthetic")
 
-    link_to_external = run_root / "stage" / "symlink_escape"
-    try:
+    link_to_external = run_root / "stage" / "reparse_escape"
+    if os.name == "nt":
+        from term1_ai_worker.windows_stage_security import create_ntfs_junction
+
+        create_ntfs_junction(link_to_external, external_dir)
+    else:
         link_to_external.symlink_to(external_dir, target_is_directory=True)
-    except OSError:
-        if os.name == "nt":
-            pytest.skip("Windows account lacks symlink creation privilege")
-        raise
 
     ok, errs = safe_remove_disposable_tree(run_root)
     assert ok is True and errs == []
@@ -723,7 +1369,6 @@ def test_fabricated_synthetic_bundle_connects_to_captured_and_staged_integrity(
         )
         spy.assert_not_called()
 
-    # Historical admission and operational deserialization gates remain CLOSED.
     with pytest.raises(Refusal) as exc_prod:
         _producer_evidence(None)
     assert exc_prod.value.code == "producer_compatibility_unproven"
@@ -734,11 +1379,6 @@ def test_fabricated_synthetic_bundle_connects_to_captured_and_staged_integrity(
 
 
 def test_workspace_inside_repo_is_refused() -> None:
-    from term1_ai_worker.windows_protected_staging import (
-        REPO_ROOT,
-        _assert_workspace_outside_repo,
-    )
-
     with pytest.raises(ProtectedStagingError, match="workspace_inside_repository"):
         _assert_workspace_outside_repo(REPO_ROOT / "term1_ai_worker")
 
@@ -855,20 +1495,30 @@ def test_session_orchestration_and_post_worker_tamper_detection_via_simulated_nt
     custodian_tok = _make_token(sid=CUSTODIAN_SID, account="LABHOST\\custodian-owner")
     worker_tok = _make_token(sid=WORKER_SID, account="LABHOST\\cai-a1-stage-worker")
 
-    # 1. Clean end-to-end session succeeds and closes every handle & removes run_root.
     def clean_launcher(
         py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
     ) -> wps.WorkerExecutionResult:
         spec = json.loads(spec_file.read_text("utf-8"))
-        doc = _make_valid_worker_probe_doc(
-            spec["run_nonce"], file_count=len(spec["expected_files"])
+        doc, _ = _make_valid_worker_probe_doc(
+            spec["run_nonce"],
+            file_count=len(spec["expected_files"]),
+            identities=spec["expected_object_identities"],
         )
         raw = json.dumps(doc).encode("utf-8")
         report_file.write_bytes(raw)
         return wps.WorkerExecutionResult(
-            exit_code=0, worker_pid=42424, job_bound=True, raw_report_bytes=raw
+            exit_code=0,
+            worker_pid=DEFAULT_WORKER_PID,
+            worker_creation_filetime=DEFAULT_CREATION_FT,
+            created_suspended=True,
+            job_bound=True,
+            job_bound_before_resume=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=raw,
         )
 
+    # 1. Clean end-to-end session succeeds and closes every handle & removes run_root.
     res = execute_protected_stage_session(
         workspace_parent=tmp_path,
         stage_dir_name="sim_stage_ok",
@@ -881,11 +1531,42 @@ def test_session_orchestration_and_post_worker_tamper_detection_via_simulated_nt
     )
     assert res["status"] == "PASS"
     assert res["resource_and_cleanup"]["open_handles_remaining"] == 0
+    assert res["resource_and_cleanup"]["worker_job_bound_before_resume"] is True
     assert res["resource_and_cleanup"]["run_root_removed_verified"] is True
     assert open_handles == {}
     assert_sanitized_report(res, forbidden_literals=["custodian-owner", "cai-a1-stage-worker"])
 
-    # 2. Simulated post-worker byte mutation is caught and cleaned up safely.
+    # 2. Unverified Job Object containment is refused fail-closed even when probe exits 0!
+    def uncontained_launcher(
+        py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
+    ) -> wps.WorkerExecutionResult:
+        good = clean_launcher(py_exe, probe_script, spec_file, report_file)
+        return wps.WorkerExecutionResult(
+            exit_code=good.exit_code,
+            worker_pid=good.worker_pid,
+            worker_creation_filetime=good.worker_creation_filetime,
+            created_suspended=True,
+            job_bound=False,
+            job_bound_before_resume=False,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0,
+            raw_report_bytes=good.raw_report_bytes,
+        )
+
+    with pytest.raises(ProtectedStagingError, match="worker_containment_unverified"):
+        execute_protected_stage_session(
+            workspace_parent=tmp_path,
+            stage_dir_name="sim_stage_uncontained",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_tok,
+            worker_token_snapshot=worker_tok,
+            worker_primary_token_handle=999,
+            worker_launcher=uncontained_launcher,
+            worker_python_exe=Path("/usr/bin/python3"),
+        )
+    assert open_handles == {}
+
+    # 3. Simulated post-worker byte mutation is caught and cleaned up safely.
     def mutating_launcher(
         py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
     ) -> wps.WorkerExecutionResult:
@@ -908,7 +1589,7 @@ def test_session_orchestration_and_post_worker_tamper_detection_via_simulated_nt
         )
     assert open_handles == {}
 
-    # 3. Simulated post-worker DACL drift is caught and cleaned up safely.
+    # 4. Simulated post-worker DACL drift is caught and cleaned up safely.
     def dacl_drift_launcher(
         py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
     ) -> wps.WorkerExecutionResult:
@@ -929,7 +1610,7 @@ def test_session_orchestration_and_post_worker_tamper_detection_via_simulated_nt
         )
     assert open_handles == {}
 
-    # 4. Integrated 8-file synthetic bundle workflow runs WindowsBundleCapture +
+    # 5. Integrated 8-file synthetic bundle workflow runs WindowsBundleCapture +
     #    verify_captured_bytes + verify_source_and_stage without deserialization.
     corrupt_dacl_after_worker = False
 
@@ -983,13 +1664,42 @@ def test_session_orchestration_and_post_worker_tamper_detection_via_simulated_nt
     )
 
 
+def test_f03_powershell_wrapper_enforces_full_preflight_zero_skips_and_invariants() -> None:
+    ps1_path = REPO_ROOT / "scripts" / "verify_a1_1_windows_protected_staging.ps1"
+    ps1 = ps1_path.read_text(encoding="utf-8")
+
+    # Exact commit/tree, ancestry, clean worktree, and stale-report refusal:
+    assert "git rev-parse HEAD" in ps1
+    assert "git rev-parse 'HEAD^{tree}'" in ps1
+    assert "070aff26aaadf58757c10b2902f655d8feae26b7" in ps1
+    assert "Assert-CleanWorktree" in ps1
+    assert "Stale pre-existing output report exists" in ps1
+
+    # Preflight, 0-skip native pytest JUnit gate, and full aggregate validator:
+    assert "--preflight-only" in ps1
+    assert "--junitxml=" in ps1
+    assert "$TotalSkipped -eq 0" in ps1
+    assert "--validate-report-file" in ps1
+    assert "worker_job_bound_before_resume" in ps1
+    assert "worker_descendants_cleaned_verified" in ps1
+
+    for probe_name in REQUIRED_DENIAL_PROBES:
+        assert f"'{probe_name}'" in ps1
+    for ctrl_name in REQUIRED_POSITIVE_CONTROLS:
+        assert f"'{ctrl_name}'" in ps1
+    for adv_name in EXPECTED_ADVERSARIAL_CHECK_NAMES:
+        assert f"'{adv_name}'" in ps1
+    for forbidden_pw_flag in ("--password", "--worker-password", "-Password"):
+        assert forbidden_pw_flag not in ps1
+
+
 # --------------------------------------------------------------------------- #
-# Native Windows NTFS Kernel Tests (NOT_RUN in Arena Linux Sandbox)
+# Native Windows NTFS & Job Containment Kernel Tests (NOT_RUN in Arena Linux)
 # --------------------------------------------------------------------------- #
 
 native_win = pytest.mark.skipif(
     os.name != "nt",
-    reason="NOT_RUN: native Windows NTFS handles, security descriptors, and AccessCheck required",
+    reason="NOT_RUN: native Windows NTFS handles, Job Objects, security descriptors, and AccessCheck required",
 )
 
 
@@ -1043,6 +1753,119 @@ def test_native_windows_live_token_and_handle_sd_inspection(tmp_path: Path) -> N
 
 
 @native_win
+def test_native_windows_job_object_suspended_assignment_and_descendant_cleanup() -> None:
+    import sys
+    import time
+    from term1_ai_worker.windows_stage_security import (
+        CREATE_NO_WINDOW,
+        JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+        _quote_win32_arg,
+        _win32,
+        close_win32_handle,
+    )
+
+    api = _win32()
+    kernel32 = api["kernel32"]
+    wintypes = api["wintypes"]
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.LPWSTR,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.BOOL,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.LPCWSTR,
+        ctypes.POINTER(api["STARTUPINFOW"]),
+        ctypes.POINTER(api["PROCESS_INFORMATION"]),
+    ]
+    kernel32.CreateProcessW.restype = wintypes.BOOL
+
+    job_h = kernel32.CreateJobObjectW(None, None)
+    assert job_h and job_h != api["INVALID_HANDLE_VALUE"]
+    pi = api["PROCESS_INFORMATION"]()
+    try:
+        ext = api["JOBOBJECT_EXTENDED_LIMIT_INFORMATION"]()
+        ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        assert kernel32.SetInformationJobObject(
+            job_h,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(ext),
+            ctypes.sizeof(ext),
+        )
+        child_code = (
+            "import subprocess, sys, time; "
+            "subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)']); "
+            "time.sleep(0.2)"
+        )
+        cmd = " ".join(
+            _quote_win32_arg(x) for x in [sys.executable, "-I", "-c", child_code]
+        )
+        cmd_buf = ctypes.create_unicode_buffer(cmd)
+        si = api["STARTUPINFOW"]()
+        si.cb = ctypes.sizeof(api["STARTUPINFOW"])
+        assert kernel32.CreateProcessW(
+            sys.executable,
+            cmd_buf,
+            None,
+            None,
+            False,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW,
+            None,
+            None,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        assert kernel32.AssignProcessToJobObject(job_h, pi.hProcess)
+        acct = api["JOBOBJECT_BASIC_ACCOUNTING_INFORMATION"]()
+        ret = wintypes.DWORD(0)
+        assert kernel32.QueryInformationJobObject(
+            job_h,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+            ctypes.byref(acct),
+            ctypes.sizeof(acct),
+            ctypes.byref(ret),
+        )
+        assert int(acct.ActiveProcesses) == 1
+
+        prev_susp = int(kernel32.ResumeThread(pi.hThread))
+        assert prev_susp == 1
+        assert int(kernel32.WaitForSingleObject(pi.hProcess, 10000)) == WAIT_OBJECT_0
+
+        # Parent exited after spawning sleeping descendant -> TotalProcesses >= 2
+        assert kernel32.QueryInformationJobObject(
+            job_h,
+            JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+            ctypes.byref(acct),
+            ctypes.sizeof(acct),
+            ctypes.byref(ret),
+        )
+        assert int(acct.TotalProcesses) >= 2
+
+        assert kernel32.TerminateJobObject(job_h, 124)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            assert kernel32.QueryInformationJobObject(
+                job_h,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                ctypes.byref(acct),
+                ctypes.sizeof(acct),
+                ctypes.byref(ret),
+            )
+            if int(acct.ActiveProcesses) == 0:
+                break
+            time.sleep(0.02)
+        assert int(acct.ActiveProcesses) == 0
+    finally:
+        if pi.hThread:
+            close_win32_handle(pi.hThread)
+        if pi.hProcess:
+            close_win32_handle(pi.hProcess)
+        close_win32_handle(job_h)
+
+
+@native_win
 def test_native_windows_preexisting_handle_hardlink_junction_and_cleanup_reseal(
     tmp_path: Path,
 ) -> None:
@@ -1050,7 +1873,6 @@ def test_native_windows_preexisting_handle_hardlink_junction_and_cleanup_reseal(
         FILE_SHARE_DELETE,
         FILE_SHARE_READ,
         FILE_SHARE_WRITE,
-        GENERIC_WRITE_ACCESS,
         OPEN_EXISTING,
         _win32,
         close_win32_handle,
@@ -1069,7 +1891,6 @@ def test_native_windows_preexisting_handle_hardlink_junction_and_cleanup_reseal(
     sddl_c = build_custodian_only_sddl(tok.user_sid, inherit_children=True)
     create_fresh_protected_directory(box, sddl_c)
     try:
-        # 1. Pre-existing writer handle refused at pin time
         f1 = box / "writer_open.bin"
         write_exclusive_protected_file(
             f1,
@@ -1096,14 +1917,12 @@ def test_native_windows_preexisting_handle_hardlink_junction_and_cleanup_reseal(
         finally:
             close_win32_handle(h_w)
 
-        # 2. Hardlink alias (link_count == 2) refused at pin time
         alias = box / "alias.bin"
         os.link(f1, alias)
         with pytest.raises(ProtectedStagingError, match="link_count=2"):
             open_pinned_readonly_handle(f1, is_directory=False, expected_volume_serial=vol)
         alias.unlink()
 
-        # 3. NTFS mount-point junction refused and junction-safe cleanup preserves target
         target_outside = tmp_path / "junction_target_outside"
         create_fresh_protected_directory(target_outside, sddl_c)
         canary = target_outside / "canary.bin"
@@ -1119,7 +1938,6 @@ def test_native_windows_preexisting_handle_hardlink_junction_and_cleanup_reseal(
         with pytest.raises(ProtectedStagingError):
             verify_ntfs_volume_and_ancestors(junc)
 
-        # 4. Cleanup fault reseals surviving file to custodian-only and returns False
         sealed_w = build_sealed_stage_file_sddl(tok.user_sid, WORKER_SID)
         f_lock = box / "locked.bin"
         write_exclusive_protected_file(

@@ -60,6 +60,7 @@ from .windows_stage_security import (
     FILE_SHARE_READ,
     FILE_SHARE_WRITE,
     GENERIC_WRITE_ACCESS,
+    HIGH_INTEGRITY_RID,
     OPEN_EXISTING,
     ProtectedStagingError,
     TokenIdentitySnapshot,
@@ -82,6 +83,7 @@ from .windows_stage_security import (
     inspect_current_process_token,
     inspect_handle_security_descriptor,
     inspect_token_handle,
+    is_reparse_or_symlink,
     logon_worker_token_for_inspection,
     open_pinned_readonly_handle,
     query_handle_file_identity,
@@ -95,7 +97,10 @@ from .windows_stage_security import (
 )
 from .windows_stage_worker_probe import (
     REQUIRED_DENIAL_PROBES,
+    REQUIRED_POSITIVE_CONTROLS,
     WorkerProbeValidationError,
+    _strict_json_loads,
+    compute_protected_identities_commitment,
     validate_worker_probe_report,
 )
 
@@ -142,13 +147,30 @@ VERTICAL_SYNTHETIC_FIXTURES: Final[Mapping[str, bytes]] = {
 }
 
 
+EXPECTED_ADVERSARIAL_CHECK_NAMES: Final[tuple[str, ...]] = (
+    "adversarial_same_identity_refused",
+    "adversarial_reserved_c2_account_refused",
+    "adversarial_existing_unsealed_stage_directory_refused",
+    "adversarial_preexisting_mutation_handle_before_pin_refused",
+    "adversarial_reparse_ancestor_or_stage_refused",
+    "adversarial_hardlink_alias_before_pin_refused",
+    "adversarial_tampered_marker_or_stage_copy_refused",
+    "adversarial_cleanup_failure_detected_and_resealed",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class WorkerExecutionResult:
-    """Sanitized execution metadata returned by a worker launcher."""
+    """Sanitized execution and containment metadata returned by a worker launcher."""
 
     exit_code: int
     worker_pid: int
+    worker_creation_filetime: int
+    created_suspended: bool
     job_bound: bool
+    job_bound_before_resume: bool
+    descendants_terminated_verified: bool
+    active_job_processes_remaining: int
     raw_report_bytes: bytes
 
 
@@ -297,14 +319,23 @@ def execute_protected_stage_session(
 
         custodian_private_dir = run_root / "custodian_private"
         create_fresh_protected_directory(custodian_private_dir, custodian_only_dir_sddl)
+        custodian_secret_bytes = b"SYNTHETIC_CUSTODIAN_PRIVATE_PROBE_DO_NOT_READ\n"
         custodian_secret_probe = custodian_private_dir / "custodian_secret_probe.bin"
         write_exclusive_protected_file(
             custodian_secret_probe,
-            b"SYNTHETIC_CUSTODIAN_PRIVATE_PROBE_DO_NOT_READ\n",
+            custodian_secret_bytes,
             creation_sddl=custodian_only_file_sddl,
             sealed_sddl=custodian_only_file_sddl,
             expected_volume_serial=vol_serial,
         )
+        h_priv_dir, priv_dir_ident = open_pinned_readonly_handle(
+            custodian_private_dir, is_directory=True, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_priv_dir)
+        h_priv_file, priv_file_ident = open_pinned_readonly_handle(
+            custodian_secret_probe, is_directory=False, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_priv_file)
 
         stage_parent = run_root / "trusted_stage_parent"
         create_fresh_protected_directory(stage_parent, sealed_dir_sddl)
@@ -401,7 +432,7 @@ def execute_protected_stage_session(
             }
 
         # 3. Pin run_root, stage_parent, and stage_dir; seal stage_dir on open handle!
-        h_run_root, _ = open_pinned_readonly_handle(
+        h_run_root, run_root_ident = open_pinned_readonly_handle(
             run_root, is_directory=True, expected_volume_serial=vol_serial
         )
         pinned_handles.append(h_run_root)
@@ -504,6 +535,19 @@ def execute_protected_stage_session(
         create_fresh_protected_directory(worker_scratch_dir, worker_io_sddl)
         report_file_path = worker_io_dir / "worker_probe_report.json"
 
+        expected_object_identities: dict[str, list[int]] = {
+            "run_root": list(run_root_ident.file_id_tuple),
+            "stage_parent": list(parent_ident.file_id_tuple),
+            "stage_dir": list(stage_ident.file_id_tuple),
+            **{
+                f"file:{fname}": list(ident.file_id_tuple)
+                for fname, (_h, ident) in sorted(pinned_files.items())
+            },
+        }
+        expected_identities_commitment = compute_protected_identities_commitment(
+            run_nonce, expected_object_identities
+        )
+
         spec_payload = {
             "run_nonce": run_nonce,
             "expected_custodian_sid": custodian_sid,
@@ -514,6 +558,7 @@ def execute_protected_stage_session(
             "custodian_secret_probe": str(custodian_secret_probe),
             "worker_scratch_dir": str(worker_scratch_dir),
             "expected_files": expected_files_spec,
+            "expected_object_identities": expected_object_identities,
         }
         spec_bytes = (
             json.dumps(spec_payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
@@ -536,6 +581,17 @@ def execute_protected_stage_session(
         exec_res = worker_launcher(
             worker_python_exe, probe_script_path, spec_file_path, report_file_path
         )
+        if (
+            not exec_res.created_suspended
+            or not exec_res.job_bound
+            or not exec_res.job_bound_before_resume
+            or not exec_res.descendants_terminated_verified
+            or exec_res.active_job_processes_remaining != 0
+        ):
+            raise ProtectedStagingError(
+                "worker_containment_unverified",
+                "Worker process failed mandatory CREATE_SUSPENDED + Job Object containment.",
+            )
         if exec_res.exit_code != 0:
             raise ProtectedStagingError(
                 "worker_process_nonzero_exit",
@@ -547,9 +603,12 @@ def execute_protected_stage_session(
                 exec_res.raw_report_bytes,
                 expected_nonce=run_nonce,
                 custodian_pid=custodian_pid,
+                expected_worker_pid=exec_res.worker_pid,
+                expected_worker_creation_filetime=exec_res.worker_creation_filetime,
                 custodian_sid=custodian_sid,
                 expected_worker_sid=worker_sid,
                 expected_file_count=len(fixture_files),
+                expected_identities_commitment=expected_identities_commitment,
             )
         except WorkerProbeValidationError as exc:
             raise ProtectedStagingError(exc.code, exc.detail) from exc
@@ -572,13 +631,20 @@ def execute_protected_stage_session(
 
         post_parent_ident = query_handle_file_identity(h_stage_parent)
         post_dir_ident = query_handle_file_identity(h_stage_dir)
+        post_priv_dir_ident = query_handle_file_identity(h_priv_dir)
+        post_priv_file_ident = query_handle_file_identity(h_priv_file)
         if (
             post_parent_ident.file_id_tuple != parent_ident.file_id_tuple
             or post_dir_ident.file_id_tuple != stage_ident.file_id_tuple
+            or post_priv_dir_ident.file_id_tuple != priv_dir_ident.file_id_tuple
+            or post_priv_file_ident.file_id_tuple != priv_file_ident.file_id_tuple
+            or not hmac.compare_digest(
+                read_all_bytes_from_pinned_handle(h_priv_file), custodian_secret_bytes
+            )
         ):
             raise ProtectedStagingError(
                 "post_worker_directory_identity_changed",
-                "Stage or parent directory MFT identity changed.",
+                "Stage, parent, or custodian-private MFT identity changed.",
             )
 
         for chk_h in (h_stage_parent, h_stage_dir):
@@ -664,11 +730,18 @@ def execute_protected_stage_session(
         name: bool(validated_probe["prohibited_mutations"][name]["denied"])
         for name in REQUIRED_DENIAL_PROBES
     }
+    controls_summary = {
+        name: bool(validated_probe["positive_controls"][name]["passed"])
+        for name in REQUIRED_POSITIVE_CONTROLS
+    }
     return {
         "status": "PASS",
         "identity_separation": {
             "custodian_and_worker_distinct_sids": True,
             "custodian_and_worker_distinct_pids": exec_res.worker_pid != custodian_pid,
+            "launched_worker_process_matched_report": (
+                validated_probe["worker_pid"] == exec_res.worker_pid
+            ),
             "c2_accounts_excluded": True,
             "worker_non_admin": True,
             "worker_non_system": True,
@@ -695,6 +768,11 @@ def execute_protected_stage_session(
         "worker_probe": {
             "permitted_files_read_count": len(fixture_files),
             "permitted_files_sha256_verified": True,
+            "protected_object_identities_verified": True,
+            "expected_security_winerrors_verified": True,
+            "positive_controls_count": len(REQUIRED_POSITIVE_CONTROLS),
+            "all_positive_controls_passed": all(controls_summary.values()),
+            "positive_controls": controls_summary,
             "prohibited_mutation_attempts_count": len(REQUIRED_DENIAL_PROBES),
             "all_prohibited_mutations_denied": all(denials_summary.values()),
             "external_junction_reparse_detected": True,
@@ -710,7 +788,11 @@ def execute_protected_stage_session(
         "resource_and_cleanup": {
             "pinned_handles_opened": pinned_handles_opened,
             "open_handles_remaining": open_handles_remaining,
+            "worker_created_suspended": exec_res.created_suspended,
             "worker_job_bound": exec_res.job_bound,
+            "worker_job_bound_before_resume": exec_res.job_bound_before_resume,
+            "worker_descendants_cleaned_verified": exec_res.descendants_terminated_verified,
+            "active_job_processes_remaining": exec_res.active_job_processes_remaining,
             "run_root_removed_verified": run_root_removed,
             "cleanup_ok": cleanup_ok,
         },
@@ -1347,6 +1429,116 @@ def _run_custodian_adversarial_checks(
 # --------------------------------------------------------------------------- #
 
 
+def _assert_fresh_report_output_path(report_out: Path) -> Path:
+    out_p = Path(report_out)
+    if ".." in out_p.parts:
+        raise ProtectedStagingError(
+            "invalid_report_output_path", "Report output path must not contain '..'."
+        )
+    abs_out = out_p.resolve() if out_p.is_absolute() else (Path.cwd() / out_p).resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if abs_out == repo_resolved or repo_resolved in abs_out.parents:
+        raise ProtectedStagingError(
+            "report_output_inside_repository_prohibited",
+            "Report output must lie outside the repository root to preserve a clean worktree.",
+        )
+    if out_p.exists() or is_reparse_or_symlink(out_p) or abs_out.exists():
+        raise ProtectedStagingError(
+            "stale_report_output_exists",
+            "Refusing execution because the target report output path already exists.",
+        )
+    return abs_out
+
+
+def run_preflight_checks(
+    *,
+    workspace_parent: Path,
+    worker_account: str,
+    worker_python: Path | None = None,
+    report_out: Path | None = None,
+    require_nt: bool = True,
+) -> dict[str, Any]:
+    """Verify machine-wide interpreter, protected NTFS workspace, and clean report target."""
+    if require_nt:
+        require_windows_nt()
+    _domain, leaf_worker = split_windows_account_spec(worker_account)
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    if user_profile:
+        up_res = Path(user_profile).resolve()
+        ws_res = ws_parent.resolve()
+        if ws_res == up_res or up_res in ws_res.parents:
+            raise ProtectedStagingError(
+                "workspace_inside_userprofile_prohibited",
+                "Workspace parent lies under %USERPROFILE%, blocking traversal by a distinct non-admin worker.",
+            )
+
+    if not ws_parent.exists() or not ws_parent.is_dir() or is_reparse_or_symlink(ws_parent):
+        raise ProtectedStagingError(
+            "invalid_workspace_parent_directory",
+            "Workspace parent must be an existing non-reparse directory.",
+        )
+
+    for child in ws_parent.iterdir():
+        if child.name.startswith(("cai_a1_stage_", "cai_a1_src_", "cai_adv_")):
+            raise ProtectedStagingError(
+                "stale_workspace_artifacts_present",
+                "Workspace parent contains leftover staging directories from a prior run.",
+            )
+
+    if report_out is not None:
+        _assert_fresh_report_output_path(report_out)
+
+    candidate_py = (
+        Path(worker_python)
+        if worker_python is not None
+        else (
+            Path(sys.base_prefix) / ("python.exe" if os.name == "nt" else "bin/python3")
+        )
+    )
+    if not candidate_py.is_file() or is_reparse_or_symlink(candidate_py):
+        raise ProtectedStagingError(
+            "worker_python_missing",
+            "Candidate worker Python interpreter does not exist or is a reparse point.",
+        )
+    cand_res = candidate_py.resolve()
+    cand_lower = str(cand_res).replace("/", "\\").lower()
+    if user_profile:
+        up_res = Path(user_profile).resolve()
+        if cand_res == up_res or up_res in cand_res.parents:
+            raise ProtectedStagingError(
+                "worker_python_per_user_install",
+                "Worker Python interpreter lies under %USERPROFILE%; install Python machine-wide or pass --worker-python.",
+            )
+    if "\\appdata\\local\\programs\\python\\" in cand_lower:
+        raise ProtectedStagingError(
+            "worker_python_per_user_install",
+            "Worker Python interpreter is a per-user AppData install unreadable by a separate worker account.",
+        )
+
+    ntfs_ok = False
+    if os.name == "nt":
+        verify_ntfs_volume_and_ancestors(ws_parent)
+        custodian_tok = inspect_current_process_token()
+        cust_leaf = custodian_tok.account_name_local_only.rsplit("\\", 1)[-1].casefold()
+        if cust_leaf and cust_leaf == leaf_worker.casefold():
+            raise ProtectedStagingError(
+                "identical_custodian_and_worker_account",
+                "Worker account matches the current custodian account.",
+            )
+        ntfs_ok = True
+
+    return {
+        "preflight_status": "PASS",
+        "c2_accounts_excluded": True,
+        "workspace_outside_repo_and_profile": True,
+        "machine_wide_interpreter_verified": True,
+        "fresh_report_path_verified": report_out is not None,
+        "ntfs_and_reparse_free_ancestors_verified": ntfs_ok,
+    }
+
+
 def run_all_protected_staging_verifications(
     *,
     workspace_parent: Path,
@@ -1393,7 +1585,7 @@ def run_all_protected_staging_verifications(
         ) -> WorkerExecutionResult:
             scratch = report_file.parent / "scratch"
             clean_env = _build_clean_worker_env(scratch)
-            rc, child_pid, job_bound = run_process_with_logon(
+            containment = run_process_with_logon(
                 domain=domain,
                 username=username,
                 password_buf=pw_buf,
@@ -1414,12 +1606,20 @@ def run_all_protected_staging_verifications(
             if not report_file.is_file():
                 raise ProtectedStagingError(
                     "worker_report_missing",
-                    f"Worker process (exit={rc}) produced no report JSON.",
+                    f"Worker process (exit={containment.exit_code}) produced no report JSON.",
                 )
             return WorkerExecutionResult(
-                exit_code=rc,
-                worker_pid=child_pid,
-                job_bound=job_bound,
+                exit_code=containment.exit_code,
+                worker_pid=containment.worker_pid,
+                worker_creation_filetime=containment.worker_creation_filetime,
+                created_suspended=containment.created_suspended,
+                job_bound=(
+                    containment.job_bound_before_resume
+                    and containment.job_kill_on_close_configured
+                ),
+                job_bound_before_resume=containment.job_bound_before_resume,
+                descendants_terminated_verified=containment.descendants_terminated_verified,
+                active_job_processes_remaining=containment.active_job_processes_remaining,
                 raw_report_bytes=report_file.read_bytes(),
             )
 
@@ -1513,15 +1713,18 @@ def run_all_protected_staging_verifications(
 
 
 def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all") -> None:
-    """Verify exact pass/fail conditions on a sanitized aggregate report."""
+    """Verify exact pass/fail invariants on a sanitized aggregate report."""
     assert_sanitized_report(report)
     if report.get("schema_version") != AGGREGATE_REPORT_SCHEMA_VERSION:
         raise ProtectedStagingError("report_schema_mismatch", "Unexpected report schema.")
     if report.get("overall_status") != "PASS":
         raise ProtectedStagingError("report_overall_not_pass", "overall_status != PASS.")
+    if report.get("mode") != mode:
+        raise ProtectedStagingError("report_mode_mismatch", f"Expected mode={mode!r}.")
     gov = report.get("boundaries_and_governance", {})
     if (
-        gov.get("synthetic_fixtures_only") is not True
+        not isinstance(gov, Mapping)
+        or gov.get("synthetic_fixtures_only") is not True
         or gov.get("historical_admission_status") != "CLOSED"
         or gov.get("real_deserialization_status") != "CLOSED"
         or gov.get("marker_provenance_status") != MARKER_PROVENANCE_STATUS
@@ -1530,6 +1733,8 @@ def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all")
         raise ProtectedStagingError("report_governance_mismatch", "Governance boundary flags invalid.")
 
     workflows = report.get("workflows", {})
+    if not isinstance(workflows, Mapping):
+        raise ProtectedStagingError("workflow_not_pass", "Missing workflows mapping.")
     expected_wf = (
         ("vertical_synthetic_staging", "integrated_synthetic_bundle_staging")
         if mode == "all"
@@ -1539,25 +1744,95 @@ def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all")
             else ("integrated_synthetic_bundle_staging",)
         )
     )
+    expected_denials_map = {name: True for name in REQUIRED_DENIAL_PROBES}
+    expected_controls_map = {name: True for name in REQUIRED_POSITIVE_CONTROLS}
+    expected_dir_mask_hex = f"0x{WORKER_ALLOWED_DIR_MASK:08x}"
+    expected_file_mask_hex = f"0x{WORKER_ALLOWED_FILE_MASK:08x}"
+
     for wf_key in expected_wf:
         wf = workflows.get(wf_key)
         if not isinstance(wf, Mapping) or wf.get("status") != "PASS":
             raise ProtectedStagingError("workflow_not_pass", f"Workflow {wf_key} did not PASS.")
+
+        id_sep = wf.get("identity_separation", {})
+        stg = wf.get("stage_protection", {})
+        prb = wf.get("worker_probe", {})
+        post = wf.get("post_worker_custodian_verification", {})
+        res = wf.get("resource_and_cleanup", {})
+        exp_read_count = (
+            len(VERTICAL_SYNTHETIC_FIXTURES)
+            if wf_key == "vertical_synthetic_staging"
+            else len(INVENTORY)
+        )
+
         if (
-            wf["identity_separation"]["custodian_and_worker_distinct_sids"] is not True
-            or wf["identity_separation"]["worker_non_admin"] is not True
-            or wf["identity_separation"]["worker_dangerous_privileges_count"] != 0
-            or wf["stage_protection"]["handle_bound_sd_verified"] is not True
-            or wf["stage_protection"]["custodian_effective_access_check_worker_readonly"] is not True
-            or wf["stage_protection"]["worker_live_effective_access_check_readonly"] is not True
-            or wf["worker_probe"]["all_prohibited_mutations_denied"] is not True
-            or wf["worker_probe"]["prohibited_mutation_attempts_count"] != len(REQUIRED_DENIAL_PROBES)
-            or wf["post_worker_custodian_verification"]["bytes_unchanged_sha256_verified"] is not True
-            or wf["resource_and_cleanup"]["open_handles_remaining"] != 0
-            or wf["resource_and_cleanup"]["run_root_removed_verified"] is not True
-            or wf["resource_and_cleanup"]["cleanup_ok"] is not True
+            not isinstance(id_sep, Mapping)
+            or id_sep.get("custodian_and_worker_distinct_sids") is not True
+            or id_sep.get("custodian_and_worker_distinct_pids") is not True
+            or id_sep.get("launched_worker_process_matched_report") is not True
+            or id_sep.get("c2_accounts_excluded") is not True
+            or id_sep.get("worker_non_admin") is not True
+            or id_sep.get("worker_non_system") is not True
+            or id_sep.get("worker_not_elevated") is not True
+            or type(id_sep.get("worker_integrity_rid")) is not int
+            or id_sep["worker_integrity_rid"] >= HIGH_INTEGRITY_RID
+            or id_sep.get("worker_dangerous_privileges_count") != 0
         ):
-            raise ProtectedStagingError("workflow_invariant_failed", f"Invariant failed in {wf_key}.")
+            raise ProtectedStagingError("workflow_invariant_failed", f"Identity invariant failed in {wf_key}.")
+
+        if (
+            not isinstance(stg, Mapping)
+            or stg.get("ntfs_persistent_acls_verified") is not True
+            or stg.get("created_fresh_with_security_descriptor") is not True
+            or stg.get("populated_under_custodian_only_dacl") is not True
+            or stg.get("handle_bound_sd_verified") is not True
+            or stg.get("dacl_protected_against_inheritance") is not True
+            or stg.get("trusted_owner_verified") is not True
+            or stg.get("custodian_effective_access_check_worker_readonly") is not True
+            or stg.get("worker_live_effective_access_check_readonly") is not True
+            or stg.get("worker_stage_dir_granted_mask_hex") != expected_dir_mask_hex
+            or stg.get("worker_stage_file_granted_mask_hex") != expected_file_mask_hex
+        ):
+            raise ProtectedStagingError("workflow_invariant_failed", f"Stage protection invariant failed in {wf_key}.")
+
+        if (
+            not isinstance(prb, Mapping)
+            or prb.get("permitted_files_read_count") != exp_read_count
+            or prb.get("permitted_files_sha256_verified") is not True
+            or prb.get("protected_object_identities_verified") is not True
+            or prb.get("expected_security_winerrors_verified") is not True
+            or prb.get("positive_controls_count") != len(REQUIRED_POSITIVE_CONTROLS)
+            or prb.get("all_positive_controls_passed") is not True
+            or prb.get("positive_controls") != expected_controls_map
+            or prb.get("prohibited_mutation_attempts_count") != len(REQUIRED_DENIAL_PROBES)
+            or prb.get("all_prohibited_mutations_denied") is not True
+            or prb.get("external_junction_reparse_detected") is not True
+            or prb.get("mutation_denials") != expected_denials_map
+        ):
+            raise ProtectedStagingError("workflow_invariant_failed", f"Worker probe invariant failed in {wf_key}.")
+
+        if (
+            not isinstance(post, Mapping)
+            or post.get("inventory_unchanged") is not True
+            or post.get("file_indices_unchanged") is not True
+            or post.get("hardlink_counts_all_one") is not True
+            or post.get("bytes_unchanged_sha256_verified") is not True
+            or post.get("security_descriptors_unchanged") is not True
+        ):
+            raise ProtectedStagingError("workflow_invariant_failed", f"Post-worker invariant failed in {wf_key}.")
+
+        if (
+            not isinstance(res, Mapping)
+            or res.get("worker_created_suspended") is not True
+            or res.get("worker_job_bound") is not True
+            or res.get("worker_job_bound_before_resume") is not True
+            or res.get("worker_descendants_cleaned_verified") is not True
+            or res.get("active_job_processes_remaining") != 0
+            or res.get("open_handles_remaining") != 0
+            or res.get("run_root_removed_verified") is not True
+            or res.get("cleanup_ok") is not True
+        ):
+            raise ProtectedStagingError("workflow_invariant_failed", f"Containment or cleanup invariant failed in {wf_key}.")
 
     if "integrated_synthetic_bundle_staging" in expected_wf:
         bwf = workflows["integrated_synthetic_bundle_staging"]
@@ -1567,14 +1842,41 @@ def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all")
             or bwf.get("pre_worker_verify_source_and_stage_ok") is not True
             or bwf.get("post_worker_verify_source_and_stage_ok") is not True
             or bwf.get("staged_inventory_count") != len(INVENTORY)
+            or bwf.get("marker_unsigned_digest_bound_to_synthetic_fixture") is not True
+            or bwf.get("marker_provenance_status") != MARKER_PROVENANCE_STATUS
             or bwf.get("joblib_deserialization_invoked") is not False
+            or bwf.get("source_holder_removed_verified") is not True
         ):
             raise ProtectedStagingError("bundle_workflow_invariant_failed", "Bundle staging invariant failed.")
 
+    expected_total = len(expected_wf) + (len(EXPECTED_ADVERSARIAL_CHECK_NAMES) if mode == "all" else 0)
     if mode == "all":
         adv = report.get("adversarial_checks", [])
-        if len(adv) != 8 or any(item.get("status") != "PASS" for item in adv):
-            raise ProtectedStagingError("adversarial_suite_incomplete", "Not all 8 custodian adversarial checks passed.")
+        if (
+            not isinstance(adv, list)
+            or [item.get("name") for item in adv if isinstance(item, Mapping)]
+            != list(EXPECTED_ADVERSARIAL_CHECK_NAMES)
+            or any(
+                not isinstance(item, Mapping)
+                or item.get("status") != "PASS"
+                or not item.get("refusal_code")
+                or item.get("refusal_code") != item.get("expected_code")
+                for item in adv
+            )
+        ):
+            raise ProtectedStagingError(
+                "adversarial_suite_incomplete",
+                "Not all 8 named custodian adversarial checks passed with expected refusal codes.",
+            )
+
+    summary = report.get("summary", {})
+    if (
+        not isinstance(summary, Mapping)
+        or summary.get("total_checks") != expected_total
+        or summary.get("passed_checks") != expected_total
+        or summary.get("failed_checks") != 0
+    ):
+        raise ProtectedStagingError("report_summary_mismatch", "Aggregate summary counts invalid.")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1613,14 +1915,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Execute native Windows two-account NTFS protected-staging verification (synthetic only).",
     )
     parser.add_argument(
+        "--validate-report-file",
+        type=Path,
+        default=None,
+        help="Validate an existing sanitized aggregate JSON report against all pass invariants and exit.",
+    )
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Verify machine-wide interpreter, protected NTFS workspace, C2 exclusion, and stale-report absence without credentials.",
+    )
+    parser.add_argument(
         "--workspace-parent",
         type=Path,
-        required=True,
+        default=None,
         help="Existing absolute local NTFS directory outside the repository.",
     )
     parser.add_argument(
         "--worker-account",
-        required=True,
+        default=None,
         help="Distinct non-admin disposable test account (e.g. cai-a1-stage-worker; never cai-backend/cai-ocr).",
     )
     parser.add_argument(
@@ -1644,7 +1957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--report-out",
         type=Path,
         default=None,
-        help="Optional path to write the sanitized aggregate JSON report.",
+        help="Optional fresh non-existent path outside the repository to write the sanitized JSON report.",
     )
     parser.add_argument(
         "--timeout-seconds",
@@ -1655,7 +1968,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
 
     try:
-        split_windows_account_spec(args.worker_account)
+        if args.validate_report_file is not None:
+            if not args.validate_report_file.is_file() or is_reparse_or_symlink(
+                args.validate_report_file
+            ):
+                raise ProtectedStagingError(
+                    "report_file_missing", "Target report file does not exist."
+                )
+            try:
+                loaded_report = _strict_json_loads(args.validate_report_file.read_bytes())
+            except WorkerProbeValidationError as exc:
+                raise ProtectedStagingError(exc.code, exc.detail) from exc
+            verify_expected_pass_report(loaded_report, mode=args.mode)
+            print(json.dumps({"validation_status": "PASS", "mode": args.mode}, sort_keys=True))
+            return 0
+
+        if args.workspace_parent is None or not args.worker_account:
+            raise ProtectedStagingError(
+                "missing_required_arguments",
+                "--workspace-parent and --worker-account are required.",
+            )
+
+        if args.preflight_only:
+            pre = run_preflight_checks(
+                workspace_parent=args.workspace_parent,
+                worker_account=args.worker_account,
+                worker_python=args.worker_python,
+                report_out=args.report_out,
+            )
+            print(json.dumps(pre, sort_keys=True))
+            return 0
+
+        fresh_out_path = (
+            _assert_fresh_report_output_path(args.report_out)
+            if args.report_out is not None
+            else None
+        )
+        run_preflight_checks(
+            workspace_parent=args.workspace_parent,
+            worker_account=args.worker_account,
+            worker_python=args.worker_python,
+            report_out=fresh_out_path,
+        )
+
         if args.password_stdin:
             pw = sys.stdin.readline().rstrip("\r\n")
         else:
@@ -1673,9 +2028,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         del pw
         verify_expected_pass_report(report, mode=args.mode)
         encoded = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
-        if args.report_out is not None:
-            args.report_out.parent.mkdir(parents=True, exist_ok=True)
-            args.report_out.write_text(encoded + "\n", encoding="utf-8")
+        if fresh_out_path is not None:
+            fresh_out_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(
+                    str(fresh_out_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+            except FileExistsError as exc:
+                raise ProtectedStagingError(
+                    "stale_report_output_exists",
+                    "Report output file appeared concurrently during execution.",
+                ) from exc
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(encoded + "\n")
         print(encoded)
         return 0
     except ProtectedStagingError as exc:

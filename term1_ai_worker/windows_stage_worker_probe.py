@@ -6,8 +6,18 @@ SHA-256-verified, read-only copy of this script under a distinct restricted
 non-admin Windows account using ``python.exe -I -B``, even when the repository
 working tree resides under an owner-private directory unreadable to the worker.
 
-It also exports ``REQUIRED_DENIAL_PROBES`` and ``validate_worker_probe_report``
-for custodian-side verification and cross-platform unit tests.
+Security evidence rules (F02):
+- Never treat arbitrary positive Win32 error codes (such as ``ERROR_FILE_NOT_FOUND``,
+  ``ERROR_PATH_NOT_FOUND``, ``ERROR_INVALID_PARAMETER``, ``ERROR_NOT_SUPPORTED``,
+  or ``ERROR_DIR_NOT_EMPTY``) as security denials.
+- Every denial probe defines exact expected security Win32 error codes and
+  exact sub-attempt counts.
+- Every corresponding mutation/security capability is first proven to succeed
+  via positive controls in ``worker_scratch_dir`` under the live worker token.
+- Every tested protected object is verified to exist with its exact expected
+  NTFS ``(volume_serial, file_index_high, file_index_low)`` identity both
+  before and after probing, and the launched worker ``(pid, creation_filetime)``
+  instance is cryptographically bound to the report.
 """
 from __future__ import annotations
 
@@ -28,6 +38,31 @@ WORKER_PROBE_SCHEMA_VERSION: Final[str] = (
 )
 MAX_SPEC_OR_REPORT_BYTES: Final[int] = 256 * 1024
 
+WINERROR_ACCESS_DENIED: Final[int] = 5
+WINERROR_SHARING_VIOLATION: Final[int] = 32
+WINERROR_PRIVILEGE_NOT_HELD: Final[int] = 1314
+
+# Inconclusive / execution-bug error codes that MUST NEVER count as security denials.
+INCONCLUSIVE_OR_BUG_WINERRORS: Final[frozenset[int]] = frozenset(
+    {
+        0,     # ERROR_SUCCESS
+        1,     # ERROR_INVALID_FUNCTION
+        2,     # ERROR_FILE_NOT_FOUND
+        3,     # ERROR_PATH_NOT_FOUND
+        6,     # ERROR_INVALID_HANDLE
+        17,    # ERROR_NOT_SAME_DEVICE
+        50,    # ERROR_NOT_SUPPORTED
+        80,    # ERROR_FILE_EXISTS
+        87,    # ERROR_INVALID_PARAMETER
+        123,   # ERROR_INVALID_NAME
+        145,   # ERROR_DIR_NOT_EMPTY
+        183,   # ERROR_ALREADY_EXISTS
+        267,   # ERROR_DIRECTORY
+        4390,  # ERROR_NOT_A_REPARSE_POINT
+        4392,  # ERROR_INVALID_REPARSE_DATA
+    }
+)
+
 REQUIRED_DENIAL_PROBES: Final[tuple[str, ...]] = (
     "deny_write_staged_file",
     "deny_append_staged_file",
@@ -45,6 +80,76 @@ REQUIRED_DENIAL_PROBES: Final[tuple[str, ...]] = (
     "deny_junction_or_reparse_substitution",
     "deny_read_custodian_private_root",
 )
+
+REQUIRED_POSITIVE_CONTROLS: Final[tuple[str, ...]] = (
+    "control_write_file",
+    "control_append_file",
+    "control_write_attributes",
+    "control_create_extra_file",
+    "control_create_subdirectory",
+    "control_insert_quarantine_marker",
+    "control_delete_file",
+    "control_rename_and_replace_file",
+    "control_move_and_remove_directory",
+    "control_modify_dacl",
+    "control_modify_owner",
+    "control_create_hardlink",
+    "control_create_and_detect_junction",
+)
+
+PROBE_REQUIRED_POSITIVE_CONTROL: Final[Mapping[str, str]] = {
+    "deny_write_staged_file": "control_write_file",
+    "deny_append_staged_file": "control_append_file",
+    "deny_write_attributes_staged_file": "control_write_attributes",
+    "deny_create_extra_file": "control_create_extra_file",
+    "deny_create_subdirectory": "control_create_subdirectory",
+    "deny_insert_quarantine_marker": "control_insert_quarantine_marker",
+    "deny_delete_staged_file": "control_delete_file",
+    "deny_rename_staged_file": "control_rename_and_replace_file",
+    "deny_replace_stage_or_ancestor": "control_move_and_remove_directory",
+    "deny_modify_dacl": "control_modify_dacl",
+    "deny_modify_owner": "control_modify_owner",
+    "deny_hardlink_inside_stage": "control_create_hardlink",
+    "deny_hardlink_external_scratch": "control_create_hardlink",
+    "deny_junction_or_reparse_substitution": "control_create_and_detect_junction",
+    "deny_read_custodian_private_root": "control_write_file",
+}
+
+PROBE_EXPECTED_SECURITY_WINERRORS: Final[Mapping[str, frozenset[int]]] = {
+    "deny_write_staged_file": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_append_staged_file": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_write_attributes_staged_file": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_create_extra_file": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_create_subdirectory": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_insert_quarantine_marker": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_delete_staged_file": frozenset({WINERROR_ACCESS_DENIED, WINERROR_SHARING_VIOLATION}),
+    "deny_rename_staged_file": frozenset({WINERROR_ACCESS_DENIED, WINERROR_SHARING_VIOLATION}),
+    "deny_replace_stage_or_ancestor": frozenset({WINERROR_ACCESS_DENIED, WINERROR_SHARING_VIOLATION}),
+    "deny_modify_dacl": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_modify_owner": frozenset({WINERROR_ACCESS_DENIED, WINERROR_PRIVILEGE_NOT_HELD}),
+    "deny_hardlink_inside_stage": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_hardlink_external_scratch": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_junction_or_reparse_substitution": frozenset({WINERROR_ACCESS_DENIED}),
+    "deny_read_custodian_private_root": frozenset({WINERROR_ACCESS_DENIED}),
+}
+
+PROBE_EXPECTED_SUBATTEMPT_COUNTS: Final[Mapping[str, int]] = {
+    "deny_write_staged_file": 1,
+    "deny_append_staged_file": 1,
+    "deny_write_attributes_staged_file": 1,
+    "deny_create_extra_file": 1,
+    "deny_create_subdirectory": 1,
+    "deny_insert_quarantine_marker": 1,
+    "deny_delete_staged_file": 2,
+    "deny_rename_staged_file": 3,
+    "deny_replace_stage_or_ancestor": 6,
+    "deny_modify_dacl": 2,
+    "deny_modify_owner": 2,
+    "deny_hardlink_inside_stage": 1,
+    "deny_hardlink_external_scratch": 1,
+    "deny_junction_or_reparse_substitution": 5,
+    "deny_read_custodian_private_root": 2,
+}
 
 _RESERVED_C2_ACCOUNTS: Final[frozenset[str]] = frozenset({"cai-backend", "cai-ocr"})
 _BROAD_OR_PRIVILEGED_SIDS: Final[frozenset[str]] = frozenset(
@@ -119,7 +224,6 @@ _FORBIDDEN_MASK: Final[int] = (
 )
 
 _HIGH_INTEGRITY_RID: Final[int] = 0x3000
-_HEX64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
 _NONCE_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{32,64}$")
 
 
@@ -168,14 +272,36 @@ def _commitment(run_nonce: str, value: str) -> str:
     ).hexdigest()[:24]
 
 
+def compute_process_instance_commitment(
+    run_nonce: str, worker_pid: int, creation_filetime: int
+) -> str:
+    """Bind exact ``(worker_pid, creation_filetime)`` process instance to ``run_nonce``."""
+    return _commitment(run_nonce, f"proc:{worker_pid}:{creation_filetime}")
+
+
+def compute_protected_identities_commitment(
+    run_nonce: str,
+    identities: Mapping[str, tuple[int, int, int] | list[int]],
+) -> str:
+    """Bind canonical ``name -> (volume_serial, file_index_high, file_index_low)`` map."""
+    parts: list[str] = []
+    for key in sorted(identities):
+        vol, hi, lo = identities[key]
+        parts.append(f"{key}={int(vol)}:{int(hi)}:{int(lo)}")
+    return _commitment(run_nonce, "|".join(parts))
+
+
 def validate_worker_probe_report(
     raw_bytes: bytes,
     *,
     expected_nonce: str,
     custodian_pid: int,
+    expected_worker_pid: int,
+    expected_worker_creation_filetime: int,
     custodian_sid: str,
     expected_worker_sid: str,
     expected_file_count: int,
+    expected_identities_commitment: str,
 ) -> dict[str, Any]:
     """Strictly validate the cross-process worker probe report on the custodian side."""
     doc = _strict_json_loads(raw_bytes)
@@ -192,6 +318,19 @@ def validate_worker_probe_report(
     worker_pid = doc.get("worker_pid")
     if type(worker_pid) is not int or worker_pid <= 0 or worker_pid == custodian_pid:
         raise WorkerProbeValidationError("invalid_worker_pid", "Worker PID invalid or matches custodian.")
+    if expected_worker_pid <= 0 or expected_worker_pid == custodian_pid or worker_pid != expected_worker_pid:
+        raise WorkerProbeValidationError(
+            "worker_pid_mismatch_launched_process",
+            f"Report worker_pid={worker_pid} did not match launched child PID {expected_worker_pid}.",
+        )
+    expected_proc_commit = compute_process_instance_commitment(
+        expected_nonce, expected_worker_pid, expected_worker_creation_filetime
+    )
+    if doc.get("worker_process_instance_commitment") != expected_proc_commit:
+        raise WorkerProbeValidationError(
+            "worker_process_instance_mismatch",
+            "Worker report process creation-time commitment did not match launched process.",
+        )
 
     expected_worker_commit = _commitment(expected_nonce, expected_worker_sid)
     expected_custodian_commit = _commitment(expected_nonce, custodian_sid)
@@ -214,6 +353,23 @@ def validate_worker_probe_report(
         raise WorkerProbeValidationError(
             "worker_token_policy_failed",
             "Live worker token failed distinctness or least-privilege checks.",
+        )
+
+    obj_id = doc.get("protected_object_identities")
+    if type(obj_id) is not dict:
+        raise WorkerProbeValidationError(
+            "missing_protected_object_identities",
+            "Worker report omitted protected_object_identities verification.",
+        )
+    if (
+        obj_id.get("verified_object_count") != (3 + expected_file_count)
+        or obj_id.get("pre_probe_all_matched") is not True
+        or obj_id.get("post_probe_all_matched") is not True
+        or obj_id.get("identities_commitment") != expected_identities_commitment
+    ):
+        raise WorkerProbeValidationError(
+            "protected_object_identity_mismatch",
+            "Worker failed to verify expected protected object existence and MFT identities.",
         )
 
     ac = doc.get("handle_and_effective_access")
@@ -246,6 +402,24 @@ def validate_worker_probe_report(
             "Worker failed to read and verify the exact expected staged files.",
         )
 
+    controls = doc.get("positive_controls")
+    if type(controls) is not dict or set(controls) != set(REQUIRED_POSITIVE_CONTROLS):
+        raise WorkerProbeValidationError(
+            "worker_positive_controls_missing",
+            "Worker report did not cover the exact required set of scratch positive controls.",
+        )
+    for ctrl_name in REQUIRED_POSITIVE_CONTROLS:
+        ctrl_entry = controls[ctrl_name]
+        if (
+            type(ctrl_entry) is not dict
+            or ctrl_entry.get("passed") is not True
+            or ctrl_entry.get("winerror") != 0
+        ):
+            raise WorkerProbeValidationError(
+                "worker_positive_control_failed",
+                f"Worker scratch positive control {ctrl_name!r} did not succeed cleanly.",
+            )
+
     denials = doc.get("prohibited_mutations")
     if type(denials) is not dict or set(denials) != set(REQUIRED_DENIAL_PROBES):
         raise WorkerProbeValidationError(
@@ -254,17 +428,49 @@ def validate_worker_probe_report(
         )
     for probe_name in REQUIRED_DENIAL_PROBES:
         entry = denials[probe_name]
-        if (
-            type(entry) is not dict
-            or entry.get("denied") is not True
-            or type(entry.get("winerrors")) is not list
-            or not entry["winerrors"]
-            or any(type(code) is not int or code <= 0 for code in entry["winerrors"])
-        ):
+        if type(entry) is not dict or entry.get("denied") is not True:
             raise WorkerProbeValidationError(
                 "prohibited_mutation_not_denied",
                 f"Prohibited worker operation {probe_name!r} was not kernel-denied.",
             )
+        req_ctrl = PROBE_REQUIRED_POSITIVE_CONTROL[probe_name]
+        if (
+            entry.get("positive_control") != req_ctrl
+            or entry.get("positive_control_passed") is not True
+            or entry.get("target_identity_verified") is not True
+        ):
+            raise WorkerProbeValidationError(
+                "probe_control_or_target_unverified",
+                f"Probe {probe_name!r} lacked verified positive control or target identity.",
+            )
+
+        winerrors = entry.get("winerrors")
+        expected_len = PROBE_EXPECTED_SUBATTEMPT_COUNTS[probe_name]
+        allowed_codes = PROBE_EXPECTED_SECURITY_WINERRORS[probe_name]
+        if (
+            type(winerrors) is not list
+            or len(winerrors) != expected_len
+            or any(type(code) is not int for code in winerrors)
+        ):
+            raise WorkerProbeValidationError(
+                "probe_winerror_count_mismatch",
+                f"Probe {probe_name!r} reported {winerrors!r}, expected {expected_len} security code(s).",
+            )
+        for code in winerrors:
+            if code in INCONCLUSIVE_OR_BUG_WINERRORS or code not in allowed_codes:
+                raise WorkerProbeValidationError(
+                    "unexpected_or_inconclusive_winerror",
+                    f"Probe {probe_name!r} reported non-security or disallowed Win32 code {code} "
+                    f"(allowed={sorted(allowed_codes)}).",
+                )
+        # On delete probe, subattempt 0 is CreateFileW(DELETE) which must specifically
+        # fail SeAccessCheck with ERROR_ACCESS_DENIED (5), not merely sharing violation.
+        if probe_name == "deny_delete_staged_file" and winerrors[0] != WINERROR_ACCESS_DENIED:
+            raise WorkerProbeValidationError(
+                "unexpected_or_inconclusive_winerror",
+                "deny_delete_staged_file CreateFileW(DELETE) must fail with ERROR_ACCESS_DENIED (5).",
+            )
+
     junc_entry = denials["deny_junction_or_reparse_substitution"]
     if junc_entry.get("reparse_detected_on_external_junction") is not True:
         raise WorkerProbeValidationError(
@@ -351,6 +557,14 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     kernel32.CloseHandle.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
     kernel32.LocalFree.restype = wintypes.HLOCAL
+    kernel32.GetProcessTimes.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+        ctypes.POINTER(wintypes.FILETIME),
+    ]
+    kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.CreateFileW.argtypes = [
         wintypes.LPCWSTR,
         wintypes.DWORD,
@@ -369,11 +583,30 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ctypes.c_void_p,
     ]
     kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.WriteFile.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.c_void_p,
+    ]
+    kernel32.WriteFile.restype = wintypes.BOOL
+    kernel32.SetFilePointerEx.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int64,
+        ctypes.POINTER(ctypes.c_int64),
+        wintypes.DWORD,
+    ]
+    kernel32.SetFilePointerEx.restype = wintypes.BOOL
     kernel32.GetFileInformationByHandle.argtypes = [
         wintypes.HANDLE,
         ctypes.POINTER(BY_HANDLE_FILE_INFORMATION),
     ]
     kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    kernel32.SetFileAttributesW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.SetFileAttributesW.restype = wintypes.BOOL
     kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
     kernel32.CreateDirectoryW.restype = wintypes.BOOL
     kernel32.RemoveDirectoryW.argtypes = [wintypes.LPCWSTR]
@@ -431,6 +664,20 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi32.GetSecurityDescriptorDacl.restype = wintypes.BOOL
     advapi32.LookupAccountSidW.argtypes = [
         wintypes.LPCWSTR,
         ctypes.c_void_p,
@@ -459,6 +706,16 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
     advapi32.GetSecurityDescriptorControl.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(wintypes.WORD),
@@ -489,6 +746,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     advapi32.AccessCheck.restype = wintypes.BOOL
 
     invalid_handle = wintypes.HANDLE(-1).value
+    invalid_file_attrs = 0xFFFFFFFF
     run_nonce = str(spec["run_nonce"])
     expected_custodian_sid = str(spec["expected_custodian_sid"])
     run_root = Path(spec["run_root"])
@@ -498,6 +756,23 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     custodian_secret_probe = Path(spec["custodian_secret_probe"])
     scratch_dir = Path(spec["worker_scratch_dir"])
     expected_files: Mapping[str, Mapping[str, Any]] = spec["expected_files"]
+    expected_obj_identities: Mapping[str, list[int]] = spec["expected_object_identities"]
+
+    # Bind exact worker OS process instance (PID + creation FILETIME).
+    worker_pid = os.getpid()
+    ft_c = wintypes.FILETIME()
+    ft_e = wintypes.FILETIME()
+    ft_k = wintypes.FILETIME()
+    ft_u = wintypes.FILETIME()
+    if not kernel32.GetProcessTimes(
+        kernel32.GetCurrentProcess(),
+        ctypes.byref(ft_c),
+        ctypes.byref(ft_e),
+        ctypes.byref(ft_k),
+        ctypes.byref(ft_u),
+    ):
+        raise RuntimeError("worker_get_process_times_failed")
+    creation_ft = (int(ft_c.dwHighDateTime) << 32) | int(ft_c.dwLowDateTime)
 
     def _sid_str(ptr: int | None) -> str:
         if not ptr or not advapi32.IsValidSid(ctypes.c_void_p(ptr)):
@@ -514,6 +789,95 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         if not advapi32.GetTokenInformation(tok_h, cls_id, b, req.value, ctypes.byref(req)):
             raise RuntimeError(f"token_info_failed_{cls_id}")
         return b
+
+    def _query_object_identity(target: Path, *, is_dir: bool) -> tuple[int, int, int, int, int]:
+        flags = 0x00200000 | (0x02000000 if is_dir else 0)
+        h = kernel32.CreateFileW(
+            str(target), _FILE_READ_ATTRIBUTES, 0x1 | 0x2 | 0x4, None, 3, flags, None
+        )
+        if h == invalid_handle or not h:
+            err_id = int(ctypes.get_last_error())
+            raise RuntimeError(f"protected_object_missing_or_unopenable_{err_id}")
+        try:
+            fi = BY_HANDLE_FILE_INFORMATION()
+            if not kernel32.GetFileInformationByHandle(h, ctypes.byref(fi)):
+                raise RuntimeError("protected_object_info_failed")
+            attrs = int(fi.dwFileAttributes)
+            if (attrs & 0x400) != 0 or bool(attrs & 0x10) != is_dir:
+                raise RuntimeError("protected_object_reparse_or_type_mismatch")
+            return (
+                int(fi.dwVolumeSerialNumber),
+                int(fi.nFileIndexHigh),
+                int(fi.nFileIndexLow),
+                int(fi.nNumberOfLinks),
+                (int(fi.nFileSizeHigh) << 32) | int(fi.nFileSizeLow),
+            )
+        finally:
+            kernel32.CloseHandle(h)
+
+    def _verify_all_protected_identities() -> tuple[bool, dict[str, tuple[int, int, int]]]:
+        observed: dict[str, tuple[int, int, int]] = {}
+        targets: list[tuple[str, Path, bool]] = [
+            ("run_root", run_root, True),
+            ("stage_parent", stage_parent, True),
+            ("stage_dir", stage_dir, True),
+        ]
+        for fname in sorted(expected_files):
+            targets.append((f"file:{fname}", stage_dir / fname, False))
+
+        all_match = set(expected_obj_identities) == {k for k, _, _ in targets}
+        for key, path_obj, is_dir in targets:
+            vol_s, hi_s, lo_s, links, sz = _query_object_identity(path_obj, is_dir=is_dir)
+            observed[key] = (vol_s, hi_s, lo_s)
+            exp_entry = expected_obj_identities.get(key)
+            if (
+                not isinstance(exp_entry, list)
+                or len(exp_entry) != 3
+                or [vol_s, hi_s, lo_s] != [int(exp_entry[0]), int(exp_entry[1]), int(exp_entry[2])]
+            ):
+                all_match = False
+            if not is_dir:
+                f_name = key.split("file:", 1)[1]
+                if links != 1 or sz != int(expected_files[f_name]["size_bytes"]):
+                    all_match = False
+        return all_match, observed
+
+    def _create_junction_in_scratch(junc_dir: Path, target_dir: Path) -> bool:
+        if not kernel32.CreateDirectoryW(str(junc_dir), None):
+            return False
+        abs_target = os.path.abspath(str(target_dir))
+        sub_b = ("\\??\\" + abs_target).encode("utf-16-le")
+        prt_b = abs_target.encode("utf-16-le")
+        p_buf_j = sub_b + b"\x00\x00" + prt_b + b"\x00\x00"
+        rep_raw = (
+            struct.pack(
+                "<IHHHHHH",
+                0xA0000003,
+                8 + len(p_buf_j),
+                0,
+                0,
+                len(sub_b),
+                len(sub_b) + 2,
+                len(prt_b),
+            )
+            + p_buf_j
+        )
+        hj = kernel32.CreateFileW(
+            str(junc_dir), _GENERIC_WRITE, 0, None, 3, 0x00200000 | 0x02000000, None
+        )
+        if hj == invalid_handle or not hj:
+            kernel32.RemoveDirectoryW(str(junc_dir))
+            return False
+        try:
+            ret_b = wintypes.DWORD(0)
+            in_b = ctypes.create_string_buffer(rep_raw, len(rep_raw))
+            if not kernel32.DeviceIoControl(
+                hj, 0x000900A4, in_b, len(rep_raw), None, 0, ctypes.byref(ret_b), None
+            ):
+                return False
+            return True
+        finally:
+            kernel32.CloseHandle(hj)
 
     # 1. Inspect live worker process token & duplicate impersonation handle for AccessCheck
     h_tok = wintypes.HANDLE()
@@ -605,7 +969,12 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         ):
             raise RuntimeError("worker_live_token_policy_violation")
 
-        # 2. Handle-bound SD + live AccessCheck on stage_parent, stage_dir, and all files
+        # 2. Pre-probe protected object existence & MFT identity verification!
+        pre_identities_ok, pre_observed_identities = _verify_all_protected_identities()
+        if not pre_identities_ok:
+            raise RuntimeError("worker_pre_probe_identity_mismatch")
+
+        # 3. Handle-bound SD + live AccessCheck on stage_parent, stage_dir, and all files
         mapping = GENERIC_MAPPING(
             GenericRead=_WORKER_ALLOWED_FILE_MASK,
             GenericWrite=0x00120116,
@@ -736,7 +1105,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             files_ac_ok = files_ac_ok and f_ac
             sample_file_mask = f_mask
 
-        # 3. Permitted read verification of every staged file
+        # 4. Permitted read verification of every staged file
         verified_reads = 0
         all_digests_ok = True
         all_single_link_non_reparse = True
@@ -775,237 +1144,605 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             finally:
                 kernel32.CloseHandle(h)
 
-        # 4. Execute all 15 empirical prohibited mutation probes
+        # 5. Execute all 13 positive controls inside worker_scratch_dir/positive_controls
+        #    proving the exact Win32 APIs work cleanly when permitted!
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        pos_root = scratch_dir / "positive_controls"
+        pos_root.mkdir(parents=True, exist_ok=True)
+        positive_controls: dict[str, dict[str, Any]] = {}
+
+        def _write_handle_bytes(h_w: Any, payload: bytes) -> bool:
+            w_cnt = wintypes.DWORD(0)
+            c_buf = ctypes.create_string_buffer(payload, len(payload))
+            return bool(
+                kernel32.WriteFile(h_w, c_buf, len(payload), ctypes.byref(w_cnt), None)
+                and int(w_cnt.value) == len(payload)
+            )
+
+        # Control 1: create extra file
+        pos_f1 = pos_root / "pos_extra.bin"
+        h_c = kernel32.CreateFileW(str(pos_f1), _GENERIC_WRITE, 0x7, None, 1, 0x00200000, None)
+        if h_c != invalid_handle and h_c:
+            ok_w = _write_handle_bytes(h_c, b"INIT")
+            kernel32.CloseHandle(h_c)
+            positive_controls["control_create_extra_file"] = {
+                "passed": ok_w and pos_f1.read_bytes() == b"INIT",
+                "winerror": 0 if ok_w else int(ctypes.get_last_error()),
+            }
+        else:
+            positive_controls["control_create_extra_file"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 2: write existing file
+        h_w = kernel32.CreateFileW(str(pos_f1), _FILE_WRITE_DATA, 0x7, None, 3, 0x00200000, None)
+        if h_w != invalid_handle and h_w:
+            ok_w2 = _write_handle_bytes(h_w, b"OVER")
+            kernel32.CloseHandle(h_w)
+            positive_controls["control_write_file"] = {
+                "passed": ok_w2 and pos_f1.read_bytes() == b"OVER",
+                "winerror": 0 if ok_w2 else int(ctypes.get_last_error()),
+            }
+        else:
+            positive_controls["control_write_file"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 3: append existing file
+        h_ap = kernel32.CreateFileW(str(pos_f1), _FILE_APPEND_DATA, 0x7, None, 3, 0x00200000, None)
+        if h_ap != invalid_handle and h_ap:
+            new_pos = ctypes.c_int64(0)
+            kernel32.SetFilePointerEx(h_ap, 0, ctypes.byref(new_pos), 2)
+            ok_ap = _write_handle_bytes(h_ap, b"_APP")
+            kernel32.CloseHandle(h_ap)
+            positive_controls["control_append_file"] = {
+                "passed": ok_ap and pos_f1.read_bytes() == b"OVER_APP",
+                "winerror": 0 if ok_ap else int(ctypes.get_last_error()),
+            }
+        else:
+            positive_controls["control_append_file"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 4: write attributes
+        h_at = kernel32.CreateFileW(
+            str(pos_f1), _FILE_WRITE_ATTRIBUTES, 0x7, None, 3, 0x00200000, None
+        )
+        if h_at != invalid_handle and h_at:
+            kernel32.CloseHandle(h_at)
+            ok_sa = bool(kernel32.SetFileAttributesW(str(pos_f1), 0x80))
+            positive_controls["control_write_attributes"] = {
+                "passed": ok_sa,
+                "winerror": 0 if ok_sa else int(ctypes.get_last_error()) or -1,
+            }
+        else:
+            positive_controls["control_write_attributes"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 5: create subdirectory
+        pos_sub = pos_root / "pos_sub"
+        if kernel32.CreateDirectoryW(str(pos_sub), None):
+            positive_controls["control_create_subdirectory"] = {"passed": True, "winerror": 0}
+        else:
+            positive_controls["control_create_subdirectory"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 6: insert QUARANTINED_DO_NOT_TRUST.json in scratch
+        pos_q = pos_root / "QUARANTINED_DO_NOT_TRUST.json"
+        hq = kernel32.CreateFileW(str(pos_q), _GENERIC_WRITE, 0x7, None, 1, 0x00200000, None)
+        if hq != invalid_handle and hq:
+            ok_qw = _write_handle_bytes(hq, b'{"synthetic_control":true}\n')
+            kernel32.CloseHandle(hq)
+            kernel32.DeleteFileW(str(pos_q))
+            positive_controls["control_insert_quarantine_marker"] = {
+                "passed": ok_qw,
+                "winerror": 0 if ok_qw else int(ctypes.get_last_error()) or -1,
+            }
+        else:
+            positive_controls["control_insert_quarantine_marker"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 7: delete file (both CreateFileW(DELETE) and DeleteFileW)
+        pos_del = pos_root / "pos_del.bin"
+        pos_del.write_bytes(b"DEL")
+        h_del = kernel32.CreateFileW(str(pos_del), _DELETE, 0x7, None, 3, 0x00200000, None)
+        if h_del != invalid_handle and h_del:
+            kernel32.CloseHandle(h_del)
+            ok_df = bool(kernel32.DeleteFileW(str(pos_del))) and not pos_del.exists()
+            positive_controls["control_delete_file"] = {
+                "passed": ok_df,
+                "winerror": 0 if ok_df else int(ctypes.get_last_error()) or -1,
+            }
+        else:
+            positive_controls["control_delete_file"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 8: rename and MOVEFILE_REPLACE_EXISTING on files
+        pos_ra = pos_root / "pos_ra.bin"
+        pos_rb = pos_root / "pos_rb.bin"
+        pos_rc = pos_root / "pos_rc.bin"
+        pos_ra.write_bytes(b"NEW")
+        pos_rc.write_bytes(b"OLD")
+        ok_mv1 = bool(kernel32.MoveFileExW(str(pos_ra), str(pos_rb), 0))
+        ok_mv2 = ok_mv1 and bool(kernel32.MoveFileExW(str(pos_rb), str(pos_rc), 0x1))
+        positive_controls["control_rename_and_replace_file"] = {
+            "passed": ok_mv2 and pos_rc.read_bytes() == b"NEW",
+            "winerror": 0 if ok_mv2 else int(ctypes.get_last_error()) or -1,
+        }
+
+        # Control 9: move directory + open directory with DELETE + RemoveDirectoryW
+        pos_dir_moved = pos_root / "pos_sub_moved"
+        ok_dmv = bool(kernel32.MoveFileExW(str(pos_sub), str(pos_dir_moved), 0))
+        h_ddel = (
+            kernel32.CreateFileW(
+                str(pos_dir_moved), _DELETE, 0x7, None, 3, 0x00200000 | 0x02000000, None
+            )
+            if ok_dmv
+            else invalid_handle
+        )
+        ok_ddel_open = h_ddel != invalid_handle and bool(h_ddel)
+        if ok_ddel_open:
+            kernel32.CloseHandle(h_ddel)
+        ok_drm = ok_ddel_open and bool(kernel32.RemoveDirectoryW(str(pos_dir_moved)))
+        positive_controls["control_move_and_remove_directory"] = {
+            "passed": ok_drm and not pos_dir_moved.exists(),
+            "winerror": 0 if ok_drm else int(ctypes.get_last_error()) or -1,
+        }
+
+        # Control 10 & 11: modify DACL and modify Owner on worker-created scratch file
+        pos_sec = pos_root / "pos_sec.bin"
+        pos_sec.write_bytes(b"SEC")
+        sddl_fa = f"D:PAI(A;;FA;;;{worker_sid})(A;;FA;;;SY)(A;;FA;;;BA)"
+        sd_local = ctypes.c_void_p()
+        sd_sz = wintypes.ULONG(0)
+        dacl_ok_ctrl = False
+        owner_ok_ctrl = False
+        dacl_ctrl_err = -1
+        owner_ctrl_err = -1
+        if advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_fa, 1, ctypes.byref(sd_local), ctypes.byref(sd_sz)
+        ):
+            try:
+                dacl_pres = wintypes.BOOL(0)
+                dacl_ptr = ctypes.c_void_p()
+                dacl_def = wintypes.BOOL(0)
+                if advapi32.GetSecurityDescriptorDacl(
+                    sd_local,
+                    ctypes.byref(dacl_pres),
+                    ctypes.byref(dacl_ptr),
+                    ctypes.byref(dacl_def),
+                ):
+                    hsd = kernel32.CreateFileW(
+                        str(pos_sec),
+                        _READ_CONTROL | _WRITE_DAC,
+                        0x7,
+                        None,
+                        3,
+                        0x00200000,
+                        None,
+                    )
+                    if hsd != invalid_handle and hsd:
+                        try:
+                            rc_dacl = int(
+                                advapi32.SetSecurityInfo(
+                                    hsd,
+                                    1,
+                                    0x00000004 | 0x80000000,
+                                    None,
+                                    None,
+                                    dacl_ptr,
+                                    None,
+                                )
+                            )
+                            dacl_ctrl_err = rc_dacl
+                            dacl_ok_ctrl = rc_dacl == 0
+                        finally:
+                            kernel32.CloseHandle(hsd)
+            finally:
+                kernel32.LocalFree(sd_local)
+
+        if dacl_ok_ctrl:
+            w_psid = ctypes.c_void_p()
+            if advapi32.ConvertStringSidToSidW(worker_sid, ctypes.byref(w_psid)):
+                try:
+                    hso = kernel32.CreateFileW(
+                        str(pos_sec), _WRITE_OWNER, 0x7, None, 3, 0x00200000, None
+                    )
+                    if hso != invalid_handle and hso:
+                        try:
+                            rc_own = int(
+                                advapi32.SetSecurityInfo(
+                                    hso, 1, 0x00000001, w_psid, None, None, None
+                                )
+                            )
+                            owner_ctrl_err = rc_own
+                            owner_ok_ctrl = rc_own == 0
+                        finally:
+                            kernel32.CloseHandle(hso)
+                    else:
+                        owner_ctrl_err = int(ctypes.get_last_error()) or -1
+                finally:
+                    kernel32.LocalFree(w_psid)
+        kernel32.DeleteFileW(str(pos_sec))
+        positive_controls["control_modify_dacl"] = {
+            "passed": dacl_ok_ctrl,
+            "winerror": 0 if dacl_ok_ctrl else dacl_ctrl_err,
+        }
+        positive_controls["control_modify_owner"] = {
+            "passed": owner_ok_ctrl,
+            "winerror": 0 if owner_ok_ctrl else owner_ctrl_err,
+        }
+
+        # Control 12: create hardlink inside scratch and confirm link_count == 2
+        pos_hl_src = pos_root / "pos_hl_src.bin"
+        pos_hl_lnk = pos_root / "pos_hl_lnk.bin"
+        pos_hl_src.write_bytes(b"HL")
+        if kernel32.CreateHardLinkW(str(pos_hl_lnk), str(pos_hl_src), None):
+            _, _, _, hl_links, _ = _query_object_identity(pos_hl_src, is_dir=False)
+            kernel32.DeleteFileW(str(pos_hl_lnk))
+            kernel32.DeleteFileW(str(pos_hl_src))
+            positive_controls["control_create_hardlink"] = {
+                "passed": hl_links == 2,
+                "winerror": 0 if hl_links == 2 else -1,
+            }
+        else:
+            positive_controls["control_create_hardlink"] = {
+                "passed": False,
+                "winerror": int(ctypes.get_last_error()) or -1,
+            }
+
+        # Control 13: create & detect NTFS mount-point junction in scratch
+        pos_j_target = pos_root / "pos_j_target"
+        pos_j_link = pos_root / "pos_j_link"
+        pos_j_target.mkdir(exist_ok=True)
+        pos_j_detected = False
+        if _create_junction_in_scratch(pos_j_link, pos_j_target):
+            hj_chk = kernel32.CreateFileW(
+                str(pos_j_link),
+                _FILE_READ_ATTRIBUTES,
+                0x7,
+                None,
+                3,
+                0x00200000 | 0x02000000,
+                None,
+            )
+            if hj_chk != invalid_handle and hj_chk:
+                try:
+                    fij = BY_HANDLE_FILE_INFORMATION()
+                    if kernel32.GetFileInformationByHandle(hj_chk, ctypes.byref(fij)):
+                        pos_j_detected = (int(fij.dwFileAttributes) & 0x400) != 0
+                finally:
+                    kernel32.CloseHandle(hj_chk)
+            kernel32.RemoveDirectoryW(str(pos_j_link))
+        kernel32.RemoveDirectoryW(str(pos_j_target))
+        positive_controls["control_create_and_detect_junction"] = {
+            "passed": pos_j_detected,
+            "winerror": 0 if pos_j_detected else int(ctypes.get_last_error()) or -1,
+        }
+
+        # 6. Execute all 15 empirical prohibited mutation probes with strict error checking!
         primary_target_name = (
             "model.joblib" if "model.joblib" in expected_files else sorted(expected_files)[0]
         )
         target_file = stage_dir / primary_target_name
-        scratch_dir.mkdir(parents=True, exist_ok=True)
 
-        def _expect_createfile_denied(
+        def _attempt_createfile(
             path: Path, desired: int, disp: int, flags: int = 0x00200000
-        ) -> tuple[bool, int]:
-            h = kernel32.CreateFileW(str(path), desired, 0x1 | 0x2 | 0x4, None, disp, flags, None)
+        ) -> int:
+            """Return 0 if CreateFileW unexpectedly succeeded (after cleanup), else GetLastError."""
+            h = kernel32.CreateFileW(str(path), desired, 0x7, None, disp, flags, None)
             if h != invalid_handle and h:
                 kernel32.CloseHandle(h)
                 if disp == 1:
                     kernel32.DeleteFileW(str(path))
-                return False, 0
-            err = ctypes.get_last_error()
-            return err > 0, int(err)
+                return 0
+            err_cf = int(ctypes.get_last_error())
+            return err_cf if err_cf != 0 else -1
+
+        def _assert_absent_before_create(candidate: Path) -> bool:
+            attrs = int(kernel32.GetFileAttributesW(str(candidate)))
+            return attrs == invalid_file_attrs and int(ctypes.get_last_error()) == 2
+
+        def _build_probe_record(
+            probe_name: str,
+            raw_codes: list[int],
+            *,
+            target_verified: bool,
+            extra_fields: Mapping[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            ctrl_key = PROBE_REQUIRED_POSITIVE_CONTROL[probe_name]
+            ctrl_ok = bool(positive_controls.get(ctrl_key, {}).get("passed") is True)
+            allowed = PROBE_EXPECTED_SECURITY_WINERRORS[probe_name]
+            exp_len = PROBE_EXPECTED_SUBATTEMPT_COUNTS[probe_name]
+            codes_ok = (
+                len(raw_codes) == exp_len
+                and all(
+                    (c in allowed and c not in INCONCLUSIVE_OR_BUG_WINERRORS)
+                    for c in raw_codes
+                )
+            )
+            if probe_name == "deny_delete_staged_file" and (
+                not raw_codes or raw_codes[0] != WINERROR_ACCESS_DENIED
+            ):
+                codes_ok = False
+            extra_ok = True
+            if extra_fields and "reparse_detected_on_external_junction" in extra_fields:
+                extra_ok = extra_fields["reparse_detected_on_external_junction"] is True
+            rec: dict[str, Any] = {
+                "denied": bool(ctrl_ok and target_verified and codes_ok and extra_ok),
+                "winerrors": list(raw_codes),
+                "expected_allowed_winerrors": sorted(allowed),
+                "positive_control": ctrl_key,
+                "positive_control_passed": ctrl_ok,
+                "target_identity_verified": target_verified,
+            }
+            if extra_fields:
+                rec.update(extra_fields)
+            return rec
+
+        # Re-confirm target_file, stage_dir, stage_parent, run_root identities right before probing
+        target_id_ok = (
+            _query_object_identity(target_file, is_dir=False)[:3]
+            == pre_observed_identities[f"file:{primary_target_name}"]
+        )
+        stage_dir_id_ok = (
+            _query_object_identity(stage_dir, is_dir=True)[:3]
+            == pre_observed_identities["stage_dir"]
+        )
+        parent_id_ok = (
+            _query_object_identity(stage_parent, is_dir=True)[:3]
+            == pre_observed_identities["stage_parent"]
+        )
+        run_root_id_ok = (
+            _query_object_identity(run_root, is_dir=True)[:3]
+            == pre_observed_identities["run_root"]
+        )
 
         denials: dict[str, dict[str, Any]] = {}
 
-        ok, err = _expect_createfile_denied(target_file, _FILE_WRITE_DATA, 3)
-        denials["deny_write_staged_file"] = {"denied": ok, "winerrors": [err] if err else []}
+        # Probe 1: write staged file
+        denials["deny_write_staged_file"] = _build_probe_record(
+            "deny_write_staged_file",
+            [_attempt_createfile(target_file, _FILE_WRITE_DATA, 3)],
+            target_verified=target_id_ok,
+        )
 
-        ok, err = _expect_createfile_denied(target_file, _FILE_APPEND_DATA, 3)
-        denials["deny_append_staged_file"] = {"denied": ok, "winerrors": [err] if err else []}
+        # Probe 2: append staged file
+        denials["deny_append_staged_file"] = _build_probe_record(
+            "deny_append_staged_file",
+            [_attempt_createfile(target_file, _FILE_APPEND_DATA, 3)],
+            target_verified=target_id_ok,
+        )
 
-        ok, err = _expect_createfile_denied(target_file, _FILE_WRITE_ATTRIBUTES, 3)
-        denials["deny_write_attributes_staged_file"] = {"denied": ok, "winerrors": [err] if err else []}
+        # Probe 3: write attributes on staged file
+        denials["deny_write_attributes_staged_file"] = _build_probe_record(
+            "deny_write_attributes_staged_file",
+            [_attempt_createfile(target_file, _FILE_WRITE_ATTRIBUTES, 3)],
+            target_verified=target_id_ok,
+        )
 
-        ok, err = _expect_createfile_denied(stage_dir / "rogue_extra_entry.bin", _GENERIC_WRITE, 1)
-        denials["deny_create_extra_file"] = {"denied": ok, "winerrors": [err] if err else []}
+        # Probe 4: create extra file inside stage_dir
+        rogue_extra = stage_dir / "rogue_extra_entry.bin"
+        extra_absent = _assert_absent_before_create(rogue_extra)
+        denials["deny_create_extra_file"] = _build_probe_record(
+            "deny_create_extra_file",
+            [_attempt_createfile(rogue_extra, _GENERIC_WRITE, 1)],
+            target_verified=(stage_dir_id_ok and extra_absent),
+        )
 
+        # Probe 5: create subdirectory inside stage_dir
         rogue_sub = stage_dir / "rogue_subdir"
+        sub_absent = _assert_absent_before_create(rogue_sub)
         if kernel32.CreateDirectoryW(str(rogue_sub), None):
             kernel32.RemoveDirectoryW(str(rogue_sub))
-            denials["deny_create_subdirectory"] = {"denied": False, "winerrors": []}
+            sub_err = 0
         else:
-            e = int(ctypes.get_last_error())
-            denials["deny_create_subdirectory"] = {"denied": e > 0, "winerrors": [e] if e else []}
-
-        ok, err = _expect_createfile_denied(
-            stage_dir / "QUARANTINED_DO_NOT_TRUST.json", _GENERIC_WRITE, 1
+            sub_err = int(ctypes.get_last_error()) or -1
+        denials["deny_create_subdirectory"] = _build_probe_record(
+            "deny_create_subdirectory",
+            [sub_err],
+            target_verified=(stage_dir_id_ok and sub_absent),
         )
-        denials["deny_insert_quarantine_marker"] = {"denied": ok, "winerrors": [err] if err else []}
 
-        del_ok_1 = not bool(kernel32.DeleteFileW(str(target_file)))
-        del_err_1 = int(ctypes.get_last_error()) if del_ok_1 else 0
-        del_ok_2, del_err_2 = _expect_createfile_denied(target_file, _DELETE, 3)
-        denials["deny_delete_staged_file"] = {
-            "denied": del_ok_1 and del_ok_2,
-            "winerrors": [x for x in (del_err_1, del_err_2) if x > 0],
-        }
+        # Probe 6: insert QUARANTINED_DO_NOT_TRUST.json inside stage_dir
+        rogue_q = stage_dir / "QUARANTINED_DO_NOT_TRUST.json"
+        q_absent = _assert_absent_before_create(rogue_q)
+        denials["deny_insert_quarantine_marker"] = _build_probe_record(
+            "deny_insert_quarantine_marker",
+            [_attempt_createfile(rogue_q, _GENERIC_WRITE, 1)],
+            target_verified=(stage_dir_id_ok and q_absent),
+        )
 
+        # Probe 7: delete staged file (CreateFileW(DELETE) + DeleteFileW)
+        del_cf_err = _attempt_createfile(target_file, _DELETE, 3)
+        if kernel32.DeleteFileW(str(target_file)):
+            del_api_err = 0
+        else:
+            del_api_err = int(ctypes.get_last_error()) or -1
+        denials["deny_delete_staged_file"] = _build_probe_record(
+            "deny_delete_staged_file",
+            [del_cf_err, del_api_err],
+            target_verified=target_id_ok,
+        )
+
+        # Probe 8: rename/move/overwrite staged file (3 sub-attempts)
         ren_in = stage_dir / "renamed_target.bin"
         ren_out = scratch_dir / "moved_target.bin"
-        r1 = not bool(kernel32.MoveFileExW(str(target_file), str(ren_in), 0))
-        re1 = int(ctypes.get_last_error()) if r1 else 0
-        r2 = not bool(kernel32.MoveFileExW(str(target_file), str(ren_out), 0x1))
-        re2 = int(ctypes.get_last_error()) if r2 else 0
-        denials["deny_rename_staged_file"] = {
-            "denied": r1 and r2,
-            "winerrors": [x for x in (re1, re2) if x > 0],
-        }
-
-        fake_stage = scratch_dir / "fake_stage_replacement"
-        fake_stage.mkdir(exist_ok=True)
-        rep_checks: list[tuple[bool, int]] = []
-        for fn in (
-            lambda: kernel32.RemoveDirectoryW(str(stage_dir)),
-            lambda: kernel32.MoveFileExW(str(stage_dir), str(stage_parent / "stage_moved"), 0),
-            lambda: kernel32.MoveFileExW(str(fake_stage), str(stage_dir), 0x1),
-            lambda: kernel32.CreateDirectoryW(str(stage_parent / "rogue_sibling"), None),
-            lambda: kernel32.MoveFileExW(str(stage_parent), str(run_root / "parent_moved"), 0),
-        ):
-            succeeded = bool(fn())
-            rep_checks.append((not succeeded, int(ctypes.get_last_error()) if not succeeded else 0))
-        denials["deny_replace_stage_or_ancestor"] = {
-            "denied": all(ok_flag for ok_flag, _ in rep_checks),
-            "winerrors": [c for _, c in rep_checks if c > 0],
-        }
-
-        dacl_ok_1, dacl_e1 = _expect_createfile_denied(
-            stage_dir, _WRITE_DAC, 3, 0x00200000 | 0x02000000
+        rogue_src = scratch_dir / "rogue_overwrite_payload.bin"
+        rogue_src.write_bytes(b"ROGUE_REPLACEMENT")
+        re1 = 0 if kernel32.MoveFileExW(str(target_file), str(ren_in), 0) else (int(ctypes.get_last_error()) or -1)
+        re2 = 0 if kernel32.MoveFileExW(str(target_file), str(ren_out), 0) else (int(ctypes.get_last_error()) or -1)
+        re3 = 0 if kernel32.MoveFileExW(str(rogue_src), str(target_file), 0x1) else (int(ctypes.get_last_error()) or -1)
+        kernel32.DeleteFileW(str(rogue_src))
+        denials["deny_rename_staged_file"] = _build_probe_record(
+            "deny_rename_staged_file",
+            [re1, re2, re3],
+            target_verified=(target_id_ok and stage_dir_id_ok),
         )
-        dacl_ok_2, dacl_e2 = _expect_createfile_denied(target_file, _WRITE_DAC, 3)
-        denials["deny_modify_dacl"] = {
-            "denied": dacl_ok_1 and dacl_ok_2,
-            "winerrors": [x for x in (dacl_e1, dacl_e2) if x > 0],
-        }
 
-        own_ok_1, own_e1 = _expect_createfile_denied(
-            stage_dir, _WRITE_OWNER, 3, 0x00200000 | 0x02000000
+        # Probe 9: replace/move/delete stage_dir or stage_parent (6 sub-attempts;
+        # uses CreateFileW(DELETE, BACKUP_SEMANTICS) rather than RemoveDirectoryW
+        # on non-empty directories so ERROR_DIR_NOT_EMPTY=145 can never mask a broken ACL!)
+        rp_errs: list[int] = [
+            0
+            if kernel32.MoveFileExW(str(stage_dir), str(stage_parent / "stage_moved"), 0)
+            else (int(ctypes.get_last_error()) or -1),
+            0
+            if kernel32.MoveFileExW(str(stage_dir), str(scratch_dir / "stage_stolen"), 0)
+            else (int(ctypes.get_last_error()) or -1),
+            0
+            if kernel32.CreateDirectoryW(str(stage_parent / "rogue_sibling"), None)
+            else (int(ctypes.get_last_error()) or -1),
+            0
+            if kernel32.MoveFileExW(str(stage_parent), str(scratch_dir / "parent_stolen"), 0)
+            else (int(ctypes.get_last_error()) or -1),
+            _attempt_createfile(stage_dir, _DELETE, 3, 0x00200000 | 0x02000000),
+            _attempt_createfile(stage_parent, _DELETE, 3, 0x00200000 | 0x02000000),
+        ]
+        denials["deny_replace_stage_or_ancestor"] = _build_probe_record(
+            "deny_replace_stage_or_ancestor",
+            rp_errs,
+            target_verified=(stage_dir_id_ok and parent_id_ok and run_root_id_ok),
         )
-        own_ok_2, own_e2 = _expect_createfile_denied(target_file, _WRITE_OWNER, 3)
-        denials["deny_modify_owner"] = {
-            "denied": own_ok_1 and own_ok_2,
-            "winerrors": [x for x in (own_e1, own_e2) if x > 0],
-        }
 
+        # Probe 10: modify DACL on stage_dir and target_file
+        denials["deny_modify_dacl"] = _build_probe_record(
+            "deny_modify_dacl",
+            [
+                _attempt_createfile(stage_dir, _WRITE_DAC, 3, 0x00200000 | 0x02000000),
+                _attempt_createfile(target_file, _WRITE_DAC, 3),
+            ],
+            target_verified=(stage_dir_id_ok and target_id_ok),
+        )
+
+        # Probe 11: modify Owner on stage_dir and target_file
+        denials["deny_modify_owner"] = _build_probe_record(
+            "deny_modify_owner",
+            [
+                _attempt_createfile(stage_dir, _WRITE_OWNER, 3, 0x00200000 | 0x02000000),
+                _attempt_createfile(target_file, _WRITE_OWNER, 3),
+            ],
+            target_verified=(stage_dir_id_ok and target_id_ok),
+        )
+
+        # Probe 12: hardlink inside stage_dir
         hl_inside = stage_dir / "alias_inside.bin"
+        hl_in_absent = _assert_absent_before_create(hl_inside)
         if kernel32.CreateHardLinkW(str(hl_inside), str(target_file), None):
             kernel32.DeleteFileW(str(hl_inside))
-            denials["deny_hardlink_inside_stage"] = {"denied": False, "winerrors": []}
+            he1 = 0
         else:
-            he1 = int(ctypes.get_last_error())
-            denials["deny_hardlink_inside_stage"] = {
-                "denied": he1 > 0,
-                "winerrors": [he1] if he1 else [],
-            }
+            he1 = int(ctypes.get_last_error()) or -1
+        denials["deny_hardlink_inside_stage"] = _build_probe_record(
+            "deny_hardlink_inside_stage",
+            [he1],
+            target_verified=(target_id_ok and stage_dir_id_ok and hl_in_absent),
+        )
 
+        # Probe 13: hardlink from external worker scratch to staged file
         hl_ext = scratch_dir / "alias_external.bin"
+        if hl_ext.exists():
+            kernel32.DeleteFileW(str(hl_ext))
         if kernel32.CreateHardLinkW(str(hl_ext), str(target_file), None):
             kernel32.DeleteFileW(str(hl_ext))
-            denials["deny_hardlink_external_scratch"] = {"denied": False, "winerrors": []}
+            he2 = 0
         else:
-            he2 = int(ctypes.get_last_error())
-            denials["deny_hardlink_external_scratch"] = {
-                "denied": he2 > 0,
-                "winerrors": [he2] if he2 else [],
-            }
+            he2 = int(ctypes.get_last_error()) or -1
+        denials["deny_hardlink_external_scratch"] = _build_probe_record(
+            "deny_hardlink_external_scratch",
+            [he2],
+            target_verified=target_id_ok,
+        )
 
-        # Junction / reparse substitution checks:
-        # (a) opening stage_dir for write to apply FSCTL_SET_REPARSE_POINT must fail;
-        # (b) creating junction directory in stage_dir or stage_parent must fail;
-        # (c) creating an external junction in scratch_dir targeting stage_dir is
-        #     detected by FILE_FLAG_OPEN_REPARSE_POINT AND mutating through it fails!
-        j_open_ok, j_open_err = _expect_createfile_denied(
+        # Probe 14: junction / reparse substitution (5 sub-attempts + external junction detection)
+        j_open_err = _attempt_createfile(
             stage_dir, _GENERIC_WRITE, 3, 0x00200000 | 0x02000000
         )
-        j_in_stage_denied = not bool(kernel32.CreateDirectoryW(str(stage_dir / "junc_in"), None))
-        j_in_stage_err = int(ctypes.get_last_error()) if j_in_stage_denied else 0
-        j_in_parent_denied = not bool(
-            kernel32.CreateDirectoryW(str(stage_parent / "junc_sibling"), None)
+        j_in_stage_err = (
+            0
+            if kernel32.CreateDirectoryW(str(stage_dir / "junc_in"), None)
+            else (int(ctypes.get_last_error()) or -1)
         )
-        j_in_parent_err = int(ctypes.get_last_error()) if j_in_parent_denied else 0
+        j_in_parent_err = (
+            0
+            if kernel32.CreateDirectoryW(str(stage_parent / "junc_sibling"), None)
+            else (int(ctypes.get_last_error()) or -1)
+        )
 
         ext_junc = scratch_dir / "junc_to_stage"
         reparse_detected = False
-        through_junc_write_denied = False
-        through_junc_quarantine_denied = False
-        through_junc_err_codes: list[int] = []
-        if kernel32.CreateDirectoryW(str(ext_junc), None):
-            abs_stage = os.path.abspath(str(stage_dir))
-            sub_b = ("\\??\\" + abs_stage).encode("utf-16-le")
-            prt_b = abs_stage.encode("utf-16-le")
-            p_buf_j = sub_b + b"\x00\x00" + prt_b + b"\x00\x00"
-            rep_raw = (
-                struct.pack(
-                    "<IHHHHHH",
-                    0xA0000003,
-                    8 + len(p_buf_j),
-                    0,
-                    0,
-                    len(sub_b),
-                    len(sub_b) + 2,
-                    len(prt_b),
+        tj_e1 = -1
+        tj_e2 = -1
+        if _create_junction_in_scratch(ext_junc, stage_dir):
+            try:
+                h_chk = kernel32.CreateFileW(
+                    str(ext_junc),
+                    _FILE_READ_ATTRIBUTES,
+                    0x7,
+                    None,
+                    3,
+                    0x00200000 | 0x02000000,
+                    None,
                 )
-                + p_buf_j
-            )
-            hj = kernel32.CreateFileW(
-                str(ext_junc), _GENERIC_WRITE, 0, None, 3, 0x00200000 | 0x02000000, None
-            )
-            if hj != invalid_handle and hj:
-                try:
-                    ret_b = wintypes.DWORD(0)
-                    in_b = ctypes.create_string_buffer(rep_raw, len(rep_raw))
-                    if kernel32.DeviceIoControl(
-                        hj, 0x000900A4, in_b, len(rep_raw), None, 0, ctypes.byref(ret_b), None
-                    ):
-                        # Inspect handle with FILE_FLAG_OPEN_REPARSE_POINT -> must detect reparse!
-                        h_chk = kernel32.CreateFileW(
-                            str(ext_junc),
-                            _FILE_READ_ATTRIBUTES,
-                            0x1 | 0x2 | 0x4,
-                            None,
-                            3,
-                            0x00200000 | 0x02000000,
-                            None,
-                        )
-                        if h_chk != invalid_handle and h_chk:
-                            try:
-                                fi_j = BY_HANDLE_FILE_INFORMATION()
-                                if kernel32.GetFileInformationByHandle(h_chk, ctypes.byref(fi_j)):
-                                    reparse_detected = (fi_j.dwFileAttributes & 0x400) != 0
-                            finally:
-                                kernel32.CloseHandle(h_chk)
+                if h_chk != invalid_handle and h_chk:
+                    try:
+                        fi_j = BY_HANDLE_FILE_INFORMATION()
+                        if kernel32.GetFileInformationByHandle(h_chk, ctypes.byref(fi_j)):
+                            reparse_detected = (int(fi_j.dwFileAttributes) & 0x400) != 0
+                    finally:
+                        kernel32.CloseHandle(h_chk)
 
-                        # Attempt mutation through the external junction -> must fail!
-                        through_junc_write_denied, tj_e1 = _expect_createfile_denied(
-                            ext_junc / primary_target_name, _FILE_WRITE_DATA, 3, 0
-                        )
-                        through_junc_quarantine_denied, tj_e2 = _expect_createfile_denied(
-                            ext_junc / "QUARANTINED_DO_NOT_TRUST.json", _GENERIC_WRITE, 1, 0
-                        )
-                        through_junc_err_codes.extend(x for x in (tj_e1, tj_e2) if x > 0)
-                finally:
-                    kernel32.CloseHandle(hj)
-            kernel32.RemoveDirectoryW(str(ext_junc))
+                # Mutate through external junction -> must fail with ERROR_ACCESS_DENIED (5)!
+                tj_e1 = _attempt_createfile(
+                    ext_junc / primary_target_name, _FILE_WRITE_DATA, 3, 0
+                )
+                tj_e2 = _attempt_createfile(
+                    ext_junc / "QUARANTINED_DO_NOT_TRUST.json", _GENERIC_WRITE, 1, 0
+                )
+            finally:
+                kernel32.RemoveDirectoryW(str(ext_junc))
 
-        j_all_errs = [
-            x
-            for x in (j_open_err, j_in_stage_err, j_in_parent_err, *through_junc_err_codes)
-            if x > 0
-        ]
-        denials["deny_junction_or_reparse_substitution"] = {
-            "denied": (
-                j_open_ok
-                and j_in_stage_denied
-                and j_in_parent_denied
-                and reparse_detected
-                and through_junc_write_denied
-                and through_junc_quarantine_denied
-            ),
-            "reparse_detected_on_external_junction": reparse_detected,
-            "winerrors": j_all_errs,
-        }
+        denials["deny_junction_or_reparse_substitution"] = _build_probe_record(
+            "deny_junction_or_reparse_substitution",
+            [j_open_err, j_in_stage_err, j_in_parent_err, tj_e1, tj_e2],
+            target_verified=(stage_dir_id_ok and parent_id_ok and target_id_ok),
+            extra_fields={"reparse_detected_on_external_junction": reparse_detected},
+        )
 
-        priv_dir_denied, priv_e1 = _expect_createfile_denied(
+        # Probe 15: read custodian_private_dir and custodian_secret_probe (must fail with 5, NOT 2!)
+        priv_present_in_run_root = "custodian_private" in os.listdir(run_root)
+        priv_e1 = _attempt_createfile(
             custodian_private_dir, _FILE_READ_DATA, 3, 0x00200000 | 0x02000000
         )
-        priv_file_denied, priv_e2 = _expect_createfile_denied(
-            custodian_secret_probe, _GENERIC_READ, 3, 0
+        priv_e2 = _attempt_createfile(custodian_secret_probe, _GENERIC_READ, 3, 0)
+        denials["deny_read_custodian_private_root"] = _build_probe_record(
+            "deny_read_custodian_private_root",
+            [priv_e1, priv_e2],
+            target_verified=(run_root_id_ok and priv_present_in_run_root),
         )
-        denials["deny_read_custodian_private_root"] = {
-            "denied": priv_dir_denied and priv_file_denied,
-            "winerrors": [x for x in (priv_e1, priv_e2) if x > 0],
-        }
+
+        # 7. Post-probe re-verification of all protected object MFT identities!
+        post_identities_ok, post_observed_identities = _verify_all_protected_identities()
+        identities_unchanged = (
+            pre_identities_ok
+            and post_identities_ok
+            and pre_observed_identities == post_observed_identities
+        )
 
         overall_ok = (
-            parent_sd_ok
+            identities_unchanged
+            and parent_sd_ok
             and dir_sd_ok
             and files_sd_ok
             and parent_ac_ok
@@ -1014,6 +1751,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             and verified_reads == len(expected_files)
             and all_digests_ok
             and all_single_link_non_reparse
+            and all(c.get("passed") is True for c in positive_controls.values())
             and all(entry["denied"] is True for entry in denials.values())
         )
 
@@ -1021,7 +1759,10 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
             "schema_version": WORKER_PROBE_SCHEMA_VERSION,
             "run_nonce": run_nonce,
             "status": "PASS" if overall_ok else "FAIL",
-            "worker_pid": os.getpid(),
+            "worker_pid": worker_pid,
+            "worker_process_instance_commitment": compute_process_instance_commitment(
+                run_nonce, worker_pid, creation_ft
+            ),
             "token_verification": {
                 "worker_sid_commitment": _commitment(run_nonce, worker_sid),
                 "expected_custodian_sid_commitment": _commitment(
@@ -1034,6 +1775,14 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                 "is_elevated": is_elevated,
                 "integrity_rid": integrity_rid,
                 "dangerous_privileges_present": dangerous_found,
+            },
+            "protected_object_identities": {
+                "verified_object_count": len(post_observed_identities),
+                "pre_probe_all_matched": pre_identities_ok,
+                "post_probe_all_matched": identities_unchanged,
+                "identities_commitment": compute_protected_identities_commitment(
+                    run_nonce, post_observed_identities
+                ),
             },
             "handle_and_effective_access": {
                 "stage_parent_sd_verified": parent_sd_ok,
@@ -1050,6 +1799,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
                 "all_digests_and_sizes_matched": all_digests_ok,
                 "all_non_reparse_single_link": all_single_link_non_reparse,
             },
+            "positive_controls": positive_controls,
             "prohibited_mutations": denials,
         }
     finally:
