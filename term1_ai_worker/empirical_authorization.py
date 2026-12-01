@@ -58,6 +58,15 @@ review only. ``SyntheticExecutionReport`` objects are the only execution
 report type this candidate produces; they are synthetic-only by construction
 and establish nothing about any historical artifact.
 
+Synthetic verdict semantics (A1.2-R3-02): ``verdict()`` returns
+``SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED`` only when every required
+execution control (authentication, quarantine absence, byte-exact load,
+warnings-strict scope, fixture inventory, numerics, LIME policy,
+repeatability, missingness) is exactly ``True``; otherwise it refuses with
+``synthetic_verification_failed``. The intentionally false out-of-scope
+controls (acceptance marker, native Windows custody, refusal battery) are
+never required and remain reported as ``false``.
+
 Exact domain bytes, canonical serialization and key-ID formats (PROPOSED;
 frozen test vectors in ``tests/experiments/test_term1_conditional_historical.py``):
 
@@ -195,6 +204,20 @@ class ExecutionControls:
 
 SYNTHETIC_SOURCE_UNAUTHENTICATED = 'SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED'
 
+REQUIRED_SYNTHETIC_CONTROLS = (
+    'hmac_authenticated', 'quarantine_absent', 'exact_bytes_loaded',
+    'warnings_strict', 'fixed_fixtures_passed',
+    'independent_numerics_passed', 'lime_policy_passed',
+    'repeatability_passed', 'missingness_passed')
+# Controls intentionally false in this environment: acceptance marker
+# (synthetic packages carry none), native Windows custody evidence, and the
+# in-execution refusal battery (exercisable only test-side). They bound what a
+# synthetic report does NOT prove, are never required for the verdict, and
+# remain reported as False.
+OUT_OF_SCOPE_CONTROLS = (
+    'acceptance_verified', 'windows_custody_verified', 'refusal_controls_passed')
+
+
 @dataclass(frozen=True)
 class SyntheticExecutionReport:
     """Sanitized aggregate of one SYNTHETIC pipeline execution; never raw outputs.
@@ -243,6 +266,12 @@ class SyntheticExecutionReport:
                 raise EmpiricalEvidenceRefusal('empirical_evidence_malformed') from exc
 
     def verdict(self):
+        false_required = tuple(key for key in REQUIRED_SYNTHETIC_CONTROLS
+                               if getattr(self.controls, key) is not True)
+        if false_required:
+            exc = EmpiricalEvidenceRefusal('synthetic_verification_failed')
+            exc.false_controls = false_required
+            raise exc
         return {'status': 'SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED',
                 'provenance': self.provenance,
                 'route': self.route,

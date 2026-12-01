@@ -13,6 +13,15 @@ end-to-end tests deserialize the actual synthetic model from the exact
 captured authenticated bytes through the reviewed byte loader. None of these
 tests is native-Windows custody evidence, and no synthetic result is A2
 evidence.
+
+R3-01 labelling: EVERY test in this module that monkeypatches
+``term1_ai_worker.empirical_compatibility.candidate_runtime`` is MOCKED-RUNTIME
+portable unit coverage — it exercises the pipeline logic, never the native
+candidate runtime, on any interpreter (Linux 3.11.2 included). The dedicated
+native acceptance selection lives in
+``tests/experiments/test_term1_native_candidate_runtime.py`` and invokes the
+real ``candidate_runtime()`` with no monkeypatching. Do not cite this module's
+E2E/deserialization tests as native-runtime evidence.
 """
 import ast
 import hashlib
@@ -1151,7 +1160,12 @@ def test_synthetic_eligibility_unit_contract():
 def test_genuine_synthetic_e2e_empirical_route(synth_package, synth_captured,
                                                synth_identity, synth_siblings,
                                                synth_context, monkeypatch):
-    """Deserialize the actual synthetic model from the authenticated bytes."""
+    """MOCKED RUNTIME (portable): runtime gate monkeypatched to CANDIDATE_PINS.
+
+    Deserializes the actual synthetic model from the authenticated bytes, but the
+    measured runtime is substituted; NOT native-runtime evidence. Native selection:
+    tests/experiments/test_term1_native_candidate_runtime.py.
+    """
     monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
                         lambda: dict(ea.CANDIDATE_PINS))
     auth = signed_authorization(synth_identity, synth_siblings)
@@ -1202,6 +1216,7 @@ def test_genuine_synthetic_e2e_empirical_route(synth_package, synth_captured,
 def test_genuine_synthetic_e2e_producer_route(synth_package, synth_captured,
                                               synth_identity, synth_siblings,
                                               synth_context, monkeypatch):
+    """MOCKED RUNTIME (portable): measured runtime substituted; not native evidence."""
     monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
                         lambda: dict(ea.CANDIDATE_PINS))
     record = signed_producer_record(synth_identity)
@@ -1219,7 +1234,7 @@ def test_genuine_synthetic_e2e_producer_route(synth_package, synth_captured,
 def test_deserialization_consumes_captured_bytes_only(synth_package, synth_captured,
                                                       synth_identity, synth_siblings,
                                                       synth_context, monkeypatch):
-    """The seam must hand io.BytesIO(captured model bytes) to joblib.load."""
+    """MOCKED RUNTIME (portable): runtime gate substituted; proves only byte-binding."""
     import io
     import ai.inference as inference
 
@@ -1252,7 +1267,7 @@ def test_warnings_scope_active_during_real_deserialization(synth_package,
                                                            synth_siblings,
                                                            synth_context,
                                                            monkeypatch):
-    """InconsistentVersionWarning raised inside the real load must abort."""
+    """MOCKED RUNTIME (portable): runtime gate substituted; proves only warnings-scope behavior."""
     import warnings as _warnings
     import ai.inference as inference
     from sklearn.exceptions import InconsistentVersionWarning
@@ -1476,3 +1491,130 @@ def test_staged_handoff_snapshots_staged_mapping(synth_package, synth_captured,
             authorization=auth, **auth_boundary(), synthetic_context=synth_context,
             evidence_key=EVIDENCE_KEY)
     assert exc.value.code == 'captured_not_bytes'
+
+
+# --------------------------------------------------------------------------- #
+# A1.2-R3-01/02 — runtime-gate refusal before deserialization; fail-closed reports
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize('mismatch_style', ('raises', 'wrong_values'))
+def test_incompatible_runtime_refuses_before_deserialization(
+        synth_package, synth_captured, synth_identity, synth_siblings,
+        synth_context, monkeypatch, mismatch_style):
+    """MOCKED RUNTIME (portable): an incompatible runtime refuses BEFORE any load.
+
+    ``raises`` mirrors the real ``candidate_runtime()`` contract (ValueError on
+    mismatch); ``wrong_values`` pins that even a returned-but-wrong dict is
+    refused by the pipeline's exact-pins gate. Either way the synthetic seam is
+    never invoked.
+    """
+    import term1_ai_worker.empirical_compatibility as ec
+    if mismatch_style == 'raises':
+        def incompatible():
+            raise ValueError('candidate_runtime_mismatch')
+    else:
+        def incompatible():
+            return dict(ea.CANDIDATE_PINS, python='3.11.2')
+    monkeypatch.setattr(ec, 'candidate_runtime', incompatible)
+    invoked = _loader_spy(monkeypatch)
+    auth = signed_authorization(synth_identity, synth_siblings)
+    with pytest.raises(ch.Refusal) as exc:
+        ch.evaluate_conditional(
+            provenance='synthetic_fixture', identity=synth_identity,
+            captured=synth_captured, bundle_name=synth_identity['bundle_dir_name'],
+            signing_key=synth_package.signing_key, route='empirical',
+            authorization=auth, **auth_boundary(), synthetic_context=synth_context,
+            evidence_key=EVIDENCE_KEY)
+    assert exc.value.code == 'runtime_pin_mismatch'
+    assert invoked == []
+
+
+def _two_verified_two_abstained(coalitions=32, discrepancy=0.0):
+    return [
+        {'status': 'VERIFIED', 'coalitions_evaluated': coalitions,
+         'max_abs_discrepancy': discrepancy, 'repeatable': True,
+         'lime_status': 'WITHHELD'},
+        {'status': 'VERIFIED', 'coalitions_evaluated': coalitions,
+         'max_abs_discrepancy': discrepancy, 'repeatable': True,
+         'lime_status': 'WITHHELD'},
+        {'status': 'ABSTAINED_OPTIONAL_FIELD_MISSING'},
+        {'status': 'ABSTAINED_OPTIONAL_FIELD_MISSING'},
+    ]
+
+
+@pytest.mark.parametrize('bad_checks', (
+    {'fixture_count': 4, 'fixtures': []},                                   # incomplete
+    {'fixture_count': 4, 'fixtures': _two_verified_two_abstained(coalitions=31)},
+    {'fixture_count': 4,
+     'fixtures': [dict(f, repeatable=False) if f['status'] == 'VERIFIED' else f
+                  for f in _two_verified_two_abstained()]},
+    {'fixture_count': 4,
+     'fixtures': [dict(f, max_abs_discrepancy=1e-6, lime_status='')
+                  if f['status'] == 'VERIFIED' else f
+                  for f in _two_verified_two_abstained(discrepancy=1e-6)][:1]
+                 + _two_verified_two_abstained()[1:]},
+    {'fixture_count': 3, 'fixtures': _two_verified_two_abstained()},       # count mismatch
+    {'fixtures': _two_verified_two_abstained()},                            # missing count
+))
+def test_orchestrator_rejects_malformed_numerical_results(
+        synth_package, synth_captured, synth_identity, synth_siblings,
+        synth_context, monkeypatch, bad_checks):
+    """MOCKED RUNTIME (portable) + MOCKED FIXTURES: impossible to report success.
+
+    A malformed or incomplete numerical outcome inventory must refuse with
+    ``fixture_inventory_mismatch``; no successful report is returned.
+    """
+    import term1_ai_worker.synthetic_verification as sv
+    monkeypatch.setattr('term1_ai_worker.empirical_compatibility.candidate_runtime',
+                        lambda: dict(ea.CANDIDATE_PINS))
+    monkeypatch.setattr(sv, 'verify_fixed_synthetic_fixtures',
+                        lambda _predictor: bad_checks)
+    auth = signed_authorization(synth_identity, synth_siblings)
+    with pytest.raises(ch.Refusal) as exc:
+        ch.evaluate_conditional(
+            provenance='synthetic_fixture', identity=synth_identity,
+            captured=synth_captured, bundle_name=synth_identity['bundle_dir_name'],
+            signing_key=synth_package.signing_key, route='empirical',
+            authorization=auth, **auth_boundary(), synthetic_context=synth_context,
+            evidence_key=EVIDENCE_KEY)
+    assert exc.value.code == 'fixture_inventory_mismatch'
+
+
+def test_synthetic_report_verdict_refuses_failed_required_controls(identity,
+                                                                   sibling_digests):
+    """R3-02: verdict() never labels failed required controls as VERIFIED."""
+    base = dict(
+        provenance='synthetic_fixture', route='empirical',
+        identity={key: identity[key] for key in ea.IDENTITY_KEYS},
+        manifest_sha256=identity['manifest_sha256'],
+        sibling_sha256s=dict(sibling_digests),
+        tested_runtime=dict(ea.CANDIDATE_PINS),
+        checks={'fixture_count': 4, 'fixtures': []},
+        authorization_id=AUTHORIZATION_ID)
+    trues = {key: True for key in ea.EVIDENCE_BOOLEAN_KEYS}
+    # Required control false -> refusal, naming the failed control.
+    bad = ea.ExecutionControls.from_pipeline(**{**trues, 'lime_policy_passed': False})
+    report = ea.SyntheticExecutionReport(controls=bad, **base)
+    with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+        report.verdict()
+    assert exc.value.code == 'synthetic_verification_failed'
+    assert exc.value.false_controls == ('lime_policy_passed',)
+    # Every required control false, one at a time -> refusal each time.
+    for key in ea.REQUIRED_SYNTHETIC_CONTROLS:
+        bad = ea.ExecutionControls.from_pipeline(**{**trues, key: False})
+        report = ea.SyntheticExecutionReport(controls=bad, **base)
+        with pytest.raises(ea.EmpiricalEvidenceRefusal) as exc:
+            report.verdict()
+        assert exc.value.code == 'synthetic_verification_failed'
+        assert exc.value.false_controls == (key,)
+    # Intentionally-false out-of-scope controls do NOT block the verdict and are
+    # reported as False, never relabelled.
+    out = dict(trues)
+    for key in ea.OUT_OF_SCOPE_CONTROLS:
+        out[key] = False
+    ok = ea.ExecutionControls.from_pipeline(**out)
+    report = ea.SyntheticExecutionReport(controls=ok, **base)
+    verdict = report.verdict()
+    assert verdict['status'] == 'SYNTHETIC_CONDITIONAL_PIPELINE_VERIFIED'
+    for key in ea.OUT_OF_SCOPE_CONTROLS:
+        assert verdict['controls'][key] is False

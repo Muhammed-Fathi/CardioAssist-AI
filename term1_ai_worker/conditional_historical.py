@@ -24,6 +24,20 @@ Hard boundaries, unchanged by this module:
 * No database access, no runtime writes, no inference publication, no clinical
   claim. This module imports nothing from the backend.
 
+A1.2-R3 corrections (independent review):
+
+* A12-R3-02 — an invalid fixture outcome inventory makes the pipeline REFUSE
+  (``fixture_inventory_mismatch``) instead of returning a report; required
+  execution controls never read as passed on a malformed inventory.
+  ``SyntheticExecutionReport.verdict()`` additionally refuses with
+  ``synthetic_verification_failed`` unless every required execution control is
+  exactly true. The intentionally false out-of-scope controls (acceptance
+  marker, native custody, refusal battery) remain false and never block.
+* A12-R3-01 — native candidate-runtime acceptance coverage lives in
+  ``tests/experiments/test_term1_native_candidate_runtime.py`` (no
+  monkeypatching; skips off-candidate); the existing pipeline E2E tests here
+  monkeypatch ``candidate_runtime()`` and are MOCKED-RUNTIME portable tests.
+
 A1.2-R2 corrections (independent review):
 
 * A12-R2-03 — the captured mapping is snapshotted ONCE, before any hashing or
@@ -508,6 +522,10 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
     with warnings_strict_scope():
         try:
             runtime = candidate_runtime()
+            # Defense in depth: a measured-runtime dict that differs from the
+            # exact pins refuses exactly like the raising contract does.
+            if runtime != CANDIDATE_PINS:
+                raise ValueError('candidate_runtime_mismatch')
         except ValueError as exc:
             raise Refusal('runtime_pin_mismatch') from exc
         from ai.inference import ResearchCadPredictor
@@ -538,6 +556,10 @@ def evaluate_conditional(*, provenance, identity, captured, bundle_name,
         checks = verify_fixed_synthetic_fixtures(predictor)
 
     inventory_ok = expected_fixture_inventory(checks)
+    if not inventory_ok:
+        # A malformed or incomplete numerical result can never yield a
+        # successful synthetic pipeline report.
+        raise Refusal('fixture_inventory_mismatch')
     controls = ExecutionControls.from_pipeline(
         hmac_authenticated=True,                 # capture/manifest HMAC verified
         acceptance_verified=False,                # synthetic packages carry no accepted marker
