@@ -41,3 +41,21 @@ Because no safe staging or two-account harness is yet implemented, running the
 older procedure cannot complete this gate. Do not construct a private-artifact
 or production handoff from these helpers. No claim is made that administrators,
 SYSTEM, or a malicious custodian are excluded by ACLs.
+
+## A1.1-R2 implementation update (`PENDING_OWNER_RUN` on native Windows)
+
+A1.1-R2 adds the executable two-account Windows protected-staging modules
+(`term1_ai_worker/windows_stage_security.py`,
+`term1_ai_worker/windows_stage_worker_probe.py`,
+`term1_ai_worker/windows_protected_staging.py`), the owner-local PowerShell
+orchestrator (`scripts/verify_a1_1_windows_protected_staging.ps1`), and
+`docs/term1/TERM1_A1_1_R2_WINDOWS_PROTECTED_STAGING_RUNBOOK.md`.
+
+Status boundaries remain explicit:
+- `A1_1_NATIVE_WINDOWS_VERIFICATION=PENDING_OWNER_RUN` (`NOT_RUN` in the Linux
+  sandbox).
+- Historical `POST_RUN_ACCEPTANCE.json` provenance remains `UNRESOLVED`
+  (`SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED`).
+- Historical artifact admission and real deserialization remain `CLOSED`.
+- Custodian, protected code, local `Administrators`, and `SYSTEM` remain inside
+  the TCB / excluded from the adversary model.

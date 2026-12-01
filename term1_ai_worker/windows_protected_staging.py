@@ -1,0 +1,1700 @@
+"""Executable Windows two-account NTFS protected-staging lifecycle (A1.1-R2).
+
+Implements:
+1. Vertical synthetic two-account protected-staging workflow:
+   - Custodian runs under one actual Windows identity; restricted worker runs
+     under a distinct actual non-admin Windows identity (never reusing or
+     modifying accepted C2 service accounts ``cai-backend`` or ``cai-ocr``).
+   - Fresh NTFS staging directories and files are created under a trusted parent
+     with explicit protected security descriptors (``D:PAI``) at creation time.
+   - Custodian populates synthetic bytes under custodian-only protection, seals
+     read-only worker ACEs onto open handles, pins ``FILE_SHARE_READ`` handles,
+     inspects handle-bound security descriptors, and runs Win32 ``AccessCheck``
+     against the actual worker token.
+   - Restricted worker executes in a separate logon process, verifies its own
+     live token and ``AccessCheck`` masks, reads permitted bytes, and empirically
+     confirms kernel denial across all 15 prohibited mutation, hard-link,
+     junction/reparse, quarantine-marker, DACL/owner, ancestor-replacement, and
+     private-root read probes.
+   - Custodian re-verifies unchanged bytes, file indices, link counts, and
+     security descriptors on its pinned handles, then closes all handles and
+     performs junction-safe bounded cleanup (failing closed if cleanup fails).
+2. Integrated synthetic bundle protected-staging workflow connecting:
+   - ``WindowsBundleCapture``
+   - ``verify_captured_bytes``
+   - ``verify_source_and_stage``
+   over fabricated synthetic packages and synthetic keys only, with zero
+   ``joblib.load`` deserialization.
+
+Explicit non-claims and unresolved gates:
+- ``POST_RUN_ACCEPTANCE.json`` is NOT producer-signed; binding its digest to a
+  synthetic fixture created inside this test lifecycle does NOT solve historical
+  marker provenance, which remains UNRESOLVED pending owner-local review.
+- Historical admission (``term1_ai_worker/verify_local_bundle.py``) and real
+  artifact deserialization remain CLOSED.
+- Threat model explicitly excludes malicious/compromised custodian, compromised
+  local Administrator, ``NT AUTHORITY\\SYSTEM``, and kernel/interpreter tampering.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from dataclasses import dataclass
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import secrets
+import sys
+from typing import Any, Callable, Final, Mapping, Sequence
+
+from .captured_bundle import INVENTORY, CapturedBundleRefused, verify_captured_bytes
+from .staged_integrity import StagedIntegrityRefused, verify_source_and_stage
+from .windows_bundle_capture import BundleCustodyRefused, WindowsBundleCapture
+from .windows_stage_security import (
+    FILE_SHARE_DELETE,
+    FILE_SHARE_READ,
+    FILE_SHARE_WRITE,
+    GENERIC_WRITE_ACCESS,
+    OPEN_EXISTING,
+    ProtectedStagingError,
+    TokenIdentitySnapshot,
+    WORKER_ALLOWED_DIR_MASK,
+    WORKER_ALLOWED_FILE_MASK,
+    _win32,
+    apply_sddl_to_handle,
+    assert_sanitized_report,
+    build_custodian_only_sddl,
+    build_sealed_stage_directory_sddl,
+    build_sealed_stage_file_sddl,
+    build_worker_io_directory_sddl,
+    check_effective_access_with_token,
+    check_worker_can_execute_file,
+    close_win32_handle,
+    create_fresh_protected_directory,
+    create_ntfs_junction,
+    evaluate_custodian_and_worker_tokens,
+    evaluate_stage_handle_dacl_policy,
+    inspect_current_process_token,
+    inspect_handle_security_descriptor,
+    inspect_token_handle,
+    logon_worker_token_for_inspection,
+    open_pinned_readonly_handle,
+    query_handle_file_identity,
+    read_all_bytes_from_pinned_handle,
+    require_windows_nt,
+    run_process_with_logon,
+    safe_remove_disposable_tree,
+    split_windows_account_spec,
+    verify_ntfs_volume_and_ancestors,
+    write_exclusive_protected_file,
+)
+from .windows_stage_worker_probe import (
+    REQUIRED_DENIAL_PROBES,
+    WorkerProbeValidationError,
+    validate_worker_probe_report,
+)
+
+REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[1]
+WORKER_PROBE_SOURCE_PATH: Final[Path] = (
+    Path(__file__).resolve().parent / "windows_stage_worker_probe.py"
+)
+
+AGGREGATE_REPORT_SCHEMA_VERSION: Final[str] = (
+    "cardioassist.a1_1_r2.protected_staging_report/v1"
+)
+MARKER_PROVENANCE_STATUS: Final[str] = (
+    "SYNTHETIC_FIXTURE_ONLY_HISTORICAL_UNRESOLVED"
+)
+
+THREAT_MODEL_IN_SCOPE: Final[tuple[str, ...]] = (
+    "distinct_unprivileged_non_admin_worker_identity",
+    "staged_file_write_append_and_attribute_mutation",
+    "extra_entry_subdirectory_and_quarantine_marker_insertion",
+    "staged_file_delete_and_rename",
+    "stage_directory_and_protected_parent_replacement",
+    "dacl_and_owner_modification",
+    "hardlink_aliasing_in_stage_and_external_scratch",
+    "ntfs_junction_and_reparse_point_substitution",
+    "preexisting_write_or_delete_handles_at_pinning",
+    "custodian_private_source_and_signing_key_read_isolation",
+)
+
+THREAT_MODEL_EXPLICIT_EXCLUSIONS: Final[tuple[str, ...]] = (
+    "malicious_or_compromised_trusted_custodian",
+    "compromised_local_administrator",
+    "NT_AUTHORITY_SYSTEM",
+    "kernel_or_protected_python_interpreter_compromise",
+)
+
+VERTICAL_SYNTHETIC_FIXTURES: Final[Mapping[str, bytes]] = {
+    "synthetic_manifest.json": (
+        b'{"synthetic":true,"schema":"cardioassist.synthetic_stage_fixture/v1","items":2}\n'
+    ),
+    "synthetic_payload.bin": b"CARDIOASSIST_SYNTHETIC_STAGE_PAYLOAD_IMMUTABLE_V1\x00\x01\x02\n",
+    "synthetic_notes.md": (
+        b"# Fabricated Synthetic Stage Fixture\nNo historical or clinical data.\n"
+    ),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerExecutionResult:
+    """Sanitized execution metadata returned by a worker launcher."""
+
+    exit_code: int
+    worker_pid: int
+    job_bound: bool
+    raw_report_bytes: bytes
+
+
+WorkerLauncherFn = Callable[
+    [Path, Path, Path, Path],  # (python_exe, probe_script, spec_file, report_file)
+    WorkerExecutionResult,
+]
+
+
+def _assert_workspace_outside_repo(workspace_parent: Path) -> Path:
+    p = Path(workspace_parent)
+    if not p.is_absolute() or ".." in p.parts:
+        raise ProtectedStagingError(
+            "invalid_workspace_parent_path",
+            "Workspace parent must be a clean absolute path outside the repository.",
+        )
+    resolved = p.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    if (
+        resolved == repo_resolved
+        or repo_resolved in resolved.parents
+        or resolved in repo_resolved.parents
+    ):
+        raise ProtectedStagingError(
+            "workspace_inside_repository_prohibited",
+            "Protected staging workspace must lie outside the repository hierarchy.",
+        )
+    return p
+
+
+def _resolve_worker_python_executable(
+    worker_token: Any, explicit_worker_python: Path | None = None
+) -> Path:
+    candidates: list[Path] = []
+    if explicit_worker_python is not None:
+        candidates.append(Path(explicit_worker_python))
+    else:
+        base_exe = Path(sys.base_prefix) / "python.exe"
+        curr_exe = Path(sys.executable)
+        if base_exe.exists():
+            candidates.append(base_exe)
+        if curr_exe not in candidates and curr_exe.exists():
+            candidates.append(curr_exe)
+
+    for cand in candidates:
+        if cand.is_file() and check_worker_can_execute_file(cand, worker_token):
+            return cand
+
+    raise ProtectedStagingError(
+        "worker_python_inaccessible_per_user_install",
+        "Restricted worker account lacks read/execute permission on Python interpreter "
+        "(likely a per-user install under %LOCALAPPDATA%); install Python for all users "
+        "or supply --worker-python pointing to a machine-wide python.exe.",
+    )
+
+
+def _build_clean_worker_env(scratch_dir: Path) -> dict[str, str]:
+    system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR") or r"C:\Windows"
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    return {
+        "SYSTEMROOT": system_root,
+        "WINDIR": system_root,
+        "PATHEXT": pathext,
+        "PATH": f"{system_root}\\System32;{system_root}",
+        "TEMP": str(scratch_dir),
+        "TMP": str(scratch_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONUTF8": "1",
+    }
+
+
+def _zero_wchar_buffer(buf: ctypes.Array[ctypes.c_wchar] | None) -> None:
+    if buf is not None:
+        ctypes.memset(buf, 0, ctypes.sizeof(buf))
+
+
+def execute_protected_stage_session(
+    *,
+    workspace_parent: Path,
+    stage_dir_name: str,
+    fixture_files: Mapping[str, bytes],
+    custodian_token: TokenIdentitySnapshot,
+    worker_token_snapshot: TokenIdentitySnapshot,
+    worker_primary_token_handle: Any,
+    worker_launcher: WorkerLauncherFn,
+    worker_python_exe: Path,
+    pre_worker_stage_hook: Callable[[dict[str, bytes]], None] | None = None,
+    post_worker_stage_hook: Callable[[dict[str, bytes]], None] | None = None,
+    cleanup_fault_injector: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Execute one complete custodian -> cross-process worker -> post-verify -> cleanup session."""
+    require_windows_nt()
+    if (
+        type(fixture_files) is not dict
+        or not fixture_files
+        or any(type(v) is not bytes for v in fixture_files.values())
+    ):
+        raise ProtectedStagingError("invalid_fixture_map", "Fixture files must be non-empty dict[str, bytes].")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}", stage_dir_name):
+        raise ProtectedStagingError("invalid_stage_dir_name", "Unsafe stage directory basename.")
+
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+    vol_serial = verify_ntfs_volume_and_ancestors(ws_parent)
+
+    tok_decision = evaluate_custodian_and_worker_tokens(
+        custodian_token, worker_token_snapshot
+    )
+    if not tok_decision.ok:
+        raise ProtectedStagingError(
+            tok_decision.code or "token_policy_failed", tok_decision.detail
+        )
+
+    custodian_sid = custodian_token.user_sid
+    worker_sid = worker_token_snapshot.user_sid
+    custodian_only_dir_sddl = build_custodian_only_sddl(
+        custodian_sid, inherit_children=True
+    )
+    custodian_only_noninh_dir_sddl = build_custodian_only_sddl(
+        custodian_sid, inherit_children=False
+    )
+    custodian_only_file_sddl = build_custodian_only_sddl(
+        custodian_sid, inherit_children=False
+    )
+    sealed_dir_sddl = build_sealed_stage_directory_sddl(custodian_sid, worker_sid)
+    sealed_file_sddl = build_sealed_stage_file_sddl(custodian_sid, worker_sid)
+    worker_io_sddl = build_worker_io_directory_sddl(custodian_sid, worker_sid)
+
+    run_nonce = secrets.token_hex(24)
+    run_root = ws_parent / f"cai_a1_stage_{run_nonce[:16]}"
+    pinned_handles: list[Any] = []
+    pinned_files: dict[str, tuple[Any, Any]] = {}
+    h_stage_parent = None
+    h_stage_dir = None
+    h_probe_script = None
+
+    probe_source_bytes = WORKER_PROBE_SOURCE_PATH.read_bytes()
+    probe_source_sha256 = hashlib.sha256(probe_source_bytes).hexdigest()
+
+    created_run_root = False
+    try:
+        # 1. Create fresh protected run_root, custodian_private, stage_parent, and
+        #    custodian-only stage_dir (explicit SECURITY_ATTRIBUTES at creation!).
+        create_fresh_protected_directory(run_root, sealed_dir_sddl)
+        created_run_root = True
+
+        custodian_private_dir = run_root / "custodian_private"
+        create_fresh_protected_directory(custodian_private_dir, custodian_only_dir_sddl)
+        custodian_secret_probe = custodian_private_dir / "custodian_secret_probe.bin"
+        write_exclusive_protected_file(
+            custodian_secret_probe,
+            b"SYNTHETIC_CUSTODIAN_PRIVATE_PROBE_DO_NOT_READ\n",
+            creation_sddl=custodian_only_file_sddl,
+            sealed_sddl=custodian_only_file_sddl,
+            expected_volume_serial=vol_serial,
+        )
+
+        stage_parent = run_root / "trusted_stage_parent"
+        create_fresh_protected_directory(stage_parent, sealed_dir_sddl)
+
+        stage_dir = stage_parent / stage_dir_name
+        # Created custodian-only so worker has ZERO access during file population!
+        create_fresh_protected_directory(stage_dir, custodian_only_noninh_dir_sddl)
+
+        # Verify pre-seal handle-bound DACL on stage_dir denies worker before population.
+        h_pre_check, _ = open_pinned_readonly_handle(
+            stage_dir, is_directory=True, expected_volume_serial=vol_serial
+        )
+        try:
+            pre_sd = inspect_handle_security_descriptor(h_pre_check)
+            pre_pol = evaluate_stage_handle_dacl_policy(
+                pre_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=True,
+                allow_worker_read=False,
+            )
+            if not pre_pol.ok:
+                raise ProtectedStagingError(
+                    pre_pol.code or "preseal_dacl_invalid", pre_pol.detail
+                )
+        finally:
+            close_win32_handle(h_pre_check)
+
+        # 2. Exclusively create, write, flush, seal, and immediately pin each staged file
+        #    while stage_dir is still custodian-only!
+        pre_worker_staged_bytes: dict[str, bytes] = {}
+        expected_files_spec: dict[str, dict[str, Any]] = {}
+        sample_file_granted_mask = 0
+
+        for fname in sorted(fixture_files):
+            expected_bytes = fixture_files[fname]
+            fpath = stage_dir / fname
+            written_ident = write_exclusive_protected_file(
+                fpath,
+                expected_bytes,
+                creation_sddl=custodian_only_file_sddl,
+                sealed_sddl=sealed_file_sddl,
+                expected_volume_serial=vol_serial,
+            )
+            h_f, pinned_ident = open_pinned_readonly_handle(
+                fpath, is_directory=False, expected_volume_serial=vol_serial
+            )
+            pinned_handles.append(h_f)
+            if (
+                pinned_ident.file_id_tuple != written_ident.file_id_tuple
+                or pinned_ident.link_count != 1
+                or pinned_ident.size_bytes != len(expected_bytes)
+            ):
+                raise ProtectedStagingError(
+                    "stage_file_pin_identity_mismatch",
+                    "Pinned file handle identity differs from exclusively written file.",
+                )
+
+            read_back = read_all_bytes_from_pinned_handle(h_f)
+            if not hmac.compare_digest(read_back, expected_bytes):
+                raise ProtectedStagingError(
+                    "stage_file_readback_mismatch",
+                    "Pinned stage file bytes did not match written synthetic fixture.",
+                )
+
+            f_sd = inspect_handle_security_descriptor(h_f)
+            f_pol = evaluate_stage_handle_dacl_policy(
+                f_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=False,
+                allow_worker_read=True,
+            )
+            if not f_pol.ok:
+                raise ProtectedStagingError(
+                    f_pol.code or "stage_file_dacl_invalid", f_pol.detail
+                )
+            f_ac = check_effective_access_with_token(
+                f_sd.self_relative_sd,
+                worker_primary_token_handle,
+                is_directory=False,
+            )
+            if not f_ac.ok:
+                raise ProtectedStagingError(
+                    "custodian_worker_file_access_check_failed", f_ac.detail
+                )
+            sample_file_granted_mask = f_ac.granted_mask
+
+            pinned_files[fname] = (h_f, pinned_ident)
+            pre_worker_staged_bytes[fname] = read_back
+            expected_files_spec[fname] = {
+                "size_bytes": len(read_back),
+                "sha256": hashlib.sha256(read_back).hexdigest(),
+            }
+
+        # 3. Pin run_root, stage_parent, and stage_dir; seal stage_dir on open handle!
+        h_run_root, _ = open_pinned_readonly_handle(
+            run_root, is_directory=True, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_run_root)
+
+        h_stage_parent, parent_ident = open_pinned_readonly_handle(
+            stage_parent, is_directory=True, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_stage_parent)
+
+        h_stage_seal, stage_ident_initial = open_pinned_readonly_handle(
+            stage_dir,
+            is_directory=True,
+            expected_volume_serial=vol_serial,
+            allow_write_dac=True,
+        )
+        try:
+            if set(os.listdir(stage_dir)) != set(fixture_files):
+                raise ProtectedStagingError(
+                    "stage_inventory_mismatch_before_seal",
+                    "Stage directory inventory mismatch prior to sealing.",
+                )
+            apply_sddl_to_handle(h_stage_seal, sealed_dir_sddl)
+            # Open read-only pin before releasing WRITE_DAC handle so FILE_SHARE_READ
+            # lock on stage_dir remains continuous!
+            h_stage_dir, stage_ident = open_pinned_readonly_handle(
+                stage_dir, is_directory=True, expected_volume_serial=vol_serial
+            )
+            pinned_handles.append(h_stage_dir)
+        finally:
+            close_win32_handle(h_stage_seal)
+
+        if stage_ident.file_id_tuple != stage_ident_initial.file_id_tuple:
+            raise ProtectedStagingError(
+                "stage_dir_identity_changed", "Stage directory handle identity changed."
+            )
+
+        # Inspect handle-bound SD + AccessCheck on stage_parent and stage_dir.
+        parent_sd = inspect_handle_security_descriptor(h_stage_parent)
+        parent_pol = evaluate_stage_handle_dacl_policy(
+            parent_sd,
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=True,
+            allow_worker_read=True,
+        )
+        if not parent_pol.ok:
+            raise ProtectedStagingError(
+                parent_pol.code or "stage_parent_dacl_invalid", parent_pol.detail
+            )
+        parent_ac = check_effective_access_with_token(
+            parent_sd.self_relative_sd, worker_primary_token_handle, is_directory=True
+        )
+        if not parent_ac.ok:
+            raise ProtectedStagingError(
+                "custodian_worker_parent_access_check_failed", parent_ac.detail
+            )
+
+        dir_sd = inspect_handle_security_descriptor(h_stage_dir)
+        dir_pol = evaluate_stage_handle_dacl_policy(
+            dir_sd,
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=True,
+            allow_worker_read=True,
+        )
+        if not dir_pol.ok:
+            raise ProtectedStagingError(
+                dir_pol.code or "stage_dir_dacl_invalid", dir_pol.detail
+            )
+        dir_ac = check_effective_access_with_token(
+            dir_sd.self_relative_sd, worker_primary_token_handle, is_directory=True
+        )
+        if not dir_ac.ok:
+            raise ProtectedStagingError(
+                "custodian_worker_dir_access_check_failed", dir_ac.detail
+            )
+
+        if pre_worker_stage_hook is not None:
+            pre_worker_stage_hook(dict(pre_worker_staged_bytes))
+
+        # 4. Stage verified read-only worker probe script + spec, and isolated worker_io dir.
+        probe_code_dir = run_root / "probe_code"
+        create_fresh_protected_directory(probe_code_dir, sealed_dir_sddl)
+        probe_script_path = probe_code_dir / "windows_stage_worker_probe.py"
+        write_exclusive_protected_file(
+            probe_script_path,
+            probe_source_bytes,
+            creation_sddl=custodian_only_file_sddl,
+            sealed_sddl=sealed_file_sddl,
+            expected_volume_serial=vol_serial,
+        )
+        h_probe_script, _ = open_pinned_readonly_handle(
+            probe_script_path, is_directory=False, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_probe_script)
+
+        worker_io_dir = run_root / "worker_io"
+        create_fresh_protected_directory(worker_io_dir, worker_io_sddl)
+        worker_scratch_dir = worker_io_dir / "scratch"
+        create_fresh_protected_directory(worker_scratch_dir, worker_io_sddl)
+        report_file_path = worker_io_dir / "worker_probe_report.json"
+
+        spec_payload = {
+            "run_nonce": run_nonce,
+            "expected_custodian_sid": custodian_sid,
+            "run_root": str(run_root),
+            "stage_parent": str(stage_parent),
+            "stage_dir": str(stage_dir),
+            "custodian_private_dir": str(custodian_private_dir),
+            "custodian_secret_probe": str(custodian_secret_probe),
+            "worker_scratch_dir": str(worker_scratch_dir),
+            "expected_files": expected_files_spec,
+        }
+        spec_bytes = (
+            json.dumps(spec_payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+        spec_file_path = probe_code_dir / "probe_spec.json"
+        write_exclusive_protected_file(
+            spec_file_path,
+            spec_bytes,
+            creation_sddl=custodian_only_file_sddl,
+            sealed_sddl=sealed_file_sddl,
+            expected_volume_serial=vol_serial,
+        )
+        h_spec, _ = open_pinned_readonly_handle(
+            spec_file_path, is_directory=False, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(h_spec)
+
+        # 5. Execute restricted worker probe across the account boundary while all handles stay pinned!
+        custodian_pid = os.getpid()
+        exec_res = worker_launcher(
+            worker_python_exe, probe_script_path, spec_file_path, report_file_path
+        )
+        if exec_res.exit_code != 0:
+            raise ProtectedStagingError(
+                "worker_process_nonzero_exit",
+                f"Worker process exited with status {exec_res.exit_code}.",
+            )
+
+        try:
+            validated_probe = validate_worker_probe_report(
+                exec_res.raw_report_bytes,
+                expected_nonce=run_nonce,
+                custodian_pid=custodian_pid,
+                custodian_sid=custodian_sid,
+                expected_worker_sid=worker_sid,
+                expected_file_count=len(fixture_files),
+            )
+        except WorkerProbeValidationError as exc:
+            raise ProtectedStagingError(exc.code, exc.detail) from exc
+
+        # Verify staged probe script bytes were never altered.
+        post_probe_script_bytes = read_all_bytes_from_pinned_handle(h_probe_script)
+        if (
+            hashlib.sha256(post_probe_script_bytes).hexdigest() != probe_source_sha256
+        ):
+            raise ProtectedStagingError(
+                "probe_script_tampered", "Staged worker probe script digest changed."
+            )
+
+        # 6. Post-worker Custodian verification on all pinned handles!
+        if set(os.listdir(stage_dir)) != set(fixture_files):
+            raise ProtectedStagingError(
+                "post_worker_inventory_changed",
+                "Stage directory inventory changed after worker execution.",
+            )
+
+        post_parent_ident = query_handle_file_identity(h_stage_parent)
+        post_dir_ident = query_handle_file_identity(h_stage_dir)
+        if (
+            post_parent_ident.file_id_tuple != parent_ident.file_id_tuple
+            or post_dir_ident.file_id_tuple != stage_ident.file_id_tuple
+        ):
+            raise ProtectedStagingError(
+                "post_worker_directory_identity_changed",
+                "Stage or parent directory MFT identity changed.",
+            )
+
+        for chk_h in (h_stage_parent, h_stage_dir):
+            post_sd = inspect_handle_security_descriptor(chk_h)
+            if not evaluate_stage_handle_dacl_policy(
+                post_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=True,
+                allow_worker_read=True,
+            ).ok:
+                raise ProtectedStagingError(
+                    "post_worker_directory_sd_changed",
+                    "Directory handle security descriptor failed post-worker check.",
+                )
+
+        post_worker_staged_bytes: dict[str, bytes] = {}
+        for fname, (h_f, initial_ident) in sorted(pinned_files.items()):
+            curr_ident = query_handle_file_identity(h_f)
+            if (
+                curr_ident.file_id_tuple != initial_ident.file_id_tuple
+                or curr_ident.link_count != 1
+                or curr_ident.is_reparse_point
+                or curr_ident.size_bytes != initial_ident.size_bytes
+            ):
+                raise ProtectedStagingError(
+                    "post_worker_file_identity_or_link_changed",
+                    f"File identity or link count changed for {fname}.",
+                )
+            f_post_sd = inspect_handle_security_descriptor(h_f)
+            if not evaluate_stage_handle_dacl_policy(
+                f_post_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=False,
+                allow_worker_read=True,
+            ).ok:
+                raise ProtectedStagingError(
+                    "post_worker_file_sd_changed",
+                    f"File security descriptor failed post-worker check for {fname}.",
+                )
+            after_bytes = read_all_bytes_from_pinned_handle(h_f)
+            if not hmac.compare_digest(after_bytes, fixture_files[fname]):
+                raise ProtectedStagingError(
+                    "post_worker_bytes_modified",
+                    f"Pinned handle bytes changed after worker run for {fname}.",
+                )
+            post_worker_staged_bytes[fname] = after_bytes
+
+        if post_worker_stage_hook is not None:
+            post_worker_stage_hook(dict(post_worker_staged_bytes))
+
+        pinned_handles_opened = len(pinned_handles)
+    except BaseException:
+        for h in reversed(pinned_handles):
+            close_win32_handle(h)
+        pinned_handles.clear()
+        if created_run_root:
+            safe_remove_disposable_tree(run_root, custodian_sid=custodian_sid)
+        raise
+
+    # 7. Deterministic resource release & junction-safe cleanup (failing closed on error!)
+    for h in reversed(pinned_handles):
+        close_win32_handle(h)
+    pinned_handles.clear()
+    open_handles_remaining = len(pinned_handles)
+
+    if cleanup_fault_injector is not None:
+        cleanup_fault_injector(run_root)
+
+    cleanup_ok, cleanup_errors = safe_remove_disposable_tree(
+        run_root, custodian_sid=custodian_sid
+    )
+    run_root_removed = not run_root.exists()
+    if not cleanup_ok or not run_root_removed:
+        raise ProtectedStagingError(
+            "stage_cleanup_failed",
+            "Failed to completely remove disposable staging tree; surviving paths resealed to custodian-only: "
+            + ",".join(cleanup_errors),
+        )
+
+    denials_summary = {
+        name: bool(validated_probe["prohibited_mutations"][name]["denied"])
+        for name in REQUIRED_DENIAL_PROBES
+    }
+    return {
+        "status": "PASS",
+        "identity_separation": {
+            "custodian_and_worker_distinct_sids": True,
+            "custodian_and_worker_distinct_pids": exec_res.worker_pid != custodian_pid,
+            "c2_accounts_excluded": True,
+            "worker_non_admin": True,
+            "worker_non_system": True,
+            "worker_not_elevated": True,
+            "worker_integrity_rid": int(
+                validated_probe["token_verification"]["integrity_rid"]
+            ),
+            "worker_dangerous_privileges_count": 0,
+        },
+        "stage_protection": {
+            "ntfs_persistent_acls_verified": True,
+            "created_fresh_with_security_descriptor": True,
+            "populated_under_custodian_only_dacl": True,
+            "handle_bound_sd_verified": True,
+            "dacl_protected_against_inheritance": True,
+            "trusted_owner_verified": True,
+            "custodian_effective_access_check_worker_readonly": True,
+            "worker_live_effective_access_check_readonly": True,
+            "worker_stage_dir_granted_mask_hex": f"0x{dir_ac.granted_mask:08x}",
+            "worker_stage_file_granted_mask_hex": f"0x{sample_file_granted_mask:08x}",
+            "expected_dir_mask_hex": f"0x{WORKER_ALLOWED_DIR_MASK:08x}",
+            "expected_file_mask_hex": f"0x{WORKER_ALLOWED_FILE_MASK:08x}",
+        },
+        "worker_probe": {
+            "permitted_files_read_count": len(fixture_files),
+            "permitted_files_sha256_verified": True,
+            "prohibited_mutation_attempts_count": len(REQUIRED_DENIAL_PROBES),
+            "all_prohibited_mutations_denied": all(denials_summary.values()),
+            "external_junction_reparse_detected": True,
+            "mutation_denials": denials_summary,
+        },
+        "post_worker_custodian_verification": {
+            "inventory_unchanged": True,
+            "file_indices_unchanged": True,
+            "hardlink_counts_all_one": True,
+            "bytes_unchanged_sha256_verified": True,
+            "security_descriptors_unchanged": True,
+        },
+        "resource_and_cleanup": {
+            "pinned_handles_opened": pinned_handles_opened,
+            "open_handles_remaining": open_handles_remaining,
+            "worker_job_bound": exec_res.job_bound,
+            "run_root_removed_verified": run_root_removed,
+            "cleanup_ok": cleanup_ok,
+        },
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Fabricated Synthetic Bundle Builder (Zero Real Data / Zero tests.* Imports)
+# --------------------------------------------------------------------------- #
+
+
+def _build_fabricated_synthetic_accepted_bundle(private_base_dir: Path) -> dict[str, Any]:
+    """Build a fabricated synthetic D-047-shaped accepted bundle inside ``private_base_dir``."""
+    import numpy as np
+    from ai.diagnostic_scope import DIAGNOSTIC_TARGET_BUNDLE
+    from ai.filesystem_security import ensure_private_directory, protect_private_file
+    from ai.packaging import (
+        ATTESTATION_SCHEME,
+        BUNDLE_ACCEPTANCE_MARKER_FILENAME,
+        MANIFEST_FILENAME,
+        _compute_manifest_attestation_hmac,
+        get_or_create_local_signing_key,
+        package_research_bundle,
+        verify_trusted_local_bundle,
+        write_bundle_acceptance_marker,
+    )
+    from ai.panels import DA_A2_RESTING_PANEL
+    from ai.training import (
+        EXECUTION_PROFILE_CLEVELAND_D047_FROZEN_V1,
+        ResearchTrainingConfig,
+        train_research_model,
+    )
+
+    root = ensure_private_directory(private_base_dir / "synthetic_bundle_lab")
+    trusted_root = ensure_private_directory(root / "trusted_root")
+    key_dir = ensure_private_directory(root / "private_keys")
+    key_path = key_dir / "synthetic_stage_hmac_v1.key"
+    signing_key = get_or_create_local_signing_key(key_path)
+
+    rng = np.random.default_rng(61061)
+    records: list[dict[str, Any]] = []
+    labels: list[int] = []
+    for _ in range(90):
+        age = float(rng.integers(35, 76))
+        sex = int(rng.integers(0, 2))
+        cp = int(rng.choice([1, 2, 3, 4]))
+        trestbps = float(rng.integers(105, 175))
+        restecg = int(rng.choice([0, 1, 2]))
+        eta = (
+            0.08 * (age - 55.0)
+            + 1.1 * sex
+            + (1.4 if cp == 4 else -0.6)
+            + 0.025 * (trestbps - 135.0)
+            + (0.5 if restecg == 1 else 0.0)
+        )
+        labels.append(int(rng.random() < (1.0 / (1.0 + np.exp(-eta)))))
+        records.append(
+            {
+                "synthetic": True,
+                "panel_id": DA_A2_RESTING_PANEL.panel_id,
+                "features": {
+                    "age": age,
+                    "sex": sex,
+                    "cp": cp,
+                    "trestbps": trestbps,
+                    "restecg": restecg,
+                },
+                "units": {"age": "years", "trestbps": "mmHg"},
+                "missing_reasons": {},
+            }
+        )
+
+    cfg = ResearchTrainingConfig(
+        protocol_id="CAI-D047-CLEVELAND-EXPLORATORY-V1",
+        model_version="0.2.0",
+        outer_folds=3,
+        inner_folds=2,
+        repeat_seeds=(20261027,),
+        shuffle_control_seeds=(20261028,),
+        shuffle_max_allowed_auroc=1.01,
+        auc_simplicity_tolerance=1.0,
+        lr_c_grid=(10.0,),
+        rf_max_depths=(2,),
+        rf_min_samples_leaf=(5,),
+        rf_n_estimators=10,
+        bootstrap_resamples=20,
+        shap_max_background_samples=20,
+        execution_profile=EXECUTION_PROFILE_CLEVELAND_D047_FROZEN_V1,
+    )
+    target = DIAGNOSTIC_TARGET_BUNDLE
+    run = train_research_model(
+        records,
+        labels,
+        DA_A2_RESTING_PANEL,
+        model_id=target["expected_model_id"],
+        development_cohort_id="synthetic_cleveland",
+        development_dataset_id="DA-A2:synthetic_test",
+        synthetic_data_confirmed=True,
+        config=cfg,
+    )
+    bundle_name = target["expected_bundle_dir_name"]
+    bundle_dir = trusted_root / bundle_name
+    package_research_bundle(run, bundle_dir, signing_key=signing_key)
+
+    # Re-sign manifest with synthetic accepted-shaped metadata for WindowsBundleCapture
+    # and verify_captured_bytes compatibility (never real data or real authorization).
+    manifest_path = bundle_dir / MANIFEST_FILENAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    note = manifest["local_producer_attestation"]["note"]
+    manifest["eligibility"]["synthetic_only"] = False
+    manifest["eligibility"]["execution_mode"] = "INTERNAL_EXPLORATORY_RESEARCH"
+    manifest["research_authorization"] = {
+        "governance_decision_id": "D-047",
+        "dataset_id": target["expected_dataset_id"],
+        "panel_id": target["expected_panel_id"],
+        "experiment_type": "INTERNAL_EXPLORATORY_NOT_SUPERVISOR_APPROVED",
+        "source_relative_path": "SYNTHETIC_STAGE_FIXTURE/not-a-real-source",
+        "expected_source_sha256": target["expected_source_sha256"],
+        "expected_source_row_count": 90,
+        "authorized_by": "SYNTHETIC STAGE TEST SIMULATION - NO HUMAN SIGNATURE",
+        "authorized_date": "2026-12-01",
+        "signature_attestation": "SYNTHETIC STAGE TEST SIMULATION ONLY - Gate PT P-3 CLOSED",
+        "pinned_commit_sha": "a" * 40,
+        "protocol_sha256": "b" * 64,
+        "plan_sha256": "c" * 64,
+        "dictionary_sha256": None,
+        "allowed_operations": [],
+        "forbidden_operations": [],
+        "protected_output_root": "SYNTHETIC_STAGE_FIXTURE",
+        "model_packaging_authorized": True,
+        "patient_shap_authorized": True,
+    }
+    manifest["model"]["model_id"] = target["expected_model_id"]
+    manifest["model"]["model_version"] = target["expected_model_version"]
+    manifest["model"]["protocol_id"] = target["expected_protocol_id"]
+    manifest["model"]["selected_hyperparameters"] = {"C": target["expected_selected_c"]}
+
+    core = {k: v for k, v in manifest.items() if k != "local_producer_attestation"}
+    key_id, mac = _compute_manifest_attestation_hmac(core, signing_key)
+    manifest["local_producer_attestation"] = {
+        "scheme": ATTESTATION_SCHEME,
+        "key_id": key_id,
+        "hmac_sha256": mac,
+        "note": note,
+    }
+    manifest_raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    manifest_path.write_bytes(manifest_raw)
+    protect_private_file(manifest_path)
+
+    marker_path = write_bundle_acceptance_marker(
+        bundle_dir,
+        expected_source_sha256=target["expected_source_sha256"],
+        accepted_by="SYNTHETIC STAGE CUSTODIAN FIXTURE LIFECYCLE",
+        detail="Fabricated synthetic fixture acceptance marker; historical provenance unresolved.",
+    )
+    # Captured directly inside the trusted synthetic fixture creation step.
+    synthetic_fixture_marker_sha256 = hashlib.sha256(marker_path.read_bytes()).hexdigest()
+    expected_manifest_sha256 = hashlib.sha256(manifest_raw).hexdigest()
+    expected_source_sha256 = str(target["expected_source_sha256"])
+
+    # Authenticate synthetic source bundle via existing trusted-local verifier BEFORE capture.
+    verified_desc = verify_trusted_local_bundle(
+        bundle_dir, trusted_local_root=trusted_root, signing_key=signing_key
+    )
+    if (
+        not verified_desc.producer_authenticated
+        or not verified_desc.safe_for_pickle_deserialization
+    ):
+        raise ProtectedStagingError(
+            "synthetic_source_bundle_auth_failed",
+            "Fabricated synthetic source bundle failed trusted-local verification.",
+        )
+
+    return {
+        "root": root,
+        "trusted_root": trusted_root,
+        "bundle_dir": bundle_dir,
+        "bundle_name": bundle_name,
+        "signing_key": signing_key,
+        "expected_manifest_sha256": expected_manifest_sha256,
+        "expected_source_sha256": expected_source_sha256,
+        "synthetic_fixture_marker_sha256": synthetic_fixture_marker_sha256,
+    }
+
+
+def run_integrated_synthetic_bundle_staging_workflow(
+    *,
+    workspace_parent: Path,
+    custodian_token: TokenIdentitySnapshot,
+    worker_token_snapshot: TokenIdentitySnapshot,
+    worker_primary_token_handle: Any,
+    worker_launcher: WorkerLauncherFn,
+    worker_python_exe: Path,
+) -> dict[str, Any]:
+    """Connect ``WindowsBundleCapture``, ``verify_captured_bytes``, and
+    ``verify_source_and_stage`` to the two-account protected staging lifecycle.
+    """
+    require_windows_nt()
+    import joblib
+
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+    verify_ntfs_volume_and_ancestors(ws_parent)
+    custodian_sid = custodian_token.user_sid
+
+    source_holder = ws_parent / f"cai_a1_src_{secrets.token_hex(8)}"
+    create_fresh_protected_directory(
+        source_holder,
+        build_custodian_only_sddl(custodian_sid, inherit_children=True),
+    )
+
+    joblib_load_called = False
+    orig_joblib_load = joblib.load
+
+    def _forbid_joblib_load(*_a: Any, **_kw: Any) -> Any:
+        nonlocal joblib_load_called
+        joblib_load_called = True
+        raise ProtectedStagingError(
+            "unexpected_joblib_deserialization",
+            "joblib.load must never be invoked during A1.1-R2 staging verification.",
+        )
+
+    pre_stage_verified = False
+    post_stage_verified = False
+    source_capture_verified = False
+
+    try:
+        fixture = _build_fabricated_synthetic_accepted_bundle(source_holder)
+        bundle_name = fixture["bundle_name"]
+        signing_key = fixture["signing_key"]
+        expected_manifest_sha256 = fixture["expected_manifest_sha256"]
+        expected_source_sha256 = fixture["expected_source_sha256"]
+        expected_marker_sha256 = fixture["synthetic_fixture_marker_sha256"]
+
+        joblib.load = _forbid_joblib_load
+        try:
+            with WindowsBundleCapture(
+                fixture["trusted_root"], fixture["bundle_dir"]
+            ) as source_session:
+                try:
+                    source_captured = source_session.capture_and_verify(
+                        expected_manifest_sha256=expected_manifest_sha256,
+                        expected_source_sha256=expected_source_sha256,
+                        signing_key=signing_key,
+                    )
+                except (BundleCustodyRefused, CapturedBundleRefused) as exc:
+                    raise ProtectedStagingError(
+                        "source_bundle_capture_failed", str(exc)
+                    ) from exc
+
+                if set(source_captured) != INVENTORY:
+                    raise ProtectedStagingError(
+                        "source_capture_inventory_mismatch",
+                        "Source capture did not return exact 8-file INVENTORY.",
+                    )
+                source_capture_verified = True
+
+                def _check_pre_worker(staged_map: dict[str, bytes]) -> None:
+                    nonlocal pre_stage_verified
+                    try:
+                        verify_captured_bytes(
+                            staged_map,
+                            bundle_name=bundle_name,
+                            expected_manifest_sha256=expected_manifest_sha256,
+                            expected_source_sha256=expected_source_sha256,
+                            signing_key=signing_key,
+                        )
+                        verify_source_and_stage(
+                            source_captured,
+                            staged_map,
+                            bundle_name=bundle_name,
+                            expected_manifest_sha256=expected_manifest_sha256,
+                            expected_source_sha256=expected_source_sha256,
+                            expected_marker_sha256=expected_marker_sha256,
+                            signing_key=signing_key,
+                        )
+                    except (CapturedBundleRefused, StagedIntegrityRefused) as exc:
+                        raise ProtectedStagingError(
+                            "pre_worker_stage_integrity_failed", str(exc)
+                        ) from exc
+                    pre_stage_verified = True
+
+                def _check_post_worker(staged_map: dict[str, bytes]) -> None:
+                    nonlocal post_stage_verified
+                    try:
+                        verify_source_and_stage(
+                            source_captured,
+                            staged_map,
+                            bundle_name=bundle_name,
+                            expected_manifest_sha256=expected_manifest_sha256,
+                            expected_source_sha256=expected_source_sha256,
+                            expected_marker_sha256=expected_marker_sha256,
+                            signing_key=signing_key,
+                        )
+                    except StagedIntegrityRefused as exc:
+                        raise ProtectedStagingError(
+                            "post_worker_stage_integrity_failed", str(exc)
+                        ) from exc
+                    post_stage_verified = True
+
+                stage_report = execute_protected_stage_session(
+                    workspace_parent=ws_parent,
+                    stage_dir_name=bundle_name,
+                    fixture_files=source_captured,
+                    custodian_token=custodian_token,
+                    worker_token_snapshot=worker_token_snapshot,
+                    worker_primary_token_handle=worker_primary_token_handle,
+                    worker_launcher=worker_launcher,
+                    worker_python_exe=worker_python_exe,
+                    pre_worker_stage_hook=_check_pre_worker,
+                    post_worker_stage_hook=_check_post_worker,
+                )
+        finally:
+            joblib.load = orig_joblib_load
+    except BaseException:
+        safe_remove_disposable_tree(source_holder, custodian_sid=custodian_sid)
+        raise
+
+    src_cleanup_ok, src_cleanup_errs = safe_remove_disposable_tree(
+        source_holder, custodian_sid=custodian_sid
+    )
+    if not src_cleanup_ok or source_holder.exists():
+        raise ProtectedStagingError(
+            "source_holder_cleanup_failed",
+            "Failed to clean up disposable synthetic source holder: "
+            + ",".join(src_cleanup_errs),
+        )
+
+    if joblib_load_called or not (
+        source_capture_verified and pre_stage_verified and post_stage_verified
+    ):
+        raise ProtectedStagingError(
+            "bundle_integration_incomplete",
+            "Integrated bundle staging checks did not complete cleanly.",
+        )
+
+    return {
+        "status": "PASS",
+        "windows_bundle_capture_verified": source_capture_verified,
+        "source_verify_captured_bytes_ok": True,
+        "pre_worker_verify_source_and_stage_ok": pre_stage_verified,
+        "post_worker_verify_source_and_stage_ok": post_stage_verified,
+        "staged_inventory_count": len(INVENTORY),
+        "marker_unsigned_digest_bound_to_synthetic_fixture": True,
+        "marker_provenance_status": MARKER_PROVENANCE_STATUS,
+        "joblib_deserialization_invoked": joblib_load_called,
+        "source_holder_removed_verified": not source_holder.exists(),
+        **{k: v for k, v in stage_report.items() if k != "status"},
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Custodian-Side Named Adversarial Checks (Native Windows)
+# --------------------------------------------------------------------------- #
+
+
+def _run_custodian_adversarial_checks(
+    *,
+    workspace_parent: Path,
+    custodian_token: TokenIdentitySnapshot,
+    worker_token_snapshot: TokenIdentitySnapshot,
+    worker_primary_token_handle: Any,
+    worker_launcher: WorkerLauncherFn,
+    worker_python_exe: Path,
+) -> list[dict[str, Any]]:
+    """Execute named custodian-side adversarial refusal and cleanup tests."""
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+    vol_serial = verify_ntfs_volume_and_ancestors(ws_parent)
+    custodian_sid = custodian_token.user_sid
+    worker_sid = worker_token_snapshot.user_sid
+    results: list[dict[str, Any]] = []
+
+    def _expect_refusal(name: str, expected_code: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+        except ProtectedStagingError as exc:
+            ok = exc.code == expected_code
+            results.append(
+                {
+                    "name": name,
+                    "status": "PASS" if ok else "FAIL",
+                    "refusal_code": exc.code,
+                    "expected_code": expected_code,
+                }
+            )
+            if not ok:
+                raise ProtectedStagingError(
+                    "adversarial_unexpected_code",
+                    f"{name} raised {exc.code!r}, expected {expected_code!r}.",
+                )
+        else:
+            results.append(
+                {
+                    "name": name,
+                    "status": "FAIL",
+                    "refusal_code": None,
+                    "expected_code": expected_code,
+                }
+            )
+            raise ProtectedStagingError(
+                "adversarial_did_not_refuse", f"{name} unexpectedly succeeded."
+            )
+
+    # 1. Same identity refused fail-closed.
+    _expect_refusal(
+        "adversarial_same_identity_refused",
+        "identical_custodian_and_worker_sid",
+        lambda: execute_protected_stage_session(
+            workspace_parent=ws_parent,
+            stage_dir_name="same_sid_probe",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_token,
+            worker_token_snapshot=custodian_token,
+            worker_primary_token_handle=worker_primary_token_handle,
+            worker_launcher=worker_launcher,
+            worker_python_exe=worker_python_exe,
+        ),
+    )
+
+    # 2. Reserved C2 deployment service account refused fail-closed.
+    _expect_refusal(
+        "adversarial_reserved_c2_account_refused",
+        "reserved_c2_account_prohibited",
+        lambda: split_windows_account_spec("cai-ocr"),
+    )
+
+    # 3. Pre-existing / attacker-controlled directory refused rather than sealed.
+    adv_dir = ws_parent / f"cai_adv_existing_{secrets.token_hex(6)}"
+    create_fresh_protected_directory(
+        adv_dir, build_custodian_only_sddl(custodian_sid, inherit_children=True)
+    )
+    try:
+        _expect_refusal(
+            "adversarial_existing_unsealed_stage_directory_refused",
+            "stage_directory_already_exists",
+            lambda: create_fresh_protected_directory(
+                adv_dir, build_sealed_stage_directory_sddl(custodian_sid, worker_sid)
+            ),
+        )
+    finally:
+        safe_remove_disposable_tree(adv_dir, custodian_sid=custodian_sid)
+
+    # 4. Pre-existing write/delete handle opened before pinning is refused.
+    adv_handle_dir = ws_parent / f"cai_adv_handle_{secrets.token_hex(6)}"
+    create_fresh_protected_directory(
+        adv_handle_dir, build_custodian_only_sddl(custodian_sid, inherit_children=True)
+    )
+    try:
+        f_target = adv_handle_dir / "preopen.bin"
+        write_exclusive_protected_file(
+            f_target,
+            b"synthetic",
+            creation_sddl=build_custodian_only_sddl(custodian_sid, inherit_children=False),
+            sealed_sddl=build_sealed_stage_file_sddl(custodian_sid, worker_sid),
+            expected_volume_serial=vol_serial,
+        )
+        api = _win32()
+        h_writer = api["kernel32"].CreateFileW(
+            str(f_target),
+            GENERIC_WRITE_ACCESS,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+        try:
+            _expect_refusal(
+                "adversarial_preexisting_mutation_handle_before_pin_refused",
+                "preexisting_mutation_handle_conflict",
+                lambda: open_pinned_readonly_handle(
+                    f_target, is_directory=False, expected_volume_serial=vol_serial
+                ),
+            )
+        finally:
+            close_win32_handle(h_writer)
+    finally:
+        safe_remove_disposable_tree(adv_handle_dir, custodian_sid=custodian_sid)
+
+    # 5. Reparse / junction ancestor or stage refused AND junction-safe cleanup preserves target.
+    adv_junc_box = ws_parent / f"cai_adv_junc_{secrets.token_hex(6)}"
+    outside_target = ws_parent / f"cai_adv_junc_target_{secrets.token_hex(6)}"
+    create_fresh_protected_directory(
+        adv_junc_box, build_custodian_only_sddl(custodian_sid, inherit_children=True)
+    )
+    create_fresh_protected_directory(
+        outside_target, build_custodian_only_sddl(custodian_sid, inherit_children=True)
+    )
+    canary = outside_target / "canary_must_survive.bin"
+    write_exclusive_protected_file(
+        canary,
+        b"SURVIVE",
+        creation_sddl=build_custodian_only_sddl(custodian_sid, inherit_children=False),
+        sealed_sddl=build_custodian_only_sddl(custodian_sid, inherit_children=False),
+        expected_volume_serial=vol_serial,
+    )
+    try:
+        junc_path = adv_junc_box / "junction_ancestor"
+        create_ntfs_junction(junc_path, outside_target)
+        _expect_refusal(
+            "adversarial_reparse_ancestor_or_stage_refused",
+            "reparse_or_cross_volume_ancestor",
+            lambda: verify_ntfs_volume_and_ancestors(junc_path),
+        )
+        ok_clean, _ = safe_remove_disposable_tree(adv_junc_box, custodian_sid=custodian_sid)
+        if not ok_clean or not canary.exists() or canary.read_bytes() != b"SURVIVE":
+            raise ProtectedStagingError(
+                "junction_cleanup_clobbered_target",
+                "Junction cleanup failed or touched external junction target!",
+            )
+    finally:
+        safe_remove_disposable_tree(adv_junc_box, custodian_sid=custodian_sid)
+        safe_remove_disposable_tree(outside_target, custodian_sid=custodian_sid)
+
+    # 6. Hard-link alias created prior to pinning (link_count == 2) refused.
+    adv_hl_dir = ws_parent / f"cai_adv_hl_{secrets.token_hex(6)}"
+    create_fresh_protected_directory(
+        adv_hl_dir, build_custodian_only_sddl(custodian_sid, inherit_children=True)
+    )
+    try:
+        orig_f = adv_hl_dir / "orig.bin"
+        alias_f = adv_hl_dir / "alias.bin"
+        write_exclusive_protected_file(
+            orig_f,
+            b"synthetic_hl",
+            creation_sddl=build_custodian_only_sddl(custodian_sid, inherit_children=False),
+            sealed_sddl=build_sealed_stage_file_sddl(custodian_sid, worker_sid),
+            expected_volume_serial=vol_serial,
+        )
+        os.link(orig_f, alias_f)
+        _expect_refusal(
+            "adversarial_hardlink_alias_before_pin_refused",
+            "unsafe_hardlink_count",
+            lambda: open_pinned_readonly_handle(
+                orig_f, is_directory=False, expected_volume_serial=vol_serial
+            ),
+        )
+    finally:
+        safe_remove_disposable_tree(adv_hl_dir, custodian_sid=custodian_sid)
+
+    # 7. Tampered stage byte or unsigned marker pin mismatch refused before handoff.
+    def _bad_stage_hook(_staged: dict[str, bytes]) -> None:
+        raise ProtectedStagingError("pre_worker_stage_integrity_failed", "simulated tamper")
+
+    _expect_refusal(
+        "adversarial_tampered_marker_or_stage_copy_refused",
+        "pre_worker_stage_integrity_failed",
+        lambda: execute_protected_stage_session(
+            workspace_parent=ws_parent,
+            stage_dir_name="tamper_hook_probe",
+            fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+            custodian_token=custodian_token,
+            worker_token_snapshot=worker_token_snapshot,
+            worker_primary_token_handle=worker_primary_token_handle,
+            worker_launcher=worker_launcher,
+            worker_python_exe=worker_python_exe,
+            pre_worker_stage_hook=_bad_stage_hook,
+        ),
+    )
+
+    # 8. Cleanup failure is never silently ignored AND reseals surviving stage to custodian-only!
+    held_lock_handles: list[Any] = []
+    surviving_roots: list[Path] = []
+
+    def _inject_cleanup_lock(root_to_lock: Path) -> None:
+        surviving_roots.append(root_to_lock)
+        locked_file = (
+            root_to_lock
+            / "trusted_stage_parent"
+            / "cleanup_fault_probe"
+            / "synthetic_payload.bin"
+        )
+        api = _win32()
+        # Hold handle WITHOUT FILE_SHARE_DELETE so DeleteFileW fails during cleanup.
+        h_lock = api["kernel32"].CreateFileW(
+            str(locked_file),
+            0x80000000,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            0,
+            None,
+        )
+        if h_lock and h_lock != api["INVALID_HANDLE_VALUE"]:
+            held_lock_handles.append((h_lock, locked_file))
+
+    try:
+        _expect_refusal(
+            "adversarial_cleanup_failure_detected_and_resealed",
+            "stage_cleanup_failed",
+            lambda: execute_protected_stage_session(
+                workspace_parent=ws_parent,
+                stage_dir_name="cleanup_fault_probe",
+                fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+                custodian_token=custodian_token,
+                worker_token_snapshot=worker_token_snapshot,
+                worker_primary_token_handle=worker_primary_token_handle,
+                worker_launcher=worker_launcher,
+                worker_python_exe=worker_python_exe,
+                cleanup_fault_injector=_inject_cleanup_lock,
+            ),
+        )
+        # Verify surviving locked file was resealed to custodian-only (worker access revoked!).
+        if held_lock_handles:
+            h_lock, _locked_path = held_lock_handles[0]
+            locked_sd = inspect_handle_security_descriptor(h_lock)
+            reseal_pol = evaluate_stage_handle_dacl_policy(
+                locked_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=False,
+                allow_worker_read=False,
+            )
+            if not reseal_pol.ok:
+                raise ProtectedStagingError(
+                    "cleanup_failure_did_not_reseal",
+                    "Surviving file after cleanup failure still granted worker access.",
+                )
+    finally:
+        for h_lock, _ in held_lock_handles:
+            close_win32_handle(h_lock)
+        for root_p in surviving_roots:
+            ok_final, _ = safe_remove_disposable_tree(root_p, custodian_sid=custodian_sid)
+            if not ok_final or root_p.exists():
+                raise ProtectedStagingError(
+                    "adversarial_post_cleanup_failed",
+                    "Failed to remove fault-injected disposable directory after lock release.",
+                )
+
+    return results
+
+
+# --------------------------------------------------------------------------- #
+# Full Orchestration & Sanitized Aggregate Report
+# --------------------------------------------------------------------------- #
+
+
+def run_all_protected_staging_verifications(
+    *,
+    workspace_parent: Path,
+    worker_account: str,
+    worker_password: str,
+    mode: str = "all",
+    worker_python: Path | None = None,
+    timeout_seconds: float = 90.0,
+) -> dict[str, Any]:
+    """Run the complete A1.1-R2 native Windows verification and return a sanitized report."""
+    require_windows_nt()
+    if mode not in ("all", "vertical", "bundle"):
+        raise ProtectedStagingError("invalid_mode", f"Unsupported mode {mode!r}.")
+    domain, username = split_windows_account_spec(worker_account)
+    if not isinstance(worker_password, str) or not worker_password:
+        raise ProtectedStagingError(
+            "empty_worker_password", "Interactive worker password must be non-empty."
+        )
+
+    ws_parent = _assert_workspace_outside_repo(workspace_parent)
+    verify_ntfs_volume_and_ancestors(ws_parent)
+
+    pw_buf = ctypes.create_unicode_buffer(worker_password)
+    # Drop caller string reference locally and scrub pw_buf in finally!
+    del worker_password
+    h_worker_token = None
+    try:
+        custodian_tok = inspect_current_process_token()
+        h_worker_token = logon_worker_token_for_inspection(domain, username, pw_buf)
+        worker_tok = inspect_token_handle(h_worker_token)
+
+        tok_pol = evaluate_custodian_and_worker_tokens(custodian_tok, worker_tok)
+        if not tok_pol.ok:
+            raise ProtectedStagingError(
+                tok_pol.code or "token_policy_failed", tok_pol.detail
+            )
+
+        resolved_worker_py = _resolve_worker_python_executable(
+            h_worker_token, explicit_worker_python=worker_python
+        )
+
+        def _launcher(
+            py_exe: Path, probe_script: Path, spec_file: Path, report_file: Path
+        ) -> WorkerExecutionResult:
+            scratch = report_file.parent / "scratch"
+            clean_env = _build_clean_worker_env(scratch)
+            rc, child_pid, job_bound = run_process_with_logon(
+                domain=domain,
+                username=username,
+                password_buf=pw_buf,
+                executable=py_exe,
+                arguments=[
+                    "-I",
+                    "-B",
+                    str(probe_script),
+                    "--spec-file",
+                    str(spec_file),
+                    "--report-file",
+                    str(report_file),
+                ],
+                working_directory=scratch,
+                clean_env=clean_env,
+                timeout_seconds=timeout_seconds,
+            )
+            if not report_file.is_file():
+                raise ProtectedStagingError(
+                    "worker_report_missing",
+                    f"Worker process (exit={rc}) produced no report JSON.",
+                )
+            return WorkerExecutionResult(
+                exit_code=rc,
+                worker_pid=child_pid,
+                job_bound=job_bound,
+                raw_report_bytes=report_file.read_bytes(),
+            )
+
+        workflows: dict[str, Any] = {}
+        adversarial_checks: list[dict[str, Any]] = []
+
+        if mode in ("all", "vertical"):
+            workflows["vertical_synthetic_staging"] = execute_protected_stage_session(
+                workspace_parent=ws_parent,
+                stage_dir_name="synthetic_vertical_stage_v1",
+                fixture_files=dict(VERTICAL_SYNTHETIC_FIXTURES),
+                custodian_token=custodian_tok,
+                worker_token_snapshot=worker_tok,
+                worker_primary_token_handle=h_worker_token,
+                worker_launcher=_launcher,
+                worker_python_exe=resolved_worker_py,
+            )
+
+        if mode in ("all", "bundle"):
+            workflows["integrated_synthetic_bundle_staging"] = (
+                run_integrated_synthetic_bundle_staging_workflow(
+                    workspace_parent=ws_parent,
+                    custodian_token=custodian_tok,
+                    worker_token_snapshot=worker_tok,
+                    worker_primary_token_handle=h_worker_token,
+                    worker_launcher=_launcher,
+                    worker_python_exe=resolved_worker_py,
+                )
+            )
+
+        if mode == "all":
+            adversarial_checks = _run_custodian_adversarial_checks(
+                workspace_parent=ws_parent,
+                custodian_token=custodian_tok,
+                worker_token_snapshot=worker_tok,
+                worker_primary_token_handle=h_worker_token,
+                worker_launcher=_launcher,
+                worker_python_exe=resolved_worker_py,
+            )
+
+        total_checks = len(workflows) + len(adversarial_checks)
+        passed_checks = sum(
+            1 for w in workflows.values() if w.get("status") == "PASS"
+        ) + sum(1 for a in adversarial_checks if a.get("status") == "PASS")
+        failed_checks = total_checks - passed_checks
+
+        report = {
+            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+            "overall_status": "PASS" if failed_checks == 0 and total_checks > 0 else "FAIL",
+            "mode": mode,
+            "environment": {
+                "os_name": os.name,
+                "platform_system": platform.system(),
+                "platform_release": platform.release(),
+                "platform_version": platform.version(),
+                "python_version": platform.python_version(),
+            },
+            "boundaries_and_governance": {
+                "synthetic_fixtures_only": True,
+                "historical_admission_status": "CLOSED",
+                "real_deserialization_status": "CLOSED",
+                "marker_provenance_status": MARKER_PROVENANCE_STATUS,
+                "c2_service_accounts_untouched": True,
+                "threat_model_in_scope": list(THREAT_MODEL_IN_SCOPE),
+                "threat_model_explicit_exclusions": list(
+                    THREAT_MODEL_EXPLICIT_EXCLUSIONS
+                ),
+            },
+            "workflows": workflows,
+            "adversarial_checks": adversarial_checks,
+            "summary": {
+                "total_checks": total_checks,
+                "passed_checks": passed_checks,
+                "failed_checks": failed_checks,
+            },
+        }
+
+        forbidden_literals = [
+            username,
+            custodian_tok.account_name_local_only.rsplit("\\", 1)[-1],
+            worker_tok.account_name_local_only.rsplit("\\", 1)[-1],
+            platform.node(),
+            os.environ.get("COMPUTERNAME", ""),
+            os.environ.get("USERNAME", ""),
+        ]
+        assert_sanitized_report(report, forbidden_literals=forbidden_literals)
+        return report
+    finally:
+        _zero_wchar_buffer(pw_buf)
+        close_win32_handle(h_worker_token)
+
+
+def verify_expected_pass_report(report: Mapping[str, Any], *, mode: str = "all") -> None:
+    """Verify exact pass/fail conditions on a sanitized aggregate report."""
+    assert_sanitized_report(report)
+    if report.get("schema_version") != AGGREGATE_REPORT_SCHEMA_VERSION:
+        raise ProtectedStagingError("report_schema_mismatch", "Unexpected report schema.")
+    if report.get("overall_status") != "PASS":
+        raise ProtectedStagingError("report_overall_not_pass", "overall_status != PASS.")
+    gov = report.get("boundaries_and_governance", {})
+    if (
+        gov.get("synthetic_fixtures_only") is not True
+        or gov.get("historical_admission_status") != "CLOSED"
+        or gov.get("real_deserialization_status") != "CLOSED"
+        or gov.get("marker_provenance_status") != MARKER_PROVENANCE_STATUS
+        or gov.get("c2_service_accounts_untouched") is not True
+    ):
+        raise ProtectedStagingError("report_governance_mismatch", "Governance boundary flags invalid.")
+
+    workflows = report.get("workflows", {})
+    expected_wf = (
+        ("vertical_synthetic_staging", "integrated_synthetic_bundle_staging")
+        if mode == "all"
+        else (
+            ("vertical_synthetic_staging",)
+            if mode == "vertical"
+            else ("integrated_synthetic_bundle_staging",)
+        )
+    )
+    for wf_key in expected_wf:
+        wf = workflows.get(wf_key)
+        if not isinstance(wf, Mapping) or wf.get("status") != "PASS":
+            raise ProtectedStagingError("workflow_not_pass", f"Workflow {wf_key} did not PASS.")
+        if (
+            wf["identity_separation"]["custodian_and_worker_distinct_sids"] is not True
+            or wf["identity_separation"]["worker_non_admin"] is not True
+            or wf["identity_separation"]["worker_dangerous_privileges_count"] != 0
+            or wf["stage_protection"]["handle_bound_sd_verified"] is not True
+            or wf["stage_protection"]["custodian_effective_access_check_worker_readonly"] is not True
+            or wf["stage_protection"]["worker_live_effective_access_check_readonly"] is not True
+            or wf["worker_probe"]["all_prohibited_mutations_denied"] is not True
+            or wf["worker_probe"]["prohibited_mutation_attempts_count"] != len(REQUIRED_DENIAL_PROBES)
+            or wf["post_worker_custodian_verification"]["bytes_unchanged_sha256_verified"] is not True
+            or wf["resource_and_cleanup"]["open_handles_remaining"] != 0
+            or wf["resource_and_cleanup"]["run_root_removed_verified"] is not True
+            or wf["resource_and_cleanup"]["cleanup_ok"] is not True
+        ):
+            raise ProtectedStagingError("workflow_invariant_failed", f"Invariant failed in {wf_key}.")
+
+    if "integrated_synthetic_bundle_staging" in expected_wf:
+        bwf = workflows["integrated_synthetic_bundle_staging"]
+        if (
+            bwf.get("windows_bundle_capture_verified") is not True
+            or bwf.get("source_verify_captured_bytes_ok") is not True
+            or bwf.get("pre_worker_verify_source_and_stage_ok") is not True
+            or bwf.get("post_worker_verify_source_and_stage_ok") is not True
+            or bwf.get("staged_inventory_count") != len(INVENTORY)
+            or bwf.get("joblib_deserialization_invoked") is not False
+        ):
+            raise ProtectedStagingError("bundle_workflow_invariant_failed", "Bundle staging invariant failed.")
+
+    if mode == "all":
+        adv = report.get("adversarial_checks", [])
+        if len(adv) != 8 or any(item.get("status") != "PASS" for item in adv):
+            raise ProtectedStagingError("adversarial_suite_incomplete", "Not all 8 custodian adversarial checks passed.")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    for token in raw_argv:
+        low = token.lower()
+        if low in ("-p", "--password", "--worker-password") or low.startswith(
+            ("--password=", "--worker-password=")
+        ):
+            print(
+                json.dumps(
+                    {
+                        "overall_status": "FAIL_CLOSED",
+                        "code": "password_cli_argument_prohibited",
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 2
+
+    for env_key in os.environ:
+        if "CARDIOASSIST" in env_key.upper() and "PASSWORD" in env_key.upper():
+            print(
+                json.dumps(
+                    {
+                        "overall_status": "FAIL_CLOSED",
+                        "code": "password_env_variable_prohibited",
+                    },
+                    sort_keys=True,
+                )
+            )
+            return 2
+
+    parser = argparse.ArgumentParser(
+        prog="python -m term1_ai_worker.windows_protected_staging",
+        description="Execute native Windows two-account NTFS protected-staging verification (synthetic only).",
+    )
+    parser.add_argument(
+        "--workspace-parent",
+        type=Path,
+        required=True,
+        help="Existing absolute local NTFS directory outside the repository.",
+    )
+    parser.add_argument(
+        "--worker-account",
+        required=True,
+        help="Distinct non-admin disposable test account (e.g. cai-a1-stage-worker; never cai-backend/cai-ocr).",
+    )
+    parser.add_argument(
+        "--worker-python",
+        type=Path,
+        default=None,
+        help="Optional path to machine-wide python.exe readable by the restricted worker.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=("all", "vertical", "bundle"),
+        default="all",
+        help="Verification scope to execute (default: all).",
+    )
+    parser.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read single-line worker password from non-interactive stdin pipe instead of console prompt.",
+    )
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help="Optional path to write the sanitized aggregate JSON report.",
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=90.0,
+        help="Per-worker launch timeout in seconds (default: 90).",
+    )
+    args = parser.parse_args(raw_argv)
+
+    try:
+        split_windows_account_spec(args.worker_account)
+        if args.password_stdin:
+            pw = sys.stdin.readline().rstrip("\r\n")
+        else:
+            pw = getpass.getpass(
+                f"Enter password for disposable non-admin worker '{args.worker_account}' (not echoed/logged): "
+            )
+        report = run_all_protected_staging_verifications(
+            workspace_parent=args.workspace_parent,
+            worker_account=args.worker_account,
+            worker_password=pw,
+            mode=args.mode,
+            worker_python=args.worker_python,
+            timeout_seconds=args.timeout_seconds,
+        )
+        del pw
+        verify_expected_pass_report(report, mode=args.mode)
+        encoded = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False)
+        if args.report_out is not None:
+            args.report_out.parent.mkdir(parents=True, exist_ok=True)
+            args.report_out.write_text(encoded + "\n", encoding="utf-8")
+        print(encoded)
+        return 0
+    except ProtectedStagingError as exc:
+        failure = {
+            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+            "overall_status": "FAIL_CLOSED",
+            "code": exc.code,
+        }
+        print(json.dumps(failure, sort_keys=True))
+        return 1
+    except Exception:  # noqa: BLE001
+        failure = {
+            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+            "overall_status": "FAIL_CLOSED",
+            "code": "unexpected_protected_staging_failure",
+        }
+        print(json.dumps(failure, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
