@@ -1787,6 +1787,16 @@ def test_f03_powershell_wrapper_enforces_full_preflight_zero_skips_and_invariant
     assert "worker_job_bound_before_resume" in ps1
     assert "worker_descendants_cleaned_verified" in ps1
 
+    # Exactly the four intentionally deselected POSIX-only non-Windows refusal tests:
+    for non_windows_test in (
+        "test_non_windows_entrypoints_fail_closed",
+        "test_non_windows_session_refuses_without_opening_paths",
+        "test_non_windows_refuses",
+        "test_f05_diagnostic_cli_fails_closed_without_windows",
+    ):
+        assert non_windows_test in ps1
+    assert "or test_f05_diagnostic_cli_fails_closed_without_windows)" in ps1
+
     for probe_name in REQUIRED_DENIAL_PROBES:
         assert f"'{probe_name}'" in ps1
     for ctrl_name in REQUIRED_POSITIVE_CONTROLS:

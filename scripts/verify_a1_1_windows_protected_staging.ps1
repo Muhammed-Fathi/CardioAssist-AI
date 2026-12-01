@@ -158,11 +158,11 @@ $global:LASTEXITCODE = 0
 & $ResolvedPy @PreflightArgs
 Assert-ZeroExit 'preflight (machine-wide worker interpreter, NTFS, reparse-free ancestors, fresh report)' $LASTEXITCODE
 
-# 5. Run selected native Windows security tests; deselect the 3 POSIX-only non-Windows refusal tests
+# 5. Run selected native Windows security tests; deselect the 4 POSIX-only non-Windows refusal tests
 #    and require 0 failures, 0 errors, and 0 skips on all selected native tests!
 $JUnitXml = Join-Path $ResolvedWs ("pytest_native_" + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.xml')
 try {
-    $DeselectExpr = 'not (test_non_windows_entrypoints_fail_closed or test_non_windows_session_refuses_without_opening_paths or test_non_windows_refuses)'
+    $DeselectExpr = 'not (test_non_windows_entrypoints_fail_closed or test_non_windows_session_refuses_without_opening_paths or test_non_windows_refuses or test_f05_diagnostic_cli_fails_closed_without_windows)'
     $global:LASTEXITCODE = 0
     & $ResolvedPy -m pytest -q -rs -W error `
         -k $DeselectExpr `
