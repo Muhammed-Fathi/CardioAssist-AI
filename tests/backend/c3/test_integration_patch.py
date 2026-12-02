@@ -16,6 +16,7 @@ import pytest
 
 from backend.app.term1_c3_doctor_workflow import constants as c3_constants
 from backend.app.term1_c3_doctor_workflow.integration_patch import (
+    A1_EVENT_CONSTANT,
     C3_EVENT_TYPES,
     C3_SUBJECT_TYPES,
     CONSTANTS_PATH,
@@ -24,10 +25,17 @@ from backend.app.term1_c3_doctor_workflow.integration_patch import (
     MODELS_PATH,
     apply_shared_integration,
     assert_shared_integration,
+    shared_baseline,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
 SHARED_FILES = (CONSTANTS_PATH, MODELS_PATH, DATABASE_PATH, MAIN_PATH)
+
+
+def _already_integrated() -> bool:
+    """True on a joined tree where Central Engineering already applied it."""
+    main = (ROOT / MAIN_PATH).read_text(encoding="utf-8")
+    return "integrate_c3_candidate(app, handler=term1_handler)" in main
 
 
 def _copy_tree(target: Path) -> Path:
@@ -42,6 +50,11 @@ def _copy_tree(target: Path) -> Path:
 
 def test_active_tree_keeps_c3_out_of_shared_composition():
     """C3 is not registered in the served application on this branch."""
+    if _already_integrated():
+        pytest.skip(
+            "Joined tree: the shared integration patch is already applied by "
+            "the integrator; the standalone-branch invariant does not apply."
+        )
     main = (ROOT / MAIN_PATH).read_text(encoding="utf-8")
     assert "integrate_c3_candidate" not in main
     assert "term1_c3_doctor_workflow" not in main
@@ -63,11 +76,24 @@ def test_active_tree_keeps_c3_out_of_shared_composition():
 
 
 def test_patch_adds_exactly_the_c3_vocabularies_and_composition(tmp_path):
+    if _already_integrated():
+        pytest.skip(
+            "Joined tree: shared files already carry the integration, so a "
+            "fresh apply is a no-op by design "
+            "(see test_already_integrated_tree_satisfies_the_contract)."
+        )
     tree = _copy_tree(tmp_path)
+    baseline = shared_baseline(tree)
+    assert baseline in {"P0", "P1"}
     result = apply_shared_integration(tree)
 
     assert result.constants_changed == ("WORKFLOW_EVENT_TYPES", "AUDIT_SUBJECT_TYPES")
-    assert result.database_changed is True
+    # ``database_changed`` is (trigger-inventory sites, newly patched). Arena 1's
+    # head declares the inventory in TWO verifiers (the duplicate text anchor
+    # this patch must reconcile), the pre-A1 head in one. A fresh apply patches
+    # every site; a re-apply patches none.
+    sites = 2 if baseline == "P1" else 1
+    assert result.database_changed == (sites, sites)
     assert result.main_changed == ("import", "register")
     assert set(result.models_changed) == {
         "review_state check",
@@ -112,6 +138,10 @@ def test_patch_adds_exactly_the_c3_vocabularies_and_composition(tmp_path):
     assert 'expected_triggers["tr_assessment_pointer_update"]' in database
     ast.parse(database)
 
+    if baseline == "P1":
+        # Arena 1's label must survive verbatim: the patch appends, never rewrites.
+        assert f"    {A1_EVENT_CONSTANT}," in constants
+
     main = (tree / MAIN_PATH).read_text(encoding="utf-8")
     assert main.count("integrate_c3_candidate") == 2  # import + call
     assert (
@@ -122,7 +152,16 @@ def test_patch_adds_exactly_the_c3_vocabularies_and_composition(tmp_path):
     assert_shared_integration(tree)
 
 
+def test_already_integrated_tree_satisfies_the_contract():
+    """On a joined tree the committed shared files must satisfy the contract."""
+    if not _already_integrated():
+        pytest.skip("Standalone branch: the patch is deliberately not applied.")
+    assert_shared_integration(ROOT)
+
+
 def test_patch_is_idempotent_and_second_apply_changes_nothing(tmp_path):
+    if _already_integrated():
+        pytest.skip("Joined tree: the first apply is already a no-op.")
     tree = _copy_tree(tmp_path)
     apply_shared_integration(tree)
     snapshot = {
@@ -131,7 +170,8 @@ def test_patch_is_idempotent_and_second_apply_changes_nothing(tmp_path):
     }
     second = apply_shared_integration(tree)
     assert second.changed is False
-    assert second == type(second)((), (), False, ())
+    sites = 2 if shared_baseline(tree) == "P1" else 1
+    assert second == type(second)((), (), (sites, 0), ())
     for relative, text in snapshot.items():
         assert (tree / relative).read_text(encoding="utf-8") == text
     assert_shared_integration(tree)

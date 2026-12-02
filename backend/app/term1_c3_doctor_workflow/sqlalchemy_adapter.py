@@ -47,6 +47,7 @@ from ..term1_c2_documents.models import (
 )
 from ..term1_c2_documents.storage import IntegrityError as DocumentIntegrityError
 from ..term1_c2_documents.storage import PrivateDocStore, StorageError
+from . import constants as C
 from . import constants as C3
 from .errors import fail
 from .idempotency import C1IdempotencyGateway
@@ -115,6 +116,17 @@ _RESULT_DIGEST_FIELDS: tuple[tuple[str, str], ...] = (
     ("fold_dispersion_json", "fold_dispersion_json"),
     ("limitations_json", "limitations_json"),
 )
+
+
+def result_digest_fields() -> tuple[str, ...]:
+    """The exact stored-result key inventory, in A1's order.
+
+    This is the single digest protocol: A1 writes it
+    (``term1.constants.RESULT_STORED_KEYS``, 37 keys), C3 reads it with the same
+    canonical encoding. Exposed so the interface can be proven identical rather
+    than assumed.
+    """
+    return tuple(key for key, _attr in _RESULT_DIGEST_FIELDS)
 
 
 def result_digest(result: InferenceResult) -> str:
@@ -376,7 +388,10 @@ class SQLAlchemyC3UnitOfWork(C3UnitOfWork):
         assessment = self.session.get(Assessment, assessment_id)
         if (
             assessment is None
-            or assessment.status != C1.ASSESSMENT_PENDING_REVIEW
+            # Genuine current-result proof exists in both durable
+            # post-completion states: A1 lands at INFERENCE_SUCCEEDED and the
+            # review CAS owns the schema-admitted move to PENDING_REVIEW.
+            or assessment.status not in C.DURABLE_RESULT_STATUSES
             or assessment.current_result_id is None
         ):
             return None
@@ -524,6 +539,34 @@ class SQLAlchemyC3UnitOfWork(C3UnitOfWork):
         expected_state: str,
         expected_version: int,
     ) -> AssessmentRecord | None:
+        # --- the frozen workflow's owed transition -------------------------
+        # A1's completion lands at INFERENCE_SUCCEEDED and deliberately stops
+        # there: C3 owns the schema-admitted INFERENCE_SUCCEEDED ->
+        # PENDING_REVIEW move, and ``tr_assessment_review_insert_guard`` only
+        # admits a review once the assessment is PENDING_REVIEW. The move is
+        # part of this same review transaction, so a failed review insert,
+        # CAS or notification rolls it back with everything else. It is a
+        # compare-and-set on the exact expected pointer, never a blind update.
+        transitioned = self.session.execute(
+            text(
+                "UPDATE assessment SET status = :new_status, updated_at = :updated_at "
+                "WHERE assessment_id = :assessment_id "
+                "AND status = :old_status AND current_result_id IS NOT NULL "
+                "AND active_attempt_id IS NULL "
+                "AND review_state = :expected_state AND review_version = :expected_version "
+                "AND current_review_id IS NULL"
+            ),
+            {
+                "new_status": C.ASSESSMENT_PENDING_REVIEW,
+                "old_status": C.ASSESSMENT_INFERENCE_SUCCEEDED,
+                "updated_at": review.recorded_at,
+                "assessment_id": review.assessment_id,
+                "expected_state": expected_state,
+                "expected_version": expected_version,
+            },
+        )
+        if transitioned.rowcount not in (0, 1):
+            fail("internal_error")
         self.session.add(
             AssessmentReview(
                 review_id=review.review_id,

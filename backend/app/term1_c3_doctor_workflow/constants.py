@@ -16,6 +16,17 @@ ROLE_DOCTOR: Final = "doctor"
 ROLE_PATIENT: Final = "patient"
 ACCOUNT_ACTIVE: Final = "ACTIVE"
 
+# --- result/review handoff with Arena 1's actual integration ----------------
+# A1's successful completion lands at ``INFERENCE_SUCCEEDED``; the review CAS
+# owns the schema-admitted ``INFERENCE_SUCCEEDED`` -> ``PENDING_REVIEW``
+# transition, so both statuses are durable "genuine result available" states.
+ASSESSMENT_INFERENCE_SUCCEEDED: Final = "INFERENCE_SUCCEEDED"
+ASSESSMENT_PENDING_REVIEW: Final = "PENDING_REVIEW"
+DURABLE_RESULT_STATUSES: Final[tuple[str, ...]] = (
+    ASSESSMENT_INFERENCE_SUCCEEDED,
+    ASSESSMENT_PENDING_REVIEW,
+)
+
 REVIEW_NOT_REVIEWED: Final = "NOT_REVIEWED"
 REVIEW_ACCEPTED: Final = "ACCEPTED"
 REVIEW_REJECTED: Final = "REJECTED"

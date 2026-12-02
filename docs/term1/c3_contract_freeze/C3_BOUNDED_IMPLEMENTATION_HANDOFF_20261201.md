@@ -208,3 +208,97 @@ The C3 service resolves the notification recipient from the durable patient prof
 ### 10.7 Still not claimed
 
 C3 is still not served, not migrated on any owner database, not activated, and not accepted. Central Engineering must still ratify the contract (§5), assign the migration owner and A1 parent, apply and review `integration_patch`, and separately approve A3 result eligibility. No clinical claim, release authorization, C4 or C5 work is implied by §10.
+
+---
+
+## 11. Addendum — A1 ⇄ C3 final integration compatibility (closed package)
+
+Scope: the independent compatibility package Central Engineering requested against **A1 `c3c17051cd10948e6a95fba3e91108813b2e1b89`** (tree `c8400d19cbe78a5026069d291df3aa9c39ac065b`). It does not add C3 design, does not re-audit, does not activate anything, and does not touch the shared operational files on this branch. Everything below was re-run on a **fresh `git archive` of that exact A1 commit** (no in-place patched tree), so the results are reproducible from the published pointer alone.
+
+### 11.1 The one interface decision this package makes explicit
+
+A1's completion transaction terminates at `INFERENCE_SUCCEEDED`. `tr_assessment_review_insert_guard` (frozen A1/C2 schema) only admits an `assessment_review` row once the assessment is `PENDING_REVIEW`, and A1 deliberately does not perform that move.
+
+**Ownership: C3 owns the owed `INFERENCE_SUCCEEDED → PENDING_REVIEW` transition.** It is executed as a **compare-and-set `UPDATE` inside the same transaction as the review insert** — guarded on `status = 'INFERENCE_SUCCEEDED'`, `current_result_id IS NOT NULL`, `active_attempt_id IS NULL`, `current_review_id IS NULL`, the expected review state and the expected review version. Consequences, all asserted:
+
+- the barrier is **not** weakened: the move is a status transition on an existing row, never an `inference_result` insert, and `tr_result_insert_forbidden` remains the unconditional barrier;
+- a review that fails at any later step (CAS, insert, notification, audit) rolls the status move back with it;
+- A1 gains no new write; A1's own tests and invariants are unchanged;
+- Central Engineering can instead take the transition if it prefers — the alternative is a single A1-side `UPDATE` at completion, and the compatibility suite asserts C3 tolerates **both** states (`INFERENCE_SUCCEEDED` and `PENDING_REVIEW`) in `_eligible_for_review`, `current_result_evidence()` and the review CAS. Only one writer may do it; today that writer is C3.
+
+### 11.2 Defects found by running against the real A1 tree, and their corrections
+
+| # | Defect | Correction | Where |
+|---|---|---|---|
+| 1 | `assert_single_digest_protocol()` compared the **order** of the 37 stored-result keys (`a1_keys == c3_fields`). A1's `_stored_digest_view` is an `OrderedDict` in a different order, so two identical protocols were reported as different. | Compare field **names** (`sorted()`); order is not part of the canonical JSON contract. | `completion.py` |
+| 2 | `record_review` response carried no `status`, so a caller could not observe the state it had just driven. | Added `"status": updated_assessment.status` and declared it in the D3 candidate schema (now `PENDING_REVIEW`). | `service.py`, `openapi_candidate.py` |
+| 3 | `_eligible_for_review` required `current_generation >= 1`; the accepted C2 schema admits `>= 0` and A1's first attempt is generation **0**. | Relaxed to `< 0`; the stale workflow test case moved from `generation=0` to `generation=-1`. | `service.py`, `test_workflow.py` |
+| 4 | `current_result_evidence()` required exactly `PENDING_REVIEW`, so a genuine A1-completed result was invisible to C3. | Accept `constants.DURABLE_RESULT_STATUSES` (`INFERENCE_SUCCEEDED`, `PENDING_REVIEW`). | `sqlalchemy_adapter.py` |
+| 5 | C3 could never insert a review on a real A1 result: the frozen guard raised `assessment_review_insert_forbidden`. | §11.1 owed-transition CAS inside the review transaction. | `sqlalchemy_adapter.py` |
+| 6 | The integration patch patched only **one** of A1's **two** `tr_attempt_insert_guard` inventory sites (duplicate text anchor), leaving one startup verifier expecting the old pointer trigger. | Anchor-based patching of **every** site plus `assert_shared_integration` failing unless `overrides == sites`. | `integration_patch.py` |
+| 7 | A1's strict verifier refused the 13 additive C3 triggers as "extra". | `C3_TRIGGER_NAMES` (13 names, derived from the candidate's own `CREATE TRIGGER` statements) is subtracted from the extra-trigger set; nothing else is admitted. The barrier, the dormant-activation scaffold and every column/CHECK expectation stay strict. | `migration_candidate.py`, `integration_patch.py` |
+| 8 | Two candidate refusals still named the literal pre-A1 head. | The candidate now reports the actual accepted predecessor (`20261128_08` **or** `20261201_09`) and refuses any other head. | `migration_candidate.py`, tests |
+
+### 11.3 Result-writer / reader compatibility (confirmed)
+
+The canonical 37-key stored result digest is A1's; **no second protocol was introduced**.
+
+- `completion.assert_single_digest_protocol()` now proves the field-**name** inventory is identical (A1 `RESULT_STORED_KEYS` vs C3 `result_digest_fields()`) and that both use the same canonical JSON settings.
+- `tests/backend/c3/test_a1_compatibility.py::test_c3_and_a1_agree_on_the_persisted_result_digest` recomputes the digest from the row A1 wrote and compares it with the digest C3 reads.
+- The isolation suite proves C3 consumes a result produced by **A1's actual completion transaction** (`term1.actual_integration.complete_success`) on a disposable DB at `20261201_09` + candidate, not a fabricated row: eligibility, snapshot binding, attempt binding and scientific payload types are all read from A1's own row.
+- Five tamper refusals (wrong result id, wrong digest, wrong status, wrong attempt, extra field) each leave **zero** C3 residue.
+- Patient projection stays **status-only** until B authorization; C3 exposes no result payload.
+
+### 11.4 Migration and shared integration (linear, no activation)
+
+Chain: `… → 20261128_07 → 20261128_08` (C2, frozen) `→ 20261201_09` (A1 dormant scaffold — **do not** skip) `→` **C3 candidate** (unassigned, applied by `upgrade_sqlite(..., predecessor="20261201_09")`) `→` `20261202_10` (A3 candidate, **prepared, not applied, not authorized**).
+
+- The C3 candidate is still **not** an Alembic revision: it writes no `alembic_version` row (verified: head stays `20261201_09`), refuses any head other than the one it was told to accept, preserves every predecessor row byte-for-byte, and re-asserts the unconditional `tr_result_insert_forbidden` before and after.
+- A1's dormant revision `20261201_09` is a prerequisite, never a step to skip; A3's `20261202_10` remains prepared and unapplied. Ordering is linear and each step is independently verifiable.
+- Applying the shared integration patch is idempotent: first apply `constants (2) / models (5) / database (2 sites, 2 patched) / main (import, register)`; second apply `constants () / models () / database (2 sites, 0 patched) / main ()`.
+
+**Integration instructions for Central Engineering** (in this order, on a disposable tree first):
+
+1. `git archive` A1 `c3c17051cd10948e6a95fba3e91108813b2e1b89`.
+2. Add `backend/app/term1_c3_doctor_workflow/` and `tests/backend/c3/` from this branch.
+3. `python -c "from pathlib import Path; from backend.app.term1_c3_doctor_workflow.integration_patch import apply_shared_integration; print(apply_shared_integration(Path('.')))"` — expect `database_changed=(2, 2)`; run it twice to see `(2, 0)`.
+4. `alembic upgrade head` (lands `20261201_09`), then `upgrade_sqlite(path, predecessor="20261201_09")`.
+5. Boot the composed app: `verify_schema()` must pass. **Without** step 3 it must fail closed — verified: `RuntimeError … (differences: remove_constraint ux_assessment_id_current_review, remove_fk assessment, remove_column, remove_fk assessment_review)`.
+6. Do **not** apply `20261202_10`; do **not** activate A1/A3.
+
+### 11.5 Observed results (this package, re-run on the fresh extraction)
+
+| Environment | Command | Result |
+|---|---|---|
+| this branch (standalone, no A1) | `pytest tests/backend/c3` | **85 passed, 11 skipped** (A1 compatibility suite skips by design: no `20261202_10` candidate) |
+| fresh A1 `c3c1705` + this package | `pytest tests/backend/c3` | **86 passed, 10 skipped** |
+| fresh A1 `c3c1705`, pre-integration tree | `pytest tests/backend/c3` | **95 passed, 1 skipped** — predecessor-preservation, ORM⇄migration parity and patch-apply tests all run here |
+| lint | `ruff check tests/backend/c3 backend/app/term1_c3_doctor_workflow` | clean |
+
+Skips are **deliberate precondition guards**, never silent passes: on the integrated tree the shared `Assessment` mapping carries C3's columns, so the shared ORM can no longer write *pre-C3* predecessor rows (the preservation evidence is produced on the pre-integration tree, where it runs unmodified and passes), and patch-apply/idempotency is replaced by `assert_shared_integration` on the already-integrated tree. Each skip message names exactly that.
+
+### 11.6 Reproducible composed-application evidence (fresh `git archive` of A1 `c3c1705`)
+
+| Probe | Observed |
+|---|---|
+| alembic head before candidate | `20261201_09` |
+| candidate applied | `c3_tables = [assessment_review, document_acknowledgement, follow_up_message, notification_record]`; `result_barrier = tr_result_insert_forbidden` preserved byte-for-byte; `foreign_key_check` ok; head unchanged |
+| candidate is not a revision | no `alembic_revision` table created; `alembic_version` still `20261201_09` |
+| triggers | 42 total (predecessor + 13 C3 additive); barrier has no `WHEN` |
+| served OpenAPI | `200`, **43 paths**, **11 C3 operations** |
+| mounted `/v1` routes | **45** |
+| unauthenticated D1 | `401`, `Cache-Control: no-store` |
+| startup `verify_schema()` | **pass** on the candidate schema (only the known `assessment`⇄`assessment_review` `sorted_tables` cycle warning) |
+| verifier inventory sites patched | **2 of 2** |
+| unpatched comparison | startup **refuses** with the four schema differences (§11.4 step 5) |
+
+### 11.7 Remaining blockers and owner decisions
+
+1. **Shared-mapping ownership (Central Engineering).** On the integrated tree the shared `backend/app/term1/models.py` Assessment mapping carries C3's three columns, so pure C1/C2 code emits `current_review_id` against a database that has not yet had the candidate applied. This is inherent to integrating the mapping and the schema together; it means predecessor-preservation evidence must be produced **before** integration (as this package does) and that the mapping change and the candidate must land in the same release. Decision needed: confirm same-release coupling, or split the mapping change behind the revision.
+2. **Migration identity/parent (Central Engineering).** The candidate still needs an accepted Alembic revision id, parent (`20261201_09`) and owner. It is deliberately unregistered.
+3. **`INFERENCE_SUCCEEDED → PENDING_REVIEW` writer (Central Engineering vs C3).** C3 owns it today (§11.1) and tolerates both states; confirm the owner before A3's `20261202_10` lands.
+4. **A3 result eligibility and A1 activation (A3/B owners).** Untouched and unimplied: no activation, no grant, no A3 revision applied, no B authorization inferred.
+
+### 11.8 Final independent implementation status
+
+The C3 candidate is **implementation-complete and compatibility-proven against the exact published A1 candidate**, on a disposable database only. It is still **not served** on this branch, **not migrated** on any owner database, **not activated**, and **not accepted**. Nothing here claims A2, A3 or B authorization. Published for Central Engineering integration and acceptance; work stops here.

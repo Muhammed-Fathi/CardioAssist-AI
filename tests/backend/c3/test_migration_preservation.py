@@ -92,6 +92,31 @@ def predecessor_app(predecessor_schema, clock, test_settings, doc_store):
     """The accepted C1+C2 application (no C3 routes) on the predecessor schema."""
     from fastapi import FastAPI
 
+    # ON A JOINED TREE ONLY: applying the shared integration patch gives the
+    # shared ``backend/app/term1/models.py`` Assessment mapping the C3 columns
+    # (``current_review_id``, ``review_state``, ``review_version``) and a
+    # foreign key aimed at the C3 ``assessment_review`` mapping. That is the
+    # intended end state of the integration - the migration candidate and the
+    # mapping change are applied together - but it also means that on the
+    # integrated tree the shared ORM no longer models the *predecessor* schema:
+    # pure C1/C2 code emits ``current_review_id`` against a database that does
+    # not have the column yet (``OperationalError``), and SQLAlchemy resolves
+    # the FK target lazily.
+    #
+    # Predecessor-preservation evidence must therefore be produced on the
+    # pre-integration tree, where it runs unmodified and passes (this module is
+    # part of the 85-test standalone run). Re-running it after integration would
+    # only assert that the mapping is ahead of the schema, which the candidate
+    # and its ordering already guarantee.
+    shared = Path(__file__).resolve().parents[3] / "backend/app/term1/models.py"
+    if "current_review_id" in shared.read_text(encoding="utf-8"):
+        pytest.skip(
+            "Integrated tree: the shared Assessment mapping now carries the C3 "
+            "columns, so genuine pre-C3 predecessor rows cannot be written by "
+            "the shared ORM. Preservation evidence is produced on the "
+            "pre-integration tree; see the closeout."
+        )
+
     from backend.app.storage.database import Database
     from backend.app.term1.api import Term1Handler, register_term1_routes
     from backend.app.term1.c2_api import register_c2_routes
@@ -221,6 +246,21 @@ def _path(database_url: str) -> Path:
     return Path(database_url.removeprefix("sqlite:///"))
 
 
+def _head_of(database_url: str) -> str:
+    """The database's own head: pre-A1 08, or A1 09 on a joined tree."""
+    from alembic.migration import MigrationContext
+    from sqlalchemy import create_engine
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            heads = MigrationContext.configure(connection).get_current_heads()
+    finally:
+        engine.dispose()
+    assert len(heads) == 1, heads
+    return str(heads[0])
+
+
 def test_candidate_upgrade_preserves_every_populated_predecessor_fact(populated):
     path = _path(populated["url"])
     connection = sqlite3.connect(path, isolation_level=None)
@@ -261,7 +301,9 @@ def test_candidate_upgrade_preserves_every_populated_predecessor_fact(populated)
         ):
             assert before[table][0] >= 1, f"Predecessor table {table} has no rows."
 
-        result = migration_candidate.upgrade_sqlite(populated["url"])
+        result = migration_candidate.upgrade_sqlite(
+            populated["url"], predecessor=_head_of(populated["url"])
+        )
 
         after_tables = [
             row[0]
@@ -296,7 +338,10 @@ def test_candidate_upgrade_preserves_every_populated_predecessor_fact(populated)
                 == before[table][1]
                 == result["preserved_tables"][table]["sha256_after"]
             )
-        assert result["alembic_revision"] == "20261128_08"
+        # The candidate records the *actual* predecessor head it accepted: the
+        # pre-A1 C2 head, or Arena 1's linear successor 20261201_09 when this
+        # suite runs against the joined tree.
+        assert result["alembic_revision"] == _head_of(populated["url"])
         assert result["c3_tables"] == [
             "assessment_review",
             "follow_up_message",
@@ -354,15 +399,19 @@ def test_candidate_upgrade_preserves_every_populated_predecessor_fact(populated)
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert [
             r[0] for r in connection.execute("SELECT version_num FROM alembic_version")
-        ] == ["20261128_08"]
+        ] == [result["alembic_revision"]]
     finally:
         connection.close()
 
 
 def test_candidate_is_idempotent_refusing_and_never_re_runs(populated):
-    migration_candidate.upgrade_sqlite(populated["url"])
+    migration_candidate.upgrade_sqlite(
+        populated["url"], predecessor=_head_of(populated["url"])
+    )
     with pytest.raises(RuntimeError) as already:
-        migration_candidate.upgrade_sqlite(populated["url"])
+        migration_candidate.upgrade_sqlite(
+            populated["url"], predecessor=_head_of(populated["url"])
+        )
     assert "already has a C3 pointer" in str(already.value) or "already exists" in str(
         already.value
     )
@@ -371,14 +420,18 @@ def test_candidate_is_idempotent_refusing_and_never_re_runs(populated):
 def test_candidate_refuses_a_database_that_is_not_the_exact_predecessor(
     predecessor_schema,
 ):
+    head = _head_of(predecessor_schema)
+    assert head in migration_candidate.ACCEPTED_PREDECESSORS
+    older = "20261128_07"
+    assert older not in migration_candidate.ACCEPTED_PREDECESSORS
     config = Config(str(ROOT / "alembic.ini"))
     config.attributes["database_url"] = predecessor_schema
-    command.downgrade(config, "20261128_07")
+    command.downgrade(config, older)
     with pytest.raises(RuntimeError) as refused:
-        migration_candidate.upgrade_sqlite(predecessor_schema)
+        migration_candidate.upgrade_sqlite(predecessor_schema, predecessor=head)
     message = str(refused.value)
-    assert "refuses a database that is not at exactly 20261128_08" in message
-    assert "found: 20261128_07" in message
+    assert f"refuses a database that is not at exactly {head}" in message
+    assert f"found: {older}" in message
 
 
 def test_candidate_refuses_when_the_result_barrier_is_missing(populated):
@@ -389,7 +442,9 @@ def test_candidate_refuses_when_the_result_barrier_is_missing(populated):
     finally:
         connection.close()
     with pytest.raises(RuntimeError) as refused:
-        migration_candidate.upgrade_sqlite(populated["url"])
+        migration_candidate.upgrade_sqlite(
+            populated["url"], predecessor=_head_of(populated["url"])
+        )
     assert "result-insert barrier" in str(refused.value)
     connection = sqlite3.connect(path)
     try:
@@ -446,7 +501,9 @@ def test_migrated_predecessor_serves_real_c3_routes_over_existing_rows(
     )
     from tests.backend.c2.conftest import ocr_engine_config
 
-    migration_candidate.upgrade_sqlite(populated["url"])
+    migration_candidate.upgrade_sqlite(
+        populated["url"], predecessor=_head_of(populated["url"])
+    )
     database = Database(populated["url"])
     try:
         term1_clock = Clock(clock)
@@ -510,7 +567,9 @@ def test_upgrade_over_a_populated_database_keeps_the_app_readable(populated):
     """After the upgrade the accepted C2 detail endpoint still reads its rows."""
     from backend.app.storage.database import Database
 
-    migration_candidate.upgrade_sqlite(populated["url"])
+    migration_candidate.upgrade_sqlite(
+        populated["url"], predecessor=_head_of(populated["url"])
+    )
     database = Database(populated["url"])
     try:
         with database.engine.connect() as connection:

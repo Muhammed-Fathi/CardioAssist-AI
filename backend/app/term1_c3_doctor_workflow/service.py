@@ -305,6 +305,7 @@ class C3WorkflowService:
                 "reason_code": review.reason_code,
                 "effective_state": review.decision,
                 "review_version": 1,
+                "status": updated_assessment.status,
                 "recorded_at": review.recorded_at,
             }
             uow.record_audit(
@@ -1012,8 +1013,16 @@ class C3WorkflowService:
         assessment: AssessmentRecord,
         proof: CurrentResultEvidence | None,
     ) -> bool:
+        """Genuine current result in either durable post-completion state.
+
+        ``INFERENCE_SUCCEEDED`` is A1's completion landing state: the review
+        CAS owns the schema-admitted ``INFERENCE_SUCCEEDED`` -> ``PENDING_REVIEW``
+        transition, so an assessment is reviewable *before* that transition
+        exists. ``PENDING_REVIEW`` means the transition already happened. No
+        other status is reviewable.
+        """
         return (
-            assessment.status == "PENDING_REVIEW"
+            assessment.status in C.DURABLE_RESULT_STATUSES
             and assessment.review_state == C.REVIEW_NOT_REVIEWED
             and assessment.review_version == 0
             and assessment.current_review_id is None
@@ -1027,12 +1036,15 @@ class C3WorkflowService:
         proof: CurrentResultEvidence | None,
     ) -> bool:
         if (
-            assessment.status != "PENDING_REVIEW"
+            assessment.status not in C.DURABLE_RESULT_STATUSES
             or proof is None
             or proof.current_and_verified is not True
             or isinstance(assessment.current_generation, bool)
             or not isinstance(assessment.current_generation, int)
-            or assessment.current_generation < 1
+            # The accepted C2 schema admits ``current_generation >= 0`` and the
+            # first RL-01 attempt runs at generation 0, so C3 must accept 0.
+            # A negative value is structurally impossible and still refuses.
+            or assessment.current_generation < 0
             or isinstance(proof.generation, bool)
             or not isinstance(proof.generation, int)
         ):

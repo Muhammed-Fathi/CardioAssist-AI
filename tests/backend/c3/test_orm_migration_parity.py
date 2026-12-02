@@ -21,7 +21,10 @@ from sqlalchemy import create_engine
 
 import backend.app.term1_c3_doctor_workflow.sqlalchemy_models  # noqa: F401
 from backend.app.storage.models import Base
-from backend.app.term1_c3_doctor_workflow.migration_candidate import upgrade_sqlite
+from backend.app.term1_c3_doctor_workflow.migration_candidate import (
+    ACCEPTED_PREDECESSORS,
+    upgrade_sqlite,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 C3_TABLES = {
@@ -32,6 +35,22 @@ C3_TABLES = {
 }
 
 
+def _head(url: str) -> str:
+    """The actual predecessor head: pre-A1 08, or A1 09 on a joined tree."""
+    from alembic.migration import MigrationContext
+    from sqlalchemy import create_engine
+
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            heads = MigrationContext.configure(connection).get_current_heads()
+    finally:
+        engine.dispose()
+    assert len(heads) == 1
+    assert heads[0] in ACCEPTED_PREDECESSORS
+    return str(heads[0])
+
+
 @pytest.fixture(scope="module")
 def migrated(tmp_path_factory) -> str:
     path = tmp_path_factory.mktemp("c3-parity") / "candidate.sqlite3"
@@ -39,7 +58,7 @@ def migrated(tmp_path_factory) -> str:
     config = Config(str(ROOT / "alembic.ini"))
     config.attributes["database_url"] = url
     command.upgrade(config, "head")
-    upgrade_sqlite(url)
+    upgrade_sqlite(url, predecessor=_head(url))
     return url
 
 
@@ -151,7 +170,19 @@ def test_notification_table_matches_except_its_migration_only_columns(migrated):
     assert foreign_keys == _mapped_foreign_keys("notification_record")
 
 
+def _shared_mapping_has_pointer() -> bool:
+    """True once the shared Assessment mapping itself declares the C3 pointer."""
+    from backend.app.term1 import models as shared
+
+    return "current_review_id" in shared.Assessment.__table__.columns
+
+
 def test_the_only_unmapped_constraint_is_the_deferred_review_pointer(migrated):
+    if _shared_mapping_has_pointer():
+        pytest.skip(
+            "Joined tree: the shared Assessment mapping already declares the "
+            "C3 pointer, so there is no unmapped constraint to pin."
+        )
     connection = sqlite3.connect(migrated.removeprefix("sqlite:///"))
     try:
         migrated_fks = _foreign_keys(connection, "assessment_review")
@@ -193,7 +224,7 @@ def test_integration_patch_closes_the_orm_migration_delta(tmp_path):
     assert_shared_integration(tmp_path)
 
     models = (tmp_path / "backend/app/term1/models.py").read_text(encoding="utf-8")
-    assert models.count("current_review_id") == 5
+    assert models.count("current_review_id") == 6
     # The patched mapping declares the same four constraints the migration DDL
     # declares; the comparison below is textual because the synthetic tree only
     # holds the shared files.
@@ -215,6 +246,11 @@ def test_integration_patch_closes_the_orm_migration_delta(tmp_path):
 
 def test_orm_metadata_still_resolves_every_foreign_key():
     """The C3 mapping imports cleanly and every FK resolves to a mapped column."""
+    if _shared_mapping_has_pointer():
+        pytest.skip(
+            "Joined tree: the reciprocal pointer IS mapped here, so the "
+            "standalone 'intentionally one constraint short' assertion is moot."
+        )
     from sqlalchemy.orm import configure_mappers
 
     configure_mappers()

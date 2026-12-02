@@ -275,6 +275,11 @@ C3_SCHEMAS: dict[str, dict[str, Any]] = {
                 "enum": ["ACCEPTED", "REJECTED", "REASSESSMENT_REQUESTED"]
             },
             "review_version": {"const": 1},
+            # The durable assessment status after the review. It is
+            # ``PENDING_REVIEW`` because the review transaction also performs the
+            # schema-admitted INFERENCE_SUCCEEDED -> PENDING_REVIEW transition that
+            # A1's completion deliberately leaves to C3.
+            "status": {"enum": ["PENDING_REVIEW"]},
             "recorded_at": _TIMESTAMP,
         },
         [
@@ -284,6 +289,7 @@ C3_SCHEMAS: dict[str, dict[str, Any]] = {
             "reason_code",
             "effective_state",
             "review_version",
+            "status",
             "recorded_at",
         ],
     ),

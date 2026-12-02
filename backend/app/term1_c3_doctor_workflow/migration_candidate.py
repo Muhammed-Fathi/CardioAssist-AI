@@ -198,6 +198,22 @@ _ACK_TABLE = """CREATE TABLE document_acknowledgement (
 )"""
 
 
+def _trigger_name(sql: str) -> str:
+    match = re.search(r"CREATE\s+TRIGGER\s+([A-Za-z0-9_]+)", sql)
+    if match is None:
+        raise RuntimeError("A C3 candidate trigger has no CREATE TRIGGER name.")
+    return match.group(1)
+
+
+def c3_trigger_names() -> frozenset[str]:
+    """The exact names of the 13 additive C3 triggers this candidate installs.
+
+    Exposed so an integrating startup verifier can admit exactly this reviewed
+    set as additive and nothing else. Importing this module installs nothing.
+    """
+    return frozenset(_trigger_name(sql) for sql in _C3_TRIGGERS)
+
+
 def c3_pointer_update_trigger() -> str:
     """The exact ``tr_assessment_pointer_update`` replacement this candidate installs.
 
@@ -627,6 +643,13 @@ def _replace_pointer_update(old_sql: str) -> str:
     return updated.replace(marker, review_guard + marker, 1)
 
 
+C3_TRIGGER_NAMES: frozenset[str] = c3_trigger_names()
+
+#: The reviewed pointer trigger is a *replacement*, not an addition: it is in
+#: the frozen C2 inventory already and must never be listed as an extra.
+assert "tr_assessment_pointer_update" not in C3_TRIGGER_NAMES
+
+
 def _assert_result_barrier(connection: sqlite3.Connection) -> None:
     expected = normalize_trigger_sql(C2_TRIGGER_DEFINITIONS[_RESULT_DENIAL_TRIGGER])
     found = _normal_trigger(connection, _RESULT_DENIAL_TRIGGER)
@@ -890,8 +913,10 @@ def downgrade_sqlite(_database: str | Path) -> None:
 
 __all__ = [
     "ACCEPTED_PREDECESSORS",
+    "C3_TRIGGER_NAMES",
     "EXPECTED_PREDECESSOR",
     "c3_pointer_update_trigger",
+    "c3_trigger_names",
     "downgrade_sqlite",
     "upgrade_sqlite",
 ]

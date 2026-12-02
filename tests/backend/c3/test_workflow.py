@@ -147,9 +147,11 @@ def test_d1_and_d2_scope_queue_and_real_result_absence(clock):
     )
     assert safe_queue == {"contract_version": "v1", "items": [], "next_cursor": None}
 
+    # A structurally impossible negative generation is stale; generation 0 is
+    # the genuine first attempt generation of the accepted C2 schema.
     stale_backend = build_fixture_backend(clock, eligible=True)
     stale_backend.state.current_results[ASSESSMENT_ID] = replace(
-        stale_backend.state.current_results[ASSESSMENT_ID], generation=0
+        stale_backend.state.current_results[ASSESSMENT_ID], generation=-1
     )
     stale_queue = service_for(stale_backend, clock).list_review_queue(
         actor_user_id=DOCTOR_USER_ID,

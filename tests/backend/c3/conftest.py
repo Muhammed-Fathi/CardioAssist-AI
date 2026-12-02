@@ -45,10 +45,31 @@ def c2_schema(c2_database_url) -> str:
     config = Config(str(ROOT / "alembic.ini"))
     config.attributes["database_url"] = c2_database_url
     command.upgrade(config, "head")
-    from backend.app.term1_c3_doctor_workflow.migration_candidate import upgrade_sqlite
+    from backend.app.term1_c3_doctor_workflow.migration_candidate import (
+        ACCEPTED_PREDECESSORS,
+        upgrade_sqlite,
+    )
 
-    upgrade_sqlite(c2_database_url)
+    # Name the actual predecessor head: the pre-A1 head (20261128_08) or Arena
+    # 1's linear successor (20261201_09) when this suite runs on a joined tree.
+    predecessor = _migration_head(c2_database_url)
+    assert predecessor in ACCEPTED_PREDECESSORS, predecessor
+    upgrade_sqlite(c2_database_url, predecessor=predecessor)
     return c2_database_url
+
+
+def _migration_head(database_url: str) -> str:
+    from alembic.migration import MigrationContext
+    from sqlalchemy import create_engine
+
+    engine = create_engine(database_url)
+    try:
+        with engine.connect() as connection:
+            heads = MigrationContext.configure(connection).get_current_heads()
+    finally:
+        engine.dispose()
+    assert len(heads) == 1, heads
+    return str(heads[0])
 
 
 @pytest.fixture
