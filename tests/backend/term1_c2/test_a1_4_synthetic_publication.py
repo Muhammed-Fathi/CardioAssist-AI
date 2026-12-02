@@ -262,8 +262,13 @@ def test_success_atomic_across_all_tables(fresh):
 def test_db_guard_refuses_direct_insert_when_revoked(fresh):
     fresh.db.execute("UPDATE synthetic_a3_marker SET state='REVOKED', epoch=2 WHERE id=1")
     with pytest.raises(sqlite3.IntegrityError):
+        # TX-R2: explicit column list (the schema gained two additive,
+        # nullable scientific columns); the asserted guard refusal is unchanged.
         fresh.db.execute(
-            "INSERT INTO inference_result VALUES ('res-9','asm-1','atm-1',3,'snap-1','d'*64,"
+            "INSERT INTO inference_result (result_id, assessment_id, attempt_id, "
+            "generation, snapshot_id, result_sha256, serving_eligibility, "
+            "clinical_use_authorized, panel_id, panel_version, panel_contract_sha256) "
+            "VALUES ('res-9','asm-1','atm-1',3,'snap-1','d'*64,"
             "'RESEARCH_ONLY',0,'da-a2-resting-v1','1.0.0','a'*64)")
 
 
@@ -1137,3 +1142,511 @@ def test_all_test_connections_close_cleanly(file_db):
     attached = synth.SyntheticCompletionDatabase.attach(path)
     attached.close()
     assert os.path.exists(path)
+
+
+# ================================================================ #
+# TX-R2 (2026-12-02 consolidated handoff §5.A) — corrections proved
+# on the SAME disposable synthetic fabric. Still SYNTHETIC, test-only,
+# never production, never the migrated application database.
+# ================================================================ #
+
+import math as _math
+
+
+def _logit(p):
+    return _math.log(p / (1.0 - p))
+
+
+def _scientific_payload(*, lime_certified=False, **overrides):
+    """Fabricate the exact closed §5.3 stored-mapping shape (37 keys) with
+    synthetic values consistent with the seeded fabric rows. The closed key
+    inventory is derived from the SINGLE SOURCE OF TRUTH (proposed_response),
+    never re-declared in this file."""
+    from backend.app.term1_c2.proposed_response import (
+        BINDING_FIELDS, IDENTITY, SCORES, RENAMED, SIBLINGS)
+    binding = {
+        'assessment_id': 'asm-1', 'attempt_id': 'atm-1', 'snapshot_id': 'snap-1',
+        'schema_version': synth.SCHEMA_VERSION, 'generation': 3,
+        'snapshot_sha256': '5' * 64, 'panel_id': 'da-a2-resting-v1',
+        'panel_version': '1.0.0', 'panel_contract_sha256': 'a' * 64,
+        'source_contract_version': 'term1.c2.intake/v1',
+        'source_kind': 'synthetic_demo_patient_manual',
+    }
+    payload = {key: binding[key] for key in BINDING_FIELDS
+               if key not in ('fence_token', 'worker_id')}
+    identity = dict(IDENTITY)
+    identity.update({  # clearly fabricated material, never historical literals
+        'model_id': 'fabricated_synthetic_model', 'model_version': '0.0.1',
+        'protocol_id': 'FABRICATED-PROTOCOL-V1',
+        'execution_profile': 'FABRICATED_PROFILE_V1',
+        'bundle_dir_name': 'fabricated_synth_bundle_v1',
+        'manifest_sha256': 'b' * 64, 'source_sha256': 'c' * 64,
+        'serving_eligibility': 'RESEARCH_ONLY',
+        'clinical_use_authorized': False})
+    payload.update({k: v for k, v in identity.items()
+                    if k not in payload or k in ('serving_eligibility',
+                                                 'clinical_use_authorized')})
+    raw, cal = 0.4, 0.42
+    payload.update({'raw_model_score': raw, 'raw_model_log_odds': _logit(raw),
+                    'calibrated_research_score': cal,
+                    'calibrated_log_odds': _logit(cal)})
+    assert set(SCORES) <= set(payload)
+    payload.update({
+        'calibration_meta_json': {'intercept': 0.1, 'slope': 1.0,
+                                  'input_link': 'exact_raw_log_odds',
+                                  'fit_scope': 'FULL_DEVELOPMENT_OOF_FINAL',
+                                  'development_prevalence': 0.5},
+        'shap_json': {'method': 'linear_shap_interventional',
+                      'attributions': {'age': 0.0} * 5 if False else
+                      {f: 0.0 for f in ('age', 'sex', 'cp', 'trestbps', 'restecg')},
+                      'sum_check_passed': True, 'max_abs_discrepancy': 0.0},
+        'lime_json': ({'scale': 'calibrated_log_odds',
+                       'weights': {f: 0.2 for f in ('age', 'sex', 'cp',
+                                                    'trestbps', 'restecg')}}
+                      if lime_certified else None),
+        'lime_meta_json': {'quality_status': 'ACCEPTABLE_LOCAL_APPROXIMATION'
+                           if lime_certified else 'QUALITY_NOT_MET',
+                           'evidence': {'fabricated': True}},
+        'fold_dispersion_json': {'min': 0.3, 'max': 0.5, 'mean': 0.4, 'std': 0.05},
+        'limitations_json': ['FABRICATED LIMITATION — synthetic test material'],
+        'lime_status': 'CERTIFIED' if lime_certified else 'WITHHELD_QUALITY_NOT_MET'})
+    payload.update({target: hashlib.sha256(target.encode()).hexdigest()
+                    for target in SIBLINGS.values()})
+    assert set(payload) == set(synth.SCIENTIFIC_KEYS)
+    payload.update(overrides)
+    return payload
+
+
+def _scientific_triple(payload):
+    try:
+        digest = hashlib.sha256(synth.h.canonical(payload)).hexdigest()
+    except ValueError:
+        # non-JSON-encodable material (e.g. NaN): the fabric's own strict
+        # type check must fire first; the placeholder digest is never used
+        digest = 'f' * 64
+    return dict(scientific=payload, scientific_sha256=digest,
+                wire_result_sha256=digest)
+
+
+def _anchor(db):
+    return db.db.execute(
+        'SELECT last_time, last_epoch FROM synthetic_high_water').fetchall()
+
+
+# ---------------- TX-R2-01 — rollback protection, every exit path ---------- #
+
+@pytest.mark.parametrize('crash_at', [
+    'after_result', 'after_assessment', 'after_attempt', 'after_audit',
+    'after_highwater', 'before_commit'])
+def test_r2_crash_at_every_boundary_leaves_anchor_untouched(fresh, crash_at):
+    before = fresh.row_digests()
+    payload = fresh.fabricate_result()
+    with pytest.raises(RuntimeError):
+        fresh.complete(result=payload,
+                       expected_result_sha256=fresh.result_digest(payload),
+                       clock=synth.MutableClock(1100), crash_at=crash_at,
+                       **VALID)
+    assert fresh.row_digests() == before
+    assert _anchor(fresh) == [(-1, -1)]
+    assert fresh.verify_postconditions() == []
+
+
+def test_r2_precommit_injection_leaves_anchor_untouched(fresh):
+    before = _anchor(fresh)
+    with pytest.raises(RuntimeError, match='synthetic_commit_failure'):
+        _ok(fresh, fail_commit=True)
+    assert _anchor(fresh) == before
+    assert fresh.db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
+
+
+def test_r2_hook_exception_rolls_back_everything(fresh):
+    before = fresh.row_digests()
+
+    def hostile(_db):
+        raise RuntimeError('hostile_hook')
+
+    payload = fresh.fabricate_result()
+    with pytest.raises(RuntimeError, match='hostile_hook'):
+        fresh.complete(result=payload,
+                       expected_result_sha256=fresh.result_digest(payload),
+                       clock=synth.MutableClock(1100),
+                       after_lock_acquired=hostile, **VALID)
+    assert fresh.row_digests() == before
+
+
+def test_r2_baseexception_rolls_back_everything(fresh):
+    """TX-R2-01 covers BaseException exit paths (not only Exception)."""
+    before = fresh.row_digests()
+
+    def interrupted():
+        raise KeyboardInterrupt
+
+    payload = fresh.fabricate_result()
+    with pytest.raises(KeyboardInterrupt):
+        fresh.complete(result=payload,
+                       expected_result_sha256=fresh.result_digest(payload),
+                       clock=interrupted, **VALID)
+    assert fresh.row_digests() == before
+    assert _anchor(fresh) == [(-1, -1)]
+
+
+def test_r2_committed_transaction_is_never_rolled_back(fresh):
+    _ok(fresh)
+    assert fresh.db.execute(
+        "SELECT COUNT(*) FROM inference_result").fetchone()[0] == 1
+    assert _anchor(fresh) == [(1100, 1)]
+
+
+# ---------------- TX-R2-02 — durable independent high-water ---------------- #
+
+def test_r2_completion_refuses_without_established_anchor(fresh):
+    fresh.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    before = fresh.row_digests()
+    with pytest.raises(ValueError, match='high_water_not_established'):
+        _ok(fresh)
+    assert fresh.row_digests() == before
+
+
+def test_r2_anchor_seed_can_be_deferred_to_independent_authority(file_db):
+    """The anchor is established by a genuinely independent connection — the
+    publisher never creates its own authorization state."""
+    path, publisher = file_db
+    publisher.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    authority = _verifier(path)
+    try:
+        synth.establish_high_water(authority, now=1000, epoch=1)
+    finally:
+        authority.close()
+    _ok(publisher)
+    assert _anchor(publisher) == [(1100, 1)]
+    verifier = _verifier(path)
+    try:
+        assert verifier.execute(
+            'SELECT last_time, last_epoch FROM synthetic_high_water').fetchone() == (1100, 1)
+        assert synth.SyntheticCompletionDatabase.attach(path).verify_postconditions() == []
+    finally:
+        verifier.close()
+
+
+def test_r2_anchor_time_regression_refuses(fresh):
+    fresh.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    synth.establish_high_water(fresh.db, now=1200, epoch=1)
+    before = fresh.row_digests()
+    with pytest.raises(ValueError, match='high_water_rollback'):
+        _ok(fresh)  # clock 1100 < anchor 1200
+    assert fresh.row_digests() == before
+    assert _anchor(fresh) == [(1200, 1)]
+
+
+def test_r2_anchor_epoch_regression_refuses(fresh):
+    fresh.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    synth.establish_high_water(fresh.db, now=1000, epoch=5)
+    before = fresh.row_digests()
+    with pytest.raises(ValueError, match='high_water_rollback'):
+        _ok(fresh)  # marker epoch 1 < anchor epoch 5
+    assert fresh.row_digests() == before
+
+
+def test_r2_anchor_is_durable_across_reopen(file_db):
+    path, publisher = file_db
+    _ok(publisher)
+    publisher.close()
+    reopened = sqlite3.connect(path, isolation_level=None)
+    try:
+        reopened.execute('PRAGMA foreign_keys=ON')
+        assert reopened.execute(
+            'SELECT last_time, last_epoch FROM synthetic_high_water').fetchone() == (1100, 1)
+    finally:
+        reopened.close()
+
+
+def test_r2_establishment_is_strict(file_db):
+    path, publisher = file_db
+    publisher.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    authority = _verifier(path)
+    try:
+        synth.establish_high_water(authority, now=1000, epoch=1)
+        synth.establish_high_water(authority, now=1000, epoch=1)  # idempotent
+        with pytest.raises(ValueError, match='high_water_already_established'):
+            synth.establish_high_water(authority, now=1001, epoch=1)
+        with pytest.raises(ValueError, match='high_water_invalid_establishment'):
+            synth.establish_high_water(authority, now=-5, epoch=1)
+    finally:
+        authority.close()
+
+
+def test_r2_duplicate_completion_refusal_leaves_anchor_intact(file_db):
+    path, publisher = file_db
+    _ok(publisher)
+    attached = synth.SyntheticCompletionDatabase.attach(path)
+    try:
+        out = {}
+        _run_publisher(attached, out)
+        assert isinstance(out.get('error'), ValueError)
+        verifier = _verifier(path)
+        try:
+            assert verifier.execute(
+                'SELECT last_time, last_epoch FROM synthetic_high_water').fetchone() == (1100, 1)
+            assert verifier.execute(
+                'SELECT COUNT(*) FROM inference_result').fetchone()[0] == 1
+        finally:
+            verifier.close()
+    finally:
+        attached.close()
+
+
+def test_r2_highwater_contention_exactly_one_winner_advances_anchor(file_db):
+    """Two independent publishers race the same attempt; exactly one commits
+    and exactly one advance of the anchor is durable."""
+    path, publisher = file_db
+    attached = synth.SyntheticCompletionDatabase.attach(path, busy_timeout=5000)
+    p1_locked, p2_waiting = threading.Event(), threading.Event()
+    out1, out2 = {}, {}
+
+    def first():
+        def hold(_db):
+            p1_locked.set()
+            assert p2_waiting.wait(5)
+        _run_publisher(publisher, out1, after_lock_acquired=hold)
+
+    def second():
+        assert p1_locked.wait(5)
+        p2_waiting.set()
+        _run_publisher(attached, out2)
+
+    t1 = threading.Thread(target=first)
+    t2 = threading.Thread(target=second)
+    t1.start()
+    t2.start()
+    t1.join(10)
+    t2.join(10)
+    assert not t1.is_alive() and not t2.is_alive()
+    assert 'result' in out1 and 'error' in out2
+    verifier = _verifier(path)
+    try:
+        assert verifier.execute(
+            'SELECT last_time, last_epoch FROM synthetic_high_water').fetchone() == (1100, 1)
+        assert verifier.execute(
+            'SELECT COUNT(*) FROM inference_result').fetchone()[0] == 1
+    finally:
+        verifier.close()
+        attached.close()
+
+
+# ---------------- TX-R2-03 — exact scientific payload ---------------------- #
+
+def test_r2_scientific_round_trip_and_independent_verification(file_db):
+    path, publisher = file_db
+    payload = _scientific_payload()
+    _ok(publisher, **_scientific_triple(payload))
+    assert publisher.verify_postconditions() == []
+    verifier = _verifier(path)
+    attached = None
+    try:
+        row = verifier.execute(
+            'SELECT scientific_payload_json, scientific_sha256, result_sha256 '
+            'FROM inference_result').fetchone()
+        assert row[0] is not None and row[1] is not None
+        recomputed = hashlib.sha256(synth.h.canonical(payload)).hexdigest()
+        assert row[1] == recomputed
+        # the persisted bytes re-encode canonically to the same payload
+        import json as _json
+        assert _json.loads(row[0]) == payload
+        attached = synth.SyntheticCompletionDatabase.attach(path)
+        assert attached.verify_postconditions() == []
+    finally:
+        verifier.close()
+        if attached is not None:
+            attached.close()
+
+
+def test_r2_scientific_certified_lime_shape_accepted(file_db):
+    _ok(file_db[1], **_scientific_triple(_scientific_payload(lime_certified=True)))
+    assert file_db[1].verify_postconditions() == []
+
+
+def test_r2_scientific_triple_is_all_or_none(fresh):
+    payload = _scientific_payload()
+    digest = hashlib.sha256(synth.h.canonical(payload)).hexdigest()
+    before = fresh.row_digests()
+    for kwargs in ({'scientific': payload},
+                   {'scientific_sha256': digest},
+                   {'wire_result_sha256': digest},
+                   {'scientific': payload, 'scientific_sha256': digest},
+                   {'scientific': payload, 'wire_result_sha256': digest},
+                   {'scientific_sha256': digest, 'wire_result_sha256': digest}):
+        with pytest.raises(ValueError, match='scientific_bundle_required'):
+            _ok(fresh, **kwargs)
+    assert fresh.row_digests() == before
+
+
+def test_r2_scientific_closed_inventory(fresh):
+    payload = _scientific_payload()
+    before = fresh.row_digests()
+    for broken in ({k: v for k, v in payload.items() if k != 'lime_status'},
+                   {**payload, 'injected_key': 1}):
+        with pytest.raises(ValueError, match='scientific_inventory'):
+            _ok(fresh, **_scientific_triple(broken))
+    assert fresh.row_digests() == before
+
+
+def test_r2_scientific_digest_and_wire_must_match(fresh):
+    payload = _scientific_payload()
+    triple = _scientific_triple(payload)
+    for broken in ({**triple, 'scientific_sha256': 'f' * 64},
+                   {**triple, 'wire_result_sha256': 'e' * 64},
+                   {**triple, 'scientific_sha256': 'ZZ'},
+                   {**triple, 'wire_result_sha256': 'ZZ' * 32}):
+        with pytest.raises(ValueError, match='digest_mismatch'):
+            _ok(fresh, **broken)
+    assert fresh.db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
+
+
+def test_r2_scientific_wire_digest_must_equal_payload_digest(fresh):
+    payload = _scientific_payload()
+    triple = _scientific_triple(payload)
+    # a caller-recomputed digest of a TAMPERED payload never satisfies the
+    # independently established wire expectation
+    tampered = {**payload, 'calibrated_research_score': 0.9}
+    with pytest.raises(ValueError, match='wire_digest_mismatch'):
+        _ok(fresh, scientific=tampered,
+            scientific_sha256=hashlib.sha256(synth.h.canonical(tampered)).hexdigest(),
+            wire_result_sha256=triple['wire_result_sha256'])
+
+
+def test_r2_scientific_binding_cross_check(fresh):
+    payload = _scientific_payload(assessment_id='asm-OTHER')
+    before = fresh.row_digests()
+    with pytest.raises(ValueError, match='scientific_binding_mismatch'):
+        _ok(fresh, **_scientific_triple(payload))
+    assert fresh.row_digests() == before
+
+
+def test_r2_scientific_identity_constants(fresh):
+    for override, match in (({'serving_eligibility': 'CLINICAL'}, 'result_identity'),
+                            ({'clinical_use_authorized': True}, 'result_identity'),
+                            ({'clinical_use_authorized': 0}, 'result_identity')):
+        with pytest.raises(ValueError, match=match):
+            _ok(fresh, **_scientific_triple(_scientific_payload(**override)))
+
+
+def test_r2_scientific_lime_consistency(fresh):
+    certified_missing_weights = _scientific_payload(lime_certified=True)
+    certified_missing_weights['lime_json'] = None
+    with pytest.raises(ValueError, match='lime_consistency'):
+        _ok(fresh, **_scientific_triple(certified_missing_weights))
+    withheld_with_weights = _scientific_payload(lime_certified=False)
+    withheld_with_weights['lime_json'] = {'scale': 'calibrated_log_odds',
+                                          'weights': {'age': 1.0}}
+    with pytest.raises(ValueError, match='lime_consistency'):
+        _ok(fresh, **_scientific_triple(withheld_with_weights))
+    with pytest.raises(ValueError, match='lime_status'):
+        _ok(fresh, **_scientific_triple(
+            _scientific_payload(lime_status='CERTIFIED_MAYBE')))
+
+
+def test_r2_scientific_score_types(fresh):
+    for bad in (True, '0.4', float('nan')):
+        with pytest.raises(ValueError, match='scientific_score_type'):
+            _ok(fresh, **_scientific_triple(
+                _scientific_payload(raw_model_score=bad)))
+
+
+def test_r2_postconditions_detect_scientific_tampering(fresh):
+    _ok(fresh, **_scientific_triple(_scientific_payload()))
+    tampered = dict(_scientific_payload())
+    tampered['calibrated_research_score'] = 0.99
+    fresh.db.execute(
+        'UPDATE inference_result SET scientific_payload_json=? '
+        "WHERE result_id='res-1'",
+        (synth.h.canonical(tampered).decode('utf-8'),))
+    assert 'scientific_payload_digest_mismatch' in fresh.verify_postconditions()
+    fresh.db.execute("UPDATE inference_result SET scientific_payload_json="
+                     "'{\"tampered\":true}' WHERE result_id='res-1'")
+    assert 'scientific_payload_malformed' in fresh.verify_postconditions()
+    fresh.db.execute('UPDATE inference_result SET scientific_payload_json=NULL '
+                     "WHERE result_id='res-1'")
+    assert 'scientific_payload_malformed' in fresh.verify_postconditions()
+
+
+def test_r2_postconditions_detect_highwater_violations(fresh):
+    _ok(fresh)
+    fresh.db.execute('DELETE FROM synthetic_high_water WHERE id=1')
+    assert 'high_water_anchor_invalid' in fresh.verify_postconditions()
+    synth.establish_high_water(fresh.db, now=-1, epoch=-1)
+    assert 'high_water_not_advanced' in fresh.verify_postconditions()
+
+
+# ---------------- TX-R2-04 — complete fail-closed reconciliation ----------- #
+
+def test_r2_inspection_pending_committed_and_parameterized(file_db):
+    path, publisher = file_db
+    assert publisher.inspect_completion_state()['verdict'] == 'NOT_COMMITTED_CLEAN_PENDING'
+    publisher.supersede_attempt('atm-2', generation=4, lease_until=2900)
+    # the orphaned superseded attempt is NOT a clean pending state: the
+    # assessment no longer points at it -> fail-closed ambiguous
+    orphan = publisher.inspect_completion_state(attempt_id='atm-1',
+                                                assessment_id='asm-1')
+    assert orphan['verdict'] == 'AMBIGUOUS_REQUIRE_MANUAL_RECONCILIATION'
+    second = publisher.inspect_completion_state(attempt_id='atm-2',
+                                                assessment_id='asm-1')
+    assert second['verdict'] == 'NOT_COMMITTED_CLEAN_PENDING'
+    _ok(publisher, attempt_id='atm-2', generation=4, worker_id='worker-y',
+        fence_token='fence-y',
+        result=publisher.fabricate_result(attempt_id='atm-2', generation=4))
+    state = publisher.inspect_completion_state(attempt_id='atm-2',
+                                               assessment_id='asm-1')
+    assert state['verdict'] == 'COMMITTED_STATE_FOUND'
+    assert _anchor(publisher) == [(1100, 1)]
+    verifier = _verifier(path)
+    try:
+        assert verifier.execute(
+            'SELECT last_time, last_epoch FROM synthetic_high_water').fetchone() == (1100, 1)
+    finally:
+        verifier.close()
+
+
+def test_r2_inspection_ambiguous_on_partial_state(fresh):
+    _ok(fresh)
+    fresh.db.execute("DELETE FROM inference_result WHERE result_id='res-1'")
+    assert fresh.inspect_completion_state()['verdict'] == \
+        'AMBIGUOUS_REQUIRE_MANUAL_RECONCILIATION'
+
+
+def test_r2_inspection_terminal_clean_no_result(fresh):
+    fresh.db.execute("UPDATE inference_attempt SET state='INFERENCE_ERROR' "
+                     "WHERE attempt_id='atm-1'")
+    fresh.db.execute("UPDATE assessment SET status='INFERENCE_ERROR', "
+                     "active_attempt_id=NULL WHERE assessment_id='asm-1'")
+    state = fresh.inspect_completion_state()
+    assert state['verdict'] == 'TERMINAL_CLEAN_NO_RESULT'
+    assert state['result'] is None and state['audit_count'] == 0
+
+
+def test_r2_inspection_missing_rows_are_ambiguous(fresh):
+    fresh.db.execute("DELETE FROM inference_attempt WHERE attempt_id='atm-1'")
+    # FK enforcement makes orphan deletion refuse; instead simulate a missing
+    # assessment row via a fresh empty fabric without prerequisites
+    empty = synth.SyntheticCompletionDatabase()
+    empty.db.executescript('DELETE FROM assessment;')
+    try:
+        assert empty.inspect_completion_state()['verdict'] == \
+            'AMBIGUOUS_REQUIRE_MANUAL_RECONCILIATION'
+    finally:
+        empty.close()
+
+
+def test_r2_inspection_never_modifies(fresh):
+    _ok(fresh, **_scientific_triple(_scientific_payload()))
+    before = fresh.row_digests()
+    for kwargs in ({}, {'attempt_id': 'atm-2', 'assessment_id': 'asm-1'},
+                   {'attempt_id': 'atm-GHOST', 'assessment_id': 'asm-GHOST'}):
+        fresh.inspect_completion_state(**kwargs)
+    assert fresh.row_digests() == before
+
+
+def test_r2_uncertainty_honesty_labels_unchanged():
+    doc = open('tests/backend/term1_c2/synthetic_publication_harness.py').read()
+    for phrase in ('Process interruption', 'commit outcome uncertainty',
+                   'never automatic replay', 'TX-R2-02', 'TX-R2-04'):
+        assert phrase in doc
