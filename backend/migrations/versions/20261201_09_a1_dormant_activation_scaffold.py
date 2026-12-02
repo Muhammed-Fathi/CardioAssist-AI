@@ -23,13 +23,39 @@ Strictly out of scope (deliberately):
   other code path in the repository.
 
 The schema grants nothing. ``DISABLED`` means inference is not authorized —
-exactly as at revision 08. Downgrade is all-or-nothing and is permitted only
+exactly as at revision 08.
+
+Structural vocabulary vs operational reachability (A14-R1-02). The reviewed
+DDL below structurally admits exactly the ``DISABLED``/``ACTIVE``/``REVOKED``
+vocabulary and one per-state consistency rule; it does NOT and cannot make
+``ACTIVE``/``REVOKED``-shaped rows structurally unrepresentable, and this
+migration deliberately installs no mutation barrier because no mutation path
+may exist at this checkpoint. The enforcement is operational and fail-closed:
+(a) no application code path reads or writes ``a3_activation_state`` — the
+only writers are this migration's seed and no reader exists in the repository;
+(b) startup schema verification fails closed on any row other than the
+untampered seeded ``DISABLED`` singleton; (c) no endpoint, startup logic,
+environment variable, flag or configuration value can move the state; and
+(d) every other failure mode of the scaffold refuses startup without repair.
+``ACTIVE``/``REVOKED`` are therefore not reachable through any reviewed
+path; they are not structurally impossible, and no statement in this file or
+elsewhere in the repository may be read as a database-level impossibility
+claim. Establishing any such property would require a separately reviewed
+dormant-only mutation barrier and its own review; none is installed here.
+
+Downgrade is all-or-nothing and is permitted only
 on a disposable database whose clinical-chain tables hold no persisted rows
 (the legacy ``20261017_01`` monitoring base tables legally survive any
 downgrade to base and do not block this step) and whose scaffold row is the
 untampered seeded ``DISABLED`` seed; it refuses BEFORE any DDL otherwise.
 This revision never deletes audit evidence and never restores trust from any
 older backup.
+
+Separately, a failed or interrupted execution of this migration leaves a
+partial state (table created, seed aborted, ``alembic_version`` not advanced).
+Startup refuses that state. The operator recovery procedure is documented in
+``docs/term1/TERM1_A1_4_DORMANT_MIGRATION_RECOVERY.md`` and is always
+inventory-then-explicit-operator-action; nothing is auto-repaired.
 """
 
 from __future__ import annotations

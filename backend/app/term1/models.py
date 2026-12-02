@@ -799,6 +799,15 @@ class A3ActivationState(Base):
     which is not implemented and is not authorized in this checkpoint. This
     table grants no capability by itself and has no readers or writers outside
     the migration and schema verification.
+
+    Structural vocabulary vs reachability: this model (like the reviewed DDL)
+    admits ``ACTIVE``/``REVOKED``-shaped rows; they are not structurally
+    impossible and no impossibility claim is made. They are unreachable
+    through any reviewed path — no reader or mutator exists, startup schema
+    verification fails closed on any non-seeded row, and no endpoint, startup
+    logic, environment variable or flag can move the state. Any future
+    mutation barrier is a separately reviewed instrument and does not exist
+    here.
     """
 
     __tablename__ = "a3_activation_state"

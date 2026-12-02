@@ -432,3 +432,418 @@ def test_migration_chain_has_single_linear_head_and_fresh_revision():
     assert consumers == [], f'revision {SCAFFOLD} already has successors: {consumers}'
     owners = [name for name, down in down_revisions if down == PREDECESSOR]
     assert owners == ['20261201_09_a1_dormant_activation_scaffold.py']
+
+
+# --------------------------------------------------------------------------- #
+# A14-R1-03 — realistic fabricated clinical-chain preservation (revision 08)
+# --------------------------------------------------------------------------- #
+
+C2_DOC_FIXTURES = Path(__file__).resolve().parents[3] / 'backend' / 'app' / 'term1_c2_documents' / 'fixtures'
+
+
+def _populate_clinical_chain(tmp_path: Path, url: str) -> None:
+    """Drive the real application service/HTTP flows against the PREDECESSOR.
+
+    Everything created here is fabricated synthetic material produced by the
+    application's own services and triggers (never by raw INSERT-only fixture
+    writes). The document extraction uses the genuine local text-layer engine
+    path; no interaction with any owner or production store occurs.
+    """
+    import uuid
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import tests.backend.c2.conftest as c2conf
+    from tests.backend.c1 import factories as c1f
+    from tests.backend.c2_core import conftest as c2core_conf
+    from tests.backend.c2_core.test_c2_services import seed_patient, submit_s1
+
+    from backend.app.storage.database import Database
+    from backend.app.term1.api import Term1Handler, register_term1_routes
+    from backend.app.term1.c2_api import register_c2_routes
+    from backend.app.term1.settings import Term1Settings
+    from backend.app.term1.timeutil import Clock
+    from backend.app.term1_c2_documents.api import (
+        DocumentHandler, register_document_routes)
+    from backend.app.term1_c2_documents.fixture_manifest import load_manifest
+    from backend.app.term1_c2_documents.service import DocumentService
+    from backend.app.term1_c2_documents.storage import PrivateDocStore
+    from backend.app.term1_c2_documents.worker_client import LocalOcrWorkerClient
+
+    settings = Term1Settings(
+        identity_match_key=c2core_conf.TEST_IDENTITY_MATCH_KEY,
+        subject_key=c2core_conf.TEST_SUBJECT_KEY,
+        pepper=c2core_conf.TEST_PEPPER,
+        admin_bootstrap_secret=c2core_conf.TEST_BOOTSTRAP_SECRET,
+        identity_key_id='demo-v1',
+    )
+    clock = c2core_conf.MutableClock()
+
+    def _source_key(request):
+        client = request.client
+        return client.host if client is not None and client.host else 'unknown-source'
+
+    doc_store = PrivateDocStore(
+        c2conf.provision_private_doc_root(tmp_path / 'private-docs', allowed_base=tmp_path))
+    database = Database(url)
+    document_service = DocumentService(
+        database=database, clock=Clock(clock), pepper=settings.pepper,
+        store=doc_store, manifest=load_manifest(),
+        worker=LocalOcrWorkerClient(doc_store, c2conf.ocr_engine_config()))
+    try:
+        term1_clock = Clock(clock)
+        term1_handler = Term1Handler(
+            database=database, clock=term1_clock, settings=settings,
+            source_key_for=_source_key)
+        app = FastAPI(docs_url=None, redoc_url=None, redirect_slashes=False)
+        app.state.database = database
+        app.state.term1 = term1_handler
+        register_term1_routes(app, handler=term1_handler)
+        register_c2_routes(
+            app, handler=term1_handler,
+            document_service_provider=lambda: document_service)
+        doc_handler = DocumentHandler(
+            database=database, term1=term1_handler, service=document_service)
+        app.state.doc = doc_handler
+        register_document_routes(app, handler=doc_handler)
+
+        with TestClient(app) as client:
+            seeded = seed_patient(app, client)
+            token = seeded['token']
+            profile = seeded['profile']
+            created = submit_s1(
+                client, token, seeded['assignment_id'], profile['health_profile_id'])
+            assert created.status_code == 201, created.text
+
+            # Document and extraction lifecycle through the genuine flows.
+            data = (C2_DOC_FIXTURES / 'resting_text.pdf').read_bytes()
+            upload = client.post(
+                '/v1/me/documents',
+                headers={'Authorization': f'Bearer {token}',
+                         'Idempotency-Key': f'up-{uuid.uuid4()}'},
+                data={'contract_version': 'v1',
+                      'document_kind': 'RESTING_CARDIAC_DEMO_REPORT',
+                      'fixture_template_id': 'CAI-DEMO-RESTING-CARDIAC-REPORT-V1'},
+                files={'file': ('resting_text.pdf', data, 'application/octet-stream')})
+            assert upload.status_code == 201, upload.text
+            document_id = upload.json()['document_id']
+            extracted = client.post(
+                f'/v1/me/documents/{document_id}/extract',
+                headers={'Authorization': f'Bearer {token}',
+                         'Idempotency-Key': f'ex-{uuid.uuid4()}'})
+            assert extracted.status_code == 200, extracted.text
+            extraction = extracted.json()
+            confirmed = client.post(
+                f'/v1/me/documents/{document_id}/confirm',
+                headers={'Authorization': f'Bearer {token}',
+                         'Idempotency-Key': f'cf-{uuid.uuid4()}'},
+                json={'contract_version': 'v1',
+                      'extraction_id': extraction['extraction_id'],
+                      'extraction_version': extraction['extraction_version'],
+                      'confirmed_inputs': {'age': 54, 'sex': 1, 'cp': 2,
+                                           'trestbps': 130, 'restecg': 0},
+                      'units': {'age': 'years', 'trestbps': 'mmHg'},
+                      'missing_reasons': {},
+                      'confirm_fabricated_demo_inputs': True})
+            assert confirmed.status_code == 200, confirmed.text
+    finally:
+        database.dispose()
+
+
+def test_populated_clinical_chain_upgrade_preserves_every_application_row(tmp_path):
+    """Predecessor populated via the real application flows survives 08 -> 09.
+
+    Row digests and counts are compared per application table against the
+    pre-upgrade state. inference_result must stay empty (SAFE_SCOPE barrier).
+    """
+    path = tmp_path / 'clinical_chain.sqlite3'
+    url = f'sqlite:///{path.as_posix()}'
+    _pinned_upgrade(url, PREDECESSOR)
+    _populate_clinical_chain(tmp_path, url)
+
+    before = _application_row_digests(path)
+    required = {
+        'user_account', 'doctor_profile', 'patient_identity', 'patient_profile',
+        'doctor_patient_assignment', 'consent_record', 'health_profile',
+        'assessment', 'assessment_snapshot', 'inference_attempt',
+        'medical_document', 'document_extraction', 'extraction_field',
+        'extraction_event', 'durable_idempotency', 'workflow_audit_event',
+        'identity_key_check',
+    }
+    for table in sorted(required):
+        assert before.get(table, {}).get('count', 0) > 0, (
+            f'fixture failed to populate {table}')
+    assert before['inference_result']['count'] == 0
+
+    _pinned_upgrade(url, SCAFFOLD)
+    after = _application_row_digests(path)
+    assert set(after) - set(before) == {'a3_activation_state'}
+    assert set(before) <= set(after)
+    for table in sorted(before):
+        assert before[table] == after[table], f'row drift in {table}'
+
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(SCAFFOLD,)]
+        assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+        assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+        assert db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
+    finally:
+        db.close()
+    triggers = _triggers(path)
+    assert _barrier_byte_exact(triggers['tr_result_insert_forbidden'])
+
+
+# --------------------------------------------------------------------------- #
+# A14-R1-01 — adversarial controls for the exact scaffold verifier
+# --------------------------------------------------------------------------- #
+
+def _pristine_scaffold_ddl(tmp_path):
+    path = tmp_path / 'pristine_ref.sqlite3'
+    url = f'sqlite:///{path.as_posix()}'
+    _pinned_upgrade(url, SCAFFOLD)
+    db = sqlite3.connect(path)
+    try:
+        return db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='a3_activation_state'").fetchone()[0]
+    finally:
+        db.close()
+
+
+def _tampered_scaffold_db(tmp_path, name, *, ddl_transform=None, post_create=None):
+    """Fabricate a tampered scaffold fixture over a PREDECESSOR database.
+
+    This constructs a deliberately invalid state solely to prove that startup
+    verification refuses it. The alembic_version stamp is part of the fixture,
+    which never leaves the disposable test file. Nothing here is an acceptance
+    of, or a repair of, an incomplete migration.
+    """
+    reference = _pristine_scaffold_ddl(tmp_path)
+    ddl = ddl_transform(reference) if ddl_transform else reference
+    path = tmp_path / f'{name}.sqlite3'
+    url = f'sqlite:///{path.as_posix()}'
+    _pinned_upgrade(url, PREDECESSOR)
+    db = sqlite3.connect(path)
+    try:
+        db.execute(ddl)
+        if post_create is not None:
+            post_create(db)
+        db.execute("UPDATE alembic_version SET version_num='20261201_09'")
+        db.commit()
+    finally:
+        db.close()
+    return path, url
+
+
+def _verify_refuses(path, url, match):
+    from backend.app.storage.database import Database
+    database = Database(url)
+    try:
+        with database.engine.connect() as connection:
+            with pytest.raises(RuntimeError, match=match):
+                database._verify_dormant_activation_scaffold(connection)
+    finally:
+        database.dispose()
+    database = Database(url)
+    try:
+        with pytest.raises(RuntimeError):
+            database.verify_schema()
+    finally:
+        database.dispose()
+
+
+def _scaffold_artifact(path):
+    db = sqlite3.connect(path)
+    try:
+        table_sql = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='a3_activation_state'").fetchone()
+        rows = db.execute('SELECT * FROM a3_activation_state').fetchall()
+        extras = db.execute(
+            "SELECT type, name FROM sqlite_master WHERE tbl_name='a3_activation_state' "
+            "AND NOT (type='table' AND name='a3_activation_state')").fetchall()
+        return table_sql[0] if table_sql else None, rows, extras
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize('name,ddl_transform,match', [
+    ('check_expression_modified',
+     lambda sql: sql.replace('revocation_epoch >= 0', 'revocation_epoch >= 1'),
+     r'ck_a3_activation_state_epoch CHECK expression modified'),
+    ('check_removed',
+     lambda sql: sql.replace(
+         "\n\tCONSTRAINT ck_a3_activation_state_epoch CHECK (revocation_epoch >= 0),", ''),
+     r'expected exactly 4 CHECK'),
+    ('check_extra',
+     lambda sql: sql.replace(
+         "\tCONSTRAINT ck_a3_activation_state_singleton",
+         "\tCONSTRAINT ck_a3_activation_state_extra CHECK (updated_at <> ''),\n"
+         "\tCONSTRAINT ck_a3_activation_state_singleton"),
+     r'expected exactly 4 CHECK'),
+    ('unnamed_check_extra',
+     lambda sql: sql.replace(
+         "\tCONSTRAINT ck_a3_activation_state_singleton",
+         "\tCHECK (updated_at <> ''),\n\tCONSTRAINT ck_a3_activation_state_singleton"),
+     r'expected exactly 5 CHECK|unnamed CHECK'),
+    ('singleton_check_modified',
+     lambda sql: sql.replace(
+         'ck_a3_activation_state_singleton CHECK (singleton = 1)',
+         'ck_a3_activation_state_singleton CHECK (singleton = 2)'),
+     r'ck_a3_activation_state_singleton CHECK expression modified'),
+    ('server_default_modified',
+     lambda sql: sql.replace("DEFAULT '0'", "DEFAULT '1'"),
+     r'column inventory'),
+    ('column_type_modified',
+     lambda sql: sql.replace('state VARCHAR(8)', 'state VARCHAR(16)'),
+     r'column inventory'),
+], ids=['modified-expression', 'removed-check', 'extra-check', 'unnamed-extra-check',
+        'singleton-modified', 'server-default-modified', 'column-type-modified'])
+def test_tampered_scaffold_variants_refuse_without_repair(
+        tmp_path, name, ddl_transform, match):
+    path, url = _tampered_scaffold_db(
+        tmp_path, name, ddl_transform=ddl_transform)
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, match)
+    assert _scaffold_artifact(path) == before, 'refusal must not repair or modify'
+
+
+def test_missing_seed_row_refuses_without_repair(tmp_path):
+    path, url = _tampered_scaffold_db(
+        tmp_path, 'seed_missing',
+        post_create=lambda db: db.execute('DELETE FROM a3_activation_state'))
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url,
+                    r'fresh DISABLED singleton row|untampered seeded DISABLED row')
+    assert _scaffold_artifact(path) == before
+
+
+def test_altered_seed_row_refuses_without_repair(tmp_path):
+    path, url = _tampered_scaffold_db(
+        tmp_path, 'seed_altered',
+        post_create=lambda db: db.execute(
+            "UPDATE a3_activation_state SET created_at='1971-01-01T00:00:00Z'"))
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, r'untampered seeded DISABLED row')
+    assert _scaffold_artifact(path) == before
+
+
+def test_extra_activation_object_refuses_without_repair(tmp_path):
+    def add_extra(db):
+        db.execute('CREATE TABLE a3_activation_ledger (seq INTEGER PRIMARY KEY)')
+    path, url = _tampered_scaffold_db(
+        tmp_path, 'extra_object', post_create=add_extra)
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, r'activation objects')
+    assert _scaffold_artifact(path) == before
+
+
+def test_scaffold_child_object_refuses_without_repair(tmp_path):
+    def add_child(db):
+        db.execute('CREATE INDEX ix_a3_activation_state_state ON a3_activation_state (state)')
+    path, url = _tampered_scaffold_db(
+        tmp_path, 'child_object', post_create=add_child)
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, r'child objects|indexes')
+    assert _scaffold_artifact(path) == before
+
+
+# --------------------------------------------------------------------------- #
+# A14-R1-04 — real controlled failure during the dormant migration
+# --------------------------------------------------------------------------- #
+
+def test_controlled_migration_failure_refuses_startup_and_documented_recovery_preserves_predecessor(tmp_path):
+    """Inject a real failure inside the 09 upgrade (seed INSERT aborted).
+
+    Observes the resulting SQLite/Alembic state, proves startup refuses the
+    incomplete state, then executes the documented operator recovery:
+    inventory the partial object, explicitly DROP the incomplete scaffold
+    (never the ``alembic downgrade`` path, which refuses by policy), re-apply
+    the migration, and verify every predecessor row is preserved. Nothing is
+    stamped, repaired or accepted silently.
+    """
+    from sqlalchemy import create_engine, event
+
+    path = tmp_path / 'interrupted.sqlite3'
+    url = f'sqlite:///{path.as_posix()}'
+    _pinned_upgrade(url, PREDECESSOR)
+    _seed_predecessor(path)
+    before = _application_row_digests(path)
+
+    injected = RuntimeError('injected_migration_failure_for_test')
+    engine = create_engine(url)
+
+    @event.listens_for(engine, 'before_cursor_execute', retval=True)
+    def _injected_failure(conn, cursor, statement, parameters, context, executemany):
+        if 'INSERT INTO a3_activation_state' in statement:
+            raise injected
+        return statement, parameters
+
+    config = _config(url)
+    connection = engine.connect()
+    config.attributes['connection'] = connection
+    try:
+        with pytest.raises(RuntimeError, match='injected_migration_failure_for_test'):
+            command.upgrade(config, SCAFFOLD)
+    finally:
+        connection.close()
+        engine.dispose()
+
+    # Observe the resulting SQLite/Alembic state: migration aborted AFTER the
+    # CREATE TABLE was persisted (SQLite is non-transactional DDL), BEFORE the
+    # seed INSERT, and BEFORE the version stamp.
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(PREDECESSOR,)]
+        assert db.execute(
+            "SELECT type FROM sqlite_master WHERE name='a3_activation_state'"
+        ).fetchall() == [('table',)]
+        assert db.execute('SELECT COUNT(*) FROM a3_activation_state').fetchone()[0] == 0
+        assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
+    finally:
+        db.close()
+
+    # Startup refuses the incomplete state: alembic head mismatch, fail closed.
+    database = Database(url)
+    try:
+        with pytest.raises(RuntimeError, match='revision mismatch'):
+            database.verify_schema()
+    finally:
+        database.dispose()
+
+    # Documented operator recovery (operator-driven; never automatic):
+    # inventory the incomplete object, drop it explicitly, re-apply 09 cleanly.
+    db = sqlite3.connect(path)
+    try:
+        extras = db.execute(
+            "SELECT type, name FROM sqlite_master "
+            "WHERE name LIKE '%a3_activation%' ORDER BY name").fetchall()
+        assert extras == [('table', 'a3_activation_state')]
+        db.execute('DROP TABLE a3_activation_state')
+        db.commit()
+    finally:
+        db.close()
+    _pinned_upgrade(url, SCAFFOLD)
+
+    after = _application_row_digests(path)
+    assert set(after) - set(before) == {'a3_activation_state'}
+    for table in sorted(before):
+        assert before[table] == after[table], f'predecessor drift in {table}'
+
+    database = Database(url)
+    try:
+        database.verify_schema()
+    finally:
+        database.dispose()
+    db = sqlite3.connect(path)
+    try:
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(SCAFFOLD,)]
+        assert db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
+        seed = db.execute(
+            "SELECT singleton, state, revocation_epoch, created_at FROM a3_activation_state"
+        ).fetchall()
+        assert seed == [(1, 'DISABLED', 0, '1970-01-01T00:00:00Z')]
+    finally:
+        db.close()
