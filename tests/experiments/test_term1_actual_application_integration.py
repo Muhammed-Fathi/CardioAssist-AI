@@ -10,6 +10,15 @@ artifact, no real key is ever touched. HISTORICAL_ADMISSION stays CLOSED;
 A2/A3/B stay NOT_AUTHORIZED/NOT_RUN; the production barrier stays operative
 on every currently migrated database.
 
+Lifecycle landing (Central Engineering directive 2026-12-02): the successful
+inference lifecycle reaches ``PENDING_REVIEW`` / ``NOT_REVIEWED`` / version 0
+BEFORE any doctor review is submitted — the transition belongs to the
+inference completion lifecycle, not the doctor's review transaction. The
+completion integrity gates (snapshot digest recomputation, exact source-kind
+binding, independently authenticated artifact identity, activation/publication
+grant cross-binding, durable freshness re-samples, rollback protection,
+independent uncertain-outcome reconciliation) are each asserted below.
+
 Evidence classes (directive E — every test is labelled; no class is
 conflated with another):
 
@@ -57,7 +66,7 @@ from backend.app.term1.assessments import (
 from backend.app.term1.crypto import sha256_hex
 from backend.app.term1.health_profile import profile_sha256
 from backend.app.term1.idempotency import canonical_public
-from backend.app.term1.inference_lifecycle import begin_attempt
+from backend.app.term1.inference_lifecycle import begin_attempt, recover_expired
 from backend.app.term1.models import (
     Assessment,
     AssessmentSnapshot,
@@ -83,11 +92,53 @@ from term1_ai_worker import synthetic_ipc_harness as harness
 ROOT = Path(__file__).resolve().parents[2]
 CANDIDATE_DELTA = (
     ROOT / "backend" / "migrations" / "candidates"
-    / "20261202_10_a3_actual_integration_candidate.py"
+    / "20261202_11_a3_actual_integration_candidate.py"
 )
 TOKEN = "cd" * 32
 BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 NOW = "2026-12-02T12:00:00Z"
+
+# Central Engineering migration ordering (2026-12-02): 20261201_09 ->
+# C3 20261202_10 (Arena 2) -> A3 20261202_11 (the prepared delta). The
+# C3 revision is Arena 2-owned and NOT in this branch's operative graph;
+# the delta's down_revision names it declaratively and the tests apply the
+# delta's exact upgrade() code under an Operations context on disposable
+# databases (the graph is never touched).
+CANDIDATE_REVISION = "20261202_11"
+CANDIDATE_DOWN_REVISION = "20261202_10"
+
+# Fixed canonical activation pins for the disposable-fixture ACTIVE row
+# (test-side fixture manipulation only; no application path can write
+# a3_activation_state).
+ACTIVATION_GRANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+ACTIVATION_GRANT_SHA = "e" * 64
+ACTIVATION_COMMIT = "a" * 40
+ACTIVATION_TREE = "b" * 40
+ACTIVATION_DEPLOYMENT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+# The INDEPENDENTLY AUTHENTICATED artifact identity fixture for the fast
+# (non-IPC) tests: the exact identity of the FABRICATED trained development
+# package as the authenticated artifact boundary would supply it (the wire
+# document's identity is never the authentication source). SYNTHETIC-FABRIC.
+# The REAL-IPC test derives the identity from the actual authenticated
+# capture binding instead.
+FABRICATED_AUTHENTICATED_IDENTITY = {
+    "bundle_dir_name": "fabricated_synth_bundle_v1",
+    "manifest_sha256": "b" * 64,
+    "source_sha256": "c" * 64,
+    "model_id": "fabricated_synthetic_model",
+    "model_version": "0.0.1",
+    "protocol_id": "FABRICATED-PROTOCOL-V1",
+    "execution_profile": "FABRICATED_PROFILE_V1",
+    "sibling_sha256s": {
+        "model_joblib_sha256": "a1" * 32,
+        "preprocessing_json_sha256": "a2" * 32,
+        "calibration_json_sha256": "a3" * 32,
+        "shap_background_sha256": "a4" * 32,
+        "evaluation_summary_sha256": "a5" * 32,
+        "protocol_md_sha256": "a6" * 32,
+    },
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -159,10 +210,18 @@ def _ids() -> SimpleNamespace:
     )
 
 
-def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace) -> SimpleNamespace:
+def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
+                corrupt_snapshot_sha: bool = False) -> SimpleNamespace:
     """Seed the REAL clinical chain through the REAL service functions and
     the REAL lifecycle, ending in a genuine INFERENCE_RUNNING attempt.
-    ACTUAL-APP + SYNTHETIC-FABRIC identities."""
+    ACTUAL-APP + SYNTHETIC-FABRIC identities.
+
+    ``corrupt_snapshot_sha`` persists a snapshot row whose ``snapshot_sha256``
+    column does NOT reproduce the digest of its persisted JSON — the
+    completion's digest-recomputation gate must refuse it (INSERT on
+    assessment_snapshot is unguarded; UPDATE/DELETE are trigger-forbidden, so
+    this is the only honest way to construct the mismatch on a disposable db).
+    """
     inputs, units, missing, stage = normalize_panel_fields(
         dict(ic.FABRICATED_INPUTS),
         dict(ic.FABRICATED_UNITS),
@@ -312,7 +371,7 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace) -> SimpleNamesp
                 source_contract_version=constants.SOURCE_CONTRACT_VERSION,
                 source_kind=constants.SOURCE_KIND_MANUAL,
                 snapshot_json=envelope,
-                snapshot_sha256=sha,
+                snapshot_sha256=("0" * 64 if corrupt_snapshot_sha else sha),
                 created_at=now,
             )
         )
@@ -361,7 +420,10 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace) -> SimpleNamesp
 def _activate(path: Path, *, epoch: int = 1) -> None:
     """Fabricate a fully pinned ACTIVE activation row on a DISPOSABLE db.
     This is test-side fixture manipulation only; no application path can do
-    this (there is no writer for a3_activation_state in the repository)."""
+    this (there is no writer for a3_activation_state in the repository).
+    Any existing publication-grant row is re-pinned to the SAME binding so
+    the cross-binding guard admits the pair (ordering of the two fixture
+    calls therefore does not matter)."""
     db = sqlite3.connect(path)
     try:
         db.execute(
@@ -369,28 +431,68 @@ def _activate(path: Path, *, epoch: int = 1) -> None:
             "grant_sha256=?, reviewed_commit=?, reviewed_tree=?, "
             "deployment_id=?, revocation_epoch=?, updated_at=? WHERE singleton=1",
             (
-                str(uuid.uuid4()),
-                "e" * 64,
-                "a" * 40,
-                "b" * 40,
-                str(uuid.uuid4()),
+                ACTIVATION_GRANT_ID,
+                ACTIVATION_GRANT_SHA,
+                ACTIVATION_COMMIT,
+                ACTIVATION_TREE,
+                ACTIVATION_DEPLOYMENT,
                 epoch,
                 NOW,
             ),
         )
+        has_grant_table = db.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name='a3_publication_grant'"
+        ).fetchone()[0]
+        if has_grant_table:
+            db.execute(
+                "UPDATE a3_publication_grant SET grant_id=?, grant_sha256=?, "
+                "deployment_id=?, reviewed_commit=?, reviewed_tree=?, epoch=? "
+                "WHERE singleton=1",
+                (
+                    ACTIVATION_GRANT_ID,
+                    ACTIVATION_GRANT_SHA,
+                    ACTIVATION_DEPLOYMENT,
+                    ACTIVATION_COMMIT,
+                    ACTIVATION_TREE,
+                    epoch,
+                ),
+            )
         db.commit()
     finally:
         db.close()
 
 
 def _grant_publication(path: Path) -> None:
+    """Insert the publication-grant row bound EXACTLY to the current
+    activation row (same grant identity, digest, deployment, reviewed
+    source, authorized epoch). When the activation row is still the seeded
+    DISABLED row (no pins to match), deterministic placeholder pins are
+    inserted instead — the guard refuses on the activation condition alone
+    in that state; the placeholder exists only to make the grant table
+    non-empty for the downgrade-refusal test."""
     db = sqlite3.connect(path)
     try:
+        row = db.execute(
+            "SELECT state, grant_id, grant_sha256, deployment_id, "
+            "reviewed_commit, reviewed_tree, revocation_epoch "
+            "FROM a3_activation_state WHERE singleton=1"
+        ).fetchone()
+        if row is not None and row[0] == "ACTIVE" and row[1] is not None:
+            _state, grant_id, grant_sha, deployment, commit, tree, epoch = row
+        else:
+            grant_id = "33333333-3333-4333-8333-333333333333"
+            grant_sha = "f" * 64
+            deployment = "44444444-4444-4444-8444-444444444444"
+            commit = "c" * 40
+            tree = "d" * 40
+            epoch = 1
         db.execute(
             "INSERT INTO a3_publication_grant (singleton, state, grant_id, "
-            "grant_sha256, epoch, created_at, revoked_at) "
-            "VALUES (1,'GRANTED',?,?,?,? ,NULL)",
-            (str(uuid.uuid4()), "f" * 64, 1, NOW),
+            "grant_sha256, deployment_id, reviewed_commit, reviewed_tree, "
+            "epoch, created_at, revoked_at) "
+            "VALUES (1,'GRANTED',?,?,?,?,?,?,?,NULL)",
+            (grant_id, grant_sha, deployment, commit, tree, epoch, NOW),
         )
         db.commit()
     finally:
@@ -402,7 +504,7 @@ def _apply_delta(path: Path, url: str):
     its EXACT upgrade() code under an Alembic Operations context. The file
     never enters the revision graph, so the graph head is unchanged."""
     spec = importlib.util.spec_from_file_location(
-        "candidate_20261202_10_delta", CANDIDATE_DELTA
+        "candidate_20261202_11_delta", CANDIDATE_DELTA
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -474,6 +576,32 @@ def _fabricated_stored(ids: SimpleNamespace) -> tuple[dict, str]:
         "limitations_json": list(constants.RESULT_LIMITATIONS),
     }
     assert set(stored) == set(constants.RESULT_STORED_KEYS)
+    # The fabricated identity fields MUST equal the authenticated-identity
+    # fixture (the fast tests' stand-in for the authenticated artifact
+    # boundary); drift between the two fails the suite, never a test.
+    assert stored["bundle_dir_name"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "bundle_dir_name"
+    ]
+    assert stored["manifest_sha256"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "manifest_sha256"
+    ]
+    assert stored["source_sha256"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "source_sha256"
+    ]
+    assert stored["model_id"] == FABRICATED_AUTHENTICATED_IDENTITY["model_id"]
+    assert stored["model_version"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "model_version"
+    ]
+    assert stored["protocol_id"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "protocol_id"
+    ]
+    assert stored["execution_profile"] == FABRICATED_AUTHENTICATED_IDENTITY[
+        "execution_profile"
+    ]
+    for sibling in ai.AUTHENTICATED_SIBLING_KEYS:
+        assert stored[sibling] == FABRICATED_AUTHENTICATED_IDENTITY[
+            "sibling_sha256s"
+        ][sibling]
     return stored, sha256_hex(canonical_public(stored))
 
 
@@ -560,8 +688,12 @@ def _fabric_result_row(ids: SimpleNamespace, stored: dict, *, result_id: str,
     )
 
 
+_UNSET = object()
+
+
 def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
-              *, clock: Clock | None = None):
+              *, clock: Clock | None = None,
+              authenticated_identity=_UNSET):
     clock = clock or _fixed_clock()
     with write_transaction(database) as session:
         return ai.complete_success(
@@ -572,6 +704,11 @@ def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
             fence_token=ids.fence_token,
             stored_mapping=stored,
             wire_result_sha256=digest,
+            authenticated_identity=(
+                FABRICATED_AUTHENTICATED_IDENTITY
+                if authenticated_identity is _UNSET
+                else authenticated_identity
+            ),
         )
 
 
@@ -583,18 +720,22 @@ def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
 def test_migration_graph_head_unchanged_and_delta_outside_graph():
     """ACTUAL-APP: the prepared delta is NOT in the revision graph; the
     graph head remains the C3-shared head 20261201_09 and no file under
-    versions/ references the candidate revision."""
+    versions/ references either candidate revision. The delta declares
+    Central Engineering's ordering: 20261201_09 -> C3 20261202_10 (Arena 2,
+    not yet in this branch's graph) -> A3 20261202_11 (this delta)."""
     config = Config(str(ROOT / "alembic.ini"))
     heads = tuple(sorted(ScriptDirectory.from_config(config).get_heads()))
     assert heads == ("20261201_09",)
     versions_dir = ROOT / "backend" / "migrations" / "versions"
     for path in versions_dir.glob("*.py"):
-        assert "20261202_10" not in path.read_text(encoding="utf-8"), path
+        source = path.read_text(encoding="utf-8")
+        assert "20261202_10" not in source, path
+        assert "20261202_11" not in source, path
     spec = importlib.util.spec_from_file_location("delta_meta", CANDIDATE_DELTA)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.revision == "20261202_10"
-    assert module.down_revision == "20261201_09"
+    assert module.revision == CANDIDATE_REVISION
+    assert module.down_revision == CANDIDATE_DOWN_REVISION
 
 
 def test_production_barrier_byte_exact_on_migrated_database(app_db):
@@ -815,6 +956,9 @@ def test_stale_fence_refusals_zero_residue(app_db, database):
                     fence_token=kwargs.get("fence_token", ids.fence_token),
                     stored_mapping=stored,
                     wire_result_sha256=digest,
+                    authenticated_identity=(
+                        FABRICATED_AUTHENTICATED_IDENTITY
+                    ),
                 )
         assert bad.value.code == ai.REFUSAL_FENCED
         assert bad.value.status == 409
@@ -930,8 +1074,9 @@ def test_production_barrier_still_guards_on_plain_head(app_db, database):
 
 def test_delta_guard_blocks_when_grant_missing(app_db, database):
     """ACTUAL-APP: with the delta applied and ACTIVE activation but NO
-    publication grant, the database-level guard refuses even though the
-    application-level activation gate passed — defense in depth."""
+    publication grant, the application-level grant-binding gate refuses with
+    the safe code ``publication_grant_not_bound`` (403) BEFORE any write;
+    the database-level guard is the second line of defense. Zero residue."""
     path, url = app_db
     _apply_delta(path, url)
     _activate(path)  # no _grant_publication
@@ -940,7 +1085,72 @@ def test_delta_guard_blocks_when_grant_missing(app_db, database):
     stored, digest = _fabricated_stored(ids)
     with pytest.raises(ai.ActualIntegrationRefusal) as refusal:
         _complete(database, ids, stored, digest)
-    assert refusal.value.code == ai.REFUSAL_NOT_AVAILABLE
+    assert refusal.value.code == ai.REFUSAL_GRANT_NOT_BOUND
+    assert refusal.value.status == 403
+    results, _assessment, _attempts, audits, fk = _state(path, ids.assessment_id)
+    assert results == 0 and audits == 0 and fk == []
+
+
+def test_grant_cross_binding_refuses_mismatched_grant(app_db, database):
+    """ACTUAL-APP: non-null grant columns alone are NEVER sufficient. With
+    the delta applied and ACTIVE activation, a GRANTED grant row whose pins
+    do not match the activation row (different grant digest) refuses BOTH
+    at the application gate (``publication_grant_not_bound``) and at the
+    database guard (``inference_result_publication_not_authorized``); only
+    the exactly bound grant admits the insert."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    stored, digest = _fabricated_stored(ids)
+    # A grant row with non-null pins that MISMATCH the activation row.
+    db = sqlite3.connect(path)
+    try:
+        db.execute(
+            "INSERT INTO a3_publication_grant (singleton, state, grant_id, "
+            "grant_sha256, deployment_id, reviewed_commit, reviewed_tree, "
+            "epoch, created_at, revoked_at) "
+            "VALUES (1,'GRANTED',?,?,?,?,?,?,?,NULL)",
+            (
+                ACTIVATION_GRANT_ID,
+                "f" * 64,  # wrong grant digest
+                ACTIVATION_DEPLOYMENT,
+                ACTIVATION_COMMIT,
+                ACTIVATION_TREE,
+                1,
+                NOW,
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(ai.ActualIntegrationRefusal) as refusal:
+        _complete(database, ids, stored, digest)
+    assert refusal.value.code == ai.REFUSAL_GRANT_NOT_BOUND
+    assert refusal.value.status == 403
+    # The database guard refuses the raw insert too (defense in depth).
+    db = sqlite3.connect(path)
+    try:
+        with pytest.raises(Exception) as excinfo:
+            db.execute(
+                "INSERT INTO inference_result (result_id, assessment_id, "
+                "attempt_id, snapshot_id, generation, serving_eligibility, "
+                "clinical_use_authorized, result_sha256, published_at) "
+                "VALUES (?,?,?,?,?,'RESEARCH_ONLY',0,?,?)",
+                (
+                    str(uuid.uuid4()),
+                    ids.assessment_id,
+                    ids.attempt_id,
+                    ids.snapshot_id,
+                    ids.generation,
+                    "d" * 64,
+                    NOW,
+                ),
+            )
+        assert "inference_result_publication_not_authorized" in str(excinfo.value)
+    finally:
+        db.close()
     results, _assessment, _attempts, audits, fk = _state(path, ids.assessment_id)
     assert results == 0 and audits == 0 and fk == []
 
@@ -1008,9 +1218,13 @@ def test_actual_app_positive_path_persists_atomically(app_db, database):
     path, ids, stored, digest, completion = _run_positive(app_db, database)
     assert completion["assessment_id"] == ids.assessment_id
     assert completion["attempt_id"] == ids.attempt_id
-    # The schema-admitted success landing state; C3 owns the later review
-    # CAS to PENDING_REVIEW.
-    assert completion["status"] == constants.ASSESSMENT_INFERENCE_SUCCEEDED
+    # Central Engineering (2026-12-02) assigns the PENDING_REVIEW landing to
+    # the inference completion lifecycle: the successful lifecycle reaches
+    # PENDING_REVIEW / NOT_REVIEWED / version 0 BEFORE any doctor review is
+    # submitted. The review CAS (Arena 2 record_review) consumes that state.
+    assert completion["status"] == constants.ASSESSMENT_PENDING_REVIEW
+    assert completion["review_state"] == constants.REVIEW_NOT_REVIEWED
+    assert completion["review_version"] == 0
     assert completion["result_sha256"] == digest
     db = sqlite3.connect(path)
     try:
@@ -1034,15 +1248,16 @@ def test_actual_app_positive_path_persists_atomically(app_db, database):
         assert row[9] == digest
         assessment = db.execute(
             "SELECT status, active_attempt_id, current_result_id, "
-            "current_generation, review_state FROM assessment WHERE "
-            "assessment_id=?",
+            "current_generation, review_state, review_version FROM assessment "
+            "WHERE assessment_id=?",
             (ids.assessment_id,),
         ).fetchone()
-        assert assessment[0] == constants.ASSESSMENT_INFERENCE_SUCCEEDED
+        assert assessment[0] == constants.ASSESSMENT_PENDING_REVIEW
         assert assessment[1] is None
         assert assessment[2] == completion["result_id"]
         assert assessment[3] == ids.generation  # generation unchanged
-        assert assessment[4] == constants.REVIEW_NOT_REVIEWED  # C3 owns review
+        assert assessment[4] == constants.REVIEW_NOT_REVIEWED  # C3 CAS consumes it
+        assert assessment[5] == 0
         attempt = db.execute(
             "SELECT state, reason_code, completed_at FROM inference_attempt "
             "WHERE attempt_id=?",
@@ -1117,29 +1332,17 @@ def test_result_rows_are_db_immutable(app_db, database):
 
 
 def test_result_view_gate_matrix(app_db, database):
-    """ACTUAL-APP: result_view serves the projection in both durable
-    post-completion states (INFERENCE_SUCCEEDED at completion; PENDING_REVIEW
-    after the C3 review CAS) and returns None whenever activation is not
-    ACTIVE. It never serves a stale or partial projection."""
+    """ACTUAL-APP: result_view serves the projection at the durable
+    PENDING_REVIEW landing (the completion lifecycle's landing state per the
+    Central Engineering directive; INFERENCE_SUCCEEDED remains accepted
+    defensively as the admitted intermediate state) and returns None
+    whenever activation is not ACTIVE. It never serves a stale or partial
+    projection."""
     path, ids, _stored, _digest, _completion = _run_positive(app_db, database)
-    # Completion lands at INFERENCE_SUCCEEDED -> projection available.
+    # Completion lands at PENDING_REVIEW -> projection available.
     with read_transaction(database) as session:
         assessment_row = session.get(Assessment, ids.assessment_id)
-        assert ai.result_view(session, assessment=assessment_row) is not None
-    # (a) the schema-admitted C3 review CAS to PENDING_REVIEW -> still served.
-    db = sqlite3.connect(path)
-    try:
-        db.execute(
-            "UPDATE assessment SET status='PENDING_REVIEW' WHERE "
-            "assessment_id=?",
-            (ids.assessment_id,),
-        )
-        db.commit()
-    finally:
-        db.close()
-    with read_transaction(database) as session:
-        session.expire_all()
-        assessment_row = session.get(Assessment, ids.assessment_id)
+        assert assessment_row.status == constants.ASSESSMENT_PENDING_REVIEW
         assert ai.result_view(session, assessment=assessment_row) is not None
     # (b) activation REVOKED -> None.
     db = sqlite3.connect(path)
@@ -1192,12 +1395,13 @@ def test_exactly_once_completion(app_db, database):
 
 
 def test_patient_projection_stays_status_only(app_db, database):
-    """ACTUAL-APP: B is NOT_AUTHORIZED — over the completed assessment and
-    even after the schema-admitted C3 review CAS to PENDING_REVIEW (the C2
-    spec's patient-serving state), the patient projection carries NO
-    research output (strictly status-only), and the doctor projection is
-    unchanged in this checkpoint (result_view is the interface C3/Arena 2
-    consumes; no endpoint is wired here)."""
+    """ACTUAL-APP: B is NOT_AUTHORIZED — over the completed assessment, now
+    landed at PENDING_REVIEW / NOT_REVIEWED by the completion lifecycle
+    itself (the C2 spec's patient-serving state, reached BEFORE any doctor
+    review per the Central Engineering directive), the patient projection
+    carries NO research output (strictly status-only), and the doctor
+    projection is unchanged in this checkpoint (result_view is the interface
+    C3/Arena 2 consumes; no endpoint is wired here)."""
     path, ids, _stored, _digest, _completion = _run_positive(app_db, database)
     with read_transaction(database) as session:
         patient_account = session.get(UserAccount, ids.patient_user_id)
@@ -1205,32 +1409,17 @@ def test_patient_projection_stays_status_only(app_db, database):
             session, clock=_fixed_clock(), account=patient_account,
             assessment_id=ids.assessment_id,
         )
-    assert projection["status"] == constants.ASSESSMENT_INFERENCE_SUCCEEDED
-    assert projection["research_output"] is None
-    assert "score" not in json_keys(projection)
-    # Simulate the C3 review CAS (the transition tr_assessment_pointer_update
-    # admits) and re-check: the patient stays status-only even in the
-    # PENDING_REVIEW state until B is ratified.
-    db = sqlite3.connect(path)
-    try:
-        db.execute(
-            "UPDATE assessment SET status='PENDING_REVIEW' WHERE "
-            "assessment_id=?",
-            (ids.assessment_id,),
-        )
-        db.commit()
-    finally:
-        db.close()
-    with read_transaction(database) as session:
-        session.expire_all()
-        patient_account = session.get(UserAccount, ids.patient_user_id)
-        projection = get_assessment(
-            session, clock=_fixed_clock(), account=patient_account,
-            assessment_id=ids.assessment_id,
-        )
+    # The patient sees the PENDING_REVIEW status itself — and nothing else.
     assert projection["status"] == constants.ASSESSMENT_PENDING_REVIEW
     assert projection["research_output"] is None
     assert "score" not in json_keys(projection)
+    # The review state stays NOT_REVIEWED/0: the C3 review CAS consumes it;
+    # the completion lifecycle never writes it.
+    with read_transaction(database) as session:
+        session.expire_all()
+        assessment_row = session.get(Assessment, ids.assessment_id)
+        assert assessment_row.review_state == constants.REVIEW_NOT_REVIEWED
+        assert assessment_row.review_version == 0
     with read_transaction(database) as session:
         session.expire_all()
         doctor_account = session.get(UserAccount, ids.doctor_user_id)
@@ -1245,6 +1434,359 @@ def json_keys(value):
     import json
 
     return json.dumps(value).lower()
+
+
+# --------------------------------------------------------------------------- #
+# 4b — completion integrity gates (ACTUAL-APP; Central Engineering findings)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["model_mismatch", "extra_identity_key", "missing_sibling_key",
+     "sibling_mismatch", "manifest_not_hex", "identity_not_mapping"],
+)
+def test_authenticated_identity_gate_refuses_unbound_identity(
+    app_db, database, mutation
+):
+    """ACTUAL-APP: the model identity and scientific-payload provenance are
+    bound to the INDEPENDENTLY AUTHENTICATED artifact identity supplied by
+    the caller — never to the wire document's own identity fields. A
+    digest-consistent stored mapping whose identity is not the authenticated
+    boundary identity refuses ``artifact_identity_not_bound`` (503) with zero
+    residue, in every mutation shape."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    _grant_publication(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    stored, digest = _fabricated_stored(ids)
+    identity = dict(FABRICATED_AUTHENTICATED_IDENTITY)
+    identity["sibling_sha256s"] = dict(
+        FABRICATED_AUTHENTICATED_IDENTITY["sibling_sha256s"]
+    )
+    argument = identity
+    if mutation == "model_mismatch":
+        argument = {**identity, "model_id": "some_other_model"}
+    elif mutation == "extra_identity_key":
+        argument = {**identity, "zzz": 1}
+    elif mutation == "missing_sibling_key":
+        siblings = dict(identity["sibling_sha256s"])
+        del siblings["model_joblib_sha256"]
+        argument = {**identity, "sibling_sha256s": siblings}
+    elif mutation == "sibling_mismatch":
+        siblings = dict(identity["sibling_sha256s"])
+        siblings["calibration_json_sha256"] = "9" * 64
+        argument = {**identity, "sibling_sha256s": siblings}
+    elif mutation == "manifest_not_hex":
+        argument = {**identity, "manifest_sha256": "not-a-digest"}
+    elif mutation == "identity_not_mapping":
+        argument = None
+    with pytest.raises(ai.ActualIntegrationRefusal) as refusal:
+        _complete(database, ids, stored, digest, authenticated_identity=argument)
+    assert refusal.value.code == ai.REFUSAL_ARTIFACT_IDENTITY
+    assert refusal.value.status == 503
+    results, _assessment, _attempts, audits, fk = _state(path, ids.assessment_id)
+    assert results == 0 and audits == 0 and fk == []
+
+
+def test_snapshot_digest_recompute_refuses_tampered_snapshot(app_db, database):
+    """ACTUAL-APP: the completion RECOMPUTES the actual persisted snapshot
+    digest from the persisted snapshot JSON (the real
+    ``assessments.snapshot_digest``) and compares it to the persisted
+    ``snapshot_sha256``. A snapshot row whose column does not reproduce its
+    own digest refuses 503 with zero residue — the recomputation is the gate,
+    not the stored column."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    _grant_publication(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids,
+                corrupt_snapshot_sha=True)
+    stored, digest = _fabricated_stored(ids)
+    with pytest.raises(ai.ActualIntegrationRefusal) as refusal:
+        _complete(database, ids, stored, digest)
+    assert refusal.value.code == ai.REFUSAL_NOT_AVAILABLE
+    results, _assessment, _attempts, audits, fk = _state(path, ids.assessment_id)
+    assert results == 0 and audits == 0 and fk == []
+    # Unit-level proof of the same gate over the real function: a mismatched
+    # snapshot object fails _snapshot_integrity; the matching one passes.
+    good = AssessmentSnapshot(
+        snapshot_id=ids.snapshot_id, patient_id=ids.patient_id,
+        health_profile_id=ids.health_profile_id,
+        panel_id=constants.PANEL_ID, panel_version=constants.PANEL_VERSION,
+        panel_contract_sha256=constants.PANEL_CONTRACT_SHA256,
+        schema_version=constants.SNAPSHOT_SCHEMA_VERSION,
+        schema_sha256="a" * 64,
+        source_contract_version=constants.SOURCE_CONTRACT_VERSION,
+        source_kind=constants.SOURCE_KIND_MANUAL,
+        snapshot_json={"x": 1}, snapshot_sha256=sha256_hex(canonical_public({"x": 1})),
+        created_at=NOW,
+    )
+    assessment_like = SimpleNamespace(
+        patient_id=ids.patient_id, health_profile_id=ids.health_profile_id,
+        panel_id=constants.PANEL_ID, panel_version=constants.PANEL_VERSION,
+        source_kind=constants.SOURCE_KIND_MANUAL,
+        source_contract_version=constants.SOURCE_CONTRACT_VERSION,
+    )
+    assert ai._snapshot_integrity(good, assessment_like) is True
+    bad = AssessmentSnapshot(
+        snapshot_id=ids.snapshot_id, patient_id=ids.patient_id,
+        health_profile_id=ids.health_profile_id,
+        panel_id=constants.PANEL_ID, panel_version=constants.PANEL_VERSION,
+        panel_contract_sha256=constants.PANEL_CONTRACT_SHA256,
+        schema_version=constants.SNAPSHOT_SCHEMA_VERSION,
+        schema_sha256="a" * 64,
+        source_contract_version=constants.SOURCE_CONTRACT_VERSION,
+        source_kind=constants.SOURCE_KIND_MANUAL,
+        snapshot_json={"x": 1},
+        snapshot_sha256="0" * 64,  # does NOT reproduce the JSON digest
+        created_at=NOW,
+    )
+    assert ai._snapshot_integrity(bad, assessment_like) is False
+
+
+def test_source_kind_exact_binding_refuses_drift(app_db, database):
+    """ACTUAL-APP: the exact source kind and source-contract binding are
+    validated: the persisted assessment/snapshot source kind must be inside
+    the closed ``constants.SOURCE_KINDS`` vocabulary (the schema CHECKs also
+    pin it — the gate is defense in depth), and the stored mapping's
+    source_kind must equal the persisted assessment's. A digest-consistent
+    mapping with a drifted source kind refuses 503 with zero residue."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    _grant_publication(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    stored, _digest = _fabricated_stored(ids)
+    drifted = {**stored, "source_kind": "historical_real_patient"}
+    assert constants.SOURCE_KIND_MANUAL in constants.SOURCE_KINDS
+    assert "historical_real_patient" not in constants.SOURCE_KINDS
+    digest = sha256_hex(canonical_public(drifted))  # digest-CONSISTENT drift
+    with pytest.raises(ai.ActualIntegrationRefusal) as refusal:
+        _complete(database, ids, drifted, digest)
+    assert refusal.value.code == ai.REFUSAL_NOT_AVAILABLE
+    results, _assessment, _attempts, audits, fk = _state(path, ids.assessment_id)
+    assert results == 0 and audits == 0 and fk == []
+
+
+# --------------------------------------------------------------------------- #
+# 4c — independently observed uncertain-outcome reconciliation (ACTUAL-APP)
+# --------------------------------------------------------------------------- #
+
+
+def _independent_session(url: str):
+    """A brand-new engine/session — the reconciliation observation is
+    independent of the transaction that produced the state."""
+    from sqlalchemy.orm import Session
+
+    engine = create_engine(url)
+    return Session(engine), engine
+
+
+def test_reconcile_completed_after_positive_path(app_db, database):
+    """ACTUAL-APP: after a committed completion, an INDEPENDENT session
+    observes COMPLETED with identity-only fields, the durable PENDING_REVIEW
+    landing, NOT_REVIEWED/0 and a verified digest recompute."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    _grant_publication(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    stored, digest = _fabricated_stored(ids)
+    completion = _complete(database, ids, stored, digest)
+    session, engine = _independent_session(url)
+    try:
+        observed = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=_fixed_clock()
+        )
+    finally:
+        session.close()
+        engine.dispose()
+    assert observed["outcome"] == ai.RECONCILE_COMPLETED
+    assert observed["assessment_id"] == ids.assessment_id
+    assert observed["attempt_id"] == ids.attempt_id
+    assert observed["result_id"] == completion["result_id"]
+    assert observed["result_sha256"] == digest
+    assert observed["status"] == constants.ASSESSMENT_PENDING_REVIEW
+    assert observed["review_state"] == constants.REVIEW_NOT_REVIEWED
+    assert observed["review_version"] == 0
+    assert observed["digest_verified"] is True
+    # Identity-only: never a scientific payload field.
+    for forbidden in ("raw_model_score", "calibrated_research_score", "shap",
+                      "lime", "limitations", "limitations_json"):
+        assert forbidden not in observed
+
+
+def test_reconcile_clean_pending_and_lease_expired(app_db, database):
+    """ACTUAL-APP: a seeded, not-yet-completed attempt is CLEAN_PENDING; the
+    same attempt observed past its lease is LEASE_EXPIRED_PENDING (the
+    generation-bump recovery path is lifecycle-owned and is never
+    auto-repaired by reconciliation)."""
+    path, url = app_db
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    session, engine = _independent_session(url)
+    try:
+        observed = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=_fixed_clock()
+        )
+        assert observed["outcome"] == ai.RECONCILE_CLEAN_PENDING
+        late = Clock(source=lambda: BASE + timedelta(seconds=400))
+        observed = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=late
+        )
+        assert observed["outcome"] == ai.RECONCILE_LEASE_EXPIRED_PENDING
+    finally:
+        session.close()
+        engine.dispose()
+    # The lifecycle recovery path (NOT reconciliation) terminalizes the
+    # expired attempt; afterwards reconciliation observes a terminal attempt
+    # with no result row.
+    with write_transaction(database) as session:
+        recovered = recover_expired(session, clock=Clock(
+            source=lambda: BASE + timedelta(seconds=400)))
+        session.flush()
+    assert recovered == 1
+    session, engine = _independent_session(url)
+    try:
+        observed = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=_fixed_clock()
+        )
+    finally:
+        session.close()
+        engine.dispose()
+    assert observed["outcome"] == ai.RECONCILE_ATTEMPT_TERMINAL_NO_RESULT
+
+
+def test_reconcile_ambiguous_never_repairs(app_db, database):
+    """ACTUAL-APP: a result row persisted WITHOUT the completion transaction
+    (attempt still RUNNING, assessment still INFERENCE_RUNNING) is observed
+    as AMBIGUOUS — reconciliation never resolves it, never deletes residue
+    and never converts it into a success."""
+    path, url = app_db
+    _apply_delta(path, url)
+    _activate(path)
+    _grant_publication(path)
+    ids = _ids()
+    _seed_chain(database, clock=_fixed_clock(), ids=ids)
+    stored, _digest = _fabricated_stored(ids)
+    with write_transaction(database) as session:
+        session.add(
+            _fabric_result_row(ids, stored, result_id=str(uuid.uuid4()),
+                               published_at=NOW)
+        )
+        session.flush()
+    session, engine = _independent_session(url)
+    try:
+        observed = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=_fixed_clock()
+        )
+        # A second observation sees the SAME state (no auto-repair).
+        session.expire_all()
+        again = ai.reconcile_completion(
+            session, attempt_id=ids.attempt_id, clock=_fixed_clock()
+        )
+    finally:
+        session.close()
+        engine.dispose()
+    assert observed["outcome"] == ai.RECONCILE_AMBIGUOUS
+    assert observed["reason"] == "binding_inconsistent"
+    assert again == observed
+    db = sqlite3.connect(path)
+    try:
+        # The residue is preserved for owner/operator review — never deleted.
+        assert db.execute(
+            "SELECT COUNT(*) FROM inference_result"
+        ).fetchone()[0] == 1
+        assessment = db.execute(
+            "SELECT status FROM assessment WHERE assessment_id=?",
+            (ids.assessment_id,),
+        ).fetchone()
+        assert assessment[0] == constants.ASSESSMENT_INFERENCE_RUNNING
+    finally:
+        db.close()
+
+
+def test_reconcile_attempt_not_found(app_db, database):
+    """ACTUAL-APP: an unknown attempt id is ATTEMPT_NOT_FOUND (no writes, no
+    enumeration of other attempts — only the requested id is echoed)."""
+    path, url = app_db
+    unknown = str(uuid.uuid4())
+    session, engine = _independent_session(url)
+    try:
+        observed = ai.reconcile_completion(
+            session, attempt_id=unknown, clock=_fixed_clock()
+        )
+    finally:
+        session.close()
+        engine.dispose()
+    assert observed == {
+        "outcome": ai.RECONCILE_ATTEMPT_NOT_FOUND,
+        "attempt_id": unknown,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 4d — completion receipt bound to Arena 2's frozen C3 admission contract
+# --------------------------------------------------------------------------- #
+
+# Pinned verbatim from Arena 2's accepted C3 compatibility reference
+# (arena/4cda2423-cardioassist-ai @ 18fc9e285a037aeb9f3c9939b0944798cff909bd,
+# backend/app/term1_c3_doctor_workflow/completion.py). The C3 package is NOT
+# on this branch and is NOT imported here; these constants pin the contract
+# this branch's receipt must satisfy so Arena 2's admit_completion accepts
+# it without change.
+C3_COMPLETION_CONTRACT_VERSION = "v1"
+C3_COMPLETION_RECEIPT_FIELDS = (
+    "contract_version",
+    "assessment_id",
+    "attempt_id",
+    "result_id",
+    "result_sha256",
+    "status",
+)
+C3_DURABLE_RESULT_STATUSES = ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
+C3_FORBIDDEN_RECEIPT_FIELDS = (
+    "raw_model_score", "raw_model_log_odds", "calibrated_research_score",
+    "calibrated_log_odds", "shap", "shap_json", "lime", "lime_json",
+    "lime_meta", "limitations", "limitations_json", "score_interpretation",
+    "evaluation_summary", "calibration_meta", "fold_dispersion",
+)
+
+
+def test_completion_receipt_matches_c3_frozen_contract(app_db, database):
+    """ACTUAL-APP: the completion receipt is identity-only and satisfies
+    Arena 2's frozen receipt admission contract at 18fc9e28: every receipt
+    field present with the exact expected value, the durable status is
+    PENDING_REVIEW (C3's READY path), and NO forbidden scientific field is
+    carried — there is no second digest protocol and no patient projection."""
+    path, ids, _stored, _digest, completion = _run_positive(app_db, database)
+    for field in C3_COMPLETION_RECEIPT_FIELDS:
+        assert field in completion, field
+    assert completion["contract_version"] == C3_COMPLETION_CONTRACT_VERSION
+    assert completion["assessment_id"] == ids.assessment_id
+    assert completion["attempt_id"] == ids.attempt_id
+    assert isinstance(completion["result_id"], str) and completion["result_id"]
+    assert _is_lower_hex64(completion["result_sha256"])
+    assert completion["status"] in C3_DURABLE_RESULT_STATUSES
+    assert completion["status"] == constants.ASSESSMENT_PENDING_REVIEW
+    forbidden_present = [
+        field for field in C3_FORBIDDEN_RECEIPT_FIELDS if field in completion
+    ]
+    assert forbidden_present == []
+
+
+def _is_lower_hex64(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -1282,6 +1824,28 @@ def test_full_ipc_end_to_end_validated_by_real_validator(
         for key, value in binding.items()
         if key not in ("calibration", "sibling_sha256s")
     }
+    # The INDEPENDENTLY AUTHENTICATED artifact identity supplied to the
+    # completion transaction is derived from the SAME authenticated capture
+    # binding — never from the worker's response body. The binding names the
+    # sibling digests by artifact FILE; the stored mapping (and therefore the
+    # authenticated-identity contract) names them by persisted COLUMN. This
+    # is a pure naming translation of the boundary's own authenticated
+    # values — no digest is recomputed, inferred or replaced here.
+    sibling_file_to_column = {
+        "model.joblib": "model_joblib_sha256",
+        "preprocessing.json": "preprocessing_json_sha256",
+        "calibration.json": "calibration_json_sha256",
+        "shap_background.json": "shap_background_sha256",
+        "evaluation_summary.json": "evaluation_summary_sha256",
+        "protocol.md": "protocol_md_sha256",
+    }
+    authenticated = {
+        key: binding[key] for key in ai.AUTHENTICATED_IDENTITY_KEYS
+    }
+    authenticated["sibling_sha256s"] = {
+        column: binding["sibling_sha256s"][file_name]
+        for file_name, column in sibling_file_to_column.items()
+    }
     request = ic.build_dispatch_request(
         ids.envelope,
         ids.snapshot_sha256,
@@ -1313,9 +1877,14 @@ def test_full_ipc_end_to_end_validated_by_real_validator(
     assert stored["serving_eligibility"] == "RESEARCH_ONLY"
     assert stored["clinical_use_authorized"] is False
 
-    completion = _complete(database, ids, stored, wire_digest)
+    completion = _complete(
+        database, ids, stored, wire_digest,
+        authenticated_identity=authenticated,
+    )
     assert completion["result_sha256"] == wire_digest
-    assert completion["status"] == constants.ASSESSMENT_INFERENCE_SUCCEEDED
+    assert completion["status"] == constants.ASSESSMENT_PENDING_REVIEW
+    assert completion["review_state"] == constants.REVIEW_NOT_REVIEWED
+    assert completion["review_version"] == 0
 
     db = sqlite3.connect(path)
     try:
