@@ -8,6 +8,7 @@ this slice has only been tested with SQLite.
 from __future__ import annotations
 
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -103,6 +104,193 @@ def _schema_change_label(change: tuple[object, ...]) -> str:
     except (AttributeError, IndexError, TypeError):
         pass
     return operation
+
+
+# Reviewed, exact structure of the dormant scaffold (migration 20261201_09).
+# This is the independent source of truth for the verifier and is deliberately
+# NOT derived from SQLAlchemy metadata: metadata comparison cannot express
+# CHECK-expression or server-default equivalence for SQLite.
+_DORMANT_SCAFFOLD_EXACT_COLUMNS = [
+    (0, 'singleton', 'INTEGER', 1, None, 1),
+    (1, 'state', 'VARCHAR(8)', 1, None, 0),
+    (2, 'grant_id', 'VARCHAR(36)', 0, None, 0),
+    (3, 'grant_sha256', 'VARCHAR(64)', 0, None, 0),
+    (4, 'revocation_epoch', 'INTEGER', 1, "'0'", 0),
+    (5, 'reviewed_commit', 'VARCHAR(40)', 0, None, 0),
+    (6, 'reviewed_tree', 'VARCHAR(40)', 0, None, 0),
+    (7, 'deployment_id', 'VARCHAR(36)', 0, None, 0),
+    (8, 'created_at', 'VARCHAR(32)', 1, None, 0),
+    (9, 'updated_at', 'VARCHAR(32)', 1, None, 0),
+]
+
+# Reviewed CHECK expressions, whitespace-normalized (single spaces). Comparison
+# is exact and case-sensitive; these strings are the migration's reviewed text.
+_DORMANT_SCAFFOLD_EXACT_CHECKS = {
+    'ck_a3_activation_state_singleton': "singleton = 1",
+    'ck_a3_activation_state_state': "state IN ('DISABLED','ACTIVE','REVOKED')",
+    'ck_a3_activation_state_epoch': "revocation_epoch >= 0",
+    'ck_a3_activation_state_consistency': (
+        "(state = 'DISABLED' AND grant_id IS NULL AND grant_sha256 IS NULL "
+        "AND reviewed_commit IS NULL AND reviewed_tree IS NULL "
+        "AND deployment_id IS NULL AND revocation_epoch = 0) "
+        "OR "
+        "(state IN ('ACTIVE','REVOKED') AND grant_id IS NOT NULL "
+        "AND grant_sha256 IS NOT NULL AND reviewed_commit IS NOT NULL "
+        "AND reviewed_tree IS NOT NULL AND deployment_id IS NOT NULL)"),
+}
+
+
+# Reviewed complete stored CREATE TABLE definition, captured verbatim from a
+# database migrated by the reviewed migration 20261201_09 (SQLAlchemy-rendered,
+# as stored in sqlite_master.sql). This is the pinned baseline for the A14-R2-01
+# exact whole-definition comparison. It is deliberately NOT derived from the
+# migration source, SQLAlchemy metadata or any parser: it is the reviewed text
+# of what SQLite actually stores. Whitespace runs outside quoted literals are
+# normalized on both sides before comparison; quoted literals are compared
+# byte-exact. Any deviation — a collation, a conflict clause, a table option,
+# a generated/hidden column, a comment or any other DDL variation — refuses
+# startup. Nothing repairs and nothing modifies the database.
+_DORMANT_SCAFFOLD_EXACT_TABLE_SQL = """CREATE TABLE a3_activation_state (
+\tsingleton INTEGER NOT NULL,
+\tstate VARCHAR(8) NOT NULL,
+\tgrant_id VARCHAR(36),
+\tgrant_sha256 VARCHAR(64),
+\trevocation_epoch INTEGER DEFAULT '0' NOT NULL,
+\treviewed_commit VARCHAR(40),
+\treviewed_tree VARCHAR(40),
+\tdeployment_id VARCHAR(36),
+\tcreated_at VARCHAR(32) NOT NULL,
+\tupdated_at VARCHAR(32) NOT NULL,
+\tPRIMARY KEY (singleton),
+\tCONSTRAINT ck_a3_activation_state_singleton CHECK (singleton = 1),
+\tCONSTRAINT ck_a3_activation_state_state CHECK (state IN ('DISABLED','ACTIVE','REVOKED')),
+\tCONSTRAINT ck_a3_activation_state_epoch CHECK (revocation_epoch >= 0),
+\tCONSTRAINT ck_a3_activation_state_consistency CHECK ((state = 'DISABLED' AND grant_id IS NULL AND grant_sha256 IS NULL  AND reviewed_commit IS NULL AND reviewed_tree IS NULL  AND deployment_id IS NULL AND revocation_epoch = 0) OR (state IN ('ACTIVE','REVOKED') AND grant_id IS NOT NULL  AND grant_sha256 IS NOT NULL AND reviewed_commit IS NOT NULL  AND reviewed_tree IS NOT NULL AND deployment_id IS NOT NULL))
+)"""
+
+_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+
+
+def _normalize_ddl_preserving_literals(text: str) -> str:
+    """Canonicalize DDL for exact comparison without touching literals.
+
+    Single-quoted string literals (with doubled-quote escapes) are preserved
+    byte-exactly; every run of whitespace outside literals collapses to one
+    space; leading/trailing whitespace is dropped. Case is preserved. This is
+    deliberately not a SQL parser and does not reorder tokens: it exists only
+    to make the reviewed stored form robust to line-ending differences while
+    still refusing every unreviewed variation.
+    """
+    parts = _LITERAL_RE.split(text)
+    literals = _LITERAL_RE.findall(text)
+    normalized = [' '.join(parts[0].split())]
+    for literal, part in zip(literals, parts[1:]):
+        normalized.append(literal)
+        normalized.append(' '.join(part.split()))
+    return ' '.join(segment for segment in normalized if segment).strip()
+
+
+def _collapse_ws(text: str) -> str:
+    return ' '.join(text.split())
+
+
+def _extract_balanced(ddl: str, start_token: str):
+    """Return the balanced-paren body following start_token, or None."""
+    idx = ddl.find(start_token)
+    if idx < 0:
+        return None
+    depth = 1
+    i = idx + len(start_token)
+    start = i
+    while i < len(ddl) and depth:
+        char = ddl[i]
+        if char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                return ddl[start:i]
+        i += 1
+    return None
+
+
+def _dormant_scaffold_table_problems(connection, table_sql: str) -> list[str]:
+    """Exact structural verification of the scaffold table (read-only).
+
+    The primary gate pins the complete reviewed stored definition
+    (``_DORMANT_SCAFFOLD_EXACT_TABLE_SQL``) via a literal-preserving
+    whitespace comparison. The remaining checks are corroboration, kept
+    deliberately independent so a defect in any single comparison cannot
+    admit an unreviewed shape: column/default/nullability/pk tuples, index
+    and foreign-key absence, and the complete named CHECK inventory with
+    balanced-paren exact expressions.
+    """
+    problems: list[str] = []
+
+    # A14-R2-01: exact whole-definition comparison against the pinned reviewed
+    # DDL baseline. sqlite_master stores the statement text as received; any
+    # unreviewed variation — collations, conflict clauses, table options,
+    # generated/hidden columns, comments — refuses here, regardless of what
+    # PRAGMA-visible metadata would say (e.g. COLLATE NOCASE is invisible to
+    # table_info but accepted by the stored definition).
+    if _normalize_ddl_preserving_literals(table_sql) != \
+            _normalize_ddl_preserving_literals(_DORMANT_SCAFFOLD_EXACT_TABLE_SQL):
+        problems.append(
+            'table definition is not the reviewed DDL '
+            '(literal-preserving exact comparison refused)')
+
+    # Exact column inventory in ordinal order: name, type, nullability,
+    # default and primary key, compared as exact tuples.
+    actual_columns = [
+        (int(row[0]), str(row[1]), str(row[2]), int(row[3]),
+         None if row[4] is None else str(row[4]), int(row[5]))
+        for row in connection.exec_driver_sql(
+            "PRAGMA table_info('a3_activation_state')").fetchall()
+    ]
+    if actual_columns != _DORMANT_SCAFFOLD_EXACT_COLUMNS:
+        problems.append(
+            'column inventory/default/nullability/pk mismatch '
+            f'(expected {_DORMANT_SCAFFOLD_EXACT_COLUMNS}, got {actual_columns})')
+
+    # No user index on the scaffold table (the singleton INTEGER PRIMARY KEY
+    # is a rowid alias and creates none).
+    indexes = connection.exec_driver_sql(
+        "PRAGMA index_list('a3_activation_state')").fetchall()
+    if indexes:
+        problems.append(f'unexpected indexes: {[str(r[1]) for r in indexes]}')
+    foreign_keys = connection.exec_driver_sql(
+        "PRAGMA foreign_key_list('a3_activation_state')").fetchall()
+    if foreign_keys:
+        problems.append('unexpected foreign keys on the scaffold table')
+
+    # Complete CHECK inventory: exactly the four reviewed names, each with the
+    # exact reviewed expression. Unnamed or extra checks refuse.
+    check_occurrences = list(re.finditer(r"CHECK\s*\(", table_sql, re.IGNORECASE))
+    if len(check_occurrences) != len(_DORMANT_SCAFFOLD_EXACT_CHECKS):
+        problems.append(
+            f'expected exactly {len(_DORMANT_SCAFFOLD_EXACT_CHECKS)} CHECK constraints, '
+            f'found {len(check_occurrences)}')
+    found_names = set(re.findall(r"CONSTRAINT\s+([A-Za-z0-9_]+)\s+CHECK\s*\(",
+                                 table_sql, re.IGNORECASE))
+    unnamed = len(check_occurrences) - len(list(re.finditer(
+        r"CONSTRAINT\s+[A-Za-z0-9_]+\s+CHECK\s*\(", table_sql, re.IGNORECASE)))
+    if unnamed:
+        problems.append(f'{unnamed} unnamed CHECK constraint(s) present')
+    if found_names != set(_DORMANT_SCAFFOLD_EXACT_CHECKS):
+        problems.append(
+            f'CHECK name inventory mismatch: expected {sorted(_DORMANT_SCAFFOLD_EXACT_CHECKS)}, '
+            f'found {sorted(found_names)}')
+    for name, expected_expression in _DORMANT_SCAFFOLD_EXACT_CHECKS.items():
+        body = _extract_balanced(table_sql, f'{name} CHECK (')
+        if body is None:
+            # Tolerate spacing variations in the stored rendering.
+            body = _extract_balanced(table_sql, f'{name} CHECK(')
+        if body is None:
+            problems.append(f'{name} CHECK expression not found')
+            continue
+        if _collapse_ws(body) != _collapse_ws(expected_expression):
+            problems.append(f'{name} CHECK expression modified')
+    return problems
 
 
 class Database:
@@ -254,6 +442,7 @@ class Database:
                     )
 
                 self._verify_c2_triggers(connection)
+                self._verify_dormant_activation_scaffold(connection)
 
     @staticmethod
     def _verify_c2_triggers(connection) -> None:
@@ -297,6 +486,150 @@ class Database:
                 "with an explicit, operator-reviewed migration; startup never "
                 "changes the schema."
             )
+
+    @staticmethod
+    def _verify_dormant_activation_scaffold(connection) -> None:
+        """Fail closed unless the dormant A1 scaffold is exactly as seeded.
+
+        Runs only for sqlite. This is a bounded, exact verification of the
+        reviewed dormant scaffold; it never repairs or modifies the database.
+        It checks, independently of any other verifier:
+
+        * the exact activation-object inventory — precisely one object whose
+          name touches the activation vocabulary (``a3_activation_state``, a
+          table) and nothing else on or under it (no extra index, view,
+          trigger or table);
+        * the exact complete stored CREATE TABLE definition — a
+          literal-preserving exact comparison against the pinned reviewed
+          baseline captured from the reviewed migration (A14-R2-01);
+        * the exact column inventory in ordinal order — names, stored
+          declared types, nullability, defaults and the primary key — via
+          ``PRAGMA table_info`` compared as exact tuples, plus absence of any
+          user index or foreign key on the table;
+        * the complete CHECK inventory — exactly the four named constraints,
+          no unnamed checks, no extras. Every named check's expression is
+          extracted by balanced-paren scan and compared (whitespace-normalized,
+          case- and literal-exact) with the reviewed expression, so the same
+          name with a modified expression refuses, exactly as a removed or
+          extra check does. This is deliberately not substring matching on
+          constraint names and is independent of any SQLAlchemy rendering;
+        * the exact untampered seeded DISABLED singleton row;
+        * the exact reviewed trigger inventory: precisely the 29 integrated
+          triggers. Comparison is whitespace-normalized SQL equality (single-
+          spaced) for every trigger — this detects missing and modified
+          definitions but is deliberately not byte-literal, because stored
+          ``sqlite_master.sql`` text carries driver formatting. The barrier
+          ``tr_result_insert_forbidden`` is in addition pinned byte-exactly in
+          the A1.4 invariant suites (``test_a1_4_revision08_invariants`` and
+          ``test_a1_4_dormant_scaffold``) and must remain so downstream of any
+          head; any extra trigger refuses startup here.
+
+        Reachability semantics (A14-R1-02): this verifier does NOT and cannot
+        make ACTIVE/REVOKED-shaped rows structurally impossible — the reviewed
+        DDL admits exactly the structural vocabulary (state set, per-state
+        nullability/epoch rule). The enforcement at this checkpoint is (a) no
+        application code path reads or writes ``a3_activation_state`` (search:
+        no readers or mutators exist in the repository outside the migration,
+        this verifier and the ORM mirror), (b) this fail-closed refusal of any
+        row other than the seeded DISABLED singleton, and (c) no activation
+        endpoint, startup logic or environment switch of any kind. ACTIVE or
+        REVOKED are therefore not reachable through any reviewed path; they
+        are not structurally unrepresentable, and nothing here may be read as
+        a database-level impossibility claim.
+
+        Refuses without repair: any deviation raises RuntimeError listing the
+        problems. Startup never changes the schema; nothing is activated.
+        """
+        from ..term1.triggers import C2_TRIGGER_DEFINITIONS, normalize_trigger_sql
+        from ..term1_c2_documents.triggers import (
+            ASSESSMENT_SCOPE_TRIGGER_OVERRIDE,
+            ATTEMPT_INSERT_TRIGGER_OVERRIDE,
+            DOCUMENT_TRIGGER_DEFINITIONS,
+        )
+
+        expected_triggers = {**C2_TRIGGER_DEFINITIONS, **DOCUMENT_TRIGGER_DEFINITIONS}
+        expected_triggers["tr_assessment_scope_insert"] = ASSESSMENT_SCOPE_TRIGGER_OVERRIDE
+        expected_triggers["tr_attempt_insert_guard"] = ATTEMPT_INSERT_TRIGGER_OVERRIDE
+
+        problems: list[str] = []
+
+        # --- exact activation-object inventory -------------------------------
+        sqlite_master = [
+            (str(row[0]), str(row[1]), str(row[2]))
+            for row in connection.exec_driver_sql(
+                "SELECT name, type, COALESCE(tbl_name, '') FROM sqlite_master"
+            ).fetchall()
+        ]
+        activation_objects = sorted(
+            (name, type_) for name, type_, tbl in sqlite_master
+            if 'a3_activation' in name or 'a3_activation' in tbl
+        )
+        if activation_objects != [('a3_activation_state', 'table')]:
+            problems.append(
+                f"activation objects are not exactly [a3_activation_state/table]: "
+                f"{', '.join(f'{n}/{t}' for n, t in activation_objects) or '<none>'}"
+            )
+        scaffold_children = sorted(
+            (name, type_) for name, type_, tbl in sqlite_master
+            if tbl == 'a3_activation_state' and not (name == 'a3_activation_state' and type_ == 'table')
+        )
+        if scaffold_children:
+            problems.append(
+                "unexpected child objects on a3_activation_state: "
+                + ', '.join(f'{n}/{t}' for n, t in scaffold_children)
+            )
+
+        table_sql = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='a3_activation_state'"
+        ).scalar_one_or_none()
+        if table_sql is not None:
+            problems.extend(
+                f"table structure deviation: {problem}"
+                for problem in _dormant_scaffold_table_problems(connection, str(table_sql))
+            )
+        else:
+            problems.append("a3_activation_state missing")
+
+        # --- exact seeded singleton -----------------------------------------
+        row = []
+        if table_sql is not None and not problems:
+            row = connection.exec_driver_sql(
+                "SELECT singleton, state, grant_id, grant_sha256, revocation_epoch, "
+                "reviewed_commit, reviewed_tree, deployment_id, created_at, updated_at "
+                "FROM a3_activation_state"
+            ).fetchall()
+            if (len(row) != 1 or tuple(row[0]) != (
+                    1, 'DISABLED', None, None, 0, None, None, None,
+                    '1970-01-01T00:00:00Z', '1970-01-01T00:00:00Z')):
+                problems.append(
+                    "activation scaffold row is not the untampered seeded DISABLED row")
+
+        # --- exact trigger inventory -----------------------------------------
+        actual_triggers = {
+            str(row[0]): normalize_trigger_sql(str(row[1] or ''))
+            for row in connection.exec_driver_sql(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        missing = sorted(set(expected_triggers) - set(actual_triggers))
+        if missing:
+            problems.append(f"expected triggers missing: {', '.join(missing)}")
+        for name in sorted(set(expected_triggers) & set(actual_triggers)):
+            if actual_triggers[name] != normalize_trigger_sql(expected_triggers[name]):
+                problems.append(f"trigger modified: {name}")
+        extra = sorted(set(actual_triggers) - set(expected_triggers))
+        if extra:
+            problems.append(f"unexpected triggers: {', '.join(extra)}")
+
+        if problems:
+            details = '; '.join(problems)
+            raise RuntimeError(
+                "Database A1 dormant-scaffold verification failed "
+                f"({details}). Restore a verified backup or repair the schema "
+                "with an explicit, operator-reviewed migration; startup never "
+                "changes the schema and nothing is activated."
+            )
+
 
     def dispose(self) -> None:
         self.engine.dispose()

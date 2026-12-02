@@ -790,6 +790,56 @@ class InferenceAttempt(Base):
     completed_at: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
+class A3ActivationState(Base):
+    """A1 dormant activation-state scaffold.
+
+    Present from revision ``20261201_09``. Exactly one row exists and it is
+    ``DISABLED``; a live activation would require the separately authorized
+    A1-activation path (Ed25519 grant under an external high-water witness),
+    which is not implemented and is not authorized in this checkpoint. This
+    table grants no capability by itself and has no readers or writers outside
+    the migration and schema verification.
+
+    Structural vocabulary vs reachability: this model (like the reviewed DDL)
+    admits ``ACTIVE``/``REVOKED``-shaped rows; they are not structurally
+    impossible and no impossibility claim is made. They are unreachable
+    through any reviewed path — no reader or mutator exists, startup schema
+    verification fails closed on any non-seeded row, and no endpoint, startup
+    logic, environment variable or flag can move the state. Any future
+    mutation barrier is a separately reviewed instrument and does not exist
+    here.
+    """
+
+    __tablename__ = "a3_activation_state"
+    __table_args__ = (
+        CheckConstraint("singleton = 1", name="ck_a3_activation_state_singleton"),
+        CheckConstraint(
+            "state IN ('DISABLED','ACTIVE','REVOKED')", name="ck_a3_activation_state_state"),
+        CheckConstraint("revocation_epoch >= 0", name="ck_a3_activation_state_epoch"),
+        CheckConstraint(
+            "(state = 'DISABLED' AND grant_id IS NULL AND grant_sha256 IS NULL "
+            " AND reviewed_commit IS NULL AND reviewed_tree IS NULL "
+            " AND deployment_id IS NULL AND revocation_epoch = 0)"
+            " OR "
+            "(state IN ('ACTIVE','REVOKED') AND grant_id IS NOT NULL "
+            " AND grant_sha256 IS NOT NULL AND reviewed_commit IS NOT NULL "
+            " AND reviewed_tree IS NOT NULL AND deployment_id IS NOT NULL)",
+            name="ck_a3_activation_state_consistency"),
+    )
+
+    singleton: Mapped[int] = mapped_column(Integer, primary_key=True)
+    state: Mapped[str] = mapped_column(String(8), nullable=False)
+    grant_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    grant_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    revocation_epoch: Mapped[int] = mapped_column(Integer, nullable=False,
+                                                  server_default="0")
+    reviewed_commit: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reviewed_tree: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    deployment_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False)
+    updated_at: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
 class InferenceResult(Base):
     """Append-only immutable C2 result record (created only after A3)."""
 
