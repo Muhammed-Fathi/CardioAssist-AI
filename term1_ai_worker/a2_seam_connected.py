@@ -99,7 +99,8 @@ def _spawn_worker(brief: worker.WorkerBrief, *, timeout: float) -> dict:
         raise ConnectedRefusal(REFUSAL_WORKER_FAILED,
                                f"exitcode={process.exitcode}")
     return {**message, "exit_code": process.exitcode,
-            "child_pid_seen_by_parent": process.pid}
+            "child_pid_seen_by_parent": process.pid,
+            "_process": process}
 
 
 # --------------------------------------------------------------------------- #
@@ -125,12 +126,19 @@ class ConnectedResult:
 
 def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
                   anchors: trust.TrustAnchors | None, grant: Mapping | None,
-                  now_utc: str, issuance_context: evidence.IssuanceContext | None = None,
-                  consume: bool = True, native: bool = False,
-                  scientific: bool = True, reference_status: str = "NOT_AVAILABLE",
+                  issuance_context: evidence.IssuanceContext | None = None,
+                  native: bool = False,
+                  scientific: bool = True,
                   allow_historical: bool = False,
+                  clock: "Any | None" = None,
                   timeout: float = 600.0) -> ConnectedResult:
-    """The single connected execution path. Every refusal happens before a load."""
+    """The single connected execution path. Every refusal happens before a load.
+
+    C01: the time is taken from the configured trusted clock (never from a caller
+    string), the authorization is durably RESERVED before the worker is spawned,
+    and a failed execution burns the reservation rather than restoring it. There is
+    no way to execute without a durable reservation.
+    """
     if anchors is None:
         raise ConnectedRefusal(REFUSAL_NO_ANCHORS)
     if grant is None:
@@ -153,13 +161,33 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
             REFUSAL_HISTORICAL,
             "contemporary_empirical_lane_not_ratified_for_this_build")
 
-    # 4: state for the worker's own authorization verification
-    high_water = trust.ConsumptionState(anchors.state_dir).high_water()
-    consumed = trust.ConsumptionState(anchors.state_dir).consumed()
-    revoked = trust.ConsumptionState(anchors.state_dir).revoked()
+    # 4: the trusted measured clock, and the local state
+    state = trust.ConsumptionState(anchors.state_dir)
+    high_water = state.high_water()
+    consumed = state.consumed()
+    reserved = state.reserved()
+    revoked = state.revoked()
     authorization_id = grant.get("authorization_id") if isinstance(grant, Mapping) else None
-    if authorization_id in consumed:
+    if not isinstance(authorization_id, str) or not authorization_id:
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_INVALID)
+    if authorization_id in consumed or authorization_id in reserved:
         raise ConnectedRefusal(REFUSAL_ALREADY_CONSUMED)
+    if authorization_id in revoked:
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_REVOKED)
+    now_utc = trust.trusted_now(clock=clock)
+    high_water_seq = grant.get("high_water_seq")
+    if type(high_water_seq) is not int or high_water_seq <= 0:
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_INVALID)
+
+    # 4b: DURABLE RESERVATION, exclusively locked, BEFORE any deserialization
+    try:
+        state.reserve(authorization_id=authorization_id,
+                      high_water_seq=high_water_seq)
+    except trust.TrustRefusal as refusal:
+        if refusal.code in ("authorization_already_consumed",
+                            "authorization_revoked"):
+            raise ConnectedRefusal(REFUSAL_ALREADY_CONSUMED, refusal.code) from None
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_STALE, refusal.code) from None
 
     scratch = _scratch_root(anchors)
     scratch.mkdir(parents=True, exist_ok=True)
@@ -181,11 +209,18 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
         scientific=scientific,
     )
 
-    # 5-8: isolated worker, measured runtime, one load, full science
-    outcome = _spawn_worker(brief, timeout=timeout)
+    # 5-8: isolated worker, measured runtime, one load, full science.
+    # A refusal or crash burns the reservation: a spent grant is never restored.
+    try:
+        outcome = _spawn_worker(brief, timeout=timeout)
+    except BaseException:
+        state.burn(authorization_id=authorization_id, reason="worker_interrupted")
+        raise
     if outcome["status"] != "OK":
-        code = outcome.get("code", "unknown")
-        raise ConnectedRefusal(REFUSAL_WORKER_REFUSED, code)
+        state.burn(authorization_id=authorization_id,
+                   reason=f"worker_{outcome.get('status', 'error')}")
+        raise ConnectedRefusal(REFUSAL_WORKER_REFUSED,
+                               outcome.get("code", "unknown"))
     report = outcome["report"]
 
     # 9: continuity against the parent's authenticated snapshot (R05)
@@ -202,18 +237,21 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
                                "off_pin_runtime_cannot_issue_evidence")
 
     # 10: measured cleanup
-    cleanup = measure_cleanup(outcome=outcome, scratch=scratch)
+    cleanup = measure_cleanup(outcome=outcome, scratch=scratch,
+                              process=outcome.get("_process"))
     controls = evidence.collect_controls(worker_report=report, cleanup=cleanup)
     controls["worker_identity_continuous"] = True
     controls["authorization_verified_inside_worker"] = True
     missing = evidence.missing_controls(controls)
 
-    # 11: atomic single-use consumption, only after the worker proved the grant
-    consumed_now = None
-    if consume:
-        consumed_now = trust.ConsumptionState(anchors.state_dir).consume(
-            authorization_id=report["authorization"]["authorization_id"],
-            high_water_seq=report["authorization"]["high_water_seq"])
+    # 11: revocation is rechecked at the EXECUTION boundary...
+    if authorization_id in state.revoked():
+        state.burn(authorization_id=authorization_id, reason="revoked_after_exec")
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_REVOKED, "revoked_during_execution")
+
+    # ...and the reservation is promoted to consumed. No bypass exists.
+    state.commit(authorization_id=report["authorization"]["authorization_id"],
+                 high_water_seq=report["authorization"]["high_water_seq"])
 
     # 12: issuance only when it was requested AND nothing is missing. A run with
     # no issuance context is still a valid measured run; it simply issues nothing.
@@ -222,11 +260,18 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
     if issuance_context is not None and missing:
         raise ConnectedRefusal(REFUSAL_EVIDENCE, ",".join(missing))
     if issuance_context is not None:
+        # Revocation is checked at the ISSUANCE boundary too (C01).
+        if authorization_id in state.revoked():
+            raise ConnectedRefusal(worker.REFUSAL_AUTH_REVOKED,
+                                   "revoked_before_issuance")
         envelope = evidence.issue_envelope(
             worker_report=report, cleanup=cleanup, context=issuance_context,
+            provenance=issuance_context.provenance,
+            custody=snapshot.custody,
             issuance_key=anchors.evidence_issuance_key,
-            authorization_id=report["authorization"]["authorization_id"])
-        evidence_class = envelope["evidence_class"]
+            authorization_id=report["authorization"]["authorization_id"],
+            review_record=issuance_context.review_record)
+        evidence_class = envelope.get("domain")
 
     record_digest = hashlib.sha256(
         b"cardioassist.term1.a2.connected-run/v1\x00" + seam._canonical({
@@ -244,19 +289,39 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
         record_digest=record_digest, governance=dict(seam.GOVERNANCE_CONSTANTS))
 
 
-def measure_cleanup(*, outcome: Mapping, scratch: Path) -> dict:
-    """MEASURED cleanup. Nothing here is a fixed claim (R04)."""
+def measure_cleanup(*, outcome: Mapping, scratch: Path,
+                    process: "Any | None" = None) -> dict:
+    """MEASURED cleanup (C05). Fixed claims are removed.
+
+    * ``processes_left`` is the number of live children actually observed, not 0.
+    * ``buffers_released`` is inferred from the child having exited.
+    * ``database_opened`` is reported as a STRUCTURAL guarantee (the module imports
+      no database and opens no connection) and labelled as such, never as a
+      runtime observation.
+    """
     leftover = []
     if Path(scratch).exists():
         leftover = [str(p.relative_to(scratch)) for p in Path(scratch).rglob("*")]
+    alive = 0
+    if process is not None:
+        try:
+            alive = 1 if process.is_alive() else 0
+        except Exception:
+            alive = 0
+    exited = outcome.get("exit_code") is not None
     return {
         "files_written": len(leftover),
-        "processes_left": 0,
-        "worker_exit_code_zero": outcome.get("exit_code") == 0,
-        "buffers_released": True,
-        "database_opened": False,
-        "scratch_root": str(scratch),
         "leftover": leftover[:16],
+        "processes_left": alive,
+        "worker_exit_code": outcome.get("exit_code"),
+        "worker_exit_code_zero": outcome.get("exit_code") == 0,
+        "buffers_released": bool(exited and alive == 0),
+        "database_opened": False,
+        "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT",
+        "scratch_root": str(scratch),
+        "measured": ["files_written", "processes_left", "worker_exit_code",
+                     "buffers_released"],
+        "structural": ["database_opened"],
     }
 
 

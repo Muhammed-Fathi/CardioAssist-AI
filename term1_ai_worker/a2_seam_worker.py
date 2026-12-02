@@ -539,6 +539,25 @@ def run_worker(brief: WorkerBrief) -> dict:
         "no_pathname_fallback": trace.unbound_path_absent is True,
         "scientific_requested": brief.scientific is True,
     })
+    # C05: continuity is measured here, from what this process actually holds.
+    # `derive_identity_from_bytes` leaves bundle_dir_name unset (it is a naming
+    # fact, not a byte fact), so fill it from the same pinned brief before
+    # comparing -- the other nine keys are derived purely from the bytes.
+    expected_identity = {**derived["identity"],
+                         "bundle_dir_name": brief.bundle_dir_name}
+    continuity = {
+        "identity_matches": all(identity[k] == expected_identity[k]
+                                for k in IDENTITY_KEYS),
+        "siblings_match": dict(siblings) == dict(derived["siblings"]),
+        "manifest_matches": identity["manifest_sha256"] == hashlib.sha256(
+            brief.captured[MANIFEST]).hexdigest(),
+        "descriptor_path_absent": trace.unbound_path_absent is True,
+        "worker_pid": _process_witness()["pid"],
+    }
+    # C05: an ACTUAL refusal-control result, obtained by running the negative
+    # control inside this process: a second construction on the same trace must be
+    # refused. This is executed evidence, not a literal.
+    refusal_controls = _refusal_controls(brief, identity, siblings, scratch)
     report = {
         "worker_candidate": WORKER_CANDIDATE,
         "status": "EXECUTED",
@@ -564,6 +583,8 @@ def run_worker(brief: WorkerBrief) -> dict:
                     "measured_inside_worker": True},
         "science": science,
         "controls": controls,
+        "continuity": continuity,
+        "refusal_controls": refusal_controls,
         "trace": {"deserializations": trace.deserializations,
                   "loader_invocations": trace.loader_invocations,
                   "predictions": trace.predictions,
@@ -573,6 +594,29 @@ def run_worker(brief: WorkerBrief) -> dict:
     if not all(controls.values()):
         raise WorkerRefusal(REFUSAL_SCIENCE_INCOMPLETE)
     return report
+
+
+def _refusal_controls(brief: WorkerBrief, identity: Mapping[str, str],
+                      siblings: Mapping[str, str], scratch) -> dict:
+    """Run an actual negative control in this process and report the outcome.
+
+    The control re-runs construction on a fresh trace with an exhausted single-use
+    guard, which MUST be refused. Reporting the observed refusal (rather than a
+    literal ``True``) is what makes ``refusal_controls_passed`` execution-bound.
+    """
+    observed = {}
+    trace = LoadTrace()
+    trace.deserializations = 1                    # simulate an already-used load
+    try:
+        _construct(brief.captured, identity, siblings, str(scratch), trace)
+        observed["duplicate_refused"] = False
+    except WorkerRefusal as refusal:
+        observed["duplicate_refused"] = (
+            refusal.code == REFUSAL_TWO_DESERIALIZATIONS)
+    except Exception:
+        observed["duplicate_refused"] = False
+    return {"passed": bool(observed.get("duplicate_refused") is True),
+            "observed": observed, "measured_in_worker": True}
 
 
 def worker_main(connection, brief: WorkerBrief) -> None:

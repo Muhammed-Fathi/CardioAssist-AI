@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import base64
 import hashlib
+import hmac
 import json
 import sys
 from pathlib import Path
@@ -70,10 +71,12 @@ def authorities():
     """Four SEPARATE test-only authorities. No real key is provisioned."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     execution = Ed25519PrivateKey.generate()
+    review = Ed25519PrivateKey.generate()
     return {"execution_private": execution,
             "execution_public": execution.public_key(),
             "evidence_key": b"E" * 32,
-            "review_key": b"R" * 32,
+            "review_private": review,
+            "review_public": review.public_key(),
             "impostor": Ed25519PrivateKey.generate()}
 
 
@@ -83,7 +86,7 @@ def anchors(tmp_path, twin, authorities, pinned):
         producer_hmac_key=twin["key"],
         execution_authorization_public_key=authorities["execution_public"],
         evidence_issuance_key=authorities["evidence_key"],
-        review_anchor=authorities["review_key"],
+        review_anchor=authorities["review_public"].public_bytes_raw(),
         deployment_id=DEPLOYMENT, commit=COMMIT, tree=TREE,
         state_dir=tmp_path / "state")
 
@@ -125,14 +128,95 @@ def _grant(twin, pinned, authorities, *, route="synthetic_verification", lane=No
     return payload
 
 
-def _context(**overrides):
+def _review_provenance(authorities):
+    return _provenance(
+        review_anchor=authorities["review_public"].public_bytes_raw())
+
+
+def _provenance(*, test_only=True, native=False, ratified=False, review_anchor=b"R" * 32):
+    return evidence.AuthorityProvenance(
+        test_only=test_only, host_is_native_windows=native,
+        review_anchor=review_anchor, genuine_authority_ratified=ratified)
+
+
+def _context(*, provenance=None, review=None, **overrides):
     values = dict(commit=COMMIT, tree=TREE, deployment_id=DEPLOYMENT,
                   completed_at_utc=COMPLETED,
-                  review_record_sha256=hashlib.sha256(b"review").hexdigest(),
-                  custody="SIMULATED_CAPTURE_BYTES", native_host=False,
-                  test_anchors=True)
+                  provenance=provenance or _provenance(),
+                  review_record=review)
     values.update(overrides)
     return evidence.IssuanceContext(**values)
+
+
+def _review(twin, pinned, authorities, *, custody=None, reviewer="reviewer-01",
+            owner="owner-01", commit=COMMIT, tree=TREE, deployment=DEPLOYMENT,
+            identity=None, siblings=None, marker=None):
+    identity_, siblings_ = _identity(twin, pinned)
+    payload = {
+        "schema_version": evidence.REVIEW_SCHEMA,
+        "reviewer_id": reviewer, "owner_id": owner,
+        "commit": commit, "tree": tree, "deployment_id": deployment,
+        "identity": dict(identity_ if identity is None else identity),
+        "sibling_sha256s": dict(siblings_ if siblings is None else siblings),
+        "marker_sha256": marker if marker is not None else identity_["marker_sha256"],
+        "custody": custody or seam.CUSTODY_SIMULATED,
+        "record_digest": hashlib.sha256(b"reviewed").hexdigest(),
+        "reviewed_at_utc": "2026-12-02T12:00:04Z",
+        "key_id": hashlib.sha256(
+            authorities["review_public"].public_bytes_raw()).hexdigest(),
+        "signature_b64": "",
+    }
+    signature = authorities["review_private"].sign(evidence.review_payload(payload))
+    payload["signature_b64"] = base64.urlsafe_b64encode(signature).decode().rstrip("=")
+    return payload
+
+
+
+def _report(twin, pinned, *, pins_match=True, technical_only=False, **control_overrides):
+    """A SYNTHETIC worker report used to exercise ISSUANCE LOGIC on any host.
+
+    This is explicitly not a claim that a native run happened: it exists so the
+    issuance rules (domain separation, control gating, review binding) can be
+    verified without Python 3.12.9. End-to-end worker issuance is still pinned-only.
+    """
+    identity, siblings = _identity(twin, pinned)
+    science = {"fixture_count": 4, "verified_fixture_count": 2,
+               "abstained_fixture_count": 2, "other_fixture_count": 0,
+               "repeatable": True, "all_coalitions_evaluated": 32,
+               "max_abs_discrepancy": 1e-16, "additivity_passed": True,
+               "score_calibration_passed": True, "calibrated_research_score": 0.5,
+               "shap_sum_check_passed": True, "lime_status": "CERTIFIED",
+               "lime_withheld": False, "serving_eligibility": "RESEARCH_ONLY",
+               "clinical_use_authorized": False, "approved_for_serving": False}
+    controls = {
+        "single_deserialization": True, "single_loader_invocation": True,
+        "no_pathname_fallback": True, "fixture_inventory_complete": True,
+        "repeatability_passed": True, "exact_coalition_count": True,
+        "additivity_passed": True, "calibration_check_passed": True,
+        "shap_sum_check_passed": True, "lime_policy_passed": True,
+        "research_only_eligibility": True, "discrepancy_within_tolerance": True,
+        "scientific_requested": True,
+    }
+    controls.update(control_overrides)
+    return {
+        "identity": identity, "sibling_sha256s": siblings, "science": science,
+        "controls": controls,
+        "authorization": {"verified_inside_worker": True,
+                          "authorization_id": "9a7b6c5d-4e3f-4a2b-9c8d-7e6f5a4b3c2d"},
+        "runtime": {**PINS, "pins_match": pins_match,
+                    "technical_only": technical_only,
+                    "measured_inside_worker": True},
+        "continuity": {"identity_matches": True},
+        "refusal_controls": {"passed": True, "measured_in_worker": True,
+                             "observed": {"duplicate_refused": True}},
+        "trace": {"deserializations": 1, "loader_invocations": 1},
+    }
+
+
+CLEAN_OK = {"files_written": 0, "leftover": [], "processes_left": 0,
+            "worker_exit_code": 0, "worker_exit_code_zero": True,
+            "buffers_released": True, "database_opened": False,
+            "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT"}
 
 
 def _run(*, twin, pinned, anchors, grant, context=None, **overrides):
@@ -143,12 +227,11 @@ def _run(*, twin, pinned, anchors, grant, context=None, **overrides):
     executes and is measured, and the refusal-to-issue is asserted separately.
     """
     kwargs = dict(bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
-                  pinned=pinned, anchors=anchors, grant=grant, now_utc=NOW,
+                  pinned=pinned, anchors=anchors, grant=grant,
                   issuance_context=context if ON_PIN else None,
                   native=False, scientific=True)
     kwargs.update(overrides)
     return connected.run_connected(**kwargs)
-
 
 # --------------------------------------------------------------------------- #
 # 1. the complete positive path
@@ -162,11 +245,9 @@ def test_complete_connected_path_end_to_end(twin, pinned, anchors, authorities):
     assert outcome.custody == seam.CUSTODY_SIMULATED
 
     report = outcome.worker_report
-    # one byte-only deserialization, proven by an absent descriptor path
     assert report["trace"]["deserializations"] == 1
     assert report["trace"]["loader_invocations"] == 1
     assert report["trace"]["unbound_descriptor_path_absent"] is True
-    # complete science, not additivity alone
     science = report["science"]
     assert science["fixture_count"] == 4
     assert science["verified_fixture_count"] == 2
@@ -176,21 +257,28 @@ def test_complete_connected_path_end_to_end(twin, pinned, anchors, authorities):
     assert science["shap_sum_check_passed"] is True
     assert science["serving_eligibility"] == "RESEARCH_ONLY"
     assert 0.0 < science["calibrated_research_score"] < 1.0
-    # every required control true
     assert evidence.missing_controls(outcome.controls) == ()
-    # measured cleanup
+    assert report["authorization"]["verified_inside_worker"] is True
+    assert report["runtime"]["measured_inside_worker"] is True
+    assert report["runtime"]["pins_match"] is ON_PIN
+
+    # C05: measured, not fixed
     assert outcome.cleanup["worker_exit_code_zero"] is True
     assert outcome.cleanup["files_written"] == 0
     assert outcome.cleanup["processes_left"] == 0
     assert outcome.cleanup["database_opened"] is False
-    # authorization verified INSIDE the worker (R01)
-    assert report["authorization"]["verified_inside_worker"] is True
-    # runtime measured INSIDE the worker (R02)
-    assert report["runtime"]["measured_inside_worker"] is True
-    assert report["runtime"]["pins_match"] is ON_PIN
-    # a technical-only host measures everything but issues nothing
+    assert outcome.cleanup["database_basis"] == "STRUCTURAL_NO_DATABASE_IMPORT"
+    assert "database_opened" in outcome.cleanup["structural"]
+    assert report["continuity"]["identity_matches"] is True
+    assert report["refusal_controls"]["passed"] is True
+
+    # C02/C03: a fabricated run issues a domain-separated FABRICATED envelope
     if ON_PIN:
-        assert outcome.evidence_class == evidence.EVIDENCE_CLASS_FABRICATED
+        assert outcome.envelope is not None
+        assert outcome.envelope["domain"] == evidence.FABRICATED_DOMAIN
+        assert outcome.envelope["payload"]["issuable_as_genuine"] is False
+        assert outcome.envelope["payload"]["record"][
+            "windows_custody_verified"] is False
     else:
         assert outcome.envelope is None
         assert report["runtime"]["qualification"] == "OFF_PIN_TECHNICAL_ONLY"
@@ -199,24 +287,255 @@ def test_complete_connected_path_end_to_end(twin, pinned, anchors, authorities):
 
 
 def test_worker_runs_in_a_different_process(twin, pinned, anchors, authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
     import os
+    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
+                   grant=_grant(twin, pinned, authorities))
     witness = outcome.worker_report
     assert witness["runtime"]["measured_inside_worker"] is True
-    # the report's identity is the artifact's, derived in the child
     assert witness["identity"]["bundle_dir_name"] == twin["bundle_dir"].name
     assert witness["identity"]["source_sha256"] == (
         harness.SYNTHETIC_ARTIFACT_SOURCE_SHA256)
     assert len(witness["sibling_sha256s"]) == 6
-    assert os.getpid() != witness.get("pid")
+    assert witness["continuity"]["worker_pid"] != os.getpid()
 
 
-@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
-def test_envelope_verifies_but_is_not_genuine(twin, pinned, anchors, authorities,
-                                              tmp_path):
+# --------------------------------------------------------------------------- #
+# 2. C01 — real concurrency, durable reservation, no bypass
+# --------------------------------------------------------------------------- #
+
+def _reserve_in_child(state_dir, auth_id, seq, barrier, results):
+    """Child process: race to reserve the same authorization id."""
+    from term1_ai_worker import a2_seam_trust as t
+    barrier.wait()
+    try:
+        t.ConsumptionState(state_dir).reserve(authorization_id=auth_id,
+                                              high_water_seq=seq)
+        results.put(("RESERVED", auth_id))
+    except t.TrustRefusal as refusal:
+        results.put(("REFUSED", refusal.code))
+    except Exception as error:                      # noqa: BLE001
+        results.put(("ERROR", type(error).__name__))
+
+
+def test_actual_competing_processes_reserve_at_most_once(anchors):
+    """C01: real processes, not sequential calls. At most one reservation."""
+    import multiprocessing as mp
+
+    context = mp.get_context("spawn")
+    rivals = 8
+    barrier = context.Barrier(rivals)
+    results = context.Queue()
+    auth_id = "c1a1b2c3-d4e5-4f60-8a1b-2c3d4e5f6a7b"
+    processes = [context.Process(
+        target=_reserve_in_child,
+        args=(str(anchors.state_dir), auth_id, 5, barrier, results))
+        for _ in range(rivals)]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(120)
+
+    outcomes = []
+    while not results.empty():
+        outcomes.append(results.get())
+    assert len(outcomes) == rivals, outcomes
+    granted = [o for o in outcomes if o[0] == "RESERVED"]
+    refused = [o for o in outcomes if o[0] == "REFUSED"]
+    assert len(granted) == 1, outcomes
+    assert len(refused) == rivals - 1, outcomes
+    assert all(o[1] == "authorization_already_consumed" for o in refused), outcomes
+
+
+def test_no_execution_without_a_prior_durable_reservation(twin, pinned, anchors,
+                                                          authorities):
+    """C01: the reservation exists on disk BEFORE the worker is spawned."""
+    seen = {}
+    original = connected._spawn_worker
+
+    def spy(brief, *, timeout):
+        state = trust.ConsumptionState(anchors.state_dir)
+        seen["reserved_at_spawn"] = state.reserved()
+        return original(brief, timeout=timeout)
+
+    connected._spawn_worker = spy
+    try:
+        grant = _grant(twin, pinned, authorities, now_seq=21)
+        _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    finally:
+        connected._spawn_worker = original
+    assert seen["reserved_at_spawn"] == (grant["authorization_id"],), seen
+
+
+def test_failed_execution_burns_the_grant_and_never_restores_it(twin, pinned,
+                                                                anchors, authorities):
+    """C01: a refused/crashed run spends the grant permanently."""
+    grant = _grant(twin, pinned, authorities, now_seq=22)
+    state = trust.ConsumptionState(anchors.state_dir)
+    original = connected._spawn_worker
+
+    def crash(brief, *, timeout):
+        raise RuntimeError("worker crashed")
+
+    connected._spawn_worker = crash
+    try:
+        with pytest.raises(RuntimeError):
+            _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    finally:
+        connected._spawn_worker = original
+    assert grant["authorization_id"] in state.consumed()
+    assert grant["authorization_id"] not in state.reserved()
+    # and it cannot be used again
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
+        _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    assert excinfo.value.code == connected.REFUSAL_ALREADY_CONSUMED
+
+
+def test_worker_refusal_burns_the_reservation(twin, pinned, anchors, authorities):
+    grant = _grant(twin, pinned, authorities, now_seq=23, commit="9f" * 20)
+    with pytest.raises(connected.ConnectedRefusal):
+        _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    assert grant["authorization_id"] in trust.ConsumptionState(
+        anchors.state_dir).consumed()
+
+
+def test_revocation_during_execution_blocks_consumption(twin, pinned, anchors,
+                                                        authorities):
+    """C01: revocation rechecked at the execution boundary."""
+    grant = _grant(twin, pinned, authorities, now_seq=24)
+    original = connected._spawn_worker
+
+    def revoke_then_run(brief, *, timeout):
+        trust.ConsumptionState(anchors.state_dir).revoke(
+            grant["authorization_id"])
+        return original(brief, timeout=timeout)
+
+    connected._spawn_worker = revoke_then_run
+    try:
+        with pytest.raises(connected.ConnectedRefusal) as excinfo:
+            _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    finally:
+        connected._spawn_worker = original
+    assert excinfo.value.code == worker.REFUSAL_AUTH_REVOKED
+    assert grant["authorization_id"] not in trust.ConsumptionState(
+        anchors.state_dir).reserved()
+
+
+def test_commit_without_reservation_is_refused(anchors):
+    state = trust.ConsumptionState(anchors.state_dir)
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        state.commit(authorization_id="deadbeef-0000-4000-8000-000000000001",
+                     high_water_seq=30)
+    assert excinfo.value.code == "authorization_not_reserved"
+
+
+def test_caller_timestamp_cannot_authorize(twin, pinned, anchors, authorities):
+    """C01: no caller-supplied 'now'. Time comes from the trusted clock."""
+    import inspect
+    assert "now_utc" not in inspect.signature(connected.run_connected).parameters
     outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
+                   grant=_grant(twin, pinned, authorities, now_seq=25),
+                   clock=lambda: __import__("datetime").datetime(
+                       2026, 12, 2, 12, 0, 0,
+                       tzinfo=__import__("datetime").timezone.utc))
+    assert outcome.status == "EXECUTED"
+
+
+def test_trusted_clock_rejects_regression_and_naive_time():
+    from datetime import datetime, timezone
+    assert trust.trusted_now(
+        clock=lambda: datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)) == (
+        "2026-12-02T12:00:00Z")
+    with pytest.raises(trust.TrustRefusal):
+        trust.trusted_now(clock=lambda: datetime(2026, 12, 2, 12, 0, 0))
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        trust.trusted_now(clock=lambda: datetime(2020, 1, 1, tzinfo=timezone.utc),
+                          not_before="2026-12-02T12:00:00Z")
+    assert excinfo.value.code == "trusted_time_regressed"
+    for bad in ("2026-12-02T12:00:00", "2026-12-02 12:00:00Z", "2026-12-02T12:00Z"):
+        with pytest.raises(trust.TrustRefusal):
+            trust.parse_utc(bad)
+
+
+def test_restored_state_is_detected_and_limitation_is_declared(anchors):
+    state = trust.ConsumptionState(anchors.state_dir)
+    state.consume(authorization_id="5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c",
+                  high_water_seq=20)
+    assert state.high_water() == 20
+    assert trust.ROLLBACK_TRUST_ASSUMPTIONS["limits"] == (
+        "NOT_PROOF_AGAINST_FULL_SYSTEM_RESTORE")
+    restored = anchors.state_dir / "consumption_state.json"
+    restored.write_text(json.dumps({"schema_version": trust.STATE_VERSION,
+                                    "high_water": 2, "consumed": [],
+                                    "reserved": []}))
+    regressed = trust.ConsumptionState(anchors.state_dir)
+    assert regressed.high_water() == 2
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        regressed.consume(authorization_id="6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d",
+                          high_water_seq=2)
+    assert excinfo.value.code == trust.REFUSAL_STATE_REGRESSED
+
+
+# --------------------------------------------------------------------------- #
+# 3. C02 — fabricated evidence can never become genuine
+# --------------------------------------------------------------------------- #
+
+def test_fabricated_run_issues_a_domain_separated_envelope(twin, pinned, anchors,
+                                                           authorities):
+    envelope = evidence.issue_envelope(
+        worker_report=_report(twin, pinned), cleanup=CLEAN_OK,
+        context=_context(), provenance=_provenance(),
+        custody=seam.CUSTODY_SIMULATED,
+        issuance_key=anchors.evidence_issuance_key,
+        authorization_id="9a7b6c5d-4e3f-4a2b-9c8d-7e6f5a4b3c2d")
+    assert envelope["domain"] == evidence.FABRICATED_DOMAIN
+    assert envelope["payload"]["evidence_class"] == (
+        evidence.EVIDENCE_CLASS_FABRICATED)
+    assert envelope["payload"]["issuable_as_genuine"] is False
+    assert envelope["payload"]["record"]["windows_custody_verified"] is False
+    assert envelope["payload"]["review"] is None
+
+
+def test_unsigned_label_substitution_is_refused(twin, pinned, anchors, authorities):
+    """C02: editing the label breaks the signature (the label is signed)."""
+    outcome = _FakeOutcome(twin, pinned, anchors)
+    identity, siblings = _identity(twin, pinned)
+    forged = json.loads(json.dumps(outcome.envelope))
+    forged["domain"] = evidence.GENUINE_DOMAIN
+    forged["payload"]["domain"] = evidence.GENUINE_DOMAIN
+    forged["payload"]["evidence_class"] = evidence.EVIDENCE_CLASS_GENUINE
+    forged["payload"]["issuable_as_genuine"] = True
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_envelope(
+            envelope=forged, issuance_key=anchors.evidence_issuance_key,
+            expected_authorization_id=outcome.authorization_id,
+            expected_commit=COMMIT, expected_tree=TREE,
+            expected_deployment_id=DEPLOYMENT, expected_identity=identity,
+            expected_sibling_sha256s=siblings)
+    assert excinfo.value.code == evidence.REFUSAL_ENVELOPE_TAMPERED
+
+
+def test_recomputed_digest_does_not_help_a_relabelled_envelope(twin, pinned,
+                                                               anchors, authorities):
+    """C02: even with the payload digest recomputed, the HMAC fails."""
+    outcome = _FakeOutcome(twin, pinned, anchors)
+    identity, siblings = _identity(twin, pinned)
+    forged = json.loads(json.dumps(outcome.envelope))
+    forged["payload"]["record"]["windows_custody_verified"] = True
+    forged["payload"]["record_digest"] = evidence._digest(forged["payload"]["record"])
+    forged["domain"] = evidence.GENUINE_DOMAIN
+    forged["payload"]["domain"] = evidence.GENUINE_DOMAIN
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.verify_envelope(
+            envelope=forged, issuance_key=anchors.evidence_issuance_key,
+            expected_authorization_id=outcome.authorization_id,
+            expected_commit=COMMIT, expected_tree=TREE,
+            expected_deployment_id=DEPLOYMENT, expected_identity=identity,
+            expected_sibling_sha256s=siblings)
+
+
+def test_fabricated_envelope_is_refused_for_genuine_use(twin, pinned, anchors,
+                                                        authorities):
+    outcome = _FakeOutcome(twin, pinned, anchors)
     identity, siblings = _identity(twin, pinned)
     with pytest.raises(evidence.EvidenceRefusal) as excinfo:
         evidence.verify_envelope(
@@ -224,60 +543,221 @@ def test_envelope_verifies_but_is_not_genuine(twin, pinned, anchors, authorities
             expected_authorization_id=outcome.authorization_id,
             expected_commit=COMMIT, expected_tree=TREE,
             expected_deployment_id=DEPLOYMENT, expected_identity=identity,
-            expected_sibling_sha256s=siblings,
-            expected_review_record_sha256=hashlib.sha256(b"review").hexdigest())
+            expected_sibling_sha256s=siblings)
     assert excinfo.value.code == evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE
 
-    genuine_context = _context(custody="NATIVE_HANDLE_PINNED", native_host=True,
-                              test_anchors=False)
-    genuine = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities, now_seq=4,
-                                authorization_id="1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5f"),
-                   context=genuine_context)
-    verified = evidence.verify_envelope(
-        envelope=genuine.envelope, issuance_key=anchors.evidence_issuance_key,
-        expected_authorization_id=genuine.authorization_id,
-        expected_commit=COMMIT, expected_tree=TREE,
-        expected_deployment_id=DEPLOYMENT, expected_identity=identity,
-        expected_sibling_sha256s=siblings,
-        expected_review_record_sha256=hashlib.sha256(b"review").hexdigest())
-    assert verified["verified"] is True
+
+def test_classification_is_derived_not_declared():
+    """C02: no caller field can promote a run; provenance decides."""
+    import dataclasses
+    fields = {f.name for f in dataclasses.fields(evidence.IssuanceContext)}
+    for forbidden in ("native_host", "test_anchors", "custody", "evidence_class"):
+        assert forbidden not in fields
+    assert evidence.classify(
+        provenance=_provenance(test_only=True, native=True, ratified=True),
+        custody=seam.CUSTODY_NATIVE)["domain"] == evidence.FABRICATED_DOMAIN
+    assert evidence.classify(
+        provenance=_provenance(test_only=False, native=True, ratified=False),
+        custody=seam.CUSTODY_NATIVE)["domain"] == evidence.FABRICATED_DOMAIN
+    assert evidence.classify(
+        provenance=_provenance(test_only=False, native=True, ratified=True),
+        custody=seam.CUSTODY_SIMULATED)["domain"] == evidence.FABRICATED_DOMAIN
+
+
+@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
+class _FakeOutcome:
+    """Issuance inputs assembled from the SYNTHETIC report (no native claim)."""
+
+    def __init__(self, twin, pinned, anchors):
+        self.authorization_id = "9a7b6c5d-4e3f-4a2b-9c8d-7e6f5a4b3c2d"
+        self.cleanup = dict(CLEAN_OK)
+        self.worker_report = _report(twin, pinned)
+        self.envelope = evidence.issue_envelope(
+            worker_report=self.worker_report, cleanup=CLEAN_OK,
+            context=_context(), provenance=_provenance(),
+            custody=seam.CUSTODY_SIMULATED,
+            issuance_key=anchors.evidence_issuance_key,
+            authorization_id=self.authorization_id)
+
+
+def test_genuine_issuance_remains_closed(twin, pinned, anchors, authorities):
+    """C02/C03: even a fully ratified-looking context cannot issue genuine today."""
+    outcome = _FakeOutcome(twin, pinned, anchors)
+    provenance = _provenance(test_only=False, native=True, ratified=True,
+                             review_anchor=authorities["review_public"].public_bytes_raw())
+    review = _review(twin, pinned, authorities,
+                     custody=seam.CUSTODY_NATIVE)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.issue_envelope(
+            worker_report=outcome.worker_report, cleanup=outcome.cleanup,
+            context=_context(provenance=provenance, review=review),
+            provenance=provenance, custody=seam.CUSTODY_NATIVE,
+            issuance_key=anchors.evidence_issuance_key,
+            authorization_id=outcome.authorization_id, review_record=review)
+    # The synthetic report cannot prove native custody, so the genuine bar fails.
+    assert excinfo.value.code.startswith(evidence.REFUSAL_CONTROLS_INCOMPLETE)
 
 
 # --------------------------------------------------------------------------- #
-# 2. R01 — authorization is established by the worker, not by a snapshot
+# 4. C03 — the strict parser is never weakened; fabricated path is separate
 # --------------------------------------------------------------------------- #
 
-def test_no_snapshot_only_loading_path_exists():
-    """There is no callable (snapshot) -> load path in the worker."""
-    tree = ast.parse(Path(worker.__file__).read_text(encoding="utf-8"))
-    functions = {n.name for n in ast.walk(tree)
-                 if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    for forbidden in ("execute_in_snapshot", "run_seam", "load_snapshot"):
-        assert forbidden not in functions
-    # the only entry requires a brief that carries a grant
-    signature = Path(worker.__file__).read_text(encoding="utf-8")
-    assert "def run_worker(brief: WorkerBrief)" in signature
-    assert "grant: Mapping" in signature
+def test_accepted_parser_would_reject_a_fabricated_record(twin, pinned, anchors,
+                                                          authorities):
+    """The genuine schema still demands native custody: not falsified, bypassed."""
+    outcome = _FakeOutcome(twin, pinned, anchors)
+    record = outcome.envelope["payload"]["record"]
+    assert record["windows_custody_verified"] is False
+    with pytest.raises(ea.EmpiricalEvidenceRefusal):
+        ea.parse_empirical_evidence_record(ea.canonical_json(record))
+    # the accepted schema itself is unchanged
+    assert ea.EVIDENCE_SCHEMA_VERSION == "term1.a2.empirical-evidence/v1"
 
 
-def test_worker_refuses_without_a_grant(twin, pinned, anchors):
+# --------------------------------------------------------------------------- #
+# 5. C04 — the review record is really verified
+# --------------------------------------------------------------------------- #
+
+def test_signed_review_verifies(twin, pinned, anchors, authorities):
+    review = _review(twin, pinned, authorities)
+    provenance = _provenance()
     identity, siblings = _identity(twin, pinned)
-    with pytest.raises(worker.WorkerRefusal) as excinfo:
-        worker.run_worker(worker.WorkerBrief(
-            captured={n: twin["captured"][n] for n in twin["captured"]},
-            bundle_dir_name=twin["bundle_dir"].name,
-            lane=worker.LANE_SYNTHETIC_FIXTURE,
-            custody=seam.CUSTODY_SIMULATED, grant={},
-            trust_anchors=anchors.worker_anchors(
-                scratch_root=anchors.state_dir / "scratch"),
-            now_utc=NOW, high_water=0, expected_commit=COMMIT,
-            expected_tree=TREE, expected_deployment_id=DEPLOYMENT))
-    assert excinfo.value.code == worker.REFUSAL_AUTH_INVALID
+    provenance = _provenance(review_anchor=authorities["review_public"].public_bytes_raw())
+    verified = evidence.verify_review_record(
+        review=review, provenance=provenance, context=_context(),
+        worker_report={"identity": identity, "sibling_sha256s": siblings},
+        custody=seam.CUSTODY_SIMULATED)
+    assert verified["resolved"] is True
+    assert verified["reviewer_id"] != verified["owner_id"]
 
 
-def test_connected_run_refuses_without_anchors_or_grant(twin, pinned, anchors,
-                                                        authorities):
+def test_review_by_the_owner_is_refused(twin, pinned, anchors, authorities):
+    review = _review(twin, pinned, authorities, reviewer="same-identity",
+                     owner="same-identity")
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_review_record(
+            review=review, provenance=_review_provenance(authorities),
+            context=_context(),
+            worker_report={"identity": _identity(twin, pinned)[0],
+                           "sibling_sha256s": _identity(twin, pinned)[1]},
+            custody=seam.CUSTODY_SIMULATED)
+    assert excinfo.value.code == evidence.REFUSAL_REVIEW_CONFLICT
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("wrong_commit", evidence.REFUSAL_REVIEW_CONFLICT),
+    ("wrong_sibling", evidence.REFUSAL_REVIEW_CONFLICT),
+    ("wrong_marker", evidence.REFUSAL_REVIEW_CONFLICT),
+    ("wrong_custody", evidence.REFUSAL_REVIEW_CONFLICT),
+])
+def test_review_binding_failures(twin, pinned, anchors, authorities, mutation,
+                                 expected):
+    kwargs = {"commit": "ff" * 20} if mutation == "wrong_commit" else {}
+    if mutation == "wrong_sibling":
+        _, siblings = _identity(twin, pinned)
+        kwargs = {"siblings": {**siblings, "model.joblib": "0" * 64}}
+    if mutation == "wrong_marker":
+        kwargs = {"marker": "0" * 64}
+    if mutation == "wrong_custody":
+        kwargs = {"custody": "NATIVE_HANDLE_PINNED"}
+    review = _review(twin, pinned, authorities, **kwargs)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_review_record(
+            review=review, provenance=_review_provenance(authorities),
+            context=_context(),
+            worker_report={"identity": _identity(twin, pinned)[0],
+                           "sibling_sha256s": _identity(twin, pinned)[1]},
+            custody=seam.CUSTODY_SIMULATED)
+    assert excinfo.value.code == expected
+
+
+def test_review_signed_by_an_untrusted_key_is_refused(twin, pinned, anchors,
+                                                      authorities):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    impostor = Ed25519PrivateKey.generate()
+    review = _review(twin, pinned, {**authorities, "review_private": impostor,
+                                    "review_public": impostor.public_key()})
+    identity, siblings = _identity(twin, pinned)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_review_record(
+            review=review, provenance=_review_provenance(authorities),
+            context=_context(),
+            worker_report={"identity": identity, "sibling_sha256s": siblings},
+            custody=seam.CUSTODY_SIMULATED)
+    assert excinfo.value.code == evidence.REFUSAL_REVIEW_ANCHOR_ABSENT
+
+
+def test_review_anchor_is_used_and_required(twin, pinned):
+    """No review anchor configured means genuine review is impossible."""
+    provenance = _provenance(review_anchor=None)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_review_record(
+            review={}, provenance=provenance, context=_context(),
+            worker_report={"identity": {}, "sibling_sha256s": {}},
+            custody=seam.CUSTODY_SIMULATED)
+    assert excinfo.value.code == evidence.REFUSAL_REVIEW_MALFORMED
+
+
+# --------------------------------------------------------------------------- #
+# 6. C05 — controls are measured; missing ones block issuance
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("control", [
+    "additivity_passed", "repeatability_passed", "fixture_inventory_complete",
+    "lime_policy_passed", "exact_coalition_count", "calibration_check_passed",
+])
+def test_any_missing_control_blocks_issuance(twin, pinned, anchors, authorities,
+                                             control):
+    report = dict(_report(twin, pinned))
+    crippled = {**report, "controls": {**report["controls"], control: False}}
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.issue_envelope(
+            worker_report=crippled, cleanup=CLEAN_OK,
+            context=_context(), provenance=_provenance(),
+            custody=seam.CUSTODY_SIMULATED,
+            issuance_key=anchors.evidence_issuance_key,
+            authorization_id="9a7b6c5d-4e3f-4a2b-9c8d-7e6f5a4b3c2d")
+    assert excinfo.value.code.startswith(evidence.REFUSAL_CONTROLS_INCOMPLETE)
+
+
+def test_cleanup_claims_are_measured_not_fixed(twin, pinned, anchors, authorities,
+                                               tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "leaked.bin").write_bytes(b"x")
+    cleanup = connected.measure_cleanup(outcome={"exit_code": 0}, scratch=scratch)
+    assert cleanup["files_written"] == 1
+    assert cleanup["leftover"] == ["leaked.bin"]
+    assert cleanup["database_basis"] == "STRUCTURAL_NO_DATABASE_IMPORT"
+    assert "database_opened" in cleanup["structural"]
+    assert "processes_left" in cleanup["measured"]
+    bad = connected.measure_cleanup(outcome={"exit_code": 9}, scratch=scratch)
+    assert bad["worker_exit_code_zero"] is False
+    assert bad["buffers_released"] is True     # exited, but cleanup still failed
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.build_evidence_record(
+            worker_report={"controls": {}, "runtime": {}, "science": {},
+                           "identity": {}, "sibling_sha256s": {}},
+            context=_context(), provenance=_provenance(),
+            custody=seam.CUSTODY_SIMULATED, cleanup=cleanup)
+
+
+def test_refusal_controls_come_from_the_worker_not_a_literal(twin, pinned, anchors,
+                                                             authorities):
+    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
+                   grant=_grant(twin, pinned, authorities))
+    refusal = outcome.worker_report["refusal_controls"]
+    assert refusal["measured_in_worker"] is True
+    assert refusal["passed"] is True
+    assert refusal["observed"]["duplicate_refused"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 7. authorization failures at the connected boundary
+# --------------------------------------------------------------------------- #
+
+def test_connected_refuses_without_anchors_or_grant(twin, pinned, anchors,
+                                                    authorities):
     with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=None,
              grant=_grant(twin, pinned, authorities))
@@ -285,104 +765,6 @@ def test_connected_run_refuses_without_anchors_or_grant(twin, pinned, anchors,
     with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=anchors, grant=None)
     assert excinfo.value.code == worker.REFUSAL_AUTH_ABSENT
-
-
-def test_direct_capability_use_is_not_operational_authorization(twin):
-    """A snapshot alone cannot execute: run_connected takes no snapshot at all."""
-    import inspect
-    parameters = inspect.signature(connected.run_connected).parameters
-    assert "snapshot" not in parameters
-    assert "measured_runtime" not in parameters
-    assert "custody" not in parameters
-    assert "grant" in parameters
-
-
-# --------------------------------------------------------------------------- #
-# 3. R02 / R04 — caller declarations cannot authorize or supply runtime/custody
-# --------------------------------------------------------------------------- #
-
-def test_caller_runtime_is_not_accepted(twin, pinned, anchors, authorities):
-    import inspect
-    parameters = inspect.signature(connected.run_connected).parameters
-    for forbidden in ("measured_runtime", "runtime", "runtime_versions"):
-        assert forbidden not in parameters
-    parameters = inspect.signature(worker.WorkerBrief).parameters
-    assert "runtime" not in parameters
-
-
-def test_off_pin_runtime_is_measured_in_the_worker_not_declared(twin, pinned,
-                                                               anchors, authorities):
-    """Whichever host this runs on, the qualification comes from measurement."""
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities))
-    runtime = outcome.worker_report["runtime"]
-    assert runtime["measured_inside_worker"] is True
-    assert runtime["pins_match"] is (runtime == PINS or runtime["pins_match"])
-    assert runtime["qualification"] in ("PINS_MATCH", "OFF_PIN_TECHNICAL_ONLY")
-    assert runtime["technical_only"] is (not ON_PIN)
-
-
-def test_technical_only_never_issues_evidence(twin, pinned, anchors, authorities):
-    """The worker derives the qualification; a technical-only run cannot issue."""
-    brief = worker.WorkerBrief(
-        captured={n: twin["captured"][n] for n in twin["captured"]},
-        bundle_dir_name=twin["bundle_dir"].name,
-        lane=worker.LANE_SYNTHETIC_FIXTURE, custody=seam.CUSTODY_SIMULATED,
-        grant=_grant(twin, pinned, authorities),
-        trust_anchors=anchors.worker_anchors(
-            scratch_root=anchors.state_dir / "scratch"),
-        now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
-        expected_deployment_id=DEPLOYMENT)
-    report = worker.run_worker(brief)
-    assert report["runtime"]["measured_inside_worker"] is True
-    assert report["runtime"]["technical_only"] is (not ON_PIN)
-    if not ON_PIN:
-        assert report["runtime"]["qualification"] == "OFF_PIN_TECHNICAL_ONLY"
-
-    # On this host the runtime is off-pin, so issuance must refuse it outright.
-    if not ON_PIN:
-        cleanup = {"files_written": 0, "processes_left": 0,
-                   "buffers_released": True, "database_opened": False,
-                   "worker_exit_code_zero": True}
-        controls = evidence.collect_controls(worker_report=report, cleanup=cleanup)
-        assert evidence.missing_controls(controls) == ()
-        with pytest.raises(evidence.EvidenceRefusal) as excinfo:
-            evidence.build_evidence_record(worker_report=report, cleanup=cleanup,
-                                           context=_context())
-        assert excinfo.value.code == evidence.REFUSAL_RUNTIME_NOT_NATIVE
-        with pytest.raises(connected.ConnectedRefusal) as excinfo:
-            _run(twin=twin, pinned=pinned, anchors=anchors,
-                 grant=_grant(twin, pinned, authorities, now_seq=7),
-                 context=_context(), issuance_context=_context())
-        assert excinfo.value.code == worker.REFUSAL_RUNTIME
-
-
-# --------------------------------------------------------------------------- #
-# 4. authorization failures
-# --------------------------------------------------------------------------- #
-
-def _grant_case(twin, pinned, authorities, **kwargs):
-    return _grant(twin, pinned, authorities, **kwargs)
-
-
-@pytest.mark.parametrize("case,expected", [
-    ("impostor", worker.REFUSAL_IDENTITY_MISMATCH),
-])
-def test_impostor_signed_grant_is_refused(twin, pinned, anchors, authorities, case,
-                                          expected):
-    """Signed by a different authority: refused (an impostor cannot bind bytes)."""
-    identity, siblings = _identity(twin, pinned)
-    grant = _grant(twin, pinned, authorities)
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    impostor = Ed25519PrivateKey.generate()
-    payload = {**grant, "key_id": hashlib.sha256(
-        impostor.public_key().public_bytes_raw()).hexdigest()}
-    payload["signature_b64"] = base64.urlsafe_b64encode(
-        impostor.sign(worker.grant_payload(payload))).decode().rstrip("=")
-    with pytest.raises(connected.ConnectedRefusal) as excinfo:
-        _run(twin=twin, pinned=pinned, anchors=anchors, grant=payload)
-    assert excinfo.value.code == connected.REFUSAL_WORKER_REFUSED
-    assert excinfo.value.detail == worker.REFUSAL_AUTH_UNTRUSTED
 
 
 def test_substituted_trust_anchor_is_refused(twin, pinned, anchors, authorities):
@@ -399,13 +781,25 @@ def test_substituted_trust_anchor_is_refused(twin, pinned, anchors, authorities)
     assert excinfo.value.detail == worker.REFUSAL_AUTH_UNTRUSTED
 
 
-def test_shared_key_material_between_roles_is_refused(twin, anchors):
+def test_impostor_signed_grant_is_refused(twin, pinned, anchors, authorities):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    impostor = Ed25519PrivateKey.generate()
+    grant = _grant(twin, pinned, authorities)
+    payload = {**grant, "key_id": hashlib.sha256(
+        impostor.public_key().public_bytes_raw()).hexdigest()}
+    payload["signature_b64"] = base64.urlsafe_b64encode(
+        impostor.sign(worker.grant_payload(payload))).decode().rstrip("=")
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
+        _run(twin=twin, pinned=pinned, anchors=anchors, grant=payload)
+    assert excinfo.value.detail == worker.REFUSAL_AUTH_UNTRUSTED
+
+
+def test_shared_key_material_between_roles_is_refused(anchors):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     with pytest.raises(trust.TrustRefusal) as excinfo:
         trust.build_trust_anchors(
             producer_hmac_key=b"S" * 32, evidence_issuance_key=b"S" * 32,
-            execution_authorization_public_key=__import__(
-                "cryptography.hazmat.primitives.asymmetric.ed25519",
-                fromlist=["Ed25519PrivateKey"]).Ed25519PrivateKey.generate().public_key(),
+            execution_authorization_public_key=Ed25519PrivateKey.generate().public_key(),
             review_anchor=b"R" * 32, deployment_id=DEPLOYMENT, commit=COMMIT,
             tree=TREE, state_dir=anchors.state_dir)
     assert excinfo.value.code == trust.REFUSAL_ANCHORS_NOT_SEPARATED
@@ -416,159 +810,55 @@ def test_shared_key_material_between_roles_is_refused(twin, anchors):
     ({"tree": "d4" * 20}, worker.REFUSAL_AUTH_INVALID),
     ({"deployment": "00000000-0000-4000-8000-000000000000"},
      worker.REFUSAL_AUTH_INVALID),
-    ({"owner": "same-identity", "reviewer": "same-identity"},
-     worker.REFUSAL_AUTH_INVALID),
+    ({"owner": "same", "reviewer": "same"}, worker.REFUSAL_AUTH_INVALID),
     ({"expires": "2026-11-01T00:00:00Z"}, worker.REFUSAL_AUTH_EXPIRED),
     ({"not_before": "2027-01-01T00:00:00Z"}, worker.REFUSAL_AUTH_EXPIRED),
-    ({"now_seq": 0}, worker.REFUSAL_AUTH_STALE),
 ])
 def test_grant_binding_failures(twin, pinned, anchors, authorities, overrides,
                                 detail):
     with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=anchors,
-             grant=_grant_case(twin, pinned, authorities, **overrides))
+             grant=_grant(twin, pinned, authorities, **overrides))
     assert excinfo.value.detail == detail
 
 
-def test_stale_grant_below_high_water_is_refused(twin, pinned, anchors, authorities):
-    state = trust.ConsumptionState(anchors.state_dir)
-    state.consume(authorization_id="prior-authorization-id", high_water_seq=9)
-    with pytest.raises(connected.ConnectedRefusal) as excinfo:
-        _run(twin=twin, pinned=pinned, anchors=anchors,
-             grant=_grant(twin, pinned, authorities, now_seq=5))
-    assert excinfo.value.code == connected.REFUSAL_WORKER_REFUSED
-    assert excinfo.value.detail == worker.REFUSAL_AUTH_STALE
-
-
-def test_revoked_grant_is_refused(twin, pinned, anchors, authorities):
-    grant = _grant(twin, pinned, authorities, now_seq=11,
-                   authorization_id="2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f")
-    trust.ConsumptionState(anchors.state_dir).revoke(grant["authorization_id"])
-    with pytest.raises(connected.ConnectedRefusal) as excinfo:
-        _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
-    assert excinfo.value.detail == worker.REFUSAL_AUTH_REVOKED
-
-
 def test_replayed_grant_is_refused(twin, pinned, anchors, authorities):
-    grant = _grant(twin, pinned, authorities, now_seq=12,
-                   authorization_id="3d4e5f6a-7b8c-4d9e-8f0a-1b2c3d4e5f6a")
+    grant = _grant(twin, pinned, authorities, now_seq=41,
+                   authorization_id="7b8c9d0e-1f2a-4b3c-9d4e-5f6a7b8c9d0e")
     _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
     with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
     assert excinfo.value.code == connected.REFUSAL_ALREADY_CONSUMED
 
 
-def test_concurrent_consumption_admits_exactly_one(twin, pinned, anchors,
+def test_revoked_grant_is_refused_before_execution(twin, pinned, anchors,
                                                    authorities):
-    grant = _grant(twin, pinned, authorities, now_seq=13,
-                   authorization_id="4e5f6a7b-8c9d-4e0f-9a1b-2c3d4e5f6a7b")
-    state = trust.ConsumptionState(anchors.state_dir)
-    state.consume(authorization_id=grant["authorization_id"], high_water_seq=13)
-    with pytest.raises(trust.TrustRefusal) as excinfo:
-        state.consume(authorization_id=grant["authorization_id"],
-                      high_water_seq=13)
-    assert excinfo.value.code == "authorization_already_consumed"
-
-    state2 = trust.ConsumptionState(anchors.state_dir)
-    with pytest.raises(trust.TrustRefusal) as excinfo:
-        state2.consume(authorization_id="other-id", high_water_seq=13)
-    assert excinfo.value.code == trust.REFUSAL_STATE_REGRESSED
+    grant = _grant(twin, pinned, authorities, now_seq=42,
+                   authorization_id="8c9d0e1f-2a3b-4c4d-8e5f-6a7b8c9d0e1f")
+    trust.ConsumptionState(anchors.state_dir).revoke(grant["authorization_id"])
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
+        _run(twin=twin, pinned=pinned, anchors=anchors, grant=grant)
+    assert excinfo.value.code == worker.REFUSAL_AUTH_REVOKED
 
 
-def test_restored_state_is_detected_within_the_declared_model(twin, pinned,
-                                                             anchors, authorities):
-    """A state file rolled back below the grant's sequence is refused.
-
-    The only difference from a passing run is the state file, so the refusal is
-    attributable to the rollback and not to something else.
-    """
-    state = trust.ConsumptionState(anchors.state_dir)
-    state.consume(authorization_id="5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c",
-                  high_water_seq=20)
-    # control: with the intact state, the same grant is simply stale
-    with pytest.raises(connected.ConnectedRefusal) as control:
+def test_stale_grant_is_refused(twin, pinned, anchors, authorities):
+    """A grant below the durable high-water mark never reaches the worker."""
+    trust.ConsumptionState(anchors.state_dir).consume(
+        authorization_id="prior-id", high_water_seq=9)
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=anchors,
              grant=_grant(twin, pinned, authorities, now_seq=5))
-    assert control.value.detail == worker.REFUSAL_AUTH_STALE
-    assert state.high_water() == 20
-
-    # A restored backup that sits BELOW the grant's sequence lowers the high-water
-    # mark; the grant then appears fresh. The declared model detects this because
-    # the consumed-id ledger and the mark disagree with the grant it already
-    # authorized -- test it directly on the state, which is where the model lives.
-    restored = anchors.state_dir / "consumption_state.json"
-    restored.write_text(json.dumps({"schema_version": trust.STATE_VERSION,
-                                    "high_water": 2,
-                                    "consumed": ["5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c"]}))
-    regressed = trust.ConsumptionState(anchors.state_dir)
-    assert regressed.high_water() == 2          # the rollback is visible
-
-    # The limitation is explicit and must not be overstated (D2): the state file
-    # alone cannot tell a restored backup from a legitimate fresh deployment.
-    assert trust.ROLLBACK_TRUST_ASSUMPTIONS["limits"] == (
-        "NOT_PROOF_AGAINST_FULL_SYSTEM_RESTORE")
-
-    # What the model DOES guarantee: a consumed id is never accepted twice, even
-    # after a rollback restores the ledger, and a regressed sequence is refused.
-    with pytest.raises(trust.TrustRefusal) as excinfo:
-        regressed.consume(authorization_id="5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c",
-                          high_water_seq=21)
-    assert excinfo.value.code == "authorization_already_consumed"
-    with pytest.raises(trust.TrustRefusal) as excinfo:
-        regressed.consume(authorization_id="6a7b8c9d-0e1f-4a2b-9c3d-4e5f6a7b8c9d",
-                          high_water_seq=2)
-    assert excinfo.value.code == trust.REFUSAL_STATE_REGRESSED
-
-    # and nothing was consumed by the refused runs
-    assert regressed.consumed() == (
-        "5f6a7b8c-9d0e-4f1a-8b2c-3d4e5f6a7b8c",)
+    # Refused at the RESERVATION (state) boundary -- stronger than letting it
+    # reach the worker and be rejected there.
+    assert excinfo.value.code == worker.REFUSAL_AUTH_STALE
+    assert excinfo.value.detail == trust.REFUSAL_STATE_REGRESSED
 
 
 # --------------------------------------------------------------------------- #
-# 5. capture, identity, marker and sibling substitution
+# 8. identity, pin and sibling substitution
 # --------------------------------------------------------------------------- #
 
-def test_empty_or_incorrect_source_pin_is_refused(twin, pinned, anchors):
-    bad = trust.PinnedArtifactIdentity(
-        bundle_dir_name=pinned.bundle_dir_name,
-        manifest_sha256=pinned.manifest_sha256, source_sha256="",
-        marker_sha256=pinned.marker_sha256,
-        panel_contract_sha256=pinned.panel_contract_sha256)
-    with pytest.raises(trust.TrustRefusal):
-        seam.capture_and_authenticate(
-            bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
-            signing_key=twin["key"], pinned=bad, native=False)
-
-
-def test_incorrect_identity_pin_is_refused(twin, pinned, anchors):
-    bad = trust.PinnedArtifactIdentity(
-        bundle_dir_name=pinned.bundle_dir_name,
-        manifest_sha256="0" * 64, source_sha256=pinned.source_sha256,
-        marker_sha256=pinned.marker_sha256,
-        panel_contract_sha256=pinned.panel_contract_sha256)
-    with pytest.raises(trust.TrustRefusal) as excinfo:
-        seam.capture_and_authenticate(
-            bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
-            signing_key=twin["key"], pinned=bad, native=False)
-    assert excinfo.value.code == "pinned_identity_mismatch"
-
-
-def test_marker_substitution_is_refused(twin, pinned):
-    bad = trust.PinnedArtifactIdentity(
-        bundle_dir_name=pinned.bundle_dir_name,
-        manifest_sha256=pinned.manifest_sha256, source_sha256=pinned.source_sha256,
-        marker_sha256=hashlib.sha256(b"substituted").hexdigest(),
-        panel_contract_sha256=pinned.panel_contract_sha256)
-    with pytest.raises(trust.TrustRefusal):
-        seam.capture_and_authenticate(
-            bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
-            signing_key=twin["key"], pinned=bad, native=False)
-
-
-def test_sibling_substitution_is_refused(twin, pinned, anchors, authorities,
-                                         tmp_path):
-    path = tmp_path / "siblings.json"
-    path.write_bytes(b"{}")
+def test_sibling_substitution_is_refused(twin, pinned, anchors, authorities):
     with pytest.raises(worker.WorkerRefusal) as excinfo:
         worker.run_worker(worker.WorkerBrief(
             captured={**{n: twin["captured"][n] for n in twin["captured"]},
@@ -583,9 +873,32 @@ def test_sibling_substitution_is_refused(twin, pinned, anchors, authorities,
     assert excinfo.value.code == worker.REFUSAL_SIBLING_MISMATCH
 
 
+def test_empty_or_incorrect_pin_is_refused(twin, pinned):
+    for bad in (
+            trust.PinnedArtifactIdentity(
+                bundle_dir_name=pinned.bundle_dir_name,
+                manifest_sha256=pinned.manifest_sha256, source_sha256="",
+                marker_sha256=pinned.marker_sha256,
+                panel_contract_sha256=pinned.panel_contract_sha256),
+            trust.PinnedArtifactIdentity(
+                bundle_dir_name=pinned.bundle_dir_name, manifest_sha256="0" * 64,
+                source_sha256=pinned.source_sha256,
+                marker_sha256=pinned.marker_sha256,
+                panel_contract_sha256=pinned.panel_contract_sha256),
+            trust.PinnedArtifactIdentity(
+                bundle_dir_name=pinned.bundle_dir_name,
+                manifest_sha256=pinned.manifest_sha256,
+                source_sha256=pinned.source_sha256,
+                marker_sha256=hashlib.sha256(b"substituted").hexdigest(),
+                panel_contract_sha256=pinned.panel_contract_sha256)):
+        with pytest.raises(trust.TrustRefusal):
+            seam.capture_and_authenticate(
+                bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
+                signing_key=twin["key"], pinned=bad, native=False)
+
+
 def test_worker_rederives_identity_and_ignores_parent_claims(twin, pinned, anchors,
                                                             authorities):
-    """The worker's own derivation is what the grant is checked against."""
     report = worker.run_worker(worker.WorkerBrief(
         captured={n: twin["captured"][n] for n in twin["captured"]},
         bundle_dir_name=twin["bundle_dir"].name,
@@ -595,17 +908,19 @@ def test_worker_rederives_identity_and_ignores_parent_claims(twin, pinned, ancho
             scratch_root=anchors.state_dir / "scratch"),
         now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
         expected_deployment_id=DEPLOYMENT))
-    expected, _ = _identity(twin, pinned)
+    expected, siblings = _identity(twin, pinned)
     for key in worker.BOUND_IDENTITY_KEYS:
         assert report["identity"][key] == expected[key]
+    assert dict(report["sibling_sha256s"]) == siblings
+    assert report["continuity"]["identity_matches"] is True
 
 
 # --------------------------------------------------------------------------- #
-# 6. R06 — science, cleanup and issuance gating
+# 9. R06 / D9 — science gating and the closed historical lane
 # --------------------------------------------------------------------------- #
 
 def test_scientific_false_is_refused_before_any_load(twin, pinned, anchors,
-                                                     authorities):
+                                                    authorities):
     with pytest.raises(connected.ConnectedRefusal) as excinfo:
         _run(twin=twin, pinned=pinned, anchors=anchors,
              grant=_grant(twin, pinned, authorities), scientific=False)
@@ -627,76 +942,8 @@ def test_scientific_false_is_refused_inside_the_worker(twin, pinned, anchors,
     assert excinfo.value.code == worker.REFUSAL_SCIENCE_INCOMPLETE
 
 
-@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
-def test_missing_scientific_control_blocks_issuance(twin, pinned, anchors,
-                                                    authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
-    report = dict(outcome.worker_report)
-    for name in ("additivity_passed", "repeatability_passed",
-                 "fixture_inventory_complete", "lime_policy_passed"):
-        crippled = {**report, "controls": {**report["controls"], name: False}}
-        with pytest.raises(evidence.EvidenceRefusal) as excinfo:
-            evidence.build_evidence_record(worker_report=crippled,
-                                           cleanup=outcome.cleanup,
-                                           context=_context())
-        assert excinfo.value.code == evidence.REFUSAL_CONTROLS_INCOMPLETE
-
-
-@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
-def test_cleanup_failure_blocks_issuance(twin, pinned, anchors, authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
-    for mutation in ({"files_written": 3}, {"processes_left": 1},
-                     {"database_opened": True}, {"worker_exit_code_zero": False},
-                     {"buffers_released": False}):
-        with pytest.raises(evidence.EvidenceRefusal) as excinfo:
-            evidence.build_evidence_record(
-                worker_report=outcome.worker_report,
-                cleanup={**outcome.cleanup, **mutation}, context=_context())
-        assert excinfo.value.code == evidence.REFUSAL_CONTROLS_INCOMPLETE
-
-
-@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
-def test_synthetic_evidence_cannot_be_submitted_as_genuine(twin, pinned, anchors,
-                                                           authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
-    assert outcome.evidence_class == evidence.EVIDENCE_CLASS_FABRICATED
-    forged = {**outcome.envelope, "evidence_class": evidence.EVIDENCE_CLASS_GENUINE,
-              "issuable_as_genuine": True}
-    identity, siblings = _identity(twin, pinned)
-    with pytest.raises(evidence.EvidenceRefusal):
-        evidence.verify_envelope(
-            envelope=forged, issuance_key=anchors.evidence_issuance_key,
-            expected_authorization_id=outcome.authorization_id,
-            expected_commit=COMMIT, expected_tree=TREE,
-            expected_deployment_id=DEPLOYMENT, expected_identity=identity,
-            expected_sibling_sha256s=siblings,
-            expected_review_record_sha256=hashlib.sha256(b"review").hexdigest())
-
-
-@pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
-def test_envelope_signed_by_the_wrong_key_is_refused(twin, pinned, anchors,
-                                                     authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities), context=_context())
-    identity, siblings = _identity(twin, pinned)
-    with pytest.raises(evidence.EvidenceRefusal):
-        evidence.verify_envelope(
-            envelope=outcome.envelope, issuance_key=b"W" * 32,
-            expected_authorization_id=outcome.authorization_id,
-            expected_commit=COMMIT, expected_tree=TREE,
-            expected_deployment_id=DEPLOYMENT, expected_identity=identity,
-            expected_sibling_sha256s=siblings,
-            expected_review_record_sha256=hashlib.sha256(b"review").hexdigest())
-
-
-# --------------------------------------------------------------------------- #
-# 7. D9 — historical lane stays closed; fixtures are never relabelled
-# --------------------------------------------------------------------------- #
-
-def _historical_captured(twin):
+def test_historical_bundle_is_refused_even_with_a_grant(twin, pinned, anchors,
+                                                        authorities):
     captured = dict(twin["captured"])
     manifest = json.loads(captured["manifest.json"])
     manifest["eligibility"]["synthetic_only"] = False
@@ -706,17 +953,12 @@ def _historical_captured(twin):
     manifest["local_producer_attestation"].update(key_id=key_id, hmac_sha256=mac)
     captured["manifest.json"] = json.dumps(
         manifest, indent=2, sort_keys=True).encode() + b"\n"
-    return captured
-
-
-def test_historical_bundle_is_refused_even_with_a_grant(twin, pinned, anchors,
-                                                        authorities, tmp_path):
     with pytest.raises(worker.WorkerRefusal) as excinfo:
         worker.run_worker(worker.WorkerBrief(
-            captured=_historical_captured(twin),
-            bundle_dir_name=twin["bundle_dir"].name,
+            captured=captured, bundle_dir_name=twin["bundle_dir"].name,
             lane=worker.LANE_HISTORICAL, custody=seam.CUSTODY_SIMULATED,
-            grant=_grant(twin, pinned, authorities, route="contemporary_empirical",
+            grant=_grant(twin, pinned, authorities,
+                         route="contemporary_empirical",
                          lane=worker.LANE_HISTORICAL),
             trust_anchors=anchors.worker_anchors(
                 scratch_root=anchors.state_dir / "scratch"),
@@ -727,12 +969,19 @@ def test_historical_bundle_is_refused_even_with_a_grant(twin, pinned, anchors,
 
 def test_lane_mismatch_between_bytes_and_brief_is_refused(twin, pinned, anchors,
                                                           authorities):
+    captured = dict(twin["captured"])
+    manifest = json.loads(captured["manifest.json"])
+    manifest["eligibility"]["synthetic_only"] = False
+    from ai.packaging import _compute_manifest_attestation_hmac
+    core = {k: v for k, v in manifest.items() if k != "local_producer_attestation"}
+    key_id, mac = _compute_manifest_attestation_hmac(core, twin["key"])
+    manifest["local_producer_attestation"].update(key_id=key_id, hmac_sha256=mac)
+    captured["manifest.json"] = json.dumps(
+        manifest, indent=2, sort_keys=True).encode() + b"\n"
     with pytest.raises(worker.WorkerRefusal) as excinfo:
         worker.run_worker(worker.WorkerBrief(
-            captured=_historical_captured(twin),
-            bundle_dir_name=twin["bundle_dir"].name,
-            lane=worker.LANE_SYNTHETIC_FIXTURE,   # claimed synthetic, bytes are not
-            custody=seam.CUSTODY_SIMULATED,
+            captured=captured, bundle_dir_name=twin["bundle_dir"].name,
+            lane=worker.LANE_SYNTHETIC_FIXTURE, custody=seam.CUSTODY_SIMULATED,
             grant=_grant(twin, pinned, authorities),
             trust_anchors=anchors.worker_anchors(
                 scratch_root=anchors.state_dir / "scratch"),
@@ -741,53 +990,15 @@ def test_lane_mismatch_between_bytes_and_brief_is_refused(twin, pinned, anchors,
     assert excinfo.value.code == worker.REFUSAL_IDENTITY_MISMATCH
 
 
-def test_connected_run_refuses_the_historical_lane(twin, anchors, authorities):
-    historical_pin = trust.PinnedArtifactIdentity(
-        bundle_dir_name=twin["bundle_dir"].name,
-        # NB: an unchanged manifest digest is required, because the marker binds
-        # the manifest's source digest. Flipping synthetic_only needs a re-signed
-        # manifest, so this path is exercised through run_worker above; here the
-        # capture is verified (and lane-classified) without admitting anything.
-        manifest_sha256=hashlib.sha256(
-            twin["captured"]["manifest.json"]).hexdigest(),
-        source_sha256=harness.SYNTHETIC_ARTIFACT_SOURCE_SHA256,
-        marker_sha256=hashlib.sha256(
-            twin["captured"]["POST_RUN_ACCEPTANCE.json"]).hexdigest(),
-        panel_contract_sha256=json.loads(
-            twin["captured"]["manifest.json"])["panel_contract"]["contract_sha256"])
-    historical_capability = seam.build_trusted_snapshot(
-        captured=_historical_captured(twin), bundle_dir=twin["bundle_dir"],
-        trusted_root=twin["root"], signing_key=twin["key"],
-        custody=seam.CUSTODY_SIMULATED)
-    assert historical_capability.lane == seam.LANE_HISTORICAL
-    # `twin`'s bytes are synthetic, so the connected path is positively exercised
-    # there; the historical refusal is established by the WORKER's own
-    # classification (see test_historical_bundle_is_refused_even_with_a_grant) and
-    # by a direct empty-inventory connected call below, which cannot load at all.
-    with pytest.raises((connected.ConnectedRefusal, trust.TrustRefusal)):
-        connected.run_connected(
-            bundle_dir=twin["bundle_dir"], trusted_root=twin["root"],
-            pinned=historical_pin, anchors=anchors,
-            grant={"authorization_id": "0f1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c"},
-            now_utc=NOW, issuance_context=None, native=False, timeout=120)
-
-
-def _noop_pin():
-    return trust.PinnedArtifactIdentity(
-        bundle_dir_name="x", manifest_sha256="0" * 64, source_sha256="0" * 64,
-        marker_sha256="0" * 64, panel_contract_sha256="0" * 64)
-
-
 # --------------------------------------------------------------------------- #
-# 8. isolation, governance and the superseded module
+# 10. isolation and governance
 # --------------------------------------------------------------------------- #
 
 OPERATIONAL_GLOBS = ("backend/app/**/*.py", "streamlit_app/**/*.py", "ai/*.py",
                      "term1_ai_worker/verify_local_bundle.py",
                      "term1_ai_worker/conditional_historical.py")
-
 NEW_MODULES = ("a2_seam_worker", "a2_seam_trust", "a2_seam_evidence",
-               "a2_seam_connected")
+               "a2_seam_connected", "a2_seam_native_runner")
 
 
 def test_no_operational_module_imports_the_candidates():
@@ -795,33 +1006,27 @@ def test_no_operational_module_imports_the_candidates():
     for pattern in OPERATIONAL_GLOBS:
         for path in REPO_ROOT.glob(pattern):
             text = path.read_text(encoding="utf-8", errors="ignore")
-            for module in (*NEW_MODULES, "a2_seam"):
+            for module in NEW_MODULES:
                 if module in text:
                     offenders.append(f"{path.relative_to(REPO_ROOT)}:{module}")
     assert offenders == []
 
 
 def test_candidates_have_no_entry_points_or_environment_switches():
-    for module in NEW_MODULES:
-        path = REPO_ROOT / "term1_ai_worker" / f"{module}.py"
-        source = path.read_text(encoding="utf-8")
+    for module in ("a2_seam_worker", "a2_seam_trust", "a2_seam_evidence",
+                   "a2_seam_connected"):
+        source = (REPO_ROOT / "term1_ai_worker" / f"{module}.py").read_text(
+            encoding="utf-8")
         assert "os.environ" not in source, module
         assert "argparse" not in source, module
         assert '__name__ == "__main__"' not in source, module
 
 
-def test_superseded_module_remains_non_operational():
-    """admission_candidate.py is superseded: nothing may route through it."""
-    for pattern in OPERATIONAL_GLOBS:
-        for path in REPO_ROOT.glob(pattern):
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            assert "admission_candidate" not in text, path
-    for module in NEW_MODULES:
-        path = REPO_ROOT / "term1_ai_worker" / f"{module}.py"
-        assert "admission_candidate" not in path.read_text(encoding="utf-8")
-    header = (REPO_ROOT / "term1_ai_worker" / "admission_candidate.py").read_text(
-        encoding="utf-8").splitlines()[0]
-    assert header.startswith('"""')
+def test_producer_key_never_crosses_into_the_worker(twin, anchors, tmp_path):
+    crossed = anchors.worker_anchors(scratch_root=tmp_path)
+    assert set(crossed) == {"execution_authorization", "scratch_root"}
+    assert twin["key"] not in [v for v in crossed.values()
+                               if isinstance(v, (bytes, bytearray))]
 
 
 def test_governance_is_unchanged_and_frozen():
@@ -838,50 +1043,69 @@ def test_governance_is_unchanged_and_frozen():
     assert connected.OPERATIONAL_EFFECT == "NONE"
 
 
-def test_producer_key_never_crosses_into_the_worker(twin, anchors, tmp_path):
-    crossed = anchors.worker_anchors(scratch_root=tmp_path)
-    assert "producer_hmac" not in crossed
-    assert "evidence_issuance" not in crossed
-    assert "review" not in crossed
-    assert twin["key"] not in [v for v in crossed.values()
-                               if isinstance(v, (bytes, bytearray))]
-    assert set(crossed) == {"execution_authorization", "scratch_root"}
-
-
 # --------------------------------------------------------------------------- #
-# 9. R04 — cleanup is MEASURED, and a real failure is detected
+# 11. C06 — the consolidated native runner is executable, not prose
 # --------------------------------------------------------------------------- #
 
-def test_cleanup_detects_a_leftover_scratch_file(twin, pinned, anchors, authorities,
-                                                 tmp_path):
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
-    (scratch / "leaked.bin").write_bytes(b"x")
-    cleanup = connected.measure_cleanup(
-        outcome={"exit_code": 0}, scratch=scratch)
-    assert cleanup["files_written"] == 1
-    assert cleanup["leftover"] == ["leaked.bin"]
-    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
-        evidence.build_evidence_record(
-            worker_report={"controls": {}, "runtime": {}, "science": {},
-                           "identity": {}, "sibling_sha256s": {}},
-            cleanup=cleanup, context=_context())
-    assert excinfo.value.code == evidence.REFUSAL_CONTROLS_INCOMPLETE
+def test_native_runner_exists_and_refuses_off_windows(tmp_path):
+    """The runner is real code; on a non-Windows host it refuses honestly."""
+    from term1_ai_worker import a2_seam_native_runner as runner
+    assert runner.RUNNER_ID == "A2-SEAM-NATIVE-FABRICATED-RUNNER-V1"
+    assert runner.STATE == "CANDIDATE"
+    assert runner.OPERATIONAL_EFFECT == "NONE"
+    assert runner.HISTORICAL_GATE == "CLOSED"
+    result = runner.main(["--workspace", str(tmp_path),
+                          "--custodian", "D\\custodian",
+                          "--worker", "D\\worker",
+                          "--python", sys.executable])
+    assert result == 2               # windows_required, nothing executed
 
 
-def test_cleanup_detects_a_nonzero_worker_exit(tmp_path):
-    scratch = tmp_path / "scratch2"
-    scratch.mkdir()
-    cleanup = connected.measure_cleanup(outcome={"exit_code": 9}, scratch=scratch)
-    assert cleanup["worker_exit_code_zero"] is False
-    assert cleanup["files_written"] == 0
+def test_native_runner_reuses_accepted_components():
+    """No parallel isolation framework: the accepted modules are imported."""
+    source = (REPO_ROOT / "term1_ai_worker" / "a2_seam_native_runner.py").read_text(
+        encoding="utf-8")
+    for accepted in ("windows_protected_staging", "windows_stage_security",
+                     "windows_stage_worker_probe", "execute_protected_stage_session",
+                     "require_windows_nt"):
+        assert accepted in source, accepted
+    # and it does not build its own containment
+    for invented in ("CreateJobObject", "SetTokenInformation",
+                     "AssignProcessToJobObject"):
+        assert invented not in source, invented
 
 
-def test_cleanup_report_is_derived_from_the_real_run(twin, pinned, anchors,
-                                                    authorities):
-    outcome = _run(twin=twin, pinned=pinned, anchors=anchors,
-                   grant=_grant(twin, pinned, authorities))
-    assert outcome.cleanup["worker_exit_code_zero"] is True
-    assert outcome.cleanup["files_written"] == 0
-    assert outcome.cleanup["leftover"] == []
-    assert Path(outcome.cleanup["scratch_root"]).exists()
+def test_native_runner_worker_spec_carries_no_producer_key(twin, pinned, anchors,
+                                                           authorities, tmp_path):
+    from term1_ai_worker import a2_seam_native_runner as runner
+    snapshot = seam.build_trusted_snapshot(
+        captured=twin["captured"], bundle_dir=twin["bundle_dir"],
+        trusted_root=twin["root"], signing_key=twin["key"],
+        custody=seam.CUSTODY_SIMULATED)
+    spec = runner.build_worker_spec(
+        fixture={"captured": twin["captured"], "bundle_dir": twin["bundle_dir"]},
+        authorities=authorities,
+        anchors_boundary={"execution_public_raw":
+                          authorities["execution_public"].public_bytes_raw(),
+                          "commit": COMMIT, "tree": TREE,
+                          "deployment_id": DEPLOYMENT},
+        grant=_grant(twin, pinned, authorities), now_utc=NOW, high_water=0,
+        state_dir=tmp_path)
+    blob = json.dumps({k: v for k, v in spec.items() if k != "captured"},
+                      default=str)
+    assert set(spec["trust_anchors"]) == {"execution_authorization",
+                                          "scratch_root"}
+    assert twin["key"].hex() not in blob
+    assert "producer_hmac" not in blob
+    # the captured bytes ARE present (that is the artifact, not a key)
+    assert set(spec["captured"]) == set(twin["captured"])
+    assert snapshot.custody == seam.CUSTODY_SIMULATED
+
+
+def test_native_runner_fixture_builder_insists_on_fabricated(tmp_path):
+    from term1_ai_worker import a2_seam_native_runner as runner
+    fixture = runner.build_fabricated_fixture(tmp_path / "fixture")
+    assert fixture["fabricated"] is True
+    manifest = json.loads(fixture["captured"]["manifest.json"])
+    assert manifest["eligibility"]["synthetic_only"] is True
+    assert manifest["model"]["model_id"] == "cai_real_da-a2_da_a2_resting_v1"

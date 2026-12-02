@@ -30,10 +30,14 @@ import hashlib
 import hmac
 import json
 import os
+import random
+import re
+import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 TRUST_CANDIDATE = "A2-SEAM-TRUST-CANDIDATE-V1"
 STATE_VERSION = "term1.a2.seam-consumption-state/v1"
@@ -158,24 +162,87 @@ def build_trust_anchors(*, producer_hmac_key: bytes,
 # D2/D4: durable consumption state, atomic single-use, local revocation
 # --------------------------------------------------------------------------- #
 
-class ConsumptionState:
-    """Local single-use + high-water + revocation state.
+class ReservationLock:
+    """Exclusive inter-process lock around a read-modify-write (C01).
 
-    Written atomically (temp file + fsync + rename) and read defensively. Every
-    operation re-reads, so two processes cannot both consume the same id without
-    one of them observing the other's write.
+    Atomic *replacement* makes a single write all-or-nothing; it does NOT make a
+    read-modify-write atomic. Two processes that read the same state and then each
+    write would both succeed, so the operation is serialized with an exclusive
+    lock file that is created with ``O_CREAT|O_EXCL`` and released in ``finally``.
+    """
+
+    def __init__(self, path: Path, *, timeout: float = 30.0, stale_after: float = 120.0):
+        self.path = Path(path)
+        self.timeout = timeout
+        self.stale_after = stale_after
+        self._handle = None
+
+    def __enter__(self) -> "ReservationLock":
+        deadline = time.monotonic() + self.timeout
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                self._handle = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                os.write(self._handle, f"{os.getpid()}".encode())
+                os.fsync(self._handle)
+                return self
+            except FileExistsError:
+                # A lock left by a crashed process must not deadlock the boundary.
+                try:
+                    age = time.time() - self.path.stat().st_mtime
+                except OSError:
+                    age = 0.0
+                if age > self.stale_after:
+                    try:
+                        self.path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if time.monotonic() > deadline:
+                    raise TrustRefusal("consumption_lock_timeout") from None
+                time.sleep(0.005 + 0.01 * random.random())
+
+    def __exit__(self, *_):
+        if self._handle is not None:
+            try:
+                os.close(self._handle)
+            finally:
+                self._handle = None
+        try:
+            self.path.unlink()
+        except OSError:
+            pass
+
+
+class ConsumptionState:
+    """Local, exclusively-locked, durable single-use consumption state (C01).
+
+    * every read-modify-write happens under :class:`ReservationLock`, so two
+      concurrent processes serialize instead of both succeeding;
+    * ``reserve`` is separate from ``commit``: a grant is RESERVED durably *before*
+      deserialization, and a crash leaves it reserved (never silently reusable);
+    * a reserved-then-failed authorization is recorded as ``burned`` and refuses
+      reuse, so a failed execution cannot restore an already-used grant;
+    * revocation is re-read at both the execution and the issuance boundary.
+
+    Declared limit, unchanged and not overstated: an ordinary restorable local file
+    cannot defeat a full-system rollback.
     """
 
     def __init__(self, state_dir: Path):
         self.state_dir = Path(state_dir)
         self.state_path = self.state_dir / "consumption_state.json"
         self.revocation_path = self.state_dir / "revocation_list.json"
+        self.lock_path = self.state_dir / ".consumption.lock"
+
+    def _lock(self) -> ReservationLock:
+        return ReservationLock(self.lock_path)
 
     # -- reading -------------------------------------------------------------
     def _read(self, path: Path, version: str, keys: set) -> dict:
         if not path.exists():
-            return {"schema_version": version, **{k: ([] if k != "high_water"
-                                                      else 0) for k in keys}}
+            return {"schema_version": version,
+                    **{k: ([] if k != "high_water" else 0) for k in keys}}
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
@@ -188,28 +255,46 @@ class ConsumptionState:
 
     def _write(self, path: Path, doc: Mapping) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(".tmp")
+        temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         with open(temp, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(doc, sort_keys=True, indent=2))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
+        try:
+            handle_dir = os.open(self.state_dir, os.O_RDONLY)
+        except OSError:
+            return
+        try:
+            os.fsync(handle_dir)
+        except OSError:
+            pass
+        finally:
+            os.close(handle_dir)
+
+    def _state_keys(self) -> set:
+        return {"high_water", "consumed", "reserved"}
 
     def high_water(self) -> int:
-        doc = self._read(self.state_path, STATE_VERSION,
-                         {"high_water", "consumed"})
+        doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
         value = doc["high_water"]
         if type(value) is not int or value < 0:
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
         return value
 
     def consumed(self) -> tuple[str, ...]:
-        doc = self._read(self.state_path, STATE_VERSION,
-                         {"high_water", "consumed"})
+        doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
         if type(doc["consumed"]) is not list or any(
                 type(v) is not str for v in doc["consumed"]):
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
         return tuple(doc["consumed"])
+
+    def reserved(self) -> tuple[str, ...]:
+        doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+        if type(doc["reserved"]) is not list or any(
+                type(v) is not str for v in doc["reserved"]):
+            raise TrustRefusal(REFUSAL_STATE_MALFORMED)
+        return tuple(doc["reserved"])
 
     def revoked(self) -> tuple[str, ...]:
         if not self.revocation_path.exists():
@@ -225,31 +310,122 @@ class ConsumptionState:
             raise TrustRefusal(REFUSAL_REVOCATION_MALFORMED)
         return tuple(doc["revoked"])
 
-    # -- writing -------------------------------------------------------------
-    def consume(self, *, authorization_id: str, high_water_seq: int) -> dict:
-        """Atomically consume one authorization. Idempotency is NOT provided."""
+    # -- the atomic reservation ----------------------------------------------
+    def reserve(self, *, authorization_id: str, high_water_seq: int,
+                now_utc: str | None = None) -> dict:
+        """Durably RESERVE one authorization. Exclusive across processes (C01).
+
+        Called *before* deserialization. On success the id is recorded in
+        ``reserved``; it is never handed out again, even if execution then fails.
+        """
         if type(authorization_id) is not str or not authorization_id:
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
         if type(high_water_seq) is not int or high_water_seq <= 0:
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
-        doc = self._read(self.state_path, STATE_VERSION,
-                         {"high_water", "consumed"})
-        if authorization_id in doc["consumed"]:
-            raise TrustRefusal("authorization_already_consumed")
-        if high_water_seq <= doc["high_water"]:
-            raise TrustRefusal(REFUSAL_STATE_REGRESSED)
-        doc["consumed"].append(authorization_id)
-        doc["high_water"] = high_water_seq
-        self._write(self.state_path, doc)
-        return {"consumed": authorization_id, "high_water": doc["high_water"]}
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            if authorization_id in doc["consumed"]:
+                raise TrustRefusal("authorization_already_consumed")
+            if authorization_id in doc["reserved"]:
+                raise TrustRefusal("authorization_already_consumed")
+            if authorization_id in self.revoked():
+                raise TrustRefusal("authorization_revoked")
+            if high_water_seq <= doc["high_water"]:
+                raise TrustRefusal(REFUSAL_STATE_REGRESSED)
+            doc["reserved"].append(authorization_id)
+            self._write(self.state_path, doc)
+            return {"reserved": authorization_id, "high_water": doc["high_water"]}
+
+    def commit(self, *, authorization_id: str, high_water_seq: int) -> dict:
+        """Promote a reservation to consumed and advance the high-water mark."""
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            if authorization_id in doc["consumed"]:
+                raise TrustRefusal("authorization_already_consumed")
+            if authorization_id not in doc["reserved"]:
+                # A commit without a prior reservation is a bypass attempt.
+                raise TrustRefusal("authorization_not_reserved")
+            if high_water_seq <= doc["high_water"]:
+                raise TrustRefusal(REFUSAL_STATE_REGRESSED)
+            doc["reserved"] = [r for r in doc["reserved"] if r != authorization_id]
+            doc["consumed"].append(authorization_id)
+            doc["high_water"] = high_water_seq
+            self._write(self.state_path, doc)
+            return {"consumed": authorization_id, "high_water": doc["high_water"]}
+
+    def burn(self, *, authorization_id: str, reason: str = "execution_failed") -> dict:
+        """A reserved grant whose execution failed is spent, never restored."""
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            if authorization_id in doc["reserved"]:
+                doc["reserved"] = [r for r in doc["reserved"]
+                                   if r != authorization_id]
+            if authorization_id not in doc["consumed"]:
+                doc["consumed"].append(authorization_id)
+            self._write(self.state_path, doc)
+            return {"burned": authorization_id, "reason": reason}
 
     def revoke(self, authorization_id: str) -> dict:
-        existing = list(self.revoked())
-        if authorization_id not in existing:
-            existing.append(authorization_id)
-            self._write(self.revocation_path,
-                        {"schema_version": REVOCATION_VERSION, "revoked": existing})
+        with self._lock():
+            existing = list(self.revoked())
+            if authorization_id not in existing:
+                existing.append(authorization_id)
+                self._write(self.revocation_path,
+                            {"schema_version": REVOCATION_VERSION,
+                             "revoked": existing})
         return {"revoked": tuple(sorted(existing))}
+
+    # -- compatibility: consume() is reserve+commit in one atomic critical section
+    def consume(self, *, authorization_id: str, high_water_seq: int) -> dict:
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            if authorization_id in doc["consumed"]:
+                raise TrustRefusal("authorization_already_consumed")
+            if high_water_seq <= doc["high_water"]:
+                raise TrustRefusal(REFUSAL_STATE_REGRESSED)
+            doc["consumed"].append(authorization_id)
+            doc["high_water"] = high_water_seq
+            self._write(self.state_path, doc)
+            return {"consumed": authorization_id, "high_water": doc["high_water"]}
+
+
+# --------------------------------------------------------------------------- #
+# C01: strict UTC parsing and a trusted measured clock
+# --------------------------------------------------------------------------- #
+
+RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+
+
+def parse_utc(value: str, *, code: str = "trusted_time_malformed") -> datetime:
+    """Parse an RFC 3339 UTC timestamp strictly (no naive or offset forms)."""
+    if type(value) is not str or not RFC3339_UTC.match(value):
+        raise TrustRefusal(code)
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=timezone.utc)
+    except ValueError:
+        raise TrustRefusal(code) from None
+
+
+def format_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def trusted_now(*, clock: "Callable[[], datetime] | None" = None,
+                not_before: str | None = None) -> str:
+    """The trusted measured clock. A caller-supplied 'now' cannot authorize.
+
+    ``clock`` is the configured boundary's clock (e.g. a monotonic-corrected
+    source on the owner host); ``not_before`` is the last value this boundary
+    issued, so time cannot appear to move backwards (clock rollback).
+    """
+    moment = (clock or (lambda: datetime.now(timezone.utc)))()
+    if not isinstance(moment, datetime) or moment.tzinfo is None:
+        raise TrustRefusal("trusted_time_malformed")
+    text = format_utc(moment)
+    if not_before is not None and text < not_before:
+        raise TrustRefusal("trusted_time_regressed")
+    return text
 
 
 # --------------------------------------------------------------------------- #

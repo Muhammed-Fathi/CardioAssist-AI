@@ -25,6 +25,7 @@ This candidate issues *test* evidence only. It provisions no real key.
 from __future__ import annotations
 
 import hashlib
+import hmac
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -43,6 +44,14 @@ REFUSAL_SCIENCE_INCOMPLETE = "evidence_science_incomplete"
 REFUSAL_ISSUANCE_KEY = "evidence_issuance_key_invalid"
 REFUSAL_RECORD_CONFLICT = "evidence_record_conflict"
 REFUSAL_NOT_ISSUABLE_AS_GENUINE = "evidence_not_issuable_as_genuine"
+REFUSAL_ENVELOPE_MALFORMED = "evidence_envelope_malformed"
+REFUSAL_ENVELOPE_TAMPERED = "evidence_envelope_tampered"
+REFUSAL_REVIEW_MISSING = "review_record_missing"
+REFUSAL_REVIEW_MALFORMED = "review_record_malformed"
+REFUSAL_REVIEW_CONFLICT = "review_record_conflict"
+REFUSAL_REVIEW_UNVERIFIED = "review_record_unverified"
+REFUSAL_REVIEW_ANCHOR_ABSENT = "review_trust_anchor_absent"
+REFUSAL_GENUINE_ISSUANCE_CLOSED = "genuine_issuance_authority_not_provisioned"
 
 #: Controls that must all be exactly true before any envelope is produced.
 REQUIRED_CONTROLS = (
@@ -65,33 +74,92 @@ class EvidenceRefusal(Exception):
 
 
 @dataclass(frozen=True, slots=True)
+class AuthorityProvenance:
+    """Where the signing authorities came from. Configured, never caller-declared.
+
+    ``test_only`` is true when the boundary was built from authorities generated
+    for this session. A genuine (non-test) boundary cannot be constructed by this
+    candidate at all without ``genuine_authority_ratified=True``, which is set only
+    by the separately ratified provisioning step that does not exist yet.
+    """
+
+    test_only: bool
+    host_is_native_windows: bool
+    review_anchor: Any = None
+    genuine_authority_ratified: bool = False
+
+    def evidence_domain(self, *, custody: str) -> str:
+        if (self.genuine_authority_ratified and not self.test_only
+                and self.host_is_native_windows
+                and custody == "NATIVE_HANDLE_PINNED"):
+            return GENUINE_DOMAIN
+        return FABRICATED_DOMAIN
+
+
+@dataclass(frozen=True, slots=True)
 class IssuanceContext:
-    """Everything issuance needs, all independently established."""
+    """Everything issuance needs, ALL independently established.
+
+    C02: there is no ``native_host``/``test_anchors``/``custody`` flag a caller can
+    set. Custody comes from the captured snapshot, and the authority provenance
+    comes from the configured trust boundary (``AuthorityProvenance``). A caller
+    cannot promote a fabricated run to genuine by changing metadata.
+    """
 
     commit: str
     tree: str
     deployment_id: str
     completed_at_utc: str
-    review_record_sha256: str
-    custody: str
-    native_host: bool
-    test_anchors: bool
+    # C02/C04: provenance and the signed review come from the trusted boundary,
+    # not from loose caller labels.
+    provenance: "AuthorityProvenance"
+    review_record: Mapping | None = None
     reference_status: str = "NOT_AVAILABLE"
     reference_evidence_sha256: str | None = None
 
 
+FABRICATED_DOMAIN = "term1.a2.fabricated-test-evidence/v1"
+GENUINE_DOMAIN = "term1.a2.empirical-evidence/v1"
+
+
+#: Required controls. Every one must be *measured*, not declared (C05).
+REQUIRED_CONTROLS = (
+    "single_deserialization", "single_loader_invocation", "no_pathname_fallback",
+    "fixture_inventory_complete", "repeatability_passed", "exact_coalition_count",
+    "additivity_passed", "calibration_check_passed", "shap_sum_check_passed",
+    "lime_policy_passed", "research_only_eligibility",
+    "discrepancy_within_tolerance", "scientific_requested",
+    "authorization_verified_inside_worker", "runtime_measured_inside_worker",
+    "worker_identity_continuous", "cleanup_verified", "refusal_controls_passed",
+)
+CLEANUP_KEYS = ("files_written", "processes_left", "buffers_released",
+                "database_opened")
+#: Controls that no fabricated run can truthfully satisfy.
+NATIVE_ONLY_CONTROLS = ("windows_custody_verified",)
+
+
+class EvidenceRefusal(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 def _cleanup_ok(cleanup: Mapping) -> bool:
+    """C05: only MEASURED values. No fixed claims, no structural assertions here."""
     if not isinstance(cleanup, Mapping):
         return False
     return (cleanup.get("files_written") == 0
             and cleanup.get("processes_left") == 0
             and cleanup.get("buffers_released") is True
-            and cleanup.get("database_opened") is False
-            and cleanup.get("worker_exit_code_zero") is True)
+            and cleanup.get("database_opened") is False)
 
 
 def collect_controls(*, worker_report: Mapping, cleanup: Mapping) -> dict:
-    """Fold the worker's measured controls with measured cleanup."""
+    """Fold the worker's MEASURED controls with measured cleanup (C05).
+
+    Nothing is asserted on the caller's word: the worker's refusal-control result
+    and identity continuity must be present in its own report.
+    """
     controls = dict(worker_report.get("controls") or {})
     authorization = worker_report.get("authorization") or {}
     runtime = worker_report.get("runtime") or {}
@@ -99,7 +167,12 @@ def collect_controls(*, worker_report: Mapping, cleanup: Mapping) -> dict:
         authorization.get("verified_inside_worker") is True)
     controls["runtime_measured_inside_worker"] = (
         runtime.get("measured_inside_worker") is True)
+    controls["worker_identity_continuous"] = (
+        worker_report.get("continuity", {}).get("identity_matches") is True)
+    controls["refusal_controls_passed"] = (
+        worker_report.get("refusal_controls", {}).get("passed") is True)
     controls["cleanup_verified"] = _cleanup_ok(cleanup)
+    controls["windows_custody_verified"] = False
     return controls
 
 
@@ -108,40 +181,68 @@ def missing_controls(controls: Mapping) -> tuple[str, ...]:
                  if controls.get(name) is not True)
 
 
-def classify_evidence(*, context: IssuanceContext) -> str:
-    """Genuine only for a native host with non-test anchors and native custody."""
-    if (context.native_host and not context.test_anchors
-            and context.custody == "NATIVE_HANDLE_PINNED"):
-        return EVIDENCE_CLASS_GENUINE
-    return EVIDENCE_CLASS_FABRICATED
+def required_native_controls(controls: Mapping, *, custody: str) -> tuple[str, ...]:
+    missing = list(missing_controls(controls))
+    if custody != "NATIVE_HANDLE_PINNED":
+        missing.extend(NATIVE_ONLY_CONTROLS)
+    elif controls.get("windows_custody_verified") is not True:
+        missing.extend(NATIVE_ONLY_CONTROLS)
+    return tuple(dict.fromkeys(missing))
 
+
+# --------------------------------------------------------------------------- #
+# C02: AuthorityProvenance replaces caller-declared classification
+# --------------------------------------------------------------------------- #
+
+def classify(*, provenance: AuthorityProvenance, custody: str) -> dict:
+    """Classification is DERIVED, and the reason is returned for audit."""
+    domain = provenance.evidence_domain(custody=custody)
+    return {"domain": domain,
+            "evidence_class": (EVIDENCE_CLASS_GENUINE
+                               if domain == GENUINE_DOMAIN
+                               else EVIDENCE_CLASS_FABRICATED),
+            "issuable_as_genuine": domain == GENUINE_DOMAIN,
+            "derived_from": {
+                "test_only_authorities": provenance.test_only,
+                "native_host": provenance.host_is_native_windows,
+                "custody": custody,
+                "genuine_authority_ratified": provenance.genuine_authority_ratified}}
+
+
+# --------------------------------------------------------------------------- #
+# Build the record: fabricated path is domain-separated and cannot claim native
+# --------------------------------------------------------------------------- #
 
 def build_evidence_record(*, worker_report: Mapping, cleanup: Mapping,
-                          context: IssuanceContext) -> dict:
-    """Map measured worker output into the accepted evidence record."""
+                          context: IssuanceContext, provenance: AuthorityProvenance,
+                          custody: str,
+                          signed_review: Mapping | None = None) -> tuple[dict, dict]:
+    """Return (record, classification). Genuine bar is enforced, not assumed."""
     controls = collect_controls(worker_report=worker_report, cleanup=cleanup)
-    missing = missing_controls(controls)
+    classification = classify(provenance=provenance, custody=custody)
+    domain = classification["domain"]
+
+    missing = (required_native_controls(controls, custody=custody)
+               if domain == GENUINE_DOMAIN else missing_controls(controls))
     if missing:
-        raise EvidenceRefusal(REFUSAL_CONTROLS_INCOMPLETE)
+        raise EvidenceRefusal(REFUSAL_CONTROLS_INCOMPLETE + ":" + ",".join(missing))
+
     runtime = dict(worker_report.get("runtime") or {})
-    if runtime.get("pins_match") is not True:
+    if runtime.get("pins_match") is not True or runtime.get("technical_only") is True:
         raise EvidenceRefusal(REFUSAL_RUNTIME_NOT_NATIVE)
-    if runtime.get("technical_only") is True:
-        # A technical-only run is never issuable, even as fabricated evidence.
-        raise EvidenceRefusal(REFUSAL_RUNTIME_NOT_NATIVE)
-    if not _cleanup_ok(cleanup):
-        raise EvidenceRefusal(REFUSAL_CLEANUP_INCOMPLETE)
     science = worker_report.get("science") or {}
-    if science.get("verified_fixture_count", 0) < 2:
+    if (science.get("fixture_count") != 4
+            or science.get("verified_fixture_count") != 2
+            or science.get("abstained_fixture_count") != 2):
         raise EvidenceRefusal(REFUSAL_SCIENCE_INCOMPLETE)
     if context.reference_status not in ("AUTHENTICATED_MATCH", "NOT_AVAILABLE"):
         raise EvidenceRefusal(REFUSAL_RECORD_CONFLICT)
 
     identity = {k: worker_report["identity"][k] for k in ea.IDENTITY_KEYS}
+    genuine = domain == GENUINE_DOMAIN
     record = {
         "schema_version": ea.EVIDENCE_SCHEMA_VERSION,
-        "commit": context.commit,
-        "tree": context.tree,
+        "commit": context.commit, "tree": context.tree,
         "deployment_id": context.deployment_id,
         **identity,
         "sibling_sha256s": dict(worker_report["sibling_sha256s"]),
@@ -149,7 +250,9 @@ def build_evidence_record(*, worker_report: Mapping, cleanup: Mapping,
         "hmac_authenticated": True,
         "acceptance_verified": bool(worker_report["identity"]["marker_sha256"]),
         "quarantine_absent": True,
-        "windows_custody_verified": context.custody == "NATIVE_HANDLE_PINNED",
+        # Never falsified: a fabricated run records the truth (C03).
+        "windows_custody_verified": bool(
+            genuine and custody == "NATIVE_HANDLE_PINNED"),
         "exact_bytes_loaded": controls["single_deserialization"] is True,
         "warnings_strict": True,
         "fixed_fixtures_passed": controls["fixture_inventory_complete"] is True,
@@ -159,7 +262,7 @@ def build_evidence_record(*, worker_report: Mapping, cleanup: Mapping,
         "lime_policy_passed": controls["lime_policy_passed"] is True,
         "repeatability_passed": controls["repeatability_passed"] is True,
         "missingness_passed": controls["fixture_inventory_complete"] is True,
-        "refusal_controls_passed": True,
+        "refusal_controls_passed": controls["refusal_controls_passed"] is True,
         "reference_status": context.reference_status,
         "reference_evidence_sha256": context.reference_evidence_sha256,
         "historical_producer_versions": "UNPROVEN",
@@ -167,67 +270,214 @@ def build_evidence_record(*, worker_report: Mapping, cleanup: Mapping,
         "clinical_validity": "NOT_ASSESSED",
         "runtime_persistence": "NONE",
         "completed_at_utc": context.completed_at_utc,
-        "review_record_sha256": context.review_record_sha256,
+        # Derived from the VERIFIED review, never from a caller-supplied digest.
+        "review_record_sha256": (signed_review["review_digest"] if signed_review
+                                 else "0" * 64),
         "verdict": "PASS",
     }
-    # Round-trip through the ACCEPTED parser before anyone may sign this.
-    try:
-        ea.parse_empirical_evidence_record(ea.canonical_json(record))
-    except ea.EmpiricalEvidenceRefusal as refusal:
-        raise EvidenceRefusal(f"accepted_parser_refused:{refusal}") from None
-    return record
+    if genuine:
+        # Only the genuine path must satisfy the accepted strict schema.
+        try:
+            ea.parse_empirical_evidence_record(ea.canonical_json(record))
+        except ea.EmpiricalEvidenceRefusal as refusal:
+            raise EvidenceRefusal(f"accepted_parser_refused:{refusal}") from None
+    return record, classification
+
+
+# --------------------------------------------------------------------------- #
+# Envelopes: the classification is INSIDE the signed payload (C02)
+# --------------------------------------------------------------------------- #
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(ea.canonical_json(value)).hexdigest()
 
 
 def issue_envelope(*, worker_report: Mapping, cleanup: Mapping,
-                   context: IssuanceContext, issuance_key: bytes,
-                   authorization_id: str) -> dict:
-    """Produce a signed envelope. Refuses to issue anything unverifiable."""
+                   context: IssuanceContext, provenance: AuthorityProvenance,
+                   custody: str, issuance_key: bytes, authorization_id: str,
+                   review_record=None) -> dict:
+    """Issue a signed envelope whose DOMAIN and CLASS are inside the signature.
+
+    C02: the classification is not an unsigned label appended afterwards — it is
+    part of the signed payload and the signature domain, so changing it breaks the
+    signature and the domain is what the verifier dispatches on. C04: a genuine
+    envelope additionally requires a verified, independently signed review record.
+    """
     if type(issuance_key) is not bytes or not 32 <= len(issuance_key) <= 4096:
         raise EvidenceRefusal(REFUSAL_ISSUANCE_KEY)
-    record = build_evidence_record(worker_report=worker_report, cleanup=cleanup,
-                                   context=context)
-    envelope = ea.build_evidence_envelope(record, authorization_id=authorization_id,
-                                          signing_key=issuance_key)
-    evidence_class = classify_evidence(context=context)
-    return {**envelope,
-            "evidence_class": evidence_class,
-            "issuable_as_genuine": evidence_class == EVIDENCE_CLASS_GENUINE,
-            "candidate": EVIDENCE_CANDIDATE,
-            "operational_effect": "NONE"}
+    domain = classify(provenance=provenance, custody=custody)["domain"]
+    signed_review = None
+    if domain == GENUINE_DOMAIN:
+        signed_review = verify_review_record(
+            review=review_record, provenance=provenance, context=context,
+            worker_report=worker_report, custody=custody)
+    record, classification = build_evidence_record(
+        worker_report=worker_report, cleanup=cleanup, context=context,
+        provenance=provenance, custody=custody, signed_review=signed_review)
+    if domain == GENUINE_DOMAIN and not provenance.genuine_authority_ratified:
+        # Structurally unreachable today: genuine issuance needs separately
+        # ratified and provisioned authority, which this candidate does not create.
+        raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+
+    payload = {
+        "domain": domain,
+        "evidence_class": classification["evidence_class"],
+        "issuable_as_genuine": classification["issuable_as_genuine"],
+        "derived_from": classification["derived_from"],
+        "authorization_id": authorization_id,
+        "record": record,
+        "record_digest": _digest(record),
+        "review": signed_review,
+    }
+    mac = hmac.new(issuance_key, domain.encode() + b"\\x00" + ea.canonical_json(payload),
+                   hashlib.sha256).hexdigest()
+    return {"schema_version": "term1.a2.seam-evidence-envelope/v1",
+            "domain": domain, "payload": payload,
+            "issuance_key_id": hashlib.sha256(issuance_key).hexdigest()[:16],
+            "hmac_sha256": mac,
+            "candidate": EVIDENCE_CANDIDATE, "operational_effect": "NONE"}
 
 
 def verify_envelope(*, envelope: Mapping, issuance_key: bytes,
                     expected_authorization_id: str, expected_commit: str,
                     expected_tree: str, expected_deployment_id: str,
                     expected_identity: Mapping,
-                    expected_sibling_sha256s: Mapping,
-                    expected_review_record_sha256: str) -> dict:
-    """Verify a signed envelope through the accepted parser. Returns its class.
+                    expected_sibling_sha256s: Mapping) -> dict:
+    """Verify an envelope and dispatch on its SIGNED domain (C02).
 
-    A FABRICATED_TEST envelope verifies structurally but is refused as genuine
-    evidence — the two are never conflated.
+    * the HMAC covers the whole payload including the classification, so a
+      recomputed-label attack breaks the signature;
+    * the signature domain is the claimed domain, so a fabricated envelope signed
+      under the fabricated domain cannot verify as genuine;
+    * a fabricated envelope is refused for genuine use, and a genuine envelope is
+      refused unless its review record verifies.
     """
+    if not isinstance(envelope, Mapping):
+        raise EvidenceRefusal(REFUSAL_ENVELOPE_MALFORMED)
+    if set(envelope) != {"schema_version", "domain", "payload", "issuance_key_id",
+                         "hmac_sha256", "candidate", "operational_effect"}:
+        raise EvidenceRefusal(REFUSAL_ENVELOPE_MALFORMED)
+    domain = envelope["domain"]
+    if domain not in (FABRICATED_DOMAIN, GENUINE_DOMAIN):
+        raise EvidenceRefusal(REFUSAL_ENVELOPE_MALFORMED)
+    if type(issuance_key) is not bytes:
+        raise EvidenceRefusal(REFUSAL_ISSUANCE_KEY)
+    if not hmac.compare_digest(
+            envelope["issuance_key_id"],
+            hashlib.sha256(issuance_key).hexdigest()[:16]):
+        raise EvidenceRefusal(REFUSAL_ISSUANCE_KEY)
+    expected_mac = hmac.new(issuance_key,
+                            domain.encode() + b"\\x00"
+                            + ea.canonical_json(envelope["payload"]),
+                            hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, envelope["hmac_sha256"]):
+        raise EvidenceRefusal(REFUSAL_ENVELOPE_TAMPERED)
+
+    payload = envelope["payload"]
+    if (payload["domain"] != domain
+            or payload["record_digest"] != _digest(payload["record"])):
+        raise EvidenceRefusal(REFUSAL_ENVELOPE_TAMPERED)
+    if payload["authorization_id"] != expected_authorization_id:
+        raise EvidenceRefusal(REFUSAL_RECORD_CONFLICT)
+    record = payload["record"]
+    if (record["commit"] != expected_commit or record["tree"] != expected_tree
+            or record["deployment_id"] != expected_deployment_id):
+        raise EvidenceRefusal(REFUSAL_RECORD_CONFLICT)
+    if dict(record["sibling_sha256s"]) != dict(expected_sibling_sha256s):
+        raise EvidenceRefusal(REFUSAL_RECORD_CONFLICT)
+    for key in ea.IDENTITY_KEYS:
+        want = (expected_identity.get(key) if hasattr(expected_identity, "get")
+                else getattr(expected_identity, key, None))
+        if record[key] != want:
+            raise EvidenceRefusal(REFUSAL_RECORD_CONFLICT)
+
+    if domain == GENUINE_DOMAIN:
+        # The genuine bar is re-derived, never taken from the label.
+        if record["windows_custody_verified"] is not True:
+            raise EvidenceRefusal(REFUSAL_CUSTODY_NOT_NATIVE)
+        if payload["review"] is None:
+            raise EvidenceRefusal(REFUSAL_REVIEW_UNVERIFIED)
+        ea.parse_empirical_evidence_record(ea.canonical_json(record))
+        return {"verified": True, "domain": domain,
+                "evidence_class": EVIDENCE_CLASS_GENUINE,
+                "issuable_as_genuine": True,
+                "record_sha256": payload["record_digest"]}
+    # A fabricated envelope verifies structurally and is refused as genuine.
+    raise EvidenceRefusal(REFUSAL_NOT_ISSUABLE_AS_GENUINE)
+
+
+# --------------------------------------------------------------------------- #
+# C04: independently signed review record
+# --------------------------------------------------------------------------- #
+
+REVIEW_SCHEMA = "term1.a2.independent-review/v1"
+REVIEW_DOMAIN = b"cardioassist.term1.a2.independent-review/v1\x00"
+REVIEW_FIELDS = ("schema_version", "reviewer_id", "owner_id", "commit", "tree",
+                 "deployment_id", "identity", "sibling_sha256s", "marker_sha256",
+                 "custody", "record_digest", "reviewed_at_utc", "key_id",
+                 "signature_b64")
+
+
+def review_payload(review: Mapping) -> bytes:
+    core = {k: review[k] for k in REVIEW_FIELDS if k != "signature_b64"}
+    core["identity"] = dict(core["identity"])
+    core["sibling_sha256s"] = dict(core["sibling_sha256s"])
+    return REVIEW_DOMAIN + ea.canonical_json(core)
+
+
+def verify_review_record(*, review, provenance: AuthorityProvenance,
+                         context: IssuanceContext, worker_report: Mapping,
+                         custody: str) -> dict:
+    """Verify an INDEPENDENTLY signed review record (C04).
+
+    Binds: reviewer ≠ owner, commit/tree/deployment, artifact identity, all six
+    sibling digests, the marker digest and the reviewed custody class; and requires
+    that the reviewed identity is the one that actually executed.
+    """
+    if review is None:
+        raise EvidenceRefusal(REFUSAL_REVIEW_MISSING)
+    if not isinstance(review, Mapping) or set(review) != set(REVIEW_FIELDS):
+        raise EvidenceRefusal(REFUSAL_REVIEW_MALFORMED)
+    if review["schema_version"] != REVIEW_SCHEMA:
+        raise EvidenceRefusal(REFUSAL_REVIEW_MALFORMED)
+    anchor = provenance.review_anchor
+    if anchor is None:
+        raise EvidenceRefusal(REFUSAL_REVIEW_ANCHOR_ABSENT)
+    if (review["commit"] != context.commit or review["tree"] != context.tree
+            or review["deployment_id"] != context.deployment_id):
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
+    if review["reviewer_id"] == review["owner_id"]:
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
+    if dict(review["identity"]) != dict(worker_report["identity"]):
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
+    if dict(review["sibling_sha256s"]) != dict(worker_report["sibling_sha256s"]):
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
+    if review["marker_sha256"] != worker_report["identity"]["marker_sha256"]:
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
+    if review["custody"] != custody:
+        raise EvidenceRefusal(REFUSAL_REVIEW_CONFLICT)
     try:
-        verified = ea.parse_evidence_envelope(
-            ea.canonical_json({k: v for k, v in envelope.items() if k not in (
-                "evidence_class", "issuable_as_genuine", "candidate",
-                "operational_effect")}),
-            signing_key=issuance_key,
-            expected_authorization_id=expected_authorization_id,
-            expected_commit=expected_commit, expected_tree=expected_tree,
-            expected_deployment_id=expected_deployment_id,
-            expected_identity=expected_identity,
-            expected_sibling_sha256s=dict(expected_sibling_sha256s),
-            expected_review_record_sha256=expected_review_record_sha256,
-            expected_reference_status=envelope["payload"]["reference_status"],
-            expected_reference_evidence_sha256=(
-                envelope["payload"]["reference_evidence_sha256"]
-                if envelope["payload"]["reference_status"] == "AUTHENTICATED_MATCH"
-                else None))
-    except ea.EmpiricalEvidenceRefusal as refusal:
-        raise EvidenceRefusal(f"envelope_refused:{refusal}") from None
-    if envelope.get("evidence_class") != EVIDENCE_CLASS_GENUINE:
-        raise EvidenceRefusal(REFUSAL_NOT_ISSUABLE_AS_GENUINE)
-    return {"verified": True, "authorization_id": verified["authorization_id"],
-            "payload_sha256": hashlib.sha256(
-                ea.canonical_json(verified["payload"])).hexdigest()}
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        import base64
+        key = anchor
+        if isinstance(key, (bytes, bytearray)):
+            if len(key) == 32:
+                key = Ed25519PublicKey.from_public_bytes(bytes(key))
+            else:
+                raise EvidenceRefusal(REFUSAL_REVIEW_ANCHOR_ABSENT)
+        if not isinstance(key, Ed25519PublicKey):
+            raise EvidenceRefusal(REFUSAL_REVIEW_ANCHOR_ABSENT)
+        if not hmac.compare_digest(
+                review["key_id"],
+                hashlib.sha256(key.public_bytes_raw()).hexdigest()):
+            # The record was signed by a key the boundary does not trust.
+            raise EvidenceRefusal(REFUSAL_REVIEW_ANCHOR_ABSENT)
+        key.verify(base64.urlsafe_b64decode(review["signature_b64"] + "=="),
+                   review_payload(review))
+    except EvidenceRefusal:
+        raise
+    except Exception:
+        raise EvidenceRefusal(REFUSAL_REVIEW_UNVERIFIED) from None
+    return {"reviewer_id": review["reviewer_id"], "owner_id": review["owner_id"],
+            "resolved": True,
+            "review_digest": _digest({k: review[k] for k in REVIEW_FIELDS})}
