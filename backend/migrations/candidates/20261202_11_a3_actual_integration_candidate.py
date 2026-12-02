@@ -47,9 +47,16 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-# Final revision metadata for the future authorized drop-in.
-revision: str = "20261202_10"
-down_revision: Union[str, None] = "20261201_09"
+# RESERVED revision metadata for the future authorized drop-in.
+#
+# 20261202_10 is now taken by the operative C3 shared-workflow revision on the
+# integration branch (``backend/migrations/versions/20261202_10_c3_shared_...``).
+# A3's prepared delta keeps its own reviewed identity but is renumbered to the
+# reserved successor slot 20261202_11, whose parent is that C3 revision. It is
+# still NOT part of the revision graph and still authorizes nothing; only the
+# identifier and parent changed, not one line of its DDL.
+revision: str = "20261202_11"
+down_revision: Union[str, None] = "20261202_10"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

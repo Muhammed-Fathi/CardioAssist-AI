@@ -18,7 +18,7 @@ Status (binding; restated in every publication derived from this module):
   barrier (``tr_result_insert_forbidden``, revision ``20261128_07``) refuses
   every ``inference_result`` insert, so this module can only ever refuse
   there. The prepared migration delta
-  (``backend/migrations/candidates/20261202_10_a3_actual_integration_candidate.py``)
+  (``backend/migrations/candidates/20261202_11_a3_actual_integration_candidate.py``)
   installs the reviewed conditional guard when, and only when, a future
   authorized publication drops it into the revision graph; the currently
   operative barrier remains byte-exact and untouched until then.
@@ -152,10 +152,14 @@ def result_view(session: Session, *, assessment: Assessment) -> dict[str, Any] |
       this checkpoint (B NOT_AUTHORIZED), so no patient can ever reach this
       projection.
     * The shared migration dependency is pinned: the prepared delta
-      ``20261202_10`` chains from the C3-shared head ``20261201_09`` and must
-      be dropped into the revision graph by the authorized publication, never
-      in parallel with a C3 divergent head. Shared-head reconciliation stays
-      ordered by Central Engineering; no merges either direction.
+      (reserved revision ``20261202_11``) chains from the operative C3
+      revision ``20261202_10``, which itself chains from ``20261201_09``. It
+      must be dropped into the revision graph only by the authorized
+      publication, never in parallel with a divergent head. The identifier was
+      renumbered from ``20261202_10`` to ``20261202_11`` when Central
+      Engineering assigned ``20261202_10`` to the C3 revision; not one line of
+      the delta's DDL changed. Shared-head reconciliation stays ordered by
+      Central Engineering; no merges either direction.
     * The final result projection interface is this function's returned
       dictionary: keys ``contract_version``, ``result_id``,
       ``assessment_id``, ``snapshot_id``, ``panel_id``, ``panel_version``,
@@ -379,6 +383,30 @@ def complete_success(
     on every currently migrated database; on such a database step 7 raises
     and the whole transaction (including the audit row) rolls back — this
     module has no bypass and needs none.
+
+    Workflow ownership on the unified Term 1 candidate (§4, A2/C3 boundary):
+
+    THIS function is the **inference completion writer**, and it is the only
+    writer of ``INFERENCE_RUNNING -> INFERENCE_SUCCEEDED``. It does not, and
+    must not, advance an assessment to ``PENDING_REVIEW``:
+
+    * the C3 review transaction owns exactly one further transition,
+      ``INFERENCE_SUCCEEDED -> PENDING_REVIEW``, performed by the review CAS
+      together with ``review_state``/``review_version`` (and admitted by the
+      same ``tr_assessment_pointer_update`` guard this completion widens);
+    * completing straight to ``PENDING_REVIEW`` here would make the C3 CAS
+      unreachable (its ``WHERE review_state = 'NOT_REVIEWED' AND
+      review_version = 0`` predicate would already be false), and it would
+      claim a review that no reviewer performed;
+    * the returned ``status`` therefore reads ``INFERENCE_SUCCEEDED``; a
+      demonstration workflow reaches ``PENDING_REVIEW`` / ``NOT_REVIEWED`` only
+      after the reviewer submits, and never before D3.
+
+    Consequence for integrated verification: the C3 workflow suite must drive
+    review submission through the C3 route (or the C3 adapter) after a real
+    completion, and must not assume this completion leaves the assessment in
+    ``PENDING_REVIEW``. The completion writer stays A1's; the integration does
+    not duplicate or independently activate it.
     """
     # -- gate 1: persisted activation state (fails closed; no row -> refuse) --
     if not _activation_active(session):

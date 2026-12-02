@@ -35,7 +35,7 @@ def _trigger_map(url: str) -> dict[str, str]:
         engine.dispose()
 
 
-def test_fresh_integrated_upgrade_creates_exactly_29_frozen_triggers(migrated_database_url):
+def test_fresh_integrated_upgrade_creates_exactly_the_frozen_plus_c3_triggers(migrated_database_url):
     actual = _trigger_map(migrated_database_url)
     definitions = C2_TRIGGER_DEFINITIONS | DOCUMENT_TRIGGER_DEFINITIONS
     definitions["tr_assessment_scope_insert"] = ASSESSMENT_SCOPE_TRIGGER_OVERRIDE
@@ -54,10 +54,43 @@ def test_fresh_integrated_upgrade_creates_exactly_29_frozen_triggers(migrated_da
         != C2_TRIGGER_DEFINITIONS["tr_attempt_insert_guard"]
     )
     # Migration 08 replaces two core guards and adds fourteen DOC triggers:
-    # the live 29-name inventory is exact, with no unreviewed extras.
+    # the frozen 29-name inventory is exact.
     assert len(expected) == 29
-    assert set(actual) == set(expected)
-    assert actual == expected
+
+    # The integrated head adds exactly the reviewed C3 delta on top of it:
+    # 13 additive triggers plus ONE replacement of an already-expected trigger
+    # (``tr_assessment_pointer_update``). Nothing else may appear, and every
+    # C3 definition is compared by whitespace-normalized SQL equality - so a
+    # missing or altered C3 trigger fails here as hard as a C1/C2 one.
+    from backend.app.term1_c3_doctor_workflow.schema_ddl import (
+        C3_TRIGGER_DEFINITIONS,
+    )
+
+    assert len(C3_TRIGGER_DEFINITIONS) == 14
+    assert set(C3_TRIGGER_DEFINITIONS) - set(expected) == {
+        "tr_assessment_review_insert_guard",
+        "tr_assessment_review_no_delete",
+        "tr_assessment_review_no_update",
+        "tr_doc_ack_no_delete",
+        "tr_doc_ack_no_update",
+        "tr_doc_ack_scope_guard",
+        "tr_extraction_event_ack_guard",
+        "tr_follow_up_insert_guard",
+        "tr_follow_up_no_delete",
+        "tr_follow_up_no_update",
+        "tr_notification_insert_guard",
+        "tr_notification_no_delete",
+        "tr_notification_transition_guard",
+    }
+    c3 = {
+        name: normalize_trigger_sql(sql)
+        for name, sql in C3_TRIGGER_DEFINITIONS.items()
+    }
+    expected = {**expected, **c3}
+    assert len(expected) == 42
+    assert set(actual) == set(expected), sorted(set(actual) ^ set(expected))
+    for name, sql in expected.items():
+        assert actual[name] == sql, name
 
 
 def test_assessment_review_and_terminal_reason_constraints_are_closed(migrated_database_url):
@@ -97,7 +130,7 @@ def test_startup_verification_refuses_a_missing_c2_trigger(migrated_database_url
 
     database = Database(migrated_database_url)
     try:
-        with pytest.raises(RuntimeError, match="tr_result_no_delete missing"):
+        with pytest.raises(RuntimeError, match="expected triggers missing: tr_result_no_delete"):
             database.verify_schema()
     finally:
         database.dispose()
@@ -116,7 +149,7 @@ def test_startup_verification_refuses_a_modified_c2_trigger(migrated_database_ur
 
     database = Database(migrated_database_url)
     try:
-        with pytest.raises(RuntimeError, match="tr_result_no_delete modified"):
+        with pytest.raises(RuntimeError, match="trigger modified: tr_result_no_delete"):
             database.verify_schema()
     finally:
         database.dispose()
@@ -132,7 +165,7 @@ def test_c2_trigger_failures_never_modify_the_database(migrated_database_url):
     before = _trigger_map(migrated_database_url)
     database = Database(migrated_database_url)
     try:
-        with pytest.raises(RuntimeError, match="tr_snapshot_no_delete missing"):
+        with pytest.raises(RuntimeError, match="expected triggers missing: tr_snapshot_no_delete"):
             database.verify_schema()
     finally:
         database.dispose()
@@ -140,4 +173,4 @@ def test_c2_trigger_failures_never_modify_the_database(migrated_database_url):
     with create_engine(migrated_database_url).connect() as connection:
         assert connection.execute(
             text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "20261201_09"
+        ).scalar_one() == "20261202_10"

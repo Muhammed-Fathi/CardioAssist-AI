@@ -13,7 +13,8 @@ can be registered in the real application:
    the two review CHECK constraints) so ``Database.verify_schema`` can start the
    integrated application over the C3-migrated schema.
 3. ``backend/app/storage/database.py`` — startup trigger verification must
-   expect the C3 ``tr_assessment_pointer_update`` replacement.
+   expect the complete reviewed inventory (see below); on the unified tree this
+   is one shared mapping, ``backend/app/storage/schema_triggers.py``.
 4. ``backend/app/main.py`` — the composed application must mount the C3 routes
    and layer the candidate OpenAPI paths.
 
@@ -30,6 +31,13 @@ Central Engineering integrates against Arena 1's actual application candidate
   declares the trigger inventory in **two** methods
   (``_verify_c2_triggers`` and ``_verify_dormant_activation_scaffold``), so a
   single text anchor matches twice.
+
+A third, already-integrated shape exists on the unified integration branch: the
+inventory lives in exactly one place (``storage/schema_triggers.py``) and
+``database.py`` only calls it, so there is no guard anchor left to patch. That
+shape is detected by :data:`DATABASE_UNIFIED_ANCHOR` and asserted, never
+rewritten -- re-assembling a per-verifier inventory there would reintroduce the
+two-expectations defect this module exists to avoid.
 
 The patch is therefore **anchor-family based instead of literal-anchor based**:
 it locates the two vocabularies by name and appends before their closing
@@ -186,6 +194,9 @@ DATABASE_EXTRA_INSERTION = (
 )
 #: Marker proving one inventory site has been patched already.
 DATABASE_SITE_MARKER = '        expected_triggers["tr_assessment_pointer_update"] = (\n'
+#: Marker of the already-integrated (unified-head) shape: startup builds no
+#: inventory of its own and asks the single reviewed mapping instead.
+DATABASE_UNIFIED_ANCHOR = "from .schema_triggers import observed_triggers, trigger_inventory_problems"
 DATABASE_IMPORT_ANCHOR = (
     "        from ..term1_c2_documents import models as _term1_c2_document_models  "
     "# noqa: F401\n"
@@ -425,13 +436,17 @@ def apply_shared_integration(root: Path) -> PatchResult:
         DATABASE_IMPORT_INSERTION,
         label="database/metadata-import",
     )
-    databases = _patch_trigger_sites(database_text)
-    if databases[1]:
-        database_text = _patch_trigger_sites_text(database_text)
+    if DATABASE_UNIFIED_ANCHOR in database_text:
+        # Already-integrated shape: one reviewed inventory, nothing to patch.
+        databases = (0, 0)
+    else:
+        databases = _patch_trigger_sites(database_text)
+        if databases[1]:
+            database_text = _patch_trigger_sites_text(database_text)
     # The strict extra-trigger site exists only on the A1 baseline; absence is
     # correct on P0 (the pre-A1 verifier accepts extra triggers by design).
     extra_changed = False
-    if DATABASE_EXTRA_ANCHOR in database_text:
+    if DATABASE_UNIFIED_ANCHOR not in database_text and DATABASE_EXTRA_ANCHOR in database_text:
         database_text, extra_changed = _replace_once(
             database_text,
             DATABASE_EXTRA_ANCHOR,
@@ -461,9 +476,7 @@ def apply_shared_integration(root: Path) -> PatchResult:
     if changed_main:
         main_path.write_text(main_text, encoding="utf-8")
 
-    return PatchResult(
-        changed_constants, tuple(changed_models), reported, changed_main
-    )
+    return PatchResult(changed_constants, tuple(changed_models), reported, changed_main)
 
 
 def assert_shared_integration(root: Path) -> None:
@@ -494,27 +507,53 @@ def assert_shared_integration(root: Path) -> None:
     assert 'name="ux_assessment_id_current_review"' in models
     assert "current_review_id IS NOT NULL" in models
 
-    assert "c3_pointer_update_trigger()" in database
     assert "sqlalchemy_models as _term1_c3_models" in database
+    if DATABASE_UNIFIED_ANCHOR in database:
+        # Unified head: exactly one reviewed inventory, with no local
+        # re-assembly and no "unexpected" subtraction anywhere in database.py.
+        from ..storage.schema_triggers import (
+            C3_ADDITIVE_TRIGGER_NAMES,
+            EXPECTED_TRIGGERS,
+            REVIEWED_TRIGGER_COUNT,
+        )
+        from ..term1_c3_doctor_workflow.schema_ddl import C3_TRIGGER_DEFINITIONS
+
+        assert REVIEWED_TRIGGER_COUNT == len(EXPECTED_TRIGGERS) == 42
+        for name in C3_TRIGGER_DEFINITIONS:
+            assert name in EXPECTED_TRIGGERS, name
+        assert len(C3_ADDITIVE_TRIGGER_NAMES) == 13
+        assert "C2_TRIGGER_DEFINITIONS" not in database, (
+            "database/inventory: the unified head must not assemble its own "
+            "trigger inventory; it asks storage.schema_triggers."
+        )
+        assert "C3_TRIGGER_NAMES" not in database, (
+            "database/no-allowlist: an allowlist subtracted from the expected "
+            "set lets a required C3 trigger go missing unnoticed."
+        )
+    else:
+        assert "c3_pointer_update_trigger()" in database
     if "extra = sorted(set(actual_triggers) - set(expected_triggers))" in database:
         raise AssertionError(
             "database/extra-triggers: the strict A1 verifier still refuses the "
             "13 additive C3 triggers; startup would fail closed."
         )
-    if DATABASE_EXTRA_INSERTION in database:
-        assert "C3_TRIGGER_NAMES" in database
-    # EVERY trigger-inventory site must carry the C3 override; the duplicate
-    # text anchor in the A1 baseline is exactly what this asserts against.
-    parts = database.split(DATABASE_GUARD_ANCHOR)
-    sites = len(parts) - 1
-    overrides = sum(
-        1 for part in parts[1:] if part.startswith(_DATABASE_INSERTION_TAIL)
-    )
-    assert sites > 0
-    assert overrides == sites, (
-        f"{overrides} C3 trigger overrides for {sites} trigger-inventory sites; "
-        "every startup verifier must expect the C3 pointer trigger."
-    )
+    if DATABASE_UNIFIED_ANCHOR in database:
+        pass  # nothing to assert: the single reviewed inventory is verified above
+    else:
+        if DATABASE_EXTRA_INSERTION in database:
+            assert "C3_TRIGGER_NAMES" in database
+        # EVERY trigger-inventory site must carry the C3 override; the duplicate
+        # text anchor in the A1 baseline is exactly what this asserts against.
+        parts = database.split(DATABASE_GUARD_ANCHOR)
+        sites = len(parts) - 1
+        overrides = sum(
+            1 for part in parts[1:] if part.startswith(_DATABASE_INSERTION_TAIL)
+        )
+        assert sites > 0
+        assert overrides == sites, (
+            f"{overrides} C3 trigger overrides for {sites} trigger-inventory "
+            "sites; every startup verifier must expect the C3 pointer trigger."
+        )
 
     assert "integrate_c3_candidate" in main
     assert "integrate_c3_candidate(app, handler=term1_handler)" in main

@@ -23,22 +23,30 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Callable, Mapping
-
-import jsonschema
-from sqlalchemy.orm import Session
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from ..main_helpers import finite_float, reject_constant, unique_object
+
+# The shared Term1 application writes through the shared metadata, so the full
+# metadata must be registered before any unit of work: the integrated
+# ``Assessment`` mapping carries the C3 reciprocal pointer and SQLAlchemy
+# resolves its target table eagerly at mapper configuration. The served
+# application registers it in ``main.create_app``; this import makes the same
+# guarantee for every other composition of these routes (tests, tooling,
+# candidate harnesses), which is what keeps one mapping usable everywhere.
+from ..term1_c3_doctor_workflow import sqlalchemy_models as _term1_c3_models  # noqa: F401
 from . import constants, crypto, enrollment, openapi, sessions, visits
-from .identity import database_is_populated, verify_or_activate
-from .accounts import bootstrap_administrator, change_account_status, create_doctor
+from .accounts import change_account_status, create_doctor
 from .audit import record, record_isolated
 from .errors import ApiError, api_error, error_response
 from .idempotency import build_identity, precheck, remember
+from .identity import database_is_populated, verify_or_activate
 from .settings import SettingsError, Term1Settings, load_settings
 from .timeutil import Clock
 from .tx import read_transaction, write_transaction
@@ -1485,6 +1493,6 @@ def _run_anonymous_idempotent(
                 return error_response_json(error)
     except ApiError as error:
         return error_response_json(error)
-    except Exception as error:  # pragma: no cover - defensive
+    except Exception:  # pragma: no cover - defensive
         failure_hook(None)
-        raise error
+        raise

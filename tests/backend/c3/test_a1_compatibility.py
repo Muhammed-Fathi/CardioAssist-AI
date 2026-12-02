@@ -59,12 +59,12 @@ CANDIDATE_DELTA = (
     / "backend"
     / "migrations"
     / "candidates"
-    / "20261202_10_a3_actual_integration_candidate.py"
+    / "20261202_11_a3_actual_integration_candidate.py"
 )
 
 pytestmark = pytest.mark.skipif(
     not CANDIDATE_DELTA.exists(),
-    reason="Requires Arena 1's published actual-integration candidate (rev 20261202_10).",
+    reason="Requires Arena 1's published actual-integration candidate (reserved rev 20261202_11).",
 )
 
 if not CANDIDATE_DELTA.exists():  # pragma: no cover - skip guard import side
@@ -82,17 +82,32 @@ def _fixed_clock() -> Clock:
     return Clock(source=lambda: base)
 
 
+C3_REVISION = "20261202_10"
+
+
 @pytest.fixture
 def a1_db(tmp_path):
-    """A disposable database migrated to A1's real head with C3 applied."""
+    """A disposable database at A1's head with the C3 delta applied.
+
+    The delta is reached through the path this tree actually offers: the real
+    Alembic revision ``20261202_10`` on the unified integration branch, or the
+    reviewed out-of-tree candidate on the standalone package branch. Both end in
+    the identical reviewed schema, which is what the compatibility assertions
+    below are about.
+    """
     url = f"sqlite:///{(tmp_path / 'a1-c3.sqlite3').as_posix()}"
     config = Config(str(ROOT / "alembic.ini"))
     config.attributes["database_url"] = url
     command.upgrade(config, "head")
-    from backend.app.term1_c3_doctor_workflow.migration_candidate import upgrade_sqlite
-
-    upgrade_sqlite(url, predecessor="20261201_09")
     path = Path(url.removeprefix("sqlite:///"))
+    with sqlite3.connect(path) as connection:
+        (version,) = connection.execute("SELECT version_num FROM alembic_version").fetchone()
+    if version != C3_REVISION:
+        from backend.app.term1_c3_doctor_workflow.migration_candidate import (
+            upgrade_sqlite,
+        )
+
+        upgrade_sqlite(url, predecessor=version)
     return path, url
 
 

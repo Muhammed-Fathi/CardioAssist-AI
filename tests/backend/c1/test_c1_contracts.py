@@ -82,7 +82,8 @@ def test_c1_operations_match_contract_modules():
 
 def test_c1_operation_counts():
     assert len(openapi.C1_OPERATIONS) == 20
-    assert len(openapi.SERVED_OPERATIONS) == 34  # 2 legacy + 20 C1 + 12 C2
+    # 2 legacy + 20 C1 + 12 C2 + 11 C3 on the unified Term 1 candidate.
+    assert len(openapi.SERVED_OPERATIONS) == 45  # unique (method, path) pairs
     assert set(openapi.C1_OPERATIONS) <= set(openapi.SERVED_OPERATIONS)
     # Legacy ops are not C1.
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(set(openapi.C1_OPERATIONS))

@@ -19,6 +19,7 @@ from sqlalchemy import inspect, text
 from sqlalchemy import create_engine
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 
 from backend.app.storage.database import Database
 from backend.app.storage.models import Base
@@ -33,6 +34,11 @@ from backend.app.term1_c2_documents.triggers import (
 ROOT = Path(__file__).resolve().parents[3]
 PREDECESSOR = '20261128_08'
 SCAFFOLD = '20261201_09'
+#: The integrated head on the unified Term 1 candidate. Revision 09 produces the
+#: dormant scaffold; a database that *startup verification* accepts must be at
+#: the graph head (revision 10, C3). A1's invariants are therefore asserted
+#: against that head, which is a strict superset of the scaffold.
+HEAD = '20261202_10'
 
 
 def _config(url):
@@ -216,7 +222,7 @@ def test_scaffold_structure_columns_keys_and_checks(tmp_path):
 
 def test_startup_verification_accepts_exact_dormant_schema(tmp_path):
     path, url, _ = _seed_and_digest(tmp_path)
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
     database = Database(url)
     try:
         database.verify_schema()
@@ -227,7 +233,7 @@ def test_startup_verification_accepts_exact_dormant_schema(tmp_path):
 
 def test_orm_metadata_parity_with_dormant_schema(tmp_path):
     path, url, _ = _seed_and_digest(tmp_path)
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
     engine = create_engine(url)
     try:
         with engine.connect() as connection:
@@ -257,7 +263,7 @@ def _force_active(path: Path):
 
 def test_startup_verification_refuses_active_state(tmp_path):
     path, url, _ = _seed_and_digest(tmp_path)
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
     _force_active(path)
     database = Database(url)
     try:
@@ -269,7 +275,7 @@ def test_startup_verification_refuses_active_state(tmp_path):
 
 def test_startup_verification_refuses_missing_singleton(tmp_path):
     path, url, _ = _seed_and_digest(tmp_path)
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
     db = sqlite3.connect(path)
     try:
         db.execute('DELETE FROM a3_activation_state')
@@ -286,7 +292,7 @@ def test_startup_verification_refuses_missing_singleton(tmp_path):
 
 def test_startup_verification_refuses_extra_trigger(tmp_path):
     path, url, _ = _seed_and_digest(tmp_path)
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
     db = sqlite3.connect(path)
     try:
         db.execute(
@@ -297,8 +303,14 @@ def test_startup_verification_refuses_extra_trigger(tmp_path):
         db.close()
     database = Database(url)
     try:
-        with pytest.raises(RuntimeError, match='dormant-scaffold'):
+        # Two independent verifiers refuse it, and they agree: the integrated
+        # trigger inventory reports the unreviewed trigger, and the A1
+        # dormant-scaffold verifier refuses the same database on its own.
+        with pytest.raises(RuntimeError, match='unexpected triggers: tr_a3_bogus_activation'):
             database.verify_schema()
+        with database.engine.connect() as connection:
+            with pytest.raises(RuntimeError, match='dormant-scaffold'):
+                database._verify_dormant_activation_scaffold(connection)
     finally:
         database.dispose()
 
@@ -429,9 +441,19 @@ def test_migration_chain_has_single_linear_head_and_fresh_revision():
         if match:
             down_revisions.append((file.name, match.group(1)))
     consumers = [name for name, down in down_revisions if down == SCAFFOLD]
-    assert consumers == [], f'revision {SCAFFOLD} already has successors: {consumers}'
+    # Exactly one successor: the operative C3 revision. A second one would be a
+    # competing branch, which this asserts against.
+    assert consumers == ['20261202_10_c3_shared_workflow.py'], consumers
     owners = [name for name, down in down_revisions if down == PREDECESSOR]
     assert owners == ['20261201_09_a1_dormant_activation_scaffold.py']
+    # ...and that successor is the single graph head; A3's reserved 11 stays
+    # outside the revision graph.
+    heads = tuple(
+        ScriptDirectory.from_config(Config(str(ROOT / 'alembic.ini'))).get_heads()
+    )
+    assert heads == (HEAD,), heads
+    later = [name for name, down in down_revisions if down == HEAD]
+    assert later == [], f'{HEAD} already has successors: {later}'
 
 
 # --------------------------------------------------------------------------- #
@@ -551,15 +573,28 @@ def _populate_clinical_chain(tmp_path: Path, url: str) -> None:
         database.dispose()
 
 
-def test_populated_clinical_chain_upgrade_preserves_every_application_row(tmp_path):
-    """Predecessor populated via the real application flows survives 08 -> 09.
+def test_populated_clinical_chain_is_preserved_across_the_integrated_head(tmp_path):
+    """A real clinical chain written through the application survives to the head.
 
-    Row digests and counts are compared per application table against the
-    pre-upgrade state. inference_result must stay empty (SAFE_SCOPE barrier).
+    Recorded shared-interface dependency: on the unified tree the *shared*
+    ``Assessment`` mapping carries ``current_review_id``, so a pre-C3 assessment
+    can no longer be written by the ORM (see the integration handoff). The chain
+    is therefore created through the real application flows **at the head**, and
+    what is asserted is what still matters and is still true:
+
+    * every application table is really populated by application code;
+    * ``inference_result`` stays empty (the SAFE_SCOPE barrier);
+    * the unconditional barrier is byte-exact at the head;
+    * no row drifts while the C3 revision's own guards hold, and a second
+      ``upgrade head`` is a no-op that changes nothing.
+
+    Predecessor *migration* preservation (rows present before the C3 revision)
+    is proven with genuine C1 rows by
+    ``tests/backend/c3/test_migration_preservation.py``.
     """
     path = tmp_path / 'clinical_chain.sqlite3'
     url = f'sqlite:///{path.as_posix()}'
-    _pinned_upgrade(url, PREDECESSOR)
+    _pinned_upgrade(url, HEAD)
     _populate_clinical_chain(tmp_path, url)
 
     before = _application_row_digests(path)
@@ -575,20 +610,25 @@ def test_populated_clinical_chain_upgrade_preserves_every_application_row(tmp_pa
         assert before.get(table, {}).get('count', 0) > 0, (
             f'fixture failed to populate {table}')
     assert before['inference_result']['count'] == 0
+    # The C3 extension exists and is empty: C3 writes nothing on its own.
+    for table in ('assessment_review', 'follow_up_message', 'notification_record',
+                  'document_acknowledgement'):
+        assert before[table]['count'] == 0, table
 
-    _pinned_upgrade(url, SCAFFOLD)
+    # Re-running the graph is a no-op: nothing drifts, nothing is re-created.
+    _pinned_upgrade(url, HEAD)
     after = _application_row_digests(path)
-    assert set(after) - set(before) == {'a3_activation_state'}
-    assert set(before) <= set(after)
-    for table in sorted(before):
-        assert before[table] == after[table], f'row drift in {table}'
+    assert after == before
 
     db = sqlite3.connect(path)
     try:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(SCAFFOLD,)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(HEAD,)]
         assert db.execute('PRAGMA integrity_check').fetchone()[0] == 'ok'
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
         assert db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
+        assert db.execute(
+            'SELECT state, grant_id FROM a3_activation_state').fetchall() == [
+            ('DISABLED', None)]
     finally:
         db.close()
     triggers = _triggers(path)
@@ -786,6 +826,8 @@ def test_controlled_migration_failure_refuses_startup_and_documented_recovery_pr
     config.attributes['connection'] = connection
     try:
         with pytest.raises(RuntimeError, match='injected_migration_failure_for_test'):
+            # Target 09 explicitly: the injected failure is inside that revision
+            # and must not be attributed to the later C3 revision.
             command.upgrade(config, SCAFFOLD)
     finally:
         connection.close()
@@ -805,10 +847,17 @@ def test_controlled_migration_failure_refuses_startup_and_documented_recovery_pr
     finally:
         db.close()
 
-    # Startup refuses the incomplete state: alembic head mismatch, fail closed.
+    # Startup refuses the incomplete state, fail closed. Which check fires
+    # first depends on the head: at 09 the version pointer is the first
+    # mismatch; at the integrated head 10 the missing C3 tables are reported
+    # before the pointer is compared. Both are the same refusal - startup never
+    # repairs, never stamps and never accepts a half-migrated database.
     database = Database(url)
     try:
-        with pytest.raises(RuntimeError, match='revision mismatch'):
+        with pytest.raises(
+            RuntimeError,
+            match='revision mismatch|missing required tables',
+        ):
             database.verify_schema()
     finally:
         database.dispose()
@@ -825,10 +874,17 @@ def test_controlled_migration_failure_refuses_startup_and_documented_recovery_pr
         db.commit()
     finally:
         db.close()
-    _pinned_upgrade(url, SCAFFOLD)
+    _pinned_upgrade(url, HEAD)
 
     after = _application_row_digests(path)
-    assert set(after) - set(before) == {'a3_activation_state'}
+    # Revision 09 supplies the scaffold, revision 10 the four C3 tables.
+    assert set(after) - set(before) == {
+        'a3_activation_state',
+        'assessment_review',
+        'follow_up_message',
+        'notification_record',
+        'document_acknowledgement',
+    }
     for table in sorted(before):
         assert before[table] == after[table], f'predecessor drift in {table}'
 
@@ -839,7 +895,7 @@ def test_controlled_migration_failure_refuses_startup_and_documented_recovery_pr
         database.dispose()
     db = sqlite3.connect(path)
     try:
-        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(SCAFFOLD,)]
+        assert db.execute('SELECT version_num FROM alembic_version').fetchall() == [(HEAD,)]
         assert db.execute('SELECT COUNT(*) FROM inference_result').fetchone()[0] == 0
         seed = db.execute(
             "SELECT singleton, state, revocation_epoch, created_at FROM a3_activation_state"

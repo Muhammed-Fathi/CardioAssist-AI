@@ -103,10 +103,41 @@ C2_OPERATIONS: tuple[tuple[str, str], ...] = tuple(
     (op["method"].lower(), op["path"]) for op in _c2_operations()
 )
 
+# Canonical C3 operation inventory: the eleven reviewed doctor-workflow
+# operations. Kept as a literal here rather than imported from the C3 candidate,
+# because that module imports ``term1.api`` (which imports this module) - a
+# module-level import would be a cycle. ``tests/backend/c3`` asserts the two
+# inventories are identical, so they cannot drift silently.
+C3_OPERATIONS: tuple[tuple[str, str], ...] = (
+    ("get", "/v1/doctor/patients"),
+    ("get", "/v1/doctor/assignments/{assignment_id}/assessments"),
+    ("post", "/v1/assessments/{assessment_id}/reviews"),
+    ("post", "/v1/assessments/{assessment_id}/follow-up"),
+    ("get", "/v1/me/messages"),
+    ("get", "/v1/me/notifications"),
+    ("post", "/v1/me/notifications/{notification_id}/read"),
+    ("get", "/v1/me/history"),
+    ("get", "/v1/doctor/assignments/{assignment_id}/history"),
+    (
+        "get",
+        "/v1/doctor/assignments/{assignment_id}/documents/{document_id}/content",
+    ),
+    (
+        "post",
+        "/v1/doctor/assignments/{assignment_id}/assessments/{assessment_id}"
+        "/documents/{document_id}/acknowledge",
+    ),
+)
+
+
 # Every served method/path, as an explicit allowlist (GET and PATCH are separate
-# operations). No additional operation may be served.
+# operations). No additional operation may be served. On the unified candidate
+# this is the 34 accepted C1/C2 operations plus the eleven C3 operations.
 SERVED_OPERATIONS: tuple[tuple[str, str], ...] = tuple(
-    sorted(LEGACY_OPERATIONS + C1_OPERATIONS + C2_OPERATIONS, key=lambda item: (item[1], item[0]))
+    sorted(
+        LEGACY_OPERATIONS + C1_OPERATIONS + C2_OPERATIONS + C3_OPERATIONS,
+        key=lambda item: (item[1], item[0]),
+    )
 )
 
 # Per-operation header requirements, derived from the YAML flags.

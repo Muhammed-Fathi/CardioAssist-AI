@@ -279,6 +279,31 @@ def test_configured_database_url_is_shared_by_alembic_and_application(tmp_path, 
         database.dispose()
 
 
+def _drop_c3_for_disposable_round_trip(database_url: str) -> None:
+    """Remove the C3 objects from a throwaway database, then re-stamp 09.
+
+    This is explicit test scaffolding for a disposable file - it is exactly the
+    operator-reviewed action the C3 downgrade refusal tells an operator to take
+    instead of in-place downgrade. Nothing in the application performs it.
+    """
+    engine = create_engine(database_url)
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+            for table in (
+                "document_acknowledgement",
+                "notification_record",
+                "follow_up_message",
+                "assessment_review",
+            ):
+                connection.exec_driver_sql(f'DROP TABLE IF EXISTS "{table}"')
+            connection.exec_driver_sql(
+                "UPDATE alembic_version SET version_num='20261201_09'"
+            )
+    finally:
+        engine.dispose()
+
+
 def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(database_url):
     config = _alembic_config(database_url)
     command.upgrade(config, "head")
@@ -289,8 +314,8 @@ def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(databa
     try:
         inspector = inspect(engine)
         # Legacy three tables, exact C1 inventory, five 07 core tables,
-        # six 08 document/OCR tables, and the single dormant A1 scaffold table;
-        # no C3 table.
+        # six 08 document/OCR tables, the dormant A1 scaffold table, and the
+        # four reviewed C3 tables of the unified candidate.
         assert set(inspector.get_table_names()) == {
             "alembic_version",
             "monitoring_observation",
@@ -324,6 +349,10 @@ def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(databa
             "assessment_document",
             "document_inflight_operation",
             "a3_activation_state",
+            "assessment_review",
+            "follow_up_message",
+            "notification_record",
+            "document_acknowledgement",
         }
         assert {item["name"] for item in inspector.get_indexes("monitoring_observation")} == {
             "ix_monitoring_observation_public_id",
@@ -358,6 +387,29 @@ def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(databa
 def test_migrations_downgrade_and_reupgrade_only_on_disposable_test_database(database_url):
     config = _alembic_config(database_url)
     command.upgrade(config, "head")
+
+    # C3's revision (the integrated head) has no in-place downgrade by policy:
+    # it introduces durable clinical-workflow evidence. That refusal is itself
+    # the first assertion - it must fire BEFORE any DDL, on a completely empty
+    # C3 surface, exactly like the A1 scaffold's disposal policy.
+    with pytest.raises(RuntimeError, match="no supported downgrade"):
+        command.downgrade(config, "base")
+    engine = create_engine(database_url)
+    try:
+        names = set(inspect(engine).get_table_names())
+        assert {
+            "assessment_review",
+            "follow_up_message",
+            "notification_record",
+            "document_acknowledgement",
+        } <= names
+    finally:
+        engine.dispose()
+
+    # The disposable-only round trip is still available one revision down: on
+    # a database that never held C3 rows, C3's own predecessor can be reached
+    # by dropping the C3 objects explicitly (operator action, never automatic).
+    _drop_c3_for_disposable_round_trip(database_url)
     command.downgrade(config, "base")
 
     engine = create_engine(database_url)

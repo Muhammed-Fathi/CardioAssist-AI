@@ -188,6 +188,11 @@ WORKFLOW_EVENT_TYPES = (
     EVENT_ASSESSMENT_CREATED,
     EVENT_INFERENCE_ATTEMPT_TERMINATED,
     EVENT_INFERENCE_RESULT_PUBLISHED,
+    # C3 candidate labels (approved in the separate C3 integration patch).
+    "C3_REVIEW_RECORDED",
+    "C3_FOLLOW_UP_CREATED",
+    "C3_NOTIFICATION_READ",
+    "C3_DOCUMENT_ACKNOWLEDGED",
 )
 
 OUTCOME_SUCCESS = "SUCCESS"
@@ -234,6 +239,11 @@ AUDIT_SUBJECT_TYPES = (
     SUBJECT_HEALTH_PROFILE,
     SUBJECT_ASSESSMENT,
     SUBJECT_INFERENCE_ATTEMPT,
+    # C3 candidate subject types (same approved integration patch).
+    "ASSESSMENT",
+    "FOLLOW_UP_MESSAGE",
+    "NOTIFICATION",
+    "DOCUMENT_BINDING",
 )
 
 # --- fixed public labels -----------------------------------------------------

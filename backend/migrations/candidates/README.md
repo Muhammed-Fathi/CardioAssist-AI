@@ -15,7 +15,7 @@ deliberately NOT in `backend/migrations/versions/`, so:
 
 | File | Purpose |
 | --- | --- |
-| `20261202_10_a3_actual_integration_candidate.py` | The exact A3-class conditional publication guard + empty gated `a3_publication_grant` singleton prepared for the future authorized publication. Inert by default: on the seeded `DISABLED` activation state it refuses every `inference_result` insert with the same public code as the unconditional barrier. |
+| `20261202_11_a3_actual_integration_candidate.py` | The exact A3-class conditional publication guard + empty gated `a3_publication_grant` singleton prepared for the future authorized publication. Inert by default: on the seeded `DISABLED` activation state it refuses every `inference_result` insert with the same public code as the unconditional barrier. |
 
 ## Drop-in procedure (future authorized publication ONLY)
 

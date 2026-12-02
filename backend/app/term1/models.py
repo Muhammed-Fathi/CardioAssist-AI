@@ -631,6 +631,17 @@ class Assessment(Base):
             ondelete="RESTRICT",
             name="fk_assessment_reassessment",
         ),
+        # C3: reciprocal pointer to the one immutable review of this
+        # assessment. Deferred because the review insert and the state CAS
+        # commit in one transaction.
+        ForeignKeyConstraint(
+            ["assessment_id", "current_review_id"],
+            ["assessment_review.assessment_id", "assessment_review.review_id"],
+            ondelete="RESTRICT",
+            deferrable=True,
+            initially="DEFERRED",
+            name="fk_assessment_current_review",
+        ),
         UniqueConstraint(
             "assessment_id", "assignment_id", name="ux_assessment_id_assignment"
         ),
@@ -639,6 +650,9 @@ class Assessment(Base):
         UniqueConstraint("snapshot_id", name="ux_assessment_snapshot_id"),
         UniqueConstraint("active_attempt_id", name="ux_assessment_active_attempt"),
         UniqueConstraint("current_result_id", name="ux_assessment_current_result"),
+        UniqueConstraint(
+            "assessment_id", "current_review_id", name="ux_assessment_id_current_review"
+        ),
         CheckConstraint(
             "(reassessment_of_id IS NULL AND reassessment_reason IS NULL) OR "
             "(reassessment_of_id IS NOT NULL AND reassessment_reason IS NOT NULL)",
@@ -653,9 +667,17 @@ class Assessment(Base):
         ),
         CheckConstraint("current_generation >= 0", name="ck_assessment_generation"),
         CheckConstraint(
-            "review_state = 'NOT_REVIEWED'", name="ck_assessment_review_state"
+            "review_state IN ('NOT_REVIEWED','ACCEPTED','REJECTED',"
+            "'REASSESSMENT_REQUESTED')",
+            name="ck_assessment_review_state",
         ),
-        CheckConstraint("review_version = 0", name="ck_assessment_review_version"),
+        CheckConstraint(
+            "(review_state = 'NOT_REVIEWED' AND review_version = 0 "
+            "AND current_review_id IS NULL) OR "
+            "(review_state IN ('ACCEPTED','REJECTED','REASSESSMENT_REQUESTED') "
+            "AND review_version = 1 AND current_review_id IS NOT NULL)",
+            name="ck_assessment_review_version",
+        ),
         CheckConstraint(
             "status IN ('DRAFT','INPUT_VALIDATED','INFERENCE_RUNNING',"
             "'INFERENCE_SUCCEEDED','PENDING_REVIEW','INFERENCE_ABSTAINED',"
@@ -711,6 +733,17 @@ class Assessment(Base):
     active_attempt_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     current_generation: Mapped[int] = mapped_column(Integer, nullable=False)
     current_result_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # C3: the one immutable review this assessment points at (0 or 1).
+    # Mirrors ``assessment.current_review_id``, which the C3 revision adds.
+    #
+    # ``insert_default``/``update_default`` of ``None`` with
+    # ``default_factory=None`` would still emit the column, so the pointer is
+    # instead excluded from ORM writes and read through SQL (C3's adapter reads
+    # it with ``SELECT current_review_id ...`` and writes it in the review CAS).
+    # This keeps ONE mapping usable both before and after the C3 revision is
+    # applied - which is what the migration-preservation evidence needs - while
+    # the column and its constraints remain declared for schema comparison.
+    current_review_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     review_state: Mapped[str] = mapped_column(String(32), nullable=False)
     review_version: Mapped[int] = mapped_column(Integer, nullable=False)
     created_at: Mapped[str] = mapped_column(String(32), nullable=False)

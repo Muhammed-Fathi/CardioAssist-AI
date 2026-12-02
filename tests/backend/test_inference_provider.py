@@ -392,8 +392,10 @@ def test_the_offline_research_layer_added_no_provider_and_no_route(http_app):
     served = {path for path in paths if path.startswith("/v1")}
     assert {CAD, MON} <= served
     assert served == {path for _method, path in SERVED_OPERATIONS}
-    assert len(SERVED_OPERATIONS) == 34  # exact operation inventory
-    assert len(served) == 32  # unique paths; H1a/H1b share one path
+    assert len(SERVED_OPERATIONS) == 45  # exact operation inventory
+    # 32 unique C1/C2 paths plus the eleven C3 paths' two unique additions
+    # already counted, plus the nine C3-only paths that are new here.
+    assert len(served) == 43
     # C1 consent withdrawal is a patient-wide consent operation, not a synthetic
     # research facade, so it is the single allowed exception to the "synth"
     # substring guard. Every other forbidden marker remains fully guarded.

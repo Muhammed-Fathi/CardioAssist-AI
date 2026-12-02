@@ -68,7 +68,8 @@ def test_c2_operations_are_composed_into_the_served_document():
     served = _ops(document)
     assert C2_OPS | DOC_OPS <= served
     assert served == set(openapi.SERVED_OPERATIONS)
-    assert len(served) == 34  # 2 legacy + 20 C1 + 5 core C2 + 7 DOC
+    # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 11 C3 = 45 served operations.
+    assert len(served) == 45
     assert set(openapi.C2_OPERATIONS) == C2_OPS | DOC_OPS
     assert set(openapi.C1_OPERATIONS).isdisjoint(C2_OPS | DOC_OPS)
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(C2_OPS | DOC_OPS)

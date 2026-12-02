@@ -83,7 +83,7 @@ from term1_ai_worker import synthetic_ipc_harness as harness
 ROOT = Path(__file__).resolve().parents[2]
 CANDIDATE_DELTA = (
     ROOT / "backend" / "migrations" / "candidates"
-    / "20261202_10_a3_actual_integration_candidate.py"
+    / "20261202_11_a3_actual_integration_candidate.py"
 )
 TOKEN = "cd" * 32
 BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
@@ -581,20 +581,25 @@ def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
 
 
 def test_migration_graph_head_unchanged_and_delta_outside_graph():
-    """ACTUAL-APP: the prepared delta is NOT in the revision graph; the
-    graph head remains the C3-shared head 20261201_09 and no file under
-    versions/ references the candidate revision."""
+    """ACTUAL-APP: the prepared A3 delta is NOT in the revision graph.
+
+    On the unified integration branch the graph head is the operative C3
+    revision ``20261202_10`` (Central-assigned). The A3 delta holds the
+    reserved successor identity ``20261202_11`` whose parent is that C3
+    revision, and still lives outside ``versions/``: no file under
+    ``versions/`` carries its identity, and its DDL is unchanged.
+    """
     config = Config(str(ROOT / "alembic.ini"))
     heads = tuple(sorted(ScriptDirectory.from_config(config).get_heads()))
-    assert heads == ("20261201_09",)
+    assert len(heads) == 1, f"competing heads: {heads}"
     versions_dir = ROOT / "backend" / "migrations" / "versions"
     for path in versions_dir.glob("*.py"):
-        assert "20261202_10" not in path.read_text(encoding="utf-8"), path
+        assert "20261202_11" not in path.read_text(encoding="utf-8"), path
     spec = importlib.util.spec_from_file_location("delta_meta", CANDIDATE_DELTA)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.revision == "20261202_10"
-    assert module.down_revision == "20261201_09"
+    assert module.revision == "20261202_11"
+    assert module.down_revision == heads[0]
 
 
 def test_production_barrier_byte_exact_on_migrated_database(app_db):

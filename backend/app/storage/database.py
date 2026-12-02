@@ -334,6 +334,9 @@ class Database:
         from .models import Base
         from ..term1 import models as _term1_models  # noqa: F401  (register shared metadata)
         from ..term1_c2_documents import models as _term1_c2_document_models  # noqa: F401
+        from ..term1_c3_doctor_workflow import (  # noqa: F401
+            sqlalchemy_models as _term1_c3_models,
+        )
 
         expected_heads = _expected_migration_heads()
         with self.engine.connect() as connection:
@@ -441,47 +444,41 @@ class Database:
                         f"(first violation: {tuple(foreign_key_violation)})."
                     )
 
-                self._verify_c2_triggers(connection)
+                self._verify_trigger_inventory(connection)
                 self._verify_dormant_activation_scaffold(connection)
 
     @staticmethod
-    def _verify_c2_triggers(connection) -> None:
-        """Fail closed unless every integrated C2 trigger exists unchanged.
+    def _verify_trigger_inventory(connection) -> None:
+        """Fail closed unless the database carries exactly the reviewed triggers.
 
-        The expected inventory is the frozen 07 core set, overlaid with the
-        migration-08 assessment-scope and attempt-insert replacements plus the
-        DOC triggers. Comparison is whitespace-normalized SQL against
-        ``sqlite_master``.
-        Extra triggers are not an error; a missing or modified expected trigger
-        refuses startup without attempting schema repair.
+        The expected inventory is ONE reviewed mapping,
+        ``storage.schema_triggers.EXPECTED_TRIGGERS``, for the whole head --
+        the frozen C1/C2 set with the two migration-08 overrides, the reviewed
+        DOC additions, the 13 additive C3 triggers and the reviewed C3
+        replacement of ``tr_assessment_pointer_update``. It is not assembled
+        here and there is no allowlist argument: a caller cannot widen the
+        expectation, and no reviewed trigger can be excluded from it.
+
+        Three deviation classes are refused, none of them optionally:
+
+        * a reviewed trigger is **missing** (including any of the 13 additive
+          C3 triggers and the unconditional SAFE_SCOPE barrier
+          ``tr_result_insert_forbidden``);
+        * a reviewed trigger is **modified** (whitespace-normalized SQL
+          inequality against the reviewed text);
+        * a trigger exists that no review covers (**unexpected**).
+
+        Comparison is whitespace-normalized because stored ``sqlite_master.sql``
+        carries driver formatting; the barrier's byte-exact pin lives in the
+        A1.4 invariant suites. Refusal never repairs, stamps or alters anything.
         """
-        from ..term1.triggers import C2_TRIGGER_DEFINITIONS, normalize_trigger_sql
-        from ..term1_c2_documents.triggers import (
-            ASSESSMENT_SCOPE_TRIGGER_OVERRIDE,
-            ATTEMPT_INSERT_TRIGGER_OVERRIDE,
-            DOCUMENT_TRIGGER_DEFINITIONS,
-        )
+        from .schema_triggers import observed_triggers, trigger_inventory_problems
 
-        expected_triggers = {**C2_TRIGGER_DEFINITIONS, **DOCUMENT_TRIGGER_DEFINITIONS}
-        expected_triggers["tr_assessment_scope_insert"] = ASSESSMENT_SCOPE_TRIGGER_OVERRIDE
-        expected_triggers["tr_attempt_insert_guard"] = ATTEMPT_INSERT_TRIGGER_OVERRIDE
-        rows = connection.exec_driver_sql(
-            "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
-        ).fetchall()
-        actual = {
-            str(name): normalize_trigger_sql(str(sql or "")) for name, sql in rows
-        }
-        problems: list[str] = []
-        for name, expected in expected_triggers.items():
-            found = actual.get(name)
-            if found is None:
-                problems.append(f"{name} missing")
-            elif found != normalize_trigger_sql(expected):
-                problems.append(f"{name} modified")
+        problems = trigger_inventory_problems(observed_triggers(connection))
         if problems:
             details = ", ".join(problems)
             raise RuntimeError(
-                "Database C2 trigger verification failed "
+                "Database trigger verification failed "
                 f"({details}). Restore a verified backup or repair the schema "
                 "with an explicit, operator-reviewed migration; startup never "
                 "changes the schema."
@@ -514,15 +511,19 @@ class Database:
           extra check does. This is deliberately not substring matching on
           constraint names and is independent of any SQLAlchemy rendering;
         * the exact untampered seeded DISABLED singleton row;
-        * the exact reviewed trigger inventory: precisely the 29 integrated
-          triggers. Comparison is whitespace-normalized SQL equality (single-
-          spaced) for every trigger — this detects missing and modified
-          definitions but is deliberately not byte-literal, because stored
-          ``sqlite_master.sql`` text carries driver formatting. The barrier
+        * the same exact trigger inventory ``_verify_trigger_inventory``
+          uses — ``storage.schema_triggers.EXPECTED_TRIGGERS``, the 42
+          reviewed triggers of the integrated head (29 frozen C1/C2 with the
+          two migration-08 overrides, the reviewed DOC additions, the 13
+          additive C3 triggers and the reviewed C3 replacement of
+          ``tr_assessment_pointer_update``). Comparison is whitespace-
+          normalized SQL equality (single-spaced): missing, modified and
+          unexpected triggers all refuse, and there is no subtraction or
+          allowlist on this path either. The barrier
           ``tr_result_insert_forbidden`` is in addition pinned byte-exactly in
           the A1.4 invariant suites (``test_a1_4_revision08_invariants`` and
           ``test_a1_4_dormant_scaffold``) and must remain so downstream of any
-          head; any extra trigger refuses startup here.
+          head.
 
         Reachability semantics (A14-R1-02): this verifier does NOT and cannot
         make ACTIVE/REVOKED-shaped rows structurally impossible — the reviewed
@@ -540,17 +541,6 @@ class Database:
         Refuses without repair: any deviation raises RuntimeError listing the
         problems. Startup never changes the schema; nothing is activated.
         """
-        from ..term1.triggers import C2_TRIGGER_DEFINITIONS, normalize_trigger_sql
-        from ..term1_c2_documents.triggers import (
-            ASSESSMENT_SCOPE_TRIGGER_OVERRIDE,
-            ATTEMPT_INSERT_TRIGGER_OVERRIDE,
-            DOCUMENT_TRIGGER_DEFINITIONS,
-        )
-
-        expected_triggers = {**C2_TRIGGER_DEFINITIONS, **DOCUMENT_TRIGGER_DEFINITIONS}
-        expected_triggers["tr_assessment_scope_insert"] = ASSESSMENT_SCOPE_TRIGGER_OVERRIDE
-        expected_triggers["tr_attempt_insert_guard"] = ATTEMPT_INSERT_TRIGGER_OVERRIDE
-
         problems: list[str] = []
 
         # --- exact activation-object inventory -------------------------------
@@ -605,21 +595,11 @@ class Database:
                     "activation scaffold row is not the untampered seeded DISABLED row")
 
         # --- exact trigger inventory -----------------------------------------
-        actual_triggers = {
-            str(row[0]): normalize_trigger_sql(str(row[1] or ''))
-            for row in connection.exec_driver_sql(
-                "SELECT name, sql FROM sqlite_master WHERE type='trigger'"
-            ).fetchall()
-        }
-        missing = sorted(set(expected_triggers) - set(actual_triggers))
-        if missing:
-            problems.append(f"expected triggers missing: {', '.join(missing)}")
-        for name in sorted(set(expected_triggers) & set(actual_triggers)):
-            if actual_triggers[name] != normalize_trigger_sql(expected_triggers[name]):
-                problems.append(f"trigger modified: {name}")
-        extra = sorted(set(actual_triggers) - set(expected_triggers))
-        if extra:
-            problems.append(f"unexpected triggers: {', '.join(extra)}")
+        # The same single reviewed inventory the trigger verifier uses: no
+        # subtraction, no per-verifier expectation, no allowlist.
+        from .schema_triggers import observed_triggers, trigger_inventory_problems
+
+        problems.extend(trigger_inventory_problems(observed_triggers(connection)))
 
         if problems:
             details = '; '.join(problems)

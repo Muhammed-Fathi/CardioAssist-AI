@@ -32,8 +32,19 @@ def test_create_app_registers_the_integrated_document_routes():
         if path.startswith("/v1") and method.upper() in {"GET", "POST", "PATCH", "PUT", "DELETE"}
     }
     assert served == set(SERVED_OPERATIONS)
-    assert len(served) == 34  # 2 legacy + 20 C1 + 5 core C2 + 7 DOC
-    assert sum(1 for _method, path in served if "/documents" in path) == 7
+    # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 11 C3 = 45 served operations.
+    assert len(served) == 45
+    assert len(set(SERVED_OPERATIONS)) == 45
+    # Seven accepted DOC operations plus C3's two document-facing ones
+    # (doctor document content + acknowledgement).
+    c3_document_ops = {
+        (method, path) for method, path in served
+        if "/documents" in path and (method, path) not in set(
+            __import__("backend.app.term1.openapi", fromlist=["x"]).C2_OPERATIONS
+        )
+    }
+    assert len(c3_document_ops) == 2, c3_document_ops
+    assert sum(1 for _method, path in served if "/documents" in path) == 9
 
 
 def test_document_modules_import_no_ai_research_or_inference_runtime():

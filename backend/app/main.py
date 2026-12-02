@@ -37,6 +37,7 @@ from .term1.clock_provider import clock_from
 from .term1.openapi import compose_openapi
 from .term1.settings import Term1Settings
 from .term1_c2_documents.api import DocumentHandler, register_document_routes
+from .term1_c3_doctor_workflow.integration_candidate import integrate_c3_candidate
 from .term1.timeutil import Clock
 
 
@@ -159,6 +160,9 @@ def create_app(
     )
     register_document_routes(app, handler=document_handler)
     app.openapi = compose_openapi(contracts)
+    # C3 candidate routes + composed candidate OpenAPI paths. Applied after
+    # the served renderer so the wrapper layers onto the composed document.
+    integrate_c3_candidate(app, handler=term1_handler)
 
     return app
 

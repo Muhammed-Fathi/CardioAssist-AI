@@ -35,8 +35,10 @@ C3_TABLES = {
 }
 
 
+C3_REVISION = "20261202_10"
+
+
 def _head(url: str) -> str:
-    """The actual predecessor head: pre-A1 08, or A1 09 on a joined tree."""
     from alembic.migration import MigrationContext
     from sqlalchemy import create_engine
 
@@ -47,19 +49,33 @@ def _head(url: str) -> str:
     finally:
         engine.dispose()
     assert len(heads) == 1
-    assert heads[0] in ACCEPTED_PREDECESSORS
     return str(heads[0])
+
+
+def _c3_schema(url: str) -> str:
+    """Bring ``url`` to the C3 schema through whichever path this tree offers.
+
+    On the unified integration branch C3 is a real revision, so ``head`` already
+    carries it; on the standalone package branch it is the out-of-tree
+    candidate applied on top of an accepted predecessor. Both must end in the
+    identical schema - that is what the parity assertions below compare.
+    """
+    config = Config(str(ROOT / "alembic.ini"))
+    config.attributes["database_url"] = url
+    command.upgrade(config, "head")
+    head = _head(url)
+    if head == C3_REVISION:
+        return url
+    assert head in ACCEPTED_PREDECESSORS, head
+    upgrade_sqlite(url, predecessor=head)
+    return url
 
 
 @pytest.fixture(scope="module")
 def migrated(tmp_path_factory) -> str:
     path = tmp_path_factory.mktemp("c3-parity") / "candidate.sqlite3"
     url = f"sqlite:///{path.as_posix()}"
-    config = Config(str(ROOT / "alembic.ini"))
-    config.attributes["database_url"] = url
-    command.upgrade(config, "head")
-    upgrade_sqlite(url, predecessor=_head(url))
-    return url
+    return _c3_schema(url)
 
 
 def _columns(connection, table: str) -> dict[str, tuple]:
@@ -224,7 +240,7 @@ def test_integration_patch_closes_the_orm_migration_delta(tmp_path):
     assert_shared_integration(tmp_path)
 
     models = (tmp_path / "backend/app/term1/models.py").read_text(encoding="utf-8")
-    assert models.count("current_review_id") == 6
+    assert models.count("current_review_id") == 7
     # The patched mapping declares the same four constraints the migration DDL
     # declares; the comparison below is textual because the synthetic tree only
     # holds the shared files.
