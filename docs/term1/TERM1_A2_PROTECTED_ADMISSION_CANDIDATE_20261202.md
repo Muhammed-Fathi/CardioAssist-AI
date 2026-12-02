@@ -232,6 +232,42 @@ runtime is Python 3.11.2, not the pin `3.12.9`; `test_term1_contemporary_admissi
 fails for a pre-existing reason in `integration_candidate`'s worker-request path under this
 container's ordering. Both reproduce at HEAD without any file from this candidate.
 
+### 4.0 EVIDENCE-RECORD CORRECTION (D-SEAM-1 review, 2026-12-02)
+
+The rows above are **not** a clean regression result and must not be read as one.
+Corrected statement of fact:
+
+* The whole-suite run **with** this candidate failed: **43 failed / 37 errors**
+  (1607 passed). "Zero regressions" refers only to the *comparison against the
+  baseline*, never to the cleanliness of the run. There is no clean full-suite
+  result in this container, at baseline or with the candidate.
+* Failures and errors are concentrated in **two files** and are **environmental**,
+  not caused by this candidate: `test_research_evidence.py` (25 errors + 1 failure)
+  and `test_rh04_report_assembly.py` (10 errors). Cause, measured:
+  `importlib.metadata.PackageNotFoundError: No package metadata was found for
+  openpyxl`. Installing `openpyxl` into the measurement venv makes both files pass
+  **47 passed**, which confirms the cause and rules out a product defect.
+* The remaining `-W error` failures are **native-Windows / ordering** items that
+  fail identically at baseline (measured below in the corrective run), including
+  `test_term1_protected_loading_seam.py::test_full_chain_positive_path` (error) and
+  `::test_runtime_gate_is_measured_not_asserted` (fail: host runtime is 3.11.2, not
+  the 3.12.9 pin).
+
+Corrective measurements taken during the D-SEAM-1 session (**superseding** the two
+whole-suite rows above):
+
+| Suite | Command | Result |
+|---|---|---|
+| Whole `tests/experiments`, candidate present | `pytest tests/experiments -q` | **1699 passed, 1 failed, 35 errors**, 20 skipped (599 s) — 26 of those are the missing-`openpyxl` errors |
+| Whole `tests/experiments`, `-W error`, candidate present | `pytest tests/experiments -q -W error` | **1704 passed, 41 failed, 2 errors**, 20 skipped (565 s) |
+| The six files behind those 41 failures, **baseline** (no candidate files) | same six files, `-W error` | **148 passed, 41 failed, 2 errors** — identical |
+| The six files behind those 41 failures, **candidate** | same six files, `-W error` | **41 failed, 2 errors** — identical, and **0** references to the new module |
+
+Conclusion, stated precisely: **no pass/fail transition is attributable to this
+work** (the failing set is byte-identical between baseline and candidate), and the
+full suite is **not** green for environmental reasons that predate it. Only the
+two `openpyxl` files have an identified, removable cause.
+
 ### 4.1 What the 43 tests actually establish (grouped)
 
 1. **Positive LOAD route** — full chain on the fabricated development package: evidence
