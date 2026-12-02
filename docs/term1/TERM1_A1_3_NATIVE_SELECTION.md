@@ -36,7 +36,7 @@ There are exactly two interpreters in play, and they are interchangeable for not
 ## Focused selection (exact commands; run from the repository root)
 
 ```powershell
-cd E:\CardioAssist-A1-Windows-4d1b7a8\CardioAssist-AI
+cd E:\CardioAssist-A1-Windows-4d1b7a8
 & "E:\CardioAssist-A1-Windows-4d1b7a8\.venv-ai-worker\Scripts\python.exe" -m pytest `
   tests/experiments/test_term1_a1_3_authenticated_ipc.py `
   tests/experiments/test_term1_a1_3_isolated_ipc.py `
@@ -56,6 +56,10 @@ Expected outcome (counts as measured on Linux 3.11.2 for the identical test file
 | **Total** | **135 passed** |
 
 Any failure, ambiguity, or unexpected warning-as-error identity ⇒ immediate **STOP**; preserve logs verbatim; record as blocked with evidence; return to Central Engineering. No retries past the first genuine failure without fresh review; no pin relaxation; no warning-filter relaxation; no skip admission.
+
+## Backend-integrated native tests (combined environment rule, 2026-12-02)
+
+Backend-integrated native tests (any selection that imports the backend package) must use the reviewed combined test environment recorded in `docs/term1/TERM1_A1_3_A1_4_NATIVE_ACCEPTANCE_20261202.md`, and a fresh pytest base strictly within the OS temp directory whenever the existing Windows ACL helper requires it. The ACL helper is never weakened. Documentation-only changes never trigger an A1.1/A1.2/A1.3 native rerun.
 
 ## What this selection proves (and does not)
 
