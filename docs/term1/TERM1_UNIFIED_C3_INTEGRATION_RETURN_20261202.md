@@ -1,171 +1,210 @@
-# Term 1 — Unified C3 Integration Return (2026-12-02)
+# Term 1 — Final Unified Synchronization and Integration Closure (§8 return)
 
-- **Status:** `INTEGRATION_CANDIDATE_BUILT` — one real unified tree, published on the integration branch only, **stopped for independent Central review**. Nothing here is merged, activated or accepted.
-- **Branch:** `arena/4cda2423-cardioassist-ai` (environment-assigned integration branch; branched from `070aff26` of `delivery/term1-prototype`). `main` and `delivery/term1-prototype` are untouched.
-- **Governance (frozen, unchanged):** `A2=NOT_RUN` · `A3=NOT_AUTHORIZED` · `B=NOT_AUTHORIZED` · `C4=NOT_ACCEPTED` · `G1=NOT_RATIFIED` · `G2=NOT_AUTHORIZED`. No clinical claim, no Streamlit surface, no real patient data, no signing keys, no owner-database access.
-- **Evidence class:** Linux, Python 3.11.2, project virtualenv, **disposable databases only** (every database created under a temporary directory and dropped). Native Windows verification is §9 — not yet run.
+- **Directive:** Central Engineering, 2026-12-02 — *Final Unified Synchronization and Integration Closure*.
+- **Replies to dispositions:** `INTEGRATION_IMPLEMENTATION=COMPLETE_CANDIDATE`,
+  `TRIGGER_INVENTORY_CORRECTION=ACCEPTED_IN_PRINCIPLE`, `C3_LINEAR_MIGRATION=RECEIVED`,
+  `FINAL_SOURCE_SYNCHRONIZATION=REQUIRED` (`DELIVERED`), `WINDOWS_VERIFICATION=HOLD` (`HELD`).
+- **Status:** synchronized candidate published for **independent Central Engineering review**.
+  No owner execution is requested; no merge into `main` or `delivery/term1-prototype`.
+- **Gate statuses:** `A2=NOT_RUN`, `A3=NOT_AUTHORIZED`, `B=NOT_AUTHORIZED`, historical admission
+  `CLOSED`, C4 **not** accepted.
 
 ---
 
-## 1. Branch, remote HEAD and tree
+## 1. Branch, HEAD and tree
 
 | Item | Value |
-|------|-------|
-| Branch | `arena/4cda2423-cardioassist-ai` |
-| Integration base (merge of Arena 1) | `584bdd20cb862b2387fc3911e7a1cc3890201e23` (tree `c772aad2c6cdcc45affb3eee015c5528d507906b`) |
-| Return commit (this work) | `2815a0bdef8ec70d1b7efc34b6590268b2704acd` |
-| Remote | `origin https://github.com/Muhammed-Fathi/CardioAssist-AI.git`, pushed `18fc9e2..2815a0b` (fast-forward, no force) |
-| Recoverable history | `cc4782ff` → `4d88a01` → `18fc9e2` → `584bdd2` (merge `c3c1705`) → `2815a0b` |
-| Not touched | `main`, `delivery/term1-prototype`, Arena 1's and Arena 2's published branches |
+|---|---|
+| Branch | `arena/4cda2423-cardioassist-ai` (base `delivery/term1-prototype` @ `070aff26`) |
+| HEAD | tip of the published branch — this document ships *inside* that commit, so its own hash cannot be embedded here (it would change the hash). Resolve it exactly with `git rev-parse origin/arena/4cda2423-cardioassist-ai`; the batch handoff reports the concrete `HEAD`/tree pair for this delivery. |
+| Tree | `git rev-parse 'HEAD^{tree}'` at that tip; the code content of the tip is the tree of `4d597f3` (everything after it is documentation/verifier-evidence only). |
+| Published ref | `origin/arena/4cda2423-cardioassist-ai` = HEAD (fast-forward push of this branch only) |
+| History op | non-fast-forward **merge commit** `26f198b` (parents `18e4762`, `981fbf9`, tree `28df9b26e61f0d53ca1fefb56a24e9c53647bd34`) — no force-push, no reset, no rewrite of either source branch |
+| Migration head | `20261202_10` (single head) |
 
-## 2. Source identities composed into the tree
-
-| Source | Identity | What it contributed |
-|--------|----------|---------------------|
-| C2 accepted | `070aff26aaadf58757c10b2902f655d8feae26b7` | C1 + C2 routes, ORM, migrations `20261017_01 … 20261128_08`, SAFE_SCOPE barrier |
-| Arena 1 (A1) | `c3c1705` (merged by `584bdd2`) | `20261201_09` dormant scaffold, real-app integration, protected loading seam, inference completion writer |
-| Arena 2 (C3 candidate) | `18fc9e2` | C3 routes, service, SQLAlchemy adapter, audit vocabulary, schema DDL, OpenAPI candidate |
-| Integration | `2815a0b` | shared ORM pointer, revision `20261202_10`, single trigger inventory, composed OpenAPI, verification entry point |
-
-No source branch was rewritten; the merge into the integration branch is the only crossing point.
-
-## 3. Changed-file inventory and ownership
-
-Ownership: **[I]** integration (Central Engineering), **[A1]** Arena 1 surface reused unchanged, **[A2]** Arena 2 C3 package.
-
-| File | Ownership | Change |
-|------|-----------|--------|
-| `backend/app/storage/schema_triggers.py` | **[I]** new | THE reviewed trigger inventory of the head (42), observed-trigger helper, `trigger_inventory_problems` (missing/modified/unexpected, no allowlist) |
-| `backend/app/storage/database.py` | **[I]** | `_verify_c2_triggers` → `_verify_trigger_inventory`; A1 verifier reuses the same inventory (subtraction of `C3_TRIGGER_NAMES` removed); C3 metadata import kept |
-| `backend/app/term1_c3_doctor_workflow/integration_patch.py` | **[A2]/[I]** | detects the integrated shape (`DATABASE_UNIFIED_ANCHOR`) and asserts it instead of re-assembling a per-verifier inventory |
-| `backend/app/term1/actual_integration.py` | **[A1]** | docstring only: records that A1 is the inference completion writer (owns `INFERENCE_RUNNING → INFERENCE_SUCCEEDED`, never `PENDING_REVIEW`) |
-| `backend/app/term1/models.py` | **[I]** | `Assessment.current_review_id` + unique pair + reciprocal deferred FK + two review CHECKs (ORM-write-excluded; C3 reads/writes via SQL) |
-| `backend/app/term1/constants.py` | **[I]** | four C3 workflow event labels + C3 audit subject types appended |
-| `backend/app/term1/openapi.py` | **[I]** | `C3_OPERATIONS` (11, literal) added to `SERVED_OPERATIONS` → 45 operations / 43 paths |
-| `backend/app/main.py` | **[I]** | mounts C3 routes, composes OpenAPI after the served renderer |
-| `backend/app/term1/api.py` | **[A1]** | unchanged in behaviour (existing 37-key result contract; no second protocol) |
-| `backend/app/term1_c3_doctor_workflow/schema_ddl.py` | **[A2]** | single source of C3 DDL (4 tables, 4 indexes, 14 trigger definitions) |
-| `backend/app/term1_c3_doctor_workflow/migration_candidate.py` | **[A2]** | renumbered to the reserved successor `20261202_11`; disposable-DB helper retained |
-| `backend/migrations/versions/20261202_10_c3_shared_workflow.py` | **[I]** new | real Alembic revision, parent `20261201_09`, `_guard_preconditions` |
-| `backend/migrations/candidates/20261202_11_a3_actual_integration_candidate.py` | **[A1]** moved | reserved successor parked OUTSIDE the graph |
-| `backend/migrations/candidates/README.md` | **[I]** | reservation note |
-| `scripts/verify_term1_integrated.py` | **[I]** new | §7 reproducible entry point (10 areas, JSON report) |
-| `tests/backend/c3/test_startup_trigger_inventory.py` | **[I]** new | 30 negative/positive trigger-inventory tests |
-| `tests/backend/c3/test_integrated_verification_entrypoint.py` | **[I]** new | pins the 10 areas, runs the CLI |
-| `tests/backend/c3/{conftest,test_a1_compatibility,test_migration_preservation,test_orm_migration_parity}.py` | **[I]** | reconciled to revision `20261202_10`, head chain, parity counts |
-| `tests/backend/c2/test_a1_4_dormant_scaffold.py` | **[I]** | 36 tests at the head; single-head and populated-chain proofs moved to `20261202_10` |
-| `tests/backend/c2_core/{test_c2_schema,test_c2_openapi}.py`, `tests/backend/c2/test_c2_scope_boundary.py` | **[I]** | 42 triggers, 45 operations, version literal |
-| `tests/backend/{test_persistence,test_openapi_http,test_inference_provider}.py`, `tests/backend/c1/{test_c1_contracts,test_c1_migrations}.py` | **[I]** | C3 tables/indexes, 45-operation surface, 43 paths, downgrade refusal |
-| `tests/experiments/test_term1_actual_application_integration.py` | **[A1]** | reconciled to the integrated head |
-
-No dataset, model, preprocessing, calibration, SHAP/LIME artifact was modified (nothing under `ai/`, `term1_ai_worker/` data paths, `var/`, or artifact manifests changed).
-
-## 4. Linear migration graph
+Commit chain on the branch (oldest → newest):
 
 ```
-20261017_01 → 20261126_02 → 03 → 04 → 05 → 06 → 20261128_07 → 20261128_08
-    → 20261201_09 (A1 dormant scaffold)  → 20261202_10 (C3, HEAD)
-reserved: 20261202_11 (A3 candidate) — parent 20261202_10, parked in backend/migrations/candidates/, NOT in versions/
+070aff26 (base, accepted C2)
+  ├─ cc4782f 4d88a01 18fc9e2 584bdd2 2815a0b 18e4762   (Arena 2 C3 package)
+  └─ c3c1705 f7fab33 … 981fbf9                          (Arena 1 latest A1)
+26f198b  merge of the two (A1 implementation + C3 package)
+5e0deaf  synchronization: ownership correction, atomic migration, failure-window proofs
+9981d8c  §7 Windows verification script
+4d597f3  §7 Windows preparation doc + source-identity proof in the verifier
+<tip>    this §8 return (documentation only)
 ```
 
-- `ScriptDirectory.get_heads() == ('20261202_10',)` — one head, no competing heads.
-- `20261202_10` refuses a database that is not at exactly `20261201_09`, refuses if the barrier is missing/altered, refuses if any C3 table already exists, and refuses if the pointer column is already present.
-- Revision 10 refuses in-place downgrade (`no supported downgrade: it introduces durable C3 clinical-workflow evidence`); downgrade evidence is produced only by an explicit disposable drop + re-stamp inside the test.
-- C3 DDL exists in exactly one module; no revision carries an inline copy (asserted).
+## 2. Proof both source identities are preserved
 
-## 5. Route / OpenAPI inventory
+| Source | Commit | Tree | Status |
+|---|---|---|---|
+| Arena 1 (latest A1) | `981fbf987a73c95fc13a1dae23d6d1c045dfbd1b` | `f41c1fb0b7f7d91cce0b6a4772fae19233c5ffa1` | merged by `26f198b`; object unmodified; tree re-resolves; ancestor of HEAD |
+| Arena 2 (C3 package) | `18e47628434b7159dc1f9c3030aaccf3a3e323ac` | — | first parent of `26f198b`; all of its published commits (`cc4782f`, `4d88a01`, `18fc9e2`, `584bdd2`, `2815a0b`) remain ancestors of HEAD |
+| Base (accepted C2) | `070aff26aaadf58757c10b2902f655d8feae26b7` | — | ancestor, unchanged |
 
-| Group | Operations | Paths |
-|-------|-----------:|------:|
-| Legacy | 2 | 2 |
-| C1 | 20 | 20 |
-| C2 core | 5 | 5 |
-| C2 documents | 7 | 7 |
-| **C3** | **11** | **9** (`/documents` carries 2 of them) |
-| **Served total** | **45** | **43** |
+Reproduced by `scripts/verify_term1_integrated.py` (area 1), which *checks* rather than asserts:
+the A1 object resolves to its recorded tree, is an ancestor of HEAD, and A1's own
+implementation files are compared byte-for-byte with the working tree.
 
-The 11 C3 operations: `GET /v1/doctor/patients`, `GET /v1/doctor/assignments/{id}/assessments`, `POST /v1/assessments/{id}/reviews`, `POST /v1/assessments/{id}/follow-up`, `GET /v1/me/messages`, `GET /v1/me/notifications`, `POST /v1/me/notifications/{id}/read`, `GET /v1/me/history`, `GET /v1/doctor/assignments/{id}/history`, `GET /v1/doctor/assignments/{id}/documents/{id}/content`, `POST /v1/doctor/assignments/{id}/assessments/{id}/documents/{id}/acknowledge`.
+## 3. Changed-file inventory
 
-The served literal `openapi.SERVED_OPERATIONS` is asserted equal to the C3 contract candidate's `C3_OPERATIONS` and to the HTTP-served document; the 37-key stored result contract (`RESULT_STORED_KEYS`) is unchanged — no second protocol.
+Merge `26f198b` took A1's tree as the base and replaced the five C3-owned paths with the C3
+package versions. Overlap set (4 paths) and resolution:
 
-## 6. Reproducible commands and observed results
+| Path | Resolution |
+|---|---|
+| `backend/app/term1/actual_integration.py` | **A1 owns it.** A1's `complete_success` (PENDING_REVIEW landing, `authenticated_identity`, integrity gates, `reconcile_completion`) kept verbatim; only the ownership docstring/projection commentary reconciled to the corrected directive (`5e0deaf`). |
+| `tests/experiments/test_term1_actual_application_integration.py` | **A1 owns it.** Only the migration-graph test reconciled: it now asserts a single head + the reserved successor outside `versions/` (it previously asserted HEAD == `20261201_09`, which the linear C3 migration invalidates). |
+| `backend/migrations/candidates/20261202_11_a3_actual_integration_candidate.py` | A1's candidate kept; parent identity reconciled to the operative C3 head; still **outside** `versions/`, unauthorized. |
+| `backend/migrations/candidates/README.md` | Reconciled prose (operative head is `20261202_10` on this branch). |
 
-All commands from the repository root, inside `.venv`.
+Paths whose final content is *not* either source (post-merge reconciliation, `5e0deaf`, `9981d8c`,
+`4d597f3`):
 
-| Command | Observed |
-|---------|----------|
-| `python -m pytest tests/backend -q` | **1569 passed, 19 skipped, 30 subtests passed** in 748 s (exit 0) |
-| `python -m pytest tests/backend/c3 -q` | **121 passed, 5 skipped** |
-| `python -m pytest tests/backend/c3/test_startup_trigger_inventory.py -q` | **30 passed** |
-| `python -m pytest tests/backend/c2/test_a1_4_dormant_scaffold.py -q` | **36 passed** |
-| `python -m pytest tests/backend/c2_core/test_c2_schema.py -q` | passed (42 triggers, head literal) |
-| `python -m pytest tests/backend/test_persistence.py -q` | **24 passed** |
-| `python -m pytest tests/backend/test_openapi_http.py tests/backend/test_inference_provider.py tests/backend/c1 -q` | passed (45 ops / 43 paths / 35 provider tests / C1 contracts) |
-| `python scripts/verify_term1_integrated.py --json /tmp/integrated.json` | **10/10 areas passed** |
-| `ruff check backend/app/storage/schema_triggers.py backend/app/term1_c3_doctor_workflow tests/backend/c3 scripts/verify_term1_integrated.py` | clean |
+| Path | Why |
+|---|---|
+| `backend/app/term1_c3_doctor_workflow/completion.py` | C3-owned file, restored from `18e4762`; ownership prose + `COMPLETION_OWNED_TRANSITION` (+`C3_OWNED_TRANSITION` alias) updated to the corrected directive. |
+| `backend/migrations/versions/20261202_10_c3_shared_workflow.py` | Restored from `18e4762`; rewritten to be atomic with the stamp (see §6). |
+| `backend/migrations/env.py` | `transactional_ddl` + `transaction_per_migration` for SQLite. |
+| `scripts/verify_term1_integrated.py` | Restored from `18e4762`; area 2/10 reconciled to the directive and to A1's latest evidence classes; area 1 now proves source identities. |
+| `tests/backend/c3/{a1_support,test_a1_compatibility}.py` | Restored from `18e4762`; A1's latest signature + cross-bound grant fixture. |
+| `tests/backend/c3/test_migration_failure_window.py` | New (§6). |
+| `tests/experiments/test_term1_a1_5_integration_candidate.py` | A1-owned; inertness assertion qualified to A1's own module paths, because `main.py` legitimately composes the C3 package on the unified branch. |
+| `scripts/verify_term1_unified_windows.ps1` | New (§7). |
+| `docs/term1/TERM1_UNIFIED_WINDOWS_PREPARATION_20261202.md`, this return | New. |
 
-`scripts/verify_term1_integrated.py` areas and what each executes:
+Nothing was deleted. A1's 25 `term1_ai_worker/` paths, its integrity gates, protected loading,
+latest tests and evidence classes are all present.
 
-| # | Area | Evidence |
-|---|------|----------|
-| 1 | sources | branch, HEAD, tree, the three source SHAs, tracked-tree status |
-| 2 | migration | single head, parent `20261201_09`, linear chain, reserved successor outside `versions/`, fresh `head` upgrade, integrity + FK check, scaffold `DISABLED` |
-| 3 | preservation | populated `20261128_08` → `head`: only `a3_activation_state` + 4 C3 tables added, per-table row digests unchanged |
-| 4 | parity | `verify_schema()` on the genuine head; C3 tables mapped by the shared ORM; 4 C3 indexes; 42 triggers; dormant singleton intact |
-| 5 | triggers | 42 reviewed triggers; missing / modified / unexpected each refuse startup |
-| 6 | barrier | barrier installed and byte-exact vs. the frozen C2 definition; no `tr_result_insert_guard`; a fabricated `inference_result` insert is refused at runtime by `inference_result_publication_not_authorized` and nothing is persisted |
-| 7 | startup | mismatched revision stamp refuses; a missing C3 table refuses; genuine head starts clean |
-| 8 | routes | 45 operations / 43 paths / 11 C3, served == candidate contract, 37 keys; executes `test_openapi_http` (valid document, every `$ref` resolves) and `test_openapi_candidate` |
-| 9 | contracts | review, document-ack, follow-up, messages, notifications, notification read, history, doctor history/patients/assessments/document content served; executes `c3/test_workflow`, `test_routes_database`, `test_validation_pagination`, `test_authorization` (52 passed); patient surface status-only |
-| 10 | workflow | completion writer never writes `PENDING_REVIEW`; pointer trigger requires a matching review row and one `0 → 1` version step; executes the demonstration workflow (`A1 completion → C3 review CAS → PENDING_REVIEW`, 3 passed) plus the real-inference provider suite (35 passed) |
+## 4. Conflict decisions (explicit)
 
-Fabricated payload vs. real inference: the workflow tests persist a **fabricated** 37-key result to exercise durability; `tests/backend/test_inference_provider.py` exercises the configured provider. Neither is C4 acceptance evidence and the script claims none.
+1. **Directory-level `modify/delete` conflicts** (`backend/app/term1_c3_doctor_workflow/*`,
+   `backend/migrations/versions/20261202_10_*`, `scripts/verify_term1_integrated.py`,
+   `tests/backend/c3/*`, `docs/term1/c3_contract_freeze/*`, `backend/app/storage/schema_triggers.py`):
+   A1's branch deleted them (they were never part of A1's implementation). Resolved as
+   **add/add in favour of the C3 package** for the C3-owned paths, because A1 never owned them —
+   this is not "old integrated code overwriting newer A1 code"; the reverse direction was
+   explicitly rejected for the four A1-owned paths above.
+2. **`assessment` ORM mapping**: `current_review_id` is mapped in `models.py`; pre-C3 writes are
+   preserved (proven by the row-digest preservation test and the startup parity check).
+3. **Trigger inventory**: one reviewed inventory (`backend/app/storage/schema_triggers.py`),
+   **42** triggers, no C3 allowlist, unconditional barrier `tr_result_insert_forbidden`.
+4. **`main.py` / C3 composition**: A1's `main.py` (which composes the C3 router) retained.
+5. **A3 candidate uniqueness**: the candidate identity `20261202_11` stays outside `versions/`
+   and is unauthorized; no graph revision references it.
 
-## 7. Trigger negative evidence (observed)
+## 5. Corrected workflow ownership (observed evidence)
 
-Every case below ran on a disposable head database, then startup verification was run and the database re-fingerprinted.
+The owner is the **inference completion lifecycle**, atomically, before D3:
 
-| Tampering | Refusal text (observed) |
-|-----------|-------------------------|
-| Drop each of the 13 additive C3 triggers (13 cases) | `Database trigger verification failed (expected triggers missing: <name>)` |
-| Drop `tr_result_insert_forbidden` / `tr_assessment_pointer_update` / `tr_assessment_scope_insert` / `tr_attempt_insert_guard` | `expected triggers missing: <name>` |
-| Drop a DOC trigger | `expected triggers missing: <name>` |
-| Recreate a required trigger with one altered token (barrier, pointer, 3 C3 triggers) | `trigger modified: <name>` |
-| Add `tr_synthetic_unreviewed` | `unexpected triggers: tr_synthetic_unreviewed` |
-| Replace the barrier with a conditional `tr_result_insert_guard` | `expected triggers missing: tr_result_insert_forbidden` **and** `unexpected triggers: tr_result_insert_guard` |
-| `trigger_inventory_problems` on a triple-tampered map | exactly 3 problems: one missing, one modified, one unexpected |
-| `inspect.signature(trigger_inventory_problems)` | `('actual',)` — no allowlist parameter can widen the expectation |
+`(1) insert result → (2) assessment → INFERENCE_SUCCEEDED → (3) attempt → SUCCEEDED →
+(4) assessment → PENDING_REVIEW (review_state='NOT_REVIEWED', review_version=0,
+current_review_id NULL) → (5) audit event → (6) precommit recheck`.
 
-In every refusal the `sqlite_master` fingerprint and the `alembic_version` stamp were byte-identical before and after: startup never repairs, never stamps, never activates.
+Observed:
+- `tests/experiments/test_term1_actual_application_integration.py` — **42 passed**; the real app
+  lands `PENDING_REVIEW` in the completion transaction and the ordering above is enforced by the
+  actual triggers (a reordered attempt aborts).
+- `tests/backend/c3/test_a1_compatibility.py` — **10 passed**; `PENDING_REVIEW` receipts are
+  admitted, `INFERENCE_SUCCEEDED` remains admitted **only** as the documented compatibility
+  recovery for a pre-directive completion.
+- C3's independent review CAS is unchanged in authority: it still requires
+  `NOT_REVIEWED`/version 0 and transitions only `review_state`/`review_version`/
+  `current_review_id` (`tr_assessment_review_insert_guard`, `tr_assessment_pointer_update`
+  inspected at HEAD; `PENDING_REVIEW` is admitted by the guard's `a.status = 'PENDING_REVIEW'`
+  predicate and does **not** widen `review_state`). `PENDING_REVIEW ≠ reviewed`.
+- `scripts/verify_term1_integrated.py` area 10 asserts on *assignments* (no review column is
+  written by completion) and on the corrected order, not on prose.
 
-## 8. Predecessor and restart evidence
+## 6. Migration graph and failure-window evidence
 
-- **Predecessor rows:** a populated `20261128_08` database (account, doctor profile, identity, patient profile, health profile) upgraded to `head` kept every predecessor table and every row digest identical; the only new tables are `a3_activation_state` and the four C3 tables. The same property is proven in `tests/backend/c2/test_a1_4_dormant_scaffold.py` (chain populated at the head, 4 C3 tables empty) and in `tests/backend/c3/test_migration_preservation.py` (predecessor rows preserved across `09 → 10`).
-- **Restart:** re-running the graph on a populated head database is a no-op (no drift, no re-created objects); `Database.verify_schema()` succeeds on restart; `alembic_version == ('20261202_10',)`, `PRAGMA integrity_check = ok`, `PRAGMA foreign_key_check` empty.
-- **Fail-closed:** a `/`-stamped mismatch (`20261201_09` with a C3 schema) refuses with `revision mismatch`; a dropped C3 table refuses with `missing required tables`; a half-migrated database (`09` DDL without seed row) refuses without repair, and the documented operator recovery (explicit drop + re-apply) preserves all predecessor rows.
+Graph (linear, single head): `20261017_01 → … → 20261128_08 → 20261201_09 (A1 scaffold) →
+20261202_10 (C3)`. `20261202_11` (A3) stays outside `versions/`, unauthorized.
 
-## 9. Consolidated Windows verification selection (owner environment, not yet run)
+Fresh upgrade of an empty database: stamp `20261202_10`, **36 tables**, **42 triggers**,
+**43 indexes**, barrier present, `a3_activation_state = (1,'DISABLED',…)`, no
+`a3_publication_grant`.
 
-One selection, to be run on native Windows Python 3.12 after checking out `2815a0b` (clean tree):
+Failure window **closed** (mechanism in §3 of the commit message and in the revision docstring):
+- `env.py`: SQLite `transactional_ddl=True` + `transaction_per_migration=True`;
+- revision: no second connection, explicit `BEGIN IMMEDIATE`, no `COMMIT`, no
+  `UPDATE alembic_version`; `PRAGMA foreign_keys` OFF/ON via `context.autocommit_block()`.
+
+Proofs (`tests/backend/c3/test_migration_failure_window.py`, **5 passed**, disposable databases):
+
+| Injected failure | Observed |
+|---|---|
+| broken index DDL mid-rebuild | whole upgrade rolled back: stamp stays `20261201_09`, no C3 table/trigger/index, no `current_review_id`, predecessor row intact, barrier byte-exact; revision then re-applies cleanly |
+| broken trigger DDL at end of delta | same full rollback |
+| forged state: C3 schema behind the parent stamp (the crash-in-commit window) | startup refuses (`revision mismatch`/missing tables) **and** the re-run refuses (`already exists`) — nothing repaired, nothing stamped |
+| structural | no `sqlite3.connect(`, no `UPDATE alembic_version`, `BEGIN IMMEDIATE` + `autocommit_block` present, env has both knobs |
+| inventory | after rollback + re-apply the trigger set is exactly the 42-trigger inventory, barrier included |
+
+## 7. Observed test results and evidence classes
+
+All Linux/POSIX (Python 3.11.2), disposable databases only. `A2=NOT_RUN`.
+
+| Evidence class | Selection | Result |
+|---|---|---|
+| unified full tree | `pytest tests -q` | **4629 passed, 39 skipped, 30 subtests passed, 0 failed** (1776 s) |
+| backend regression | `pytest tests/backend -q` | **1574 passed, 19 skipped, 0 failed** (818 s) |
+| integrated C3 | `tests/backend/c3` | **130 passed, 5 skipped** |
+| migration preservation | `test_migration_preservation.py` | **7 passed** |
+| migration failure window | `test_migration_failure_window.py` | **5 passed** |
+| A1 ACTUAL-APP completion | `tests/experiments/test_term1_actual_application_integration.py` | **42 passed** |
+| A1 protected loading / A2 classifier | `tests/experiments/test_term1_protected_loading_seam.py` | **22 passed** |
+| A1 admission checkpoint | `tests/experiments/test_term1_admission_checkpoint.py` | **15 passed** |
+| A1.5 candidate | `tests/experiments/test_term1_a1_5_integration_candidate.py` | **18 passed** |
+| integrated verifier | `scripts/verify_term1_integrated.py` | **10/10 areas PASS** |
+
+Evidence classes are kept distinct: the 1569-test baseline was reused only for suites the merge
+did not touch; the selections above were re-run because the merge and the directive did touch
+them. Environment integrity is part of the evidence: the A1 admission suite fails without the
+reviewed pins (`threadpoolctl 3.6.0`, `numpy 1.26.4`, …) and the research re-serialization suites
+need `openpyxl==3.1.5`/`et-xmlfile==2.0.0`; both are pinned in reviewed requirement files and were
+installed into the disposable venv, and the failure was a genuine environment refusal
+(`runtime_pin_mismatch`), not a code defect. The 35 errors previously seen in
+`tests/experiments/test_research_evidence.py` / `test_rh04_report_assembly.py` were this missing
+optional reader and are green once it is present — they reproduce identically at `18e4762` and
+`981fbf9` before the fix, so they are pre-existing environment gaps, not merge regressions.
+
+## 8. Integrated verification result
+
+`scripts/verify_term1_integrated.py` → **10/10 areas PASS** (report
+`/tmp/integrated2.json`, re-run at the final HEAD for the committed return):
+
+sources, migration, preservation, parity, triggers, barrier, startup, routes (45 operations /
+43 paths / 11 C3 operations / 37-key result contract), contracts, workflow. Every area executes
+pytest selections; no area is a code-reading-only claim.
+
+## 9. One consolidated Windows procedure (§7)
+
+See `docs/term1/TERM1_UNIFIED_WINDOWS_PREPARATION_20261202.md`. Single command:
 
 ```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python -m pip install -r backend/requirements.txt -r backend/requirements-dev.txt
-.\.venv\Scripts\python -m pip check
-.\.venv\Scripts\python scripts/verify_sources.py
-.\.venv\Scripts\python -m pytest tests/backend -q
-.\.venv\Scripts\python -m pytest tests/backend/c3 -q
-.\.venv\Scripts\python scripts/verify_term1_integrated.py --json "$env:LOCALAPPDATA\term1-integrated.json"
-.\.venv\Scripts\python -m ruff check backend/app/storage/schema_triggers.py backend/app/term1_c3_doctor_workflow tests/backend/c3 scripts/verify_term1_integrated.py
+powershell -ExecutionPolicy Bypass -File scripts/verify_term1_unified_windows.ps1 `
+    -ExpectedSha <HEAD from §1> -ExpectedTree <tree from §1>
 ```
 
-Expected on Windows: the same counts as §6 (`tests/backend` 1569 passed / 19 skipped; `tests/backend/c3` 121 passed / 5 skipped; integrated 10/10). Do not delete local files on failure; retain the worktree and the JSON report.
+Identity gate → disposable venv with the exact A1 pins → `scripts/verify_sources.py` → six
+JUnit-isolated selections → `verify_term1_integrated.py --json` (must be 10/10) → `git diff --check`
++ clean tree. Skips are reported per selection, never asserted equal to Linux. Failures retain
+everything and mutate nothing. **Not requested for execution** (`WINDOWS_VERIFICATION=HOLD`).
 
-## 10. Remaining dependencies and open items
+## 10. Genuine remaining dependencies
 
-1. **Independent Central review** of this branch. Nothing is merged anywhere; `main` and `delivery/term1-prototype` remain untouched.
-2. **Native Windows evidence** (§9) — the only evidence class still missing for this return.
-3. **A1 completion-writer coordination (§4):** the writer stays Arena 1's. Integration did not duplicate it and did not activate it; the handoff point is documented in `actual_integration.complete_success`. Any change to `INFERENCE_RUNNING → INFERENCE_SUCCEEDED` must come from Arena 1.
-4. **Shared interface dependency (recorded):** the shared `Assessment` ORM mapping now declares `current_review_id`, so the write path must never emit that column before the C3 revision is applied (C3 reads/writes it via SQL only). Consequence: a populated-chain preservation test cannot create its chain with ORM writes at the predecessor; row preservation at the predecessor is proven by digest comparison in `tests/backend/c3/test_migration_preservation.py`.
-5. **Reserved successor `20261202_11`** (A3) stays outside the graph; it may be dropped in only by the authorized publication, never in parallel with a divergent head.
-6. **Not authorized, not claimed:** A3 activation, B patient display, Streamlit surface, C4 acceptance, real patient data, real signing keys, owner-database mutation. The activation row remains the seeded `DISABLED` singleton on every database this work created.
+1. **A2 (`NOT_RUN`)** — protected-loading/A2 readiness classification has Linux evidence only;
+   native execution is a separate evidence class.
+2. **A3 (`NOT_AUTHORIZED`)** — `20261202_11` (grant schema + cross-binding guards) remains a
+   candidate outside `versions/`; promoting it needs fresh authorization and the A1 grant guard.
+3. **B (`NOT_AUTHORIZED`)** — patient-visible serving, doctor-workflow activation and any
+   operational use stay closed; `PENDING_REVIEW` is not a patient-visible release.
+4. **C4** — not accepted; nothing here claims it.
+5. **Windows verification (`HOLD`)** — procedure ready, no execution requested.
+6. **Historical admission (`CLOSED`)** — real-bundle deserialization remains refused by
+   `term1_ai_worker/verify_local_bundle.py`; the historical `POST_RUN_ACCEPTANCE.json` provenance
+   remains `UNRESOLVED`.
+7. **Migration crash window** — a process crash *inside the commit phase* is detectable and
+   refuses, but recovery is operator-driven by design (no auto-repair), so a real deployment must
+   schedule an explicit recovery runbook review before any owner-database migration.
