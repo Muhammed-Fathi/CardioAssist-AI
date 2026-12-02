@@ -143,10 +143,19 @@ def _pin_activation(path: Path) -> None:
                 NOW,
             ),
         )
+        # The grant row must be cross-bound to the activation row: same grant
+        # identity, digest, deployment, reviewed source and authorized epoch.
+        activation = db.execute(
+            "SELECT grant_id, grant_sha256, deployment_id, reviewed_commit, "
+            "reviewed_tree, revocation_epoch FROM a3_activation_state "
+            "WHERE singleton=1"
+        ).fetchone()
         db.execute(
             "INSERT INTO a3_publication_grant (singleton, state, grant_id, "
-            "grant_sha256, epoch, created_at, revoked_at) VALUES (1,'GRANTED',?,?,?,?,NULL)",
-            (str(uuid.uuid4()), "f" * 64, 1, NOW),
+            "grant_sha256, deployment_id, reviewed_commit, reviewed_tree, epoch, "
+            "created_at, revoked_at) "
+            "VALUES (1,'GRANTED',?,?,?,?,?,?,?,NULL)",
+            (*activation[:5], activation[5], NOW),
         )
         db.commit()
     finally:
@@ -228,6 +237,9 @@ def test_c3_and_a1_use_one_digest_protocol():
     )
     # C3 owns exactly the frozen schema transition, nothing more.
     assert bridge.C3_OWNED_TRANSITION == ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
+    # Pinned boundary contract: the transition exists (one name, one shape) and
+    # its owner is the completion lifecycle, not C3.
+    assert bridge.COMPLETION_OWNED_TRANSITION == bridge.C3_OWNED_TRANSITION
     assert c3.DURABLE_RESULT_STATUSES == ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
 
 
@@ -255,32 +267,54 @@ def test_c3_admits_an_a1_completion_receipt_and_keeps_patient_status_only(a1_db)
 
     receipt = a1_support.receipt(completion)
     status = a1_support.admit(url, receipt)
-    assert status == "INFERENCE_SUCCEEDED"
-    assert bridge.pointer_state(status) == "TRANSITION_OWED"
+    # Central Engineering directive: the completion lifecycle itself lands the
+    # assessment at PENDING_REVIEW / NOT_REVIEWED / version 0 BEFORE any doctor
+    # review. C3's admission therefore takes its READY path, not TRANSITION_OWED.
+    assert status == "PENDING_REVIEW"
+    assert bridge.pointer_state(status) == "READY"
+    assert completion["status"] == "PENDING_REVIEW"
+    assert completion["review_state"] == "NOT_REVIEWED"
+    assert completion["review_version"] == 0
 
     # The receipt is identity-only: no scientific payload crossed the boundary.
     for field in bridge.FORBIDDEN_RECEIPT_FIELDS:
         assert field not in receipt
     # And C3's own patient projection is status-only.
     projection = a1_support.patient_projection(url, ids.assessment_id)
-    assert projection["status"] == "INFERENCE_SUCCEEDED"
+    assert projection["status"] == "PENDING_REVIEW"
+    # Status-only until B: no research payload reaches the patient projection
+    # even though the educational result exists and is awaiting review.
     assert projection["research_output"] is None
 
 
-def test_c3_review_consumes_the_a1_result_and_lands_pending_review(a1_db):
-    """The frozen workflow: A1 completes, C3 reviews, status becomes PENDING_REVIEW."""
+def test_c3_reviews_the_already_persisted_pending_review_result(a1_db):
+    """The corrected workflow: completion lands PENDING_REVIEW, then D3 reviews it.
+
+    The completion lifecycle (A1) lands ``PENDING_REVIEW`` / ``NOT_REVIEWED`` /
+    version 0 in its own transaction; the C3 review CAS then transitions only
+    ``review_state`` / ``review_version`` / ``current_review_id``. No D3 step
+    performs the status landing.
+    """
     path, url = a1_db
     _apply_a1_delta(url)
     _pin_activation(path)
     database, ids = a1_support.seed_chain(url, clock=_fixed_clock())
     stored, digest = _fabricated_stored(ids, len(result_digest_fields()))
-    a1_support.complete(database, ids, stored, digest)
+    completion = a1_support.complete(database, ids, stored, digest)
+
+    # The landing happened before any review was submitted.
+    assert completion["status"] == "PENDING_REVIEW"
+    assert completion["review_state"] == "NOT_REVIEWED"
+    assert completion["review_version"] == 0
+    before = a1_support.patient_projection(url, ids.assessment_id)
+    assert before["status"] == "PENDING_REVIEW"
+    assert before["review_state"] == "NOT_REVIEWED"
 
     outcome = a1_support.review_through_c3(
-        url, ids.assessment_id, expected_status="INFERENCE_SUCCEEDED"
+        url, ids.assessment_id, expected_status="PENDING_REVIEW"
     )
-    # C3 owns the owed INFERENCE_SUCCEEDED -> PENDING_REVIEW transition and it
-    # commits in the same transaction as the review.
+    # The C3 review CAS is unchanged: it owns review_state/review_version/
+    # current_review_id, and the status stays PENDING_REVIEW throughout.
     assert outcome["decision"] == c3.REVIEW_ACCEPTED
     assert outcome["effective_state"] == c3.REVIEW_ACCEPTED
     assert outcome["status"] == "PENDING_REVIEW"

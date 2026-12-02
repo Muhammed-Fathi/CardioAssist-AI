@@ -3,9 +3,26 @@
 Arena 1's *actual application integration* (``backend.app.term1.actual_integration``)
 is the **result writer**: it persists the 37-key §5.3 stored mapping and the
 canonical ``result_sha256`` after the activation gate and the production
-publication barrier, and it deliberately stops at ``INFERENCE_SUCCEEDED``. C3 is
-the **result reader**: it owns the review CAS and the schema-admitted
-``INFERENCE_SUCCEEDED`` → ``PENDING_REVIEW`` transition.
+publication barrier.
+
+Workflow ownership (Central Engineering directive, 2026-12-02 — binding; this
+paragraph supersedes the pre-directive text that had A1 stopping at
+``INFERENCE_SUCCEEDED``):
+
+* The **inference completion lifecycle** (A1 ``complete_success``) owns the
+  normal ``INFERENCE_SUCCEEDED`` → ``PENDING_REVIEW`` landing. A successful
+  completion therefore lands the assessment at ``PENDING_REVIEW`` with
+  ``review_state='NOT_REVIEWED'`` and ``review_version=0`` *before* any doctor
+  review is submitted.
+* ``PENDING_REVIEW`` does **not** mean a doctor has reviewed anything. The C3
+  ``record_review`` CAS remains independently responsible for ``review_state``,
+  ``review_version`` and ``current_review_id``; it consumes the
+  ``NOT_REVIEWED``/0 state the completion left behind.
+* C3 is the **result reader**. It still admits both durable statuses
+  (``INFERENCE_SUCCEEDED`` for a legacy/partial completion, ``PENDING_REVIEW``
+  for the corrected landing); ``pointer_state("PENDING_REVIEW") == "READY"`` is
+  now the normal path, and ``"TRANSITION_OWED"`` is compatibility recovery for
+  a completion performed before this directive.
 
 This module is the explicit, tested interface between the two. It is the only
 place where the C3 package reads a completion receipt produced by A1.
@@ -31,8 +48,11 @@ Contract (frozen here, coordinated with Central Engineering):
    generation. Anything else refuses.
 4. **State handoff.** :func:`admit_completion` returns the *durable status* the
    assessment is in after admission. C3 accepts exactly two:
-   ``INFERENCE_SUCCEEDED`` (A1 completion, transition still owed by C3) and
-   ``PENDING_REVIEW`` (already transitioned). Any other status refuses.
+   ``PENDING_REVIEW`` — the normal landing produced by the completion lifecycle
+   itself — and ``INFERENCE_SUCCEEDED``, tolerated only as compatibility
+   recovery for a completion performed before the Central Engineering directive
+   (the review transaction then performs the owed transition). Any other status
+   refuses.
 5. **Patient status-only.** Nothing here changes a patient projection: the
    receipt is administrative/doctor-side metadata and carries **no** score,
    no SHAP/LIME payload, no model diagnostics and no limitations text.
@@ -61,10 +81,17 @@ COMPLETION_CONTRACT_VERSION = "v1"
 #: The two statuses C3 treats as "a genuine result is available for review".
 DURABLE_RESULT_STATUSES: tuple[str, ...] = ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
 
-#: The exact transition C3 owns. It is the transition the frozen migration-07
-#: ``tr_assessment_pointer_update`` already admits; C3 performs it, it does not
-#: redefine it.
-C3_OWNED_TRANSITION: tuple[str, str] = ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
+#: The exact transition the completion lifecycle owns (the transition the
+#: frozen migration-07 ``tr_assessment_pointer_update`` admits). It is kept here
+#: as a pinned name for the boundary contract; C3 does NOT perform it on the
+#: normal path. Only compatibility recovery (a pre-directive completion) applies
+#: it, inside the review transaction.
+COMPLETION_OWNED_TRANSITION: tuple[str, str] = ("INFERENCE_SUCCEEDED", "PENDING_REVIEW")
+
+#: Historical alias, retained so the frozen v1 boundary contract stays
+#: importable. It names the same transition; the owner is the completion
+#: lifecycle, not C3.
+C3_OWNED_TRANSITION: tuple[str, str] = COMPLETION_OWNED_TRANSITION
 
 #: Fields a completion receipt must NEVER carry. A receipt is identity-only; any
 #: scientific value in it would be a second, untested persistence path.
@@ -190,9 +217,12 @@ def admit_completion(
 def pointer_state(status: str) -> str:
     """Classify a durable status for the C3 review path.
 
-    ``"TRANSITION_OWED"`` — A1 has completed and C3 must perform the
-    ``INFERENCE_SUCCEEDED`` → ``PENDING_REVIEW`` transition as part of the review
-    transaction. ``"READY"`` — already ``PENDING_REVIEW``. Anything else refuses.
+    ``"READY"`` — the normal path: the completion lifecycle already landed
+    ``PENDING_REVIEW``, so the review transaction performs only the review CAS.
+    ``"TRANSITION_OWED"`` — compatibility recovery only: a completion performed
+    before the Central Engineering directive left the assessment at
+    ``INFERENCE_SUCCEEDED``, and the review transaction performs the owed
+    transition as part of the same CAS. Anything else refuses.
     """
     if status == "INFERENCE_SUCCEEDED":
         return "TRANSITION_OWED"
@@ -260,6 +290,7 @@ def result_digest(result: Any) -> str:
 
 __all__ = [
     "C3_OWNED_TRANSITION",
+    "COMPLETION_OWNED_TRANSITION",
     "COMPLETION_CONTRACT_VERSION",
     "COMPLETION_RECEIPT_FIELDS",
     "DURABLE_RESULT_STATUSES",

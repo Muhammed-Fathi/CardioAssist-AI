@@ -649,8 +649,17 @@ def test_operational_import_roots_stay_inert():
         'backend/app/term1/c2_api.py',
         'backend/app/term1/api.py',
     )
-    forbidden = ('integration_candidate', 'synthetic_ipc_harness',
-                 'synthetic_publication_harness', 'contemporary_admission')
+    # A1's own non-operational modules. On the unified integration branch
+    # ``backend/app/main.py`` legitimately composes the C3 doctor-workflow
+    # package (``term1_c3_doctor_workflow.integration_candidate``), which is a
+    # reviewed served-routes module, not A1's inference candidate; the tokens
+    # are therefore qualified to A1's module paths instead of matched as bare
+    # substrings.
+    forbidden = ('term1_ai_worker.integration_candidate',
+                 'term1_ai_worker.synthetic_ipc_harness',
+                 'synthetic_publication_harness',
+                 'term1_ai_worker.contemporary_admission_candidate',
+                 'term1_ai_worker.empirical_authorization')
     for rel in inert_roots:
         tree = ast.parse((REPO_ROOT / rel).read_text(encoding='utf-8'))
         imported = set()

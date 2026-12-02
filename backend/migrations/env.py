@@ -66,6 +66,22 @@ def _run_with_connection(connection: Any) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         render_as_batch=connection.dialect.name == "sqlite",
+        # SQLite's DBAPI driver defers BEGIN until the first write, so Alembic's
+        # default (transactional_ddl=False) would let a revision's DDL commit
+        # independently of the alembic_version update: if the process dies in
+        # between, the schema is migrated but the stamp still points at the
+        # parent revision (the schema/stamp failure window). Declaring SQLite
+        # transactional here makes every revision's DDL and its stamp share one
+        # transaction, which migration 20261202_10 also relies on for its own
+        # BEGIN IMMEDIATE / COMMIT pair. Revisions that must observe foreign-key
+        # state switch PRAGMA foreign_keys=OFF outside their transaction (they
+        # do so through ``context.autocommit_block()``).
+        transactional_ddl=connection.dialect.name == "sqlite",
+        # One real transaction per revision: a revision's DDL and the
+        # alembic_version update for that same revision commit together, so a
+        # multi-revision upgrade (08 -> 09 -> 10) can never stamp a revision
+        # whose schema was not committed.
+        transaction_per_migration=connection.dialect.name == "sqlite",
     )
     with context.begin_transaction():
         context.run_migrations()

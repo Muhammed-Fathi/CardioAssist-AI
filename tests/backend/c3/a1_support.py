@@ -287,8 +287,30 @@ def seed_chain(url: str, *, clock: Clock) -> tuple[object, SimpleNamespace]:
     return database, ids
 
 
+def authenticated_identity_for(stored: dict) -> dict:
+    """The independently authenticated artifact identity for a stored mapping.
+
+    A1's completion requires the identity to come from the authenticated
+    artifact boundary, never from the wire document. The C3 compatibility
+    fixture is fabricated, so the "authenticated boundary" is the fixture's own
+    fabricated identity; this helper builds it from the stored mapping and is
+    used ONLY here (it is not a production code path and grants nothing).
+    """
+    identity = {key: stored[key] for key in _a1().AUTHENTICATED_IDENTITY_KEYS}
+    identity["sibling_sha256s"] = {
+        key: stored[key] for key in _a1().AUTHENTICATED_SIBLING_KEYS
+    }
+    return identity
+
+
 def complete(database, ids: SimpleNamespace, stored: dict, digest: str) -> dict:
-    """A1's own successful-completion transaction (the real result writer)."""
+    """A1's own successful-completion transaction (the real result writer).
+
+    Latest A1 signature: the caller must supply the independently authenticated
+    artifact identity. The completion lands the assessment at ``PENDING_REVIEW``
+    with ``review_state='NOT_REVIEWED'`` / ``review_version=0`` (Central
+    Engineering directive) — before any doctor review.
+    """
     clock = Clock(source=lambda: datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC))
     with write_transaction(database) as session:
         return _a1().complete_success(
@@ -299,6 +321,7 @@ def complete(database, ids: SimpleNamespace, stored: dict, digest: str) -> dict:
             fence_token=ids.fence_token,
             stored_mapping=stored,
             wire_result_sha256=digest,
+            authenticated_identity=authenticated_identity_for(stored),
         )
 
 

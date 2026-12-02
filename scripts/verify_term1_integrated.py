@@ -39,9 +39,11 @@ Areas
 9. ``contracts``    — review / document-acknowledgement / follow-up / messages
    / notifications / history contracts are served, and the patient projection
    is status-only (no research payload before B).
-10. ``workflow``    — a demonstration workflow reaches ``PENDING_REVIEW`` /
-    ``NOT_REVIEWED`` only through the C3 review transaction after a real
-    completion; the completion writer itself stops at ``INFERENCE_SUCCEEDED``.
+10. ``workflow``    — the inference completion lifecycle lands ``PENDING_REVIEW``
+    / ``NOT_REVIEWED`` / version 0 BEFORE D3 (Central Engineering directive), and
+    the C3 review CAS then owns only ``review_state`` / ``review_version`` /
+    ``current_review_id``. Executes the A1 completion suite, the A1
+    protected-loading preparation suite and the C3 compatibility workflow.
 
 Area 10 distinguishes *real inference* from *fabricated payload* tests: the
 fabricated-payload tests persist a fixture result to prove workflow durability,
@@ -269,6 +271,31 @@ def check_migration(area: Area, workdir: Path) -> None:
         if "CREATE TABLE assessment_review" in path.read_text(encoding="utf-8")
     ]
     area.equal(inline, [], "no revision carries an inline C3 DDL copy")
+
+    # §5 failure window: schema and stamp are one transaction.
+    revision_source = (
+        versions / "20261202_10_c3_shared_workflow.py"
+    ).read_text(encoding="utf-8")
+    area.check(
+        "sqlite3.connect(" not in revision_source,
+        "the C3 revision opens no second connection (schema/stamp window closed)",
+    )
+    area.check(
+        "BEGIN IMMEDIATE" in revision_source
+        and "UPDATE alembic_version" not in revision_source,
+        "the C3 revision runs inside Alembic's transaction and never stamps itself",
+    )
+    env_source = (ROOT / "backend/migrations/env.py").read_text(encoding="utf-8")
+    area.check(
+        "transactional_ddl" in env_source
+        and "transaction_per_migration" in env_source,
+        "env.py runs SQLite with transactional DDL, one transaction per revision",
+    )
+    _run_pytest(
+        area,
+        ["tests/backend/c3/test_migration_failure_window.py"],
+        "injected migration failures roll back completely (disposable databases)",
+    )
 
     # Fresh upgrade on a disposable database.
     path = workdir / "fresh.sqlite3"
@@ -716,18 +743,65 @@ def check_workflow(area: Area, workdir: Path) -> None:
     from backend.app.term1 import actual_integration
 
     completion = inspect.getsource(actual_integration.complete_success)
-    area.check(
-        "ASSESSMENT_PENDING_REVIEW" not in completion,
-        "the completion writer never writes PENDING_REVIEW (A1 owns it)",
-    )
+    # Central Engineering directive: the completion lifecycle owns the normal
+    # INFERENCE_SUCCEEDED -> PENDING_REVIEW landing. Order is mandatory.
     area.check(
         "ASSESSMENT_INFERENCE_SUCCEEDED" in completion,
-        "the completion writer stops at INFERENCE_SUCCEEDED",
+        "the completion lifecycle writes INFERENCE_SUCCEEDED (result pointer step)",
+    )
+    area.check(
+        "ASSESSMENT_PENDING_REVIEW" in completion,
+        "the completion lifecycle lands PENDING_REVIEW before D3",
+    )
+    signature = inspect.signature(actual_integration.complete_success)
+    area.check(
+        "authenticated_identity" in signature.parameters,
+        "the completion lifecycle requires authenticated_identity (latest A1 signature)",
+    )
+    source_lines = completion.splitlines()
+    landing = next(
+        (index for index, line in enumerate(source_lines)
+         if "constants.ASSESSMENT_PENDING_REVIEW" in line),
+        -1,
+    )
+    terminalization = next(
+        (index for index, line in enumerate(source_lines)
+         if "ATTEMPT_STATE_SUCCEEDED" in line),
+        -1,
+    )
+    audit = next(
+        (index for index, line in enumerate(source_lines)
+         if "EVENT_INFERENCE_RESULT_PUBLISHED" in line),
+        -1,
+    )
+    area.check(
+        0 <= terminalization < landing < audit,
+        "mandatory order: attempt SUCCEEDED -> assessment PENDING_REVIEW -> audit",
+    )
+    # The completion lifecycle must never ASSIGN the review columns; reading them
+    # for the receipt is fine (they are schema-pinned to NOT_REVIEWED/0).
+    assignments = [
+        line.strip()
+        for line in source_lines
+        if (
+            "review_state =" in line
+            or "review_version =" in line
+            or "current_review_id =" in line
+            or ".review_state =" in line
+            or ".review_version =" in line
+        )
+    ]
+    area.equal(
+        assignments, [], "the completion lifecycle assigns no review column"
+    )
+    area.check(
+        "review_state" in completion and "review_version" in completion,
+        "the receipt still exposes review_state/review_version (read-only)",
     )
     area.note(
-        "workflow ownership: INFERENCE_RUNNING -> INFERENCE_SUCCEEDED by A1's "
-        "completion writer; INFERENCE_SUCCEEDED -> PENDING_REVIEW by the C3 "
-        "review CAS"
+        "workflow ownership: INFERENCE_RUNNING -> INFERENCE_SUCCEEDED -> "
+        "PENDING_REVIEW by the completion lifecycle; review_state/"
+        "review_version/current_review_id by the independent C3 review CAS"
     )
     from backend.app.term1_c3_doctor_workflow import sqlalchemy_models  # noqa: F401
 
@@ -756,7 +830,7 @@ def check_workflow(area: Area, workdir: Path) -> None:
         [
             (
                 "tests/backend/c3/test_a1_compatibility.py"
-                "::test_c3_review_consumes_the_a1_result_and_lands_pending_review"
+                "::test_c3_reviews_the_already_persisted_pending_review_result"
             ),
             (
                 "tests/backend/c3/test_a1_compatibility.py"
@@ -773,6 +847,16 @@ def check_workflow(area: Area, workdir: Path) -> None:
         area,
         ["tests/backend/test_inference_provider.py"],
         "real-inference provider surface (distinct from fabricated-payload tests)",
+    )
+    _run_pytest(
+        area,
+        ["tests/experiments/test_term1_actual_application_integration.py"],
+        "A1 actual completion lifecycle + integrity gates (ACTUAL-APP class)",
+    )
+    _run_pytest(
+        area,
+        ["tests/experiments/test_term1_protected_loading_seam.py"],
+        "A1 protected-loading preparation / A2 readiness classifier",
     )
     area.note(
         "fabricated-payload tests: persist a fixture result to exercise the "
