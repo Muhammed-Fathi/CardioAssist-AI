@@ -157,6 +157,11 @@ EVENT_IDENTITY_KEY_VERIFIED = "IDENTITY_KEY_VERIFIED"
 EVENT_HEALTH_PROFILE_VERSION_CREATED = "HEALTH_PROFILE_VERSION_CREATED"
 EVENT_ASSESSMENT_CREATED = "ASSESSMENT_CREATED"
 EVENT_INFERENCE_ATTEMPT_TERMINATED = "INFERENCE_ATTEMPT_TERMINATED"
+# A3-class actual-integration candidate event (backend.app.term1.
+# actual_integration). Present in the vocabulary from this checkpoint; the
+# event can only ever be recorded inside a transaction that already passed
+# the persisted activation gate and the production publication barrier.
+EVENT_INFERENCE_RESULT_PUBLISHED = "INFERENCE_RESULT_PUBLISHED"
 WORKFLOW_EVENT_TYPES = (
     EVENT_ADMIN_BOOTSTRAPPED,
     EVENT_ACCOUNT_PROVISIONED,
@@ -182,6 +187,7 @@ WORKFLOW_EVENT_TYPES = (
     EVENT_HEALTH_PROFILE_VERSION_CREATED,
     EVENT_ASSESSMENT_CREATED,
     EVENT_INFERENCE_ATTEMPT_TERMINATED,
+    EVENT_INFERENCE_RESULT_PUBLISHED,
 )
 
 OUTCOME_SUCCESS = "SUCCESS"
@@ -331,6 +337,85 @@ PANEL_CONTRACT_SHA256 = (
 PROFILE_SCHEMA_VERSION = "term1.c2.profile/v1"
 SNAPSHOT_SCHEMA_VERSION = "term1.c2.snapshot/v1"
 RESULT_SCHEMA_VERSION = "term1.c2.result/v1"
+
+# Actual-integration result vocabulary (backend.app.term1.actual_integration).
+# Exact preserved research limitations; no generated or model-derived text.
+# Mirrors the accepted scientific wire contract (term1_c2.proposed_response
+# .LIMITATIONS) so a persisted result and a validated wire document always
+# carry the identical limitation list.
+RESULT_LIMITATIONS = (
+    "RESEARCH_ONLY output: not approved for clinical diagnosis, triage, "
+    "treatment, or patient self-assessment.",
+    "Do NOT interpret calibrated_research_score as a clinically reliable "
+    "individual CAD risk; formal Gate PT (P-1/P-3), external transportability "
+    "validation, and clinician sign-off (P-4) remain required.",
+    "SHAP attributions are NEVER additive in calibrated probability units: "
+    "for l2_logistic_regression they sum to calibrated_log_odds = "
+    "logit(calibrated_research_score); for constrained_random_forest they "
+    "sum to uncalibrated raw_model_score.",
+    "Outer-fold dispersion reports descriptive CV split sensitivity "
+    "only—NOT validated patient-specific epistemic uncertainty or a coverage "
+    "interval.",
+    "Target construct is cross-sectional angiographic CAD presence in a "
+    "referral cohort—NEVER a 30-day or future cardiovascular event horizon.",
+    "Track B wearable/monitoring observations are not valid predictors for "
+    "this model and are rejected.",
+    "LIME weights are local weighted-linear surrogate approximations of the "
+    "declared model output, NOT exact Shapley values: they satisfy no "
+    "efficiency/local-accuracy guarantee, may differ from SHAP in magnitude "
+    "and sign, and are never causal or clinical claims. Every LIME payload "
+    "carries an explicit quality status; when it is not "
+    "ACCEPTABLE_LOCAL_APPROXIMATION the weights must not be relied upon at "
+    "all.",
+)
+
+# Exact persisted-column inventory of the §5.3 scientific stored mapping
+# (validated wire mapping -> inference_result scientific columns): the 37
+# keys produced by backend.app.term1_c2.proposed_response._validate. The wire
+# document's result_sha256 is NOT part of the stored mapping — it is the
+# sha256 digest OF it. Any absent, extra or mismatched key refuses the
+# completion transaction.
+RESULT_STORED_KEYS = frozenset(
+    {
+        "assessment_id",
+        "snapshot_id",
+        "snapshot_sha256",
+        "attempt_id",
+        "generation",
+        "schema_version",
+        "panel_id",
+        "panel_version",
+        "panel_contract_sha256",
+        "source_contract_version",
+        "source_kind",
+        "model_id",
+        "model_version",
+        "protocol_id",
+        "execution_profile",
+        "bundle_dir_name",
+        "manifest_sha256",
+        "source_sha256",
+        "model_joblib_sha256",
+        "preprocessing_json_sha256",
+        "calibration_json_sha256",
+        "shap_background_sha256",
+        "evaluation_summary_sha256",
+        "protocol_md_sha256",
+        "serving_eligibility",
+        "clinical_use_authorized",
+        "raw_model_score",
+        "raw_model_log_odds",
+        "calibrated_research_score",
+        "calibrated_log_odds",
+        "calibration_meta_json",
+        "shap_json",
+        "lime_status",
+        "lime_json",
+        "lime_meta_json",
+        "fold_dispersion_json",
+        "limitations_json",
+    }
+)
 
 # P-16 lease/generation/fencing defaults (SAFE_SCOPE: no live worker exists).
 LEASE_SECONDS = 300
