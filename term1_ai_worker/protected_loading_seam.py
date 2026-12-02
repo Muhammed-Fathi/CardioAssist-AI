@@ -77,12 +77,28 @@ Governance: TEST_ONLY candidate; ``runtime_persistence='NONE'``;
 of the scientific contract this seam exercises. A future authorization to
 make any composition operational requires its own independently reviewed
 trust design; nothing here implies or seeds one.
+
+A2 preparation (Central Engineering directive, 2026-12-02)
+----------------------------------------------------------
+``evaluate_a2_preparation`` below is the VERIFY-ONLY readiness classifier
+for the one exact feasible A2 path: it never issues, manufactures,
+reconstructs or relabels evidence, never assumes the historical producer
+versions are proven, and never touches the owner's historical artifact or
+real key. The producer-evidence route is preferred CONDITIONALLY — only if
+genuine independent producer evidence is available and verifies through the
+accepted parser. When it is not available (the actual state in Arena), the
+report refuses ``genuine_producer_evidence_unavailable`` and names the
+precise alternative requiring owner ratification (the empirical-evidence
+route) — without silently reopening historical admission and without
+commissioning any research programme.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 CANDIDATE = "A1-PROTECTED-LOADING-SEAM-CANDIDATE-V1"
 STATE = "TEST_ONLY"
@@ -342,4 +358,240 @@ def run_protected_loading_candidate(
         issuance_refusal=issuance_refusal,
         loader_alone_is_evidence=False,
         cleanup=cleanup,
+    )
+
+# --------------------------------------------------------------------------- #
+# A2 preparation: VERIFY-ONLY readiness classification (package 3, 2026-12-02)
+# --------------------------------------------------------------------------- #
+
+#: The canonical owner-grant token literal for an A2 execution of the real
+#: D-047 bundle (delivery package §4.1.1). The evaluator checks that a
+#: caller-supplied grant carries EXACTLY this token; it never issues one.
+A2_CANONICAL_GRANT_TOKEN = "VERIFY-TERM1-A2-REAL-CLEVELAND-BUNDLE-V1"
+
+#: Honest constants carried by EVERY preparation report, whatever the path:
+#: historical producer versions are NOT assumed proven, historical admission
+#: stays CLOSED, the legacy evidence issuance stays CLOSED and A2 stays
+#: NOT_RUN. Nothing in this evaluator may contradict them.
+A2_HISTORICAL_CONSTANTS = {
+    "historical_producer_versions": "UNPROVEN",
+    "historical_admission": "CLOSED",
+    "legacy_evidence_issuance": "CLOSED",
+    "a2_state": "NOT_RUN",
+}
+
+#: The precise alternative requiring owner ratification when genuine
+#: independent producer evidence is unavailable: the empirical-evidence
+#: route of the same accepted boundary. That route's legacy issuance is
+#: closed (``historical_evidence_issuance_closed``), so genuine empirical
+#: evidence cannot exist without a separate owner ratification of an
+#: issuance authority — which does NOT reopen historical admission and does
+#: NOT commission any research programme.
+A2_ALTERNATIVE_REQUIRING_OWNER_RATIFICATION = (
+    "owner_ratified_empirical_evidence_route"
+)
+
+
+@dataclass(frozen=True)
+class A2PreparationReport:
+    """Sanitized VERIFY-ONLY readiness classification for one A2 path.
+
+    This report never issues evidence, never manufactures or relabels
+    evidence, never assumes the historical producer versions are proven and
+    never claims A2 was executed or admitted. It classifies whether the
+    caller-supplied structural inputs would pass the accepted verification
+    gates, and — when they would not — the exact refusal code and (for the
+    unavailable-evidence case) the precise alternative requiring owner
+    ratification.
+    """
+
+    a2_path: str
+    refusal: str | None
+    route: str | None
+    grant_exact: bool
+    producer_evidence_verified: bool
+    producer_versions_verified: dict | None
+    runtime_pins_measured: bool
+    alternative_requiring_owner_ratification: str | None
+    historical_constants: dict = field(default_factory=dict)
+    evidence_issued: bool = False
+    evidence_manufactured: bool = False
+    assessment_only: bool = True
+
+    def verdict(self) -> dict:
+        return {
+            "a2_path": self.a2_path,
+            "refusal": self.refusal,
+            "route": self.route,
+            "grant_exact": self.grant_exact,
+            "producer_evidence_verified": self.producer_evidence_verified,
+            "producer_versions_verified": (
+                dict(self.producer_versions_verified)
+                if self.producer_versions_verified is not None
+                else None
+            ),
+            "runtime_pins_measured": self.runtime_pins_measured,
+            "alternative_requiring_owner_ratification": (
+                self.alternative_requiring_owner_ratification
+            ),
+            "historical_producer_versions": self.historical_constants[
+                "historical_producer_versions"
+            ],
+            "historical_admission": self.historical_constants[
+                "historical_admission"
+            ],
+            "legacy_evidence_issuance": self.historical_constants[
+                "legacy_evidence_issuance"
+            ],
+            "a2_state": self.historical_constants["a2_state"],
+            "evidence_issued": self.evidence_issued,
+            "evidence_manufactured": self.evidence_manufactured,
+            "assessment_only": self.assessment_only,
+        }
+
+
+def _is_lower_hex40(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def evaluate_a2_preparation(
+    *,
+    a2_grant,
+    producer_record_raw,
+    producer_evidence_key,
+    bundle_signing_key,
+    expected_identity,
+    measured_runtime,
+) -> A2PreparationReport:
+    """VERIFY-ONLY A2 readiness classification. Never executes A2.
+
+    Every input is caller-supplied (owner-local at execution time; fabricated
+    test material in Arena). The evaluator:
+
+    1. requires the owner grant to be EXACT (canonical A2 token, 40-hex
+       commit, route inside the accepted boundary's route vocabulary);
+    2. dispatches on route — the ``empirical`` route refuses
+       ``empirical_route_requires_owner_ratification`` (its legacy issuance
+       is closed, so genuine empirical evidence cannot exist without a
+       separate owner ratification that does NOT reopen historical
+       admission);
+    3. on the ``producer`` route — the preferred CONDITIONAL path — refuses
+       ``genuine_producer_evidence_unavailable`` (naming the alternative)
+       when no producer record is supplied, enforces evidence-key
+       independence from the bundle signing key, requires the complete
+       independently authenticated identity, and verifies the record through
+       the ACCEPTED parser
+       (``producer_compatibility.parse_producer_compatibility_record``,
+       ``require_candidate_pins=True``) — never through a second parser;
+    4. requires the measured runtime to equal the exact candidate pins;
+    5. reports READY_PENDING_OWNER_LOCAL_EXECUTION only when every check
+       passes — and even then issues no evidence, manufactures nothing and
+       claims no admission.
+
+    The historical constants (UNPROVEN / CLOSED / CLOSED / NOT_RUN) are
+    carried by every report whatever the path.
+    """
+    from term1_ai_worker import conditional_historical as ch
+    from term1_ai_worker import producer_compatibility as pc
+
+    def _blocked(refusal: str, *, route=None, grant_exact=False,
+                 alternative=None) -> A2PreparationReport:
+        return A2PreparationReport(
+            a2_path="BLOCKED",
+            refusal=refusal,
+            route=route,
+            grant_exact=grant_exact,
+            producer_evidence_verified=False,
+            producer_versions_verified=None,
+            runtime_pins_measured=False,
+            alternative_requiring_owner_ratification=alternative,
+            historical_constants=dict(A2_HISTORICAL_CONSTANTS),
+        )
+
+    # -- 1. the owner grant must be EXACT --------------------------------
+    if not isinstance(a2_grant, Mapping) or not a2_grant:
+        return _blocked("a2_grant_absent")
+    if set(a2_grant) != {"token", "commit", "route"}:
+        return _blocked("a2_grant_invalid")
+    if a2_grant["token"] != A2_CANONICAL_GRANT_TOKEN:
+        return _blocked("a2_grant_invalid")
+    if not _is_lower_hex40(a2_grant["commit"]):
+        return _blocked("a2_grant_invalid")
+    route = a2_grant["route"]
+    if route not in ch.ROUTES:
+        return _blocked("a2_grant_invalid")
+
+    # -- 2. empirical route: owner ratification required, never assumed --
+    if route == "empirical":
+        return _blocked(
+            "empirical_route_requires_owner_ratification",
+            route=route,
+            grant_exact=True,
+            alternative=(
+                A2_ALTERNATIVE_REQUIRING_OWNER_RATIFICATION
+            ),
+        )
+
+    # -- 3. producer route: genuine independent evidence or refusal ------
+    if producer_record_raw is None:
+        return _blocked(
+            "genuine_producer_evidence_unavailable",
+            route=route,
+            grant_exact=True,
+            alternative=(A2_ALTERNATIVE_REQUIRING_OWNER_RATIFICATION),
+        )
+    if producer_evidence_key is None:
+        return _blocked(
+            "evidence_key_missing", route=route, grant_exact=True
+        )
+    if producer_evidence_key == bundle_signing_key:
+        return _blocked(
+            "evidence_key_not_independent", route=route, grant_exact=True
+        )
+    if not isinstance(expected_identity, Mapping) or any(
+        expected_identity.get(key) is None for key in ch.IDENTITY_KEYS
+    ):
+        return _blocked(
+            "producer_identity_not_authenticated", route=route,
+            grant_exact=True,
+        )
+    try:
+        versions = pc.parse_producer_compatibility_record(
+            producer_record_raw,
+            signing_key=producer_evidence_key,
+            expected_identity=expected_identity,
+            require_candidate_pins=True,
+        )
+    except ValueError as exc:
+        code = getattr(exc, "code", None) or "producer_evidence_verification_failed"
+        return _blocked(
+            code, route=route, grant_exact=True
+        )
+
+    # -- 4. measured runtime must equal the exact pins --------------------
+    if not isinstance(measured_runtime, Mapping) or dict(measured_runtime) != dict(
+        pc.CANDIDATE_PINS
+    ):
+        return _blocked(
+            "runtime_pin_mismatch", route=route, grant_exact=True
+        )
+
+    # -- 5. READY — pending owner-local execution only; no issuance -------
+    return A2PreparationReport(
+        a2_path="READY_PENDING_OWNER_LOCAL_EXECUTION",
+        refusal=None,
+        route=route,
+        grant_exact=True,
+        producer_evidence_verified=True,
+        producer_versions_verified=dict(versions),
+        runtime_pins_measured=True,
+        alternative_requiring_owner_ratification=None,
+        historical_constants=dict(A2_HISTORICAL_CONSTANTS),
+        evidence_issued=False,
+        evidence_manufactured=False,
+        assessment_only=True,
     )

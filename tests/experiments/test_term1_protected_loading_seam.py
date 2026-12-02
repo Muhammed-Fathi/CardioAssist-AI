@@ -19,6 +19,14 @@ discipline: genuinely trained synthetic D-047-profile package, test-only
 signing key). The owner's historical artifact and real key are never
 accessed, copied, deserialized or requested. The operational historical
 boundary (``verify_local_bundle``) remains closed and untouched.
+
+The A2-preparation tests (package 3 of the 2026-12-02 directive) classify
+the one exact feasible A2 path VERIFY-ONLY: the evaluator never issues,
+manufactures, reconstructs or relabels evidence, never assumes the
+historical producer versions are proven, and carries the honest constants
+(UNPROVEN / CLOSED / CLOSED / NOT_RUN) in every report. The FABRICATED
+producer records used in the ready/tamper tests are SYNTHETIC-FABRIC test
+material (CAND-AMEND-06 discipline), never historical producer evidence.
 """
 from __future__ import annotations
 
@@ -296,3 +304,195 @@ def test_no_operational_wiring_and_no_config_bypass():
     assert seam.STATE == "TEST_ONLY"
     assert seam.OPERATIONAL_EFFECT == "NONE"
     assert seam.RUNTIME_PERSISTENCE == "NONE"
+
+# --------------------------------------------------------------------------- #
+# A2 preparation: VERIFY-ONLY readiness classification (package 3)
+# --------------------------------------------------------------------------- #
+
+A2_TOKEN = "VERIFY-TERM1-A2-REAL-CLEVELAND-BUNDLE-V1"
+A2_COMMIT = "a" * 40
+
+
+def _a2_grant(route: str = "producer") -> dict:
+    return {"token": A2_TOKEN, "commit": A2_COMMIT, "route": route}
+
+
+def _a2_record(package, identity) -> bytes:
+    return cc.fabricate_producer_record(
+        identity, evidence_key=EVIDENCE_KEY, created_at_utc=CREATED
+    )
+
+
+def test_a2_preparation_blocked_without_genuine_producer_evidence(
+    package, identity
+):
+    """VERIFY-ONLY: the actual Arena state — no genuine independent producer
+    evidence exists — refuses ``genuine_producer_evidence_unavailable`` and
+    names the precise alternative requiring owner ratification, WITHOUT
+    silently reopening historical admission and WITHOUT commissioning a
+    research programme. The honest historical constants are carried by every
+    report: producer versions UNPROVEN, admission CLOSED, issuance CLOSED,
+    A2 NOT_RUN."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(),
+        producer_record_raw=None,
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    verdict = report.verdict()
+    assert verdict["a2_path"] == "BLOCKED"
+    assert verdict["refusal"] == "genuine_producer_evidence_unavailable"
+    assert (
+        verdict["alternative_requiring_owner_ratification"]
+        == seam.A2_ALTERNATIVE_REQUIRING_OWNER_RATIFICATION
+    )
+    assert verdict["historical_producer_versions"] == "UNPROVEN"
+    assert verdict["historical_admission"] == "CLOSED"
+    assert verdict["legacy_evidence_issuance"] == "CLOSED"
+    assert verdict["a2_state"] == "NOT_RUN"
+    assert verdict["evidence_issued"] is False
+    assert verdict["evidence_manufactured"] is False
+    assert verdict["assessment_only"] is True
+
+
+def test_a2_preparation_blocked_without_grant(package, identity):
+    """VERIFY-ONLY: no owner grant -> ``a2_grant_absent`` (the grant is a
+    structural prerequisite the evaluator never issues)."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=None,
+        producer_record_raw=None,
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    assert report.verdict()["refusal"] == "a2_grant_absent"
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        {"token": "WRONG-TOKEN", "commit": A2_COMMIT, "route": "producer"},
+        {"token": A2_TOKEN, "commit": "not-a-commit", "route": "producer"},
+        {"token": A2_TOKEN, "commit": A2_COMMIT, "route": "telepathy"},
+        {"token": A2_TOKEN, "commit": A2_COMMIT},
+        {"token": A2_TOKEN, "commit": A2_COMMIT, "route": "producer",
+         "extra": 1},
+    ],
+)
+def test_a2_preparation_grant_invalid_shapes(package, identity, grant):
+    """VERIFY-ONLY: a grant that is not EXACT (canonical token, 40-hex
+    commit, accepted route, no extra fields) refuses ``a2_grant_invalid``."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=grant,
+        producer_record_raw=None,
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    assert report.verdict()["refusal"] == "a2_grant_invalid"
+
+
+def test_a2_preparation_ready_with_fabricated_record(package, identity):
+    """VERIFY-ONLY + SYNTHETIC-FABRIC: with a FABRICATED (test-only, never
+    historical) producer record that VERIFIES through the accepted parser,
+    an exact grant and measured pins, the path reports
+    READY_PENDING_OWNER_LOCAL_EXECUTION — and still issues no evidence,
+    manufactures nothing and claims no admission. The verified producer
+    versions are the exact candidate pins."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(),
+        producer_record_raw=_a2_record(package, identity),
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    verdict = report.verdict()
+    assert verdict["a2_path"] == "READY_PENDING_OWNER_LOCAL_EXECUTION"
+    assert verdict["refusal"] is None
+    assert verdict["producer_evidence_verified"] is True
+    assert verdict["producer_versions_verified"] == dict(pc.CANDIDATE_PINS)
+    assert verdict["runtime_pins_measured"] is True
+    assert verdict["evidence_issued"] is False
+    assert verdict["evidence_manufactured"] is False
+    assert verdict["assessment_only"] is True
+    # The honest constants survive the ready path untouched.
+    assert verdict["historical_producer_versions"] == "UNPROVEN"
+    assert verdict["historical_admission"] == "CLOSED"
+    assert verdict["legacy_evidence_issuance"] == "CLOSED"
+    assert verdict["a2_state"] == "NOT_RUN"
+
+
+def test_a2_preparation_tampered_record_refused(package, identity):
+    """VERIFY-ONLY: a single flipped byte in the producer record refuses
+    through the ACCEPTED parser (never a second parser, never a repair)."""
+    tampered = bytearray(_a2_record(package, identity))
+    tampered[len(tampered) // 2] ^= 0x01
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(),
+        producer_record_raw=bytes(tampered),
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    verdict = report.verdict()
+    assert verdict["a2_path"] == "BLOCKED"
+    assert verdict["refusal"].startswith("producer_evidence")
+
+
+def test_a2_preparation_empirical_route_requires_ratification(package, identity):
+    """VERIFY-ONLY: the empirical route refuses
+    ``empirical_route_requires_owner_ratification`` — its legacy issuance is
+    closed, so genuine empirical evidence cannot exist without a separate
+    owner ratification that does NOT reopen historical admission."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(route="empirical"),
+        producer_record_raw=None,
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    verdict = report.verdict()
+    assert verdict["a2_path"] == "BLOCKED"
+    assert verdict["refusal"] == "empirical_route_requires_owner_ratification"
+    assert (
+        verdict["alternative_requiring_owner_ratification"]
+        == seam.A2_ALTERNATIVE_REQUIRING_OWNER_RATIFICATION
+    )
+
+
+def test_a2_preparation_runtime_mismatch_refused(package, identity):
+    """VERIFY-ONLY: a measured runtime that drifts from the exact candidate
+    pins refuses ``runtime_pin_mismatch`` even when the evidence verifies."""
+    drifted = dict(pc.CANDIDATE_PINS)
+    drifted["numpy"] = "9.9.9"
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(),
+        producer_record_raw=_a2_record(package, identity),
+        producer_evidence_key=EVIDENCE_KEY,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=drifted,
+    )
+    assert report.verdict()["refusal"] == "runtime_pin_mismatch"
+
+
+def test_a2_preparation_evidence_key_not_independent(package, identity):
+    """VERIFY-ONLY: the producer-evidence key must be independent of the
+    bundle signing key; reusing the signing key refuses
+    ``evidence_key_not_independent``."""
+    report = seam.evaluate_a2_preparation(
+        a2_grant=_a2_grant(),
+        producer_record_raw=_a2_record(package, identity),
+        producer_evidence_key=package.signing_key,
+        bundle_signing_key=package.signing_key,
+        expected_identity=identity,
+        measured_runtime=dict(pc.CANDIDATE_PINS),
+    )
+    assert report.verdict()["refusal"] == "evidence_key_not_independent"

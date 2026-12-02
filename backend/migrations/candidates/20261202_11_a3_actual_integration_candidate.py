@@ -8,26 +8,47 @@ verify_schema`` behavior is unchanged, and every currently migrated
 production database keeps the byte-exact unconditional barrier
 ``tr_result_insert_forbidden`` (revision ``20261128_07``). This delta is the
 EXACT, reviewed artifact that the future authorized publication drops into
-``versions/`` (rename-free: the revision metadata below is final) — dropping
-it in is itself an owner-authorized act and is NOT performed by any code,
-test, startup path or environment variable in this checkpoint.
+``versions/`` — dropping it in is itself an owner-authorized act and is NOT
+performed by any code, test, startup path or environment variable in this
+checkpoint.
+
+Migration ordering (Central Engineering assignment, 2026-12-02):
+
+    20261201_09  ->  C3 20261202_10 (Arena 2)  ->  A3 20261202_11 (this delta)
+
+``down_revision`` below therefore names ``20261202_10``, the Arena 2-owned C3
+migration, which is NOT yet in this branch's operative graph. The delta stays
+out-of-graph and TEST_ONLY until a separately authorized publication places
+C3's ``20261202_10`` FIRST and then this delta after it; the focused tests
+apply this delta's exact ``upgrade()`` code under an Alembic ``Operations``
+context on disposable databases (the revision metadata is declarative there
+and the graph is never touched). If this delta were ever dropped into
+``versions/`` before C3's ``20261202_10`` exists, Alembic revision resolution
+would fail closed — the ordering is enforced structurally, not by convention.
 
 What the delta does when (and only when) a future authorized publication
 applies it to a database:
 
 1. Creates the empty, gated ``a3_publication_grant`` singleton (no seed row —
-   an empty table means refuse).
+   an empty table means refuse). The grant row carries the FULL binding:
+   grant identity (``grant_id``), grant digest (``grant_sha256``), deployment
+   (``deployment_id``), reviewed source (``reviewed_commit``/``reviewed_tree``)
+   and the authorized epoch (``epoch``).
 2. Replaces the unconditional ``tr_result_insert_forbidden`` barrier with the
    conditional ``tr_result_insert_guard``: inserts into ``inference_result``
    are refused with the SAME public error code
    (``inference_result_publication_not_authorized``) unless BOTH
    (a) the ``a3_activation_state`` singleton is a fully pinned ``ACTIVE``
    row (grant id/sha, reviewed commit/tree, deployment id, epoch >= 1) and
-   (b) a non-revoked ``GRANTED`` publication-grant row exists.
-   On the seeded ``DISABLED`` activation state — the state every currently
-   migrated database is in — the guard refuses exactly as the unconditional
-   barrier does. The delta is inert until a separately authorized publication
-   creates both pins; it grants nothing by itself.
+   (b) a non-revoked ``GRANTED`` publication-grant row exists bound EXACTLY
+   to that activation row — same grant identity, same grant digest, same
+   deployment, same reviewed source and the same authorized epoch
+   (``grant.epoch = activation.revocation_epoch``). Non-null grant columns
+   alone are NEVER sufficient. On the seeded ``DISABLED`` activation state —
+   the state every currently migrated database is in — the guard refuses
+   exactly as the unconditional barrier does. The delta is inert until a
+   separately authorized publication creates both pins; it grants nothing by
+   itself.
 3. Leaves ``tr_result_no_update`` and ``tr_result_no_delete`` untouched.
 
 Downgrade is all-or-nothing and refuses BEFORE any DDL unless the database is
@@ -47,14 +68,16 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-# RESERVED revision metadata for the future authorized drop-in.
+# RESERVED revision metadata for the future authorized drop-in. Ordering is
+# Central Engineering's: 20261201_09 -> C3 20261202_10 (Arena 2) -> this delta.
 #
-# 20261202_10 is now taken by the operative C3 shared-workflow revision on the
-# integration branch (``backend/migrations/versions/20261202_10_c3_shared_...``).
-# A3's prepared delta keeps its own reviewed identity but is renumbered to the
-# reserved successor slot 20261202_11, whose parent is that C3 revision. It is
-# still NOT part of the revision graph and still authorizes nothing; only the
-# identifier and parent changed, not one line of its DDL.
+# 20261202_10 is the operative C3 shared-workflow revision on the unified
+# integration branch (``backend/migrations/versions/20261202_10_c3_shared_...``)
+# and does not exist on Arena 1's own branch. A3's prepared delta keeps its own
+# reviewed identity, is renumbered to the reserved successor slot 20261202_11,
+# and its parent is that C3 revision. It is still NOT part of the revision graph
+# and still authorizes nothing; only the identifier and parent changed, not one
+# line of its DDL.
 revision: str = "20261202_11"
 down_revision: Union[str, None] = "20261202_10"
 branch_labels: Union[str, Sequence[str], None] = None
@@ -82,9 +105,16 @@ WHEN NOT EXISTS (
           AND deployment_id IS NOT NULL AND revocation_epoch >= 1
     )
     OR NOT EXISTS (
-        SELECT 1 FROM a3_publication_grant
-        WHERE singleton = 1 AND state = 'GRANTED'
-          AND grant_sha256 IS NOT NULL AND revoked_at IS NULL
+        SELECT 1 FROM a3_publication_grant g
+        JOIN a3_activation_state a ON a.singleton = 1
+        WHERE g.singleton = 1 AND g.state = 'GRANTED'
+          AND g.revoked_at IS NULL
+          AND g.grant_id = a.grant_id
+          AND g.grant_sha256 = a.grant_sha256
+          AND g.deployment_id = a.deployment_id
+          AND g.reviewed_commit = a.reviewed_commit
+          AND g.reviewed_tree = a.reviewed_tree
+          AND g.epoch = a.revocation_epoch
     )
 BEGIN
     SELECT RAISE(ABORT, 'inference_result_publication_not_authorized');
@@ -98,6 +128,9 @@ def upgrade() -> None:
         sa.Column("state", sa.String(16), nullable=False),
         sa.Column("grant_id", sa.String(36), nullable=False),
         sa.Column("grant_sha256", sa.String(64), nullable=False),
+        sa.Column("deployment_id", sa.String(36), nullable=False),
+        sa.Column("reviewed_commit", sa.String(40), nullable=False),
+        sa.Column("reviewed_tree", sa.String(40), nullable=False),
         sa.Column("epoch", sa.Integer, nullable=False),
         sa.Column("created_at", sa.String(32), nullable=False),
         sa.Column("revoked_at", sa.String(32), nullable=True),
