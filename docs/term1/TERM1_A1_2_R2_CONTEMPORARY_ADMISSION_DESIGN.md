@@ -3,7 +3,7 @@
 - **Status:** `CONTEMPORARY_ADMISSION=DESIGN_COMMISSIONED` — **design and independent design review only**. This document is the single commissioned design. It is not a grant, not an A2 procedure, not a merge, and not an authorization to access, copy, open, hash, deserialize or execute anything historical. **Historical artifact admission remains `CLOSED` in every environment; every production gate in `term1_ai_worker/verify_local_bundle.py` is unmodified and remains so.**
 - **Date:** 2026-12-01 (UTC) · **Branch:** `arena/86a17d3f-cardioassist-ai` · **Stage:** A1.2-R2 of the Candidate-A checkpoint (A1.1 and A1.2 native synthetic scopes ACCEPTED; A2/A3/B not authorized)
 - **Owner decision of record:** `TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_OWNER_DECISION.md` §5 (`DESIGN_COMMISSIONED`, 2026-12-01; design-phase authorization only; every later consequence reserved to the owner)
-- **A1.3-R1 design corrections (this revision):** incorporate the independent design review of 2026-12-01 — CA-F01 (marker authentication split, §5), CA-F02 (continuous-custody selection, §7), CA-F03 (Ed25519 authorities and an external high-water anchor, §8–§9), CA-F04 (exact schema reconciliation, §10), CA-F05 (runtime split and corrected gate sequence, §6, §12), CA-F06 (reuse map and amendment wording, §3, §13). The present-day direction is accepted in principle; this document is **not** ready for owner ratification until the owner acts on §15 and §17.
+- **A1.3-R2 design corrections (this revision):** the direction is approved in principle (producer HMAC preserved; continuous protected custody through actual deserialization; distinct Ed25519 authorization and evidence authorities; independent high-water anchor; historical provenance UNRESOLVED). This revision applies the independent design review of 2026-12-01 — CA-R2-01 (execution transcript integrity in custody, §10.3–§10.4), CA-R2-02 (gate ordering reconciled to review → ratification → disabled implementation + fabricated verification with TEST KEYS ONLY → provisioning → execution → evidence review → issuance, §12, §17), CA-R2-03 (the one concrete high-water mechanism for this offline educational prototype: an owner/reviewer-witnessed append-only witness book with deployment/epoch/head binding, stale/ahead-of-witness refusals, revocation, crash-recovery, clock-rollback, freshness and backup-restoration rules, §9), CA-R2-04 (exact closed contracts — full key inventories, closed success/refusal variants, complete reason-code enumerations, exact artifact/marker/authorization/transcript/anchor bindings, canonical encoding, signature verification, a single internal unresolved-provenance representation, consistent limits and optional-reference semantics; no ellipses; a distinct verification-execution identity; empirical v1 retained as a separate unratified review artifact, §10.2–§10.6). This document is **not** ready for owner ratification until the owner acts on §15 and §17.
 - **Governance:** `HISTORICAL_ADMISSION=CLOSED` · `HISTORICAL_MARKER_PROVENANCE=UNRESOLVED` · `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN` · `HISTORICAL_REPRODUCIBILITY=UNPROVEN` · `A2=NOT_RUN` · `A3=NOT_AUTHORIZED` · `B=NOT_AUTHORIZED` · `C3=READINESS_ONLY`
 - **One-file rule in this design:** **one** admission path, built **only** from existing reviewed components (§3). No parallel verification architecture. Narrowly reviewed integration seams (§3.1) are the only permitted extensions and each is a separate review.
 
@@ -155,7 +155,7 @@ The producer HMAC (`hmac-sha256-local-producer-v1`) is preserved exactly as-is (
 | Role | Authorizes | Domain prefix | Key |
 |---|---|---|---|
 | Authorization authority | `term1.a2.contemporary-authorization/v1` (or its ratified name) grants this exact execution of this exact artifact | `cardioassist.term1.contemporary.authorization/v1` NUL | Ed25519 keypair A |
-| Evidence authority | the contemporary execution-derived evidence record MINTING (G4 only) | `cardioassist.term1.contemporary.evidence/v1` NUL | Ed25519 keypair E (separate key, separate custody, separate domain) |
+| Evidence authority | the contemporary execution-derived evidence record MINTING (G6 only) | `cardioassist.term1.contemporary.evidence/v1` NUL | Ed25519 keypair E (separate key, separate custody, separate domain) |
 
 Explicit rules:
 
@@ -169,24 +169,53 @@ Explicit rules:
 
 **A valid signature is never proof that an execution occurred.** Execution is established only by the execution report (§10) bound to the actual run and its verified cleanup — never by a signature over a caller-supplied dictionary.
 
-## 9. Trusted provisioning, key lifecycle and the external high-water anchor (CA-F03)
+## 9. Trusted provisioning, key lifecycle and the high-water witness (CA-R2-03)
 
-Provisioning (future, owner-local, offline, operator-witnessed; **not authorized by this design**):
+Provisioning (future, owner-local, offline, operator-witnessed; **not authorized by this design**). This section replaces the multi-option anchor menu with ONE concrete, feasible mechanism for this offline educational prototype: a separately protected, owner/reviewer-witnessed append-only **witness book**. No online infrastructure is introduced. A new online transparency-log decision, if ever required, is a separate design review and is not authorized here.
+
+### 9.1 Provisioning essentials
 
 1. Two Ed25519 keypairs generated offline inside the protected custody directory; private keys never leave it; public keys fingerprinted and pinned per §8.5; no copies, no export, no network destinations, no removable media, no logs.
 2. **Separate roles and domains from the A3 activation signature architecture** — authorization/evidence keys for this admission path are distinct from any A3 grant key; sharing is refused.
-3. **High-water anchor — the independent component a digest-chained ledger cannot provide.** A locally stored ledger and its head can be rolled back together by restoring an older backup, and no ledger-internal check can detect that. Therefore this design requires an **external high-water anchor**: a monotone record of the highest revocation epoch ever issued, kept **outside** the execution host's restorable state. Acceptable mechanism classes (owner selects one in G2; CE reviews):
-   - (i) owner-witnessed WORM/printout: each epoch advance is printed, signed by the owner, and countersigned by the reviewer; the printed digest is the anchor; restoration compares the database/ledger epoch against the witnessed printout; or
-   - (ii) an external append-only transparency log/ledger service operated outside the execution domain, consulted read-only at startup and before any use of any authorization, with the anchor digest recorded in the execution record; or
-   - (iii) a separate hardware-backed monotonic counter on the owner-witnessed custody workstation, verifiable only by the two-account boundary.
-   Whatever class is chosen, the anchor must be (a) strictly append-only, (b) outside the restorable backup set, (c) verifiable without the private keys, and (d) consulted before any authorization is honored.
-4. **Restoration rules:** any backup/snapshot restore is followed by an anchor consultation before any use; if the restored state's revocation epoch is below the anchor, the restored state is refused for authorization purposes (`high_water_rollback_detected`) — recovery is rollback-of-trust, never silent acceptance; an older backup can restore bytes but never resurrect revoked authorization.
-5. **Atomicity and crash boundaries:** issuance/revocation updates the protected ledger inside one `BEGIN IMMEDIATE`; the anchor advance happens **after** local commit and **before** the new epoch is honored anywhere (write → fsync → anchor advance → honor); a crash anywhere before the anchor advance leaves the system at the previous epoch (fail closed); a crash after anchor advance but before local commit leaves the anchor ahead of the ledger — also fail closed; the owner resolves explicitly, never automatically. A record consumed out of order is a `ledger_fork_detected` refusal.
-6. **Unavailable or rolled-back anchor ⇒ fail closed** (`high_water_anchor_unavailable`) for every authorization/evidence check; nothing executes, nothing is admitted.
-7. **Rotation:** new keypair + new `key_id`; old keys sealed read-only (verify-only, never sign); rotation is a witnessed event with a recorded review-record digest; old public keys remain pinned for verification of pre-rotation records only.
-8. **Emergency revocation:** owner-witnessed anchor advance to epoch N+1 with reason code `owner_revoked | compromise | superseded`; every check at epoch ≤ N refuses thereafter; revocation does not require the ledger to be healthy (this is why the anchor is independent).
-9. **Trust assumptions, recorded verbatim:** (i) the two public keys pinned in the root-owned trust file are exactly the two keys the owner witnessed; (ii) the anchor mechanism (printout/log/counter) is outside the restorable backup set and outside the adversary model of a single-host compromise; (iii) the adversary may control either account but not both simultaneously at job start; (iv) CE review and owner ratification gate the seam code; none of these assumptions can be weakened by environment variables, config files or CLI flags.
-10. No real key material is created, read, copied or accessed by this design. Provisioning is G2 of §12 only after G1.
+3. The deployment is identified by a server-pinned `deployment_id` (UUIDv4) chosen at provisioning; the witness book, both pinned key ids, the anchor entries and the agreements bind to exactly this deployment id. Cross-deployment replay is refused.
+4. No real key material is created, read, copied or accessed by this design document. Provisioning is G3 of §12 only after G1 and G2.
+
+### 9.2 The high-water witness — mechanism and binding
+
+The witness book is an owner-and-reviewer-witnessed append-only ledger, maintained **outside** the restorable backup set and **outside** the single-host compromise model. For this educational prototype: a bound physical notebook under dual custody, or a WORM-printed log stored by each witness separately; entries are written and countersigned at witness time; photographs or scans are hashed (`entry_sha256`) as the machine-checkable witness record. Class (iii) hardware counters and online transparency logs are NOT selected for this prototype.
+
+Every entry records, exactly: a strictly increasing `epoch` (uint ≥ 1); `deployment_id` (must equal the pinned deployment or the entry is refused); `revocation_epoch_floor` (the maximum epoch any authorization may honor after this entry — for revocation entries it strictly exceeds the prior floor); `previous_entry_sha256` (64 lowercase hex, or 64 zeros for the genesis entry); `issued_at` (UTC `YYYY-MM-DDTHH:MM:SSZ`); `reason_code` from the closed set `provisioned | owner_revoked | compromise | superseded | periodic_witness`; `owner_signature_ref` and `reviewer_signature_ref` (bounded printable references, pattern `^[a-z0-9_.-]{1,64}$`, to the signatures on the physical entry); `entry_sha256` = SHA256 over the canonical encoding of the entry without `entry_sha256` itself.
+
+**Deployment/epoch/head binding.** The protected local state file (`high_water_state`) holds `{deployment_id, epoch, entry_sha256}` for the latest witnessed entry. The custody seam verifies on EVERY authorization honoring (never bypassed): (a) the witness book is physically present and legible (checked by the owner in the ceremony session — the seam itself cannot verify physical presence and any automation claiming it is out of scope); (b) `local.epoch == witness_current.epoch`; (c) `local.entry_sha256 == witness_current.entry_sha256`; (d) the authorization-bound epoch is ≥ `1` and ≤ `local.epoch`; (e) the authorization is honored only while `local.epoch >= revocation_epoch_floor` for its epoch class. Ahead-of-witness (`local.epoch > witness_current.epoch`) ⇒ `high_water_ahead_of_witness` refuse; behind witness (`<`) ⇒ `witness_behind_ledger`/`restore_below_high_water` refuse; equality mismatch in digest ⇒ `high_water_rollback_detected` refuse.
+
+**Local epoch below the independently established current revocation epoch must not authorize.** At G3 time and at every honoring point, if the witnessed current revocation epoch (the `revocation_epoch_floor` of the latest legible witness entry) exceeds the authorization-bound epoch (`revocation_epoch` in the signed grant payload), execution is REFUSED with `revocation_epoch_stale`, regardless of what the local ledger claims. The witness book — not the local ledger — is the independently established source of the current revocation epoch. This is the exact property a digest-chained ledger cannot provide by itself: full-ledger restoration is undetectable locally, but cannot fabricate a higher witnessed epoch than the physical witness record.
+
+### 9.3 Rotation and key lifecycle
+
+New keypair + new `key_id` for rotation; old keys sealed verify-only; rotation is a witnessed ceremony with a recorded review-record digest; old public keys remain pinned solely to verify pre-rotation records. Emergency revocation: owner + reviewer witness a new entry with strictly greater `revocation_epoch_floor` and reason_code; the protected local state is advanced in the same ceremony; EVERY authorization at epoch < the new floor refuses thereafter; revocation does not depend on the health of any local ledger.
+
+### 9.4 Crash recovery and atomic boundaries
+
+Entries are created in the order: (1) physical witness entry written and countersigned; (2) `entry_sha256` computed and recorded in the protected local state via one atomic write (write temp file, fsync, rename, fsync directory) inside a `BEGIN IMMEDIATE`; (3) the new epoch is honored anywhere. Crash before (2) completes: local state still shows the previous epoch; nothing new is honored; fail closed. Crash after (2) before any honoring: local state agrees with the witness; ordinary operation. Crash between (1) and (2): witness ahead of local state ⇒ refuse `witness_behind_ledger` until the owner re-witnesses or repairs the local state under a documented, witnessed procedure — never automatic. Crash after honoring begins is out of scope (a revocation ceremony never spans a live execution; executions are witnessed sittings).
+
+**Clock rollback.** Witness entries must carry non-decreasing `issued_at` within a deployment's chain; a later entry with `issued_at` earlier or equal to a prior entry (other than a documented re-witness of the same epoch) is refused `witness_time_regression`. For the offline prototype, trusted time = the witnessed ceremony time (both witnesses record the same wall-clock time and sign it) plus the machine clock recorded at job start by the owner in the presence of the reviewer; a drift exceeding a bounded window (24 h for this prototype) voids the sitting and requires re-witness. No network time is ever consulted.
+
+**Freshness.** For the offline prototype, an authorization is "fresh" only if the governing witness entry was created for THIS deployment during the current ceremony session (same sitting, both witnesses present) or a periodic-witness entry within 24 h precedes the session. There is no standing unattended freshness. Any attempt to run "through the deployment window" without the witnesses present is unavailable by construction.
+
+**Backup restoration.** A backup/snapshot restores bytes only; it cannot raise `local.epoch` above the witness book. On any restore, before anything is honored: compare restored `local.state` against the witnessed current entry — equal `{epoch, entry_sha256}` required; anything lower ⇒ `restore_below_high_water` refuse; equal epoch with different head ⇒ `high_water_rollback_detected` refuse. Restoration NEVER re-honors authorization and NEVER restores trust; it can only re-establish bytes consistent with the witnessed high-water. Mixed/unknown state refuses startup (A1.4 fail-closed rules, unchanged).
+
+### 9.5 Trust assumptions (recorded verbatim)
+
+1. The witness book is physically outside the restorable backup set and outside single-host compromise.
+2. The two witnesses do not collude to forge ceremony entries; if collusion is in scope, no mechanism in this design can help and the deployment refuses everything.
+3. The witness book is legible at verification time; illegibility or ambiguity refuses (fail closed), never guessed.
+4. The pinned `deployment_id`, both `key_id`s and the root-owned trust file are exactly as installed by the §8.5 ceremony.
+5. This is an offline educational-prototype mechanism. Any requirement for unattended freshness, remote attestation or online verification is a separate design (new online dependency), requires its own CE review, and is unauthorized here.
+6. A valid Ed25519 signature is never proof an execution occurred; execution is established only by the transcript in §10.3–§10.4 bound to the witnessed head and the verified cleanup.
+
+### 9.6 Relationship to A3
+
+The A3 activation-signature proposal remains a separate document and a separate authority; nothing in this section grants, implies or enables A3. The two families share only the Ed25519 primitives and the pinning ceremony discipline, never keys, ids, domains or trust files.
 
 ## 10. Execution-derived, authenticated evidence — and the exact schema reconciliation (CA-F04)
 
@@ -196,35 +225,107 @@ Provisioning (future, owner-local, offline, operator-witnessed; **not authorized
 - `build_empirical_evidence_record` is an **unconditional refusal** (`historical_evidence_issuance_closed`) in the reviewed candidate. The current parser **cannot** accept a contemporary record; nothing in this design changes that.
 - Test-only envelopes used by the A1.2 suite are test fixtures; they are labelled test-only and are never evidence.
 
-### 10.2 What the design proposes (NEW, PROPOSED, UNRATIFIED; separate schema id; v1 untouched)
+### 10.2 What the design proposes (NEW, PROPOSED, UNRATIFIED; separate schema ids; v1 untouched)
 
-A new schema id `term1.contemporary-admission-evidence/v1` with the following exact differences from v1:
+Two new schema ids, both PROPOSED and UNRATIFIED. The authorization schema is needed at G4/G6 time; the evidence schema at G6 (§12). Both are constructed as full closed contracts. No ellipses appear anywhere below; an invented or unknown key refuses parsing. Both parsers (future, G2-scoped) share the canonical-encoding and strict-parse rules in §10.5. The empirical v1 schema remains a separate, unratified review artifact (§10.1); neither artifact accepts the other's id.
 
-| Element | v1 (`term1.a2.empirical-evidence/v1`) | contemporary v1 |
-|---|---|---|
-| verdict | `PASS` only | `CONTEMPORARY_ADMISSION_VERIFIED \| REFUSED` + closed `reason_code` set (`custody_breach`, `authentication_failed`, `runtime_pin_mismatch`, `fixture_inventory_mismatch`, …) |
-| provenance | fixed historical literal | single constant `PROVENANCE_UNRESOLVED = 'HISTORICAL_UNRESOLVED'`; exact-string equality enforced by the parser; no booleans, no flags, no presence-only checks |
-| marker | not expressed | `marker_provenance: UNRESOLVED` required; missing/invalid ⇒ refusal |
-| execution identity | not expressed | `execution { execution_id (UUIDv4), commit, tree, deployment_id, attempt_sha256 }` where `attempt_sha256 = SHA256(canonical({assessment_id, attempt_id, generation, fence_token, snapshot_sha256}))` — digests only, never raw ids |
-| authorization binding | not expressed | `authorization_sha256 = SHA256(canonical(authorization_record))` required; absence/mismatch ⇒ refusal |
-| review binding | not expressed | `review_record_sha256` required; absence ⇒ refusal |
-| custody outcome | not expressed | `custody { custody_verdict, cleanup_verdict, breach_count (int == 0), job_object_closed (true) }` required |
-| runtime evidence | not expressed | `runtime { pin_verdict, python (exact), distributions (exact) }` required |
-| scientific outcomes | limited | `fixtures { exact_inventory_verdict, coalitions_evaluated (==32), max_abs_discrepancy (finite float ≥ 0), repeatable (true) }`, `lime { status ∈ {CERTIFIED, WITHHELD_QUALITY_NOT_MET}, policy_sha256 }` |
-| size | ≤ 16,384 B | ≤ 16,384 B (unchanged bound) |
-| content bans | paths/keys/rows/scores forbidden | identical bans |
-| signature | HMAC envelope around record | Ed25519 signature by the evidence authority only — and **only after G4** (§12); the record signed at G3-time does not exist |
-| parser | `parse_empirical_evidence_record` | NEW `term1_ai_worker/contemporary_evidence.py::parse_contemporary_evidence_record` (future, scoped review); closed key-set; exact types; canonical re-encoding equality; `PROVENANCE_UNRESOLVED` equality; custody/cleanup/breach invariants enforced; failure ⇒ refusal |
+**`term1.contemporary-admission-authorization/v1`** — signed by the AUTHORIZATION authority (key A); domain `cardioassist.term1.contemporary.authorization/v1` + one NUL; envelope `{"payload":{...},"key_id":"<64 lowercase hex>","signature":"<86-char base64url, unpadded>"}`.
 
-Encoding: the same strict canonical JSON used across the contracts (sort keys, minimal separators, `allow_nan=False`, UTF-8, duplicate keys unrepresentable). One internal representation of unresolved provenance exists — the constant `PROVENANCE_UNRESOLVED` — and no component accepts any other spelling.
+`payload` exact key inventory and types (all required; no others; 64-hex = lowercase SHA-256; UUIDv4 canonical text):
 
-**Versioning rules:** v1 stays byte-frozen and keeps its parser; the contemporary schema is additive under its own id; neither ratification implies the other; test-only envelopes remain test-only under both ids; no operational code path consumes either schema in A1.x; an unratified schema is never operationalized — a G4 decision is required for the contemporary schema and a separate G4-class decision for v1.
+| Key | Type / rule |
+|---|---|
+| `schema_version` | constant `term1.contemporary-admission-authorization/v1` |
+| `authorization_id` | UUIDv4 |
+| `deployment_id` | UUIDv4 — must equal the provisioned deployment (§9.2) |
+| `issued_at`, `not_before`, `expires_at` | UTC `YYYY-MM-DDTHH:MM:SSZ` (regex `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$`) |
+| `commit`, `tree`, `baseline_commit` | 40 lowercase hex |
+| `bundle_dir_name` | constant `cai_real_cleveland_d047_20261027T070610Z_deffa577` |
+| `manifest_sha256` | constant `089f931be27be67606b9d2622beea54208976f1743a70909029619f50a6e5d4a` |
+| `source_sha256` | constant `a74b7efa387bc9d108d7d0115d831fe9b414b29ae7124f331b622b4efa0427c8` |
+| `marker_sha256` | caller-supplied at grant time from the independently witnessed §5 pin (never a default) |
+| `model_id` | constant `cai_real_da-a2_da_a2_resting_v1` |
+| `model_version` | constant `0.2.0` |
+| `protocol_id` | constant `CAI-D047-CLEVELAND-EXPLORATORY-V1` |
+| `execution_profile` | constant `CLEVELAND_D047_FROZEN_V1` |
+| `panel_id` | constant `da_a2_resting_v1` |
+| `panel_version` | constant `1.0.0` |
+| `panel_contract_sha256` | constant `c18ad4cd2cf08f6fefb2e340573760da7000bc1d8eb4ad38783b873c018e57b8` |
+| `sibling_sha256s` | object with exactly the six keys `model.joblib`, `preprocessing.json`, `calibration.json`, `shap_background.json`, `evaluation_summary.json`, `protocol.md`, each 64-hex equality against independently recorded values (§2) |
+| `allowed_source_kinds` | array, 1..4 items, sorted unique, each drawn from the closed set `["SYNTHETIC_CONFIRMED", "SYNTHETIC_UNVALIDATED", "HISTORICAL_D047_CLEVELAND"]`; this artifact's grant pins exactly `["HISTORICAL_D047_CLEVELAND"]` |
+| `revocation_epoch` | integer ≥ 0 — the epoch the grant was issued under |
+| `high_water_deployment_epoch` | integer ≥ `revocation_epoch` — must equal the witnessed floor for the deployment at honoring time (§9.2) |
+| `required_anchor` | constant `owner_reviewer_witnessed_witness_book_v1` |
+| `transcript_domain` | constant `cardioassist.term1.contemporary.transcript/v1` |
+| `verification_execution_id` | UUIDv4 — the owner-local VERIFICATION run identity for G4/G6; NOT any assessment/attempt/snapshot/completion identifier of any kind (those remain DB identifiers, §10.3) |
+| `review_record_sha256` | 64-hex digest of the CE evidence-review record this grant is bound to (required; supplied at grant time) |
+| `evidence_purpose` | constant `CONTEMPORARY_ADMISSION_VERIFICATION` |
+| `marker_provenance` | constant `UNRESOLVED` |
+| `provenance` | constant `HISTORICAL_UNRESOLVED` (the single internal unresolved-provenance representation; §10.5) |
 
-### 10.3 Issuance sequencing (resolving the prior G3/G4 inconsistency)
+Payload size ≤ 16,384 bytes; strict parse (duplicate keys, unknown keys, NaN/Infinity refused); canonical re-encoding equality required. Validity window: `not_before <= trusted_now < expires_at`. Any expired, not-yet-valid, revoked (witnessed floor > `revocation_epoch`), anchor-unavailable, or digest-mismatched authorization refuses.
 
-- **G3 (execution grant) produces NO signature and NO evidence record.** It produces an unsigned, clearly labelled `UNRATIFIED_ISSUANCE` aggregate: the exact preconditions log, the execution verdict inventory (fixtures, numerics, LIME, repeatability, custody, cleanup) and the mandatory `marker_provenance: UNRESOLVED` — bound to the actual execution and its verified cleanup. It is not admissible as admission evidence for anything.
-- **G4 (issuance consequence authorization)** may authorize the evidence authority to mint `term1.contemporary-admission-evidence/v1` from the G3 execution transcript. Only after G4 does a signed record exist.
-- **A retrospective signature over a caller-supplied report is not execution proof** and is unrepresentable to the G4 seam, which must reconstruct the evidence from the recorded execution transcript, not from any caller's copy.
+**`term1.contemporary-admission-evidence/v1`** — signed by the EVIDENCE authority (key E); domain `cardioassist.term1.contemporary.evidence/v1` + one NUL; envelope as above. Emitted ONLY at G6.
+
+`payload` exact key inventory and types:
+
+| Key | Type / rule |
+|---|---|
+| `schema_version` | constant `term1.contemporary-admission-evidence/v1` |
+| `evidence_id` | UUIDv4 |
+| `verification_execution_id` | UUIDv4 — MUST equal the authorization's `verification_execution_id` |
+| `deployment_id` | UUIDv4 — MUST equal the authorization's `deployment_id` |
+| `authorization_sha256` | 64-hex — SHA256 of the exact canonical authorization envelope; mismatch ⇒ refusal |
+| `transcript_head_sha256` | 64-hex — recomputed per §10.4; substituted transcript ⇒ refusal |
+| `transcript_event_count` | integer ≥ 1 — exact number of chained events |
+| `anchor_entry_sha256` | 64-hex — the governing witnessed entry at signing time (§9.2) |
+| `anchor_epoch` | integer ≥ the authorization's `revocation_epoch` |
+| `cleanup_verdict` | constant `VERIFIED` (absent/other ⇒ the record cannot exist) |
+| `breach_count` | integer, constant `0` |
+| `job_object_closed` | boolean, constant `true` |
+| `runtime` | object exactly: `{python: "3.12.9", distribution, numpy: "1.26.4", scipy: "1.15.3", scikit_learn: "1.6.1", joblib: "1.4.2", threadpoolctl: "3.6.0", pin_verdict: "PASS"}` |
+| `fixtures` | object exactly: `{exact_inventory_verdict: "PASS", coalitions_evaluated: 32, max_abs_discrepancy: finite float in [0, 1e-7], repeatable: true, missingness_verdict: "PASS"}` |
+| `lime` | object exactly: `{status: one of CERTIFIED \| WITHHELD_QUALITY_NOT_MET, policy_sha256: "910e574f0a5a2abc68d0c5ccd37ff011d088ad787ba55bc2e00a4894d41f6e61"}` |
+| `decision` | object exactly: `{verdict: one of CONTEMPORARY_ADMISSION_VERIFIED \| REFUSED, reason_code: null \| one reason code below}` |
+| `review_record_sha256` | 64-hex — equal to the authorization's `review_record_sha256` |
+| `marker_provenance` | constant `UNRESOLVED` |
+| `provenance` | constant `HISTORICAL_UNRESOLVED` |
+| `limitations` | array of constants; the A1.2 limitations set verbatim |
+
+Closed `decision.reason_code` set (all lowercase snake_case; `null` iff verdict is `CONTEMPORARY_ADMISSION_VERIFIED`; exactly one required iff `REFUSED`; no other value exists):
+
+`custody_breach` · `expected_artifact_binding_mismatch` · `capture_authentication_failed` · `producer_key_not_in_owner_custody` · `producer_hmac_mismatch` · `marker_consistency_failed` · `marker_pin_mismatch` · `runtime_pin_mismatch` · `warnings_strict_refusal` · `fixture_inventory_mismatch` · `numeric_oracle_mismatch` · `lime_policy_mismatch` · `repeatability_mismatch` · `authorization_revoked` · `authorization_stale` · `authorization_expired` · `authorization_not_yet_valid` · `high_water_anchor_unavailable` · `high_water_rollback_detected` · `restore_below_high_water` · `witness_behind_ledger` · `witness_time_regression` · `revocation_epoch_stale` · `transcript_substitution_refused` · `transcript_head_witness_missing` · `execution_cleanup_binding_missing` · `environment_mismatch` · `operator_aborted`
+
+Closed success variant (`CONTEMPORARY_ADMISSION_VERIFIED`): `reason_code` null, and every fixtures/runtime/lime/cleanup invariant above is satisfied. Closed refusal variant (`REFUSED`): exactly one `reason_code` from the set, `breach_count` 0, `job_object_closed` true, and `fixtures`/`lime` objects MUST NOT appear (a refusal record carries verification-stage facts only via `decision` and binds — never score-like values).
+
+Bindings, proven once at G6 and never re-derived heuristically: `authorization_sha256` ↔ the exact stored G4 grant; `transcript_head_sha256` ↔ the witnessed head of the actual G5-verified transcript; `anchor_entry_sha256` ↔ the witnessed governing entry; `verification_execution_id`, `deployment_id` ↔ the authorization; `cleanup_verdict: VERIFIED` and `breach_count: 0` from the sealed cleanup report — an execution whose cleanup did not verify cannot mint. The record is ≤ 16,384 bytes; identical bans (paths, keys, rows, raw ids, scores) as v1.
+
+### 10.3 Identifier semantics (normative)
+
+`verification_execution_id` identifies exactly one owner-local verification execution (one attempt, one witnessed G4 sitting). It is NOT an assessment id, attempt id, snapshot id, fence or any database identifier, and never crosses into one. `attempt_sha256`-style bindings are deliberately absent from this design's contracts.
+
+### 10.4 Execution transcript integrity (CA-R2-01)
+
+G4/G6 never sign a caller-provided report, and an unsigned aggregate is never evidence. The bridge is the witnessed, chained transcript created by the actual execution itself.
+
+1. **Chained events.** The executor seam appends one event per §12 step to `transcript.json` inside the two-account boundary. Event: strict JSON, keys exactly `{seq: integer ≥ 1 equal to line number, step, verdict, detail}`, `step` from the closed set `preflight | capture | authentication | producer_hmac | marker_pin | authorization | custody_handoff | warnings_strict_entry | deserialization | warnings_strict_exit | fixtures | numeric_oracle | lime | repeatability | cleanup | complete`, `verdict` from `{PASS, REFUSED}`, `detail` ≤ 256 printable ASCII (no paths, keys, ids, scores). The transcript is ≤ 1 MiB, canonical re-encoded on validation, stored in protected custody.
+2. **Transcript head.** `transcript_head_sha256 = SHA256("cardioassist.term1.contemporary.transcript/v1" || 0x00 || canonical({authorization_sha256, deployment_id, verification_execution_id, events: [digest(event_1), …, digest(event_n)]}))` where `digest(event)` is the SHA-256 of the event's canonical bytes.
+3. **Witnessing at G4 (execution) completion.** Before the execution ends: the owner and the reviewer compute or verify `transcript_head_sha256` IN the boundary, write it on the witness book together with `{authorization_sha256, verification_execution_id, deployment_id, cleanup_verdict}`, recording the existing G4 authorization digest — the witness entry binds head ↔ authorization ↔ execution identity ↔ cleanup. An execution whose cleanup verdict is not `VERIFIED` does not get its head witnessed and can never proceed to G5/G6.
+4. **G6 verification (before any signature exists).** The evidence seam (G2-scoped module, reviewed in G2, under CE re-verification at G5): re-captures `transcript.json` from protected custody with handle-pinning; recomputes every event digest and `transcript_head_sha256`; requires JSON equality between (recomputed events, recomputed head) and the witnessed triple-binding; requires `authorization_sha256` from the recomputation to equal the G4 grant; any substitution, truncation, reordering, insertion, replay or cleanup mismatch refuses `transcript_substitution_refused` (or `execution_cleanup_binding_missing`). Only after this check does the evidence authority sign — and the signed record embeds the RECOMPUTED head, never the caller's.
+5. **Refusals.** `transcript_substitution_refused` (any mismatch above), `transcript_head_witness_missing` (no governing witness entry binds this head), `authorization_*` (the recomputed binding differs), `operator_aborted`.
+6. **No reopening of historical issuance.** `empirical_authorization.build_empirical_evidence_record` remains an unconditional refusal in every version of this design; the contemporary path shares no code with it.
+
+### 10.5 Canonical encoding, strict parsing and the single unresolved-provenance representation
+
+Canonical bytes = UTF-8 of `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)`. Strict parse: duplicate keys refused (object_pairs_hook), non-finite constants refused (parse_constant), unknown keys refused, trailing data refused. One representation of unresolved provenance exists: the constant `PROVENANCE_UNRESOLVED = "HISTORICAL_UNRESOLVED"`, required by the authorization, the evidence and the transcript chain. No component accepts any other spelling, any boolean, any presence-only flag or any local default. `marker_provenance` analogously pins `"UNRESOLVED"`.
+
+Optional/reference evidence (review_record_sha256, witness references) are corroborating only: they must match the authorization/witness records; they never self-validate, never widen a failure into a pass, and may not contain secrets, paths, keys, rows, raw identifiers or scores.
+
+**Limits reconciliation.** Authorization envelope ≤ 16,384 B; evidence record ≤ 16,384 B; transcript ≤ 1 MiB with events ≤ 64 KiB each; witness book is physical. Parsers enforce size before parsing; oversize refuses parse, never truncated-parse.
+
+### 10.6 Closed refusal semantics (normative)
+
+A REFUSED decision is emitted with exactly one reason_code (the enum in §10.2) and carries NO fixture/lime numeric object. A VERIFIED decision carries `reason_code: null` and every invariant in §10.2. Anything else refuses to parse. Versioning: `term1.contemporary-*-evidence/v1` and `-authorization/v1` are additive under their own ids; neither ratification implies the other; v1 empirical is untouched; test-only envelopes stay test-only; an unratified schema is never operationalized — G6 (evidence) and G3/G6 wording (authorization) are the gate for operational use, and granting them is not implied by ratification of this design.
 
 ## 11. Independent numerical checks, LIME policy, missingness, repeatability, refusals
 
@@ -237,33 +338,34 @@ Reused verbatim from A1.2 (see `TERM1_A1_2_CONDITIONAL_HISTORICAL_BUNDLE_VERIFIC
 5. **Repeatability**: double prediction; explanations and LIME state sha256 must match exactly; mismatch ⇒ refusal.
 6. **Refusal controls** per parser/capture/pins/quarantine/identity/handoff/custody; unconditional refusals are never weakened, stubbed or "fixed" to let a run pass.
 
-## 12. The future A2 procedure — exact sequence and gates (CA-F05 corrected)
+## 12. The future A2 procedure — exact sequence and gates (CA-R2-02 reconciled)
 
-Gates are owner acts; review gates are CE acts; each is fail-closed and ordered. **No step is authorized by this document.**
+Gates are owner acts; review gates are CE acts; each is fail-closed, strictly ordered, and none is authorized by this document. The disabled implementation is reviewable **before any real key is created** (G2 precedes G3; G3 is provisioning and happens only after the fabricated candidate passes).
 
 - **G0 — Independent design review.** CE reviews this document and the §13 amendments. Rejection ⇒ return to design. Until G0 passes, nothing else exists.
-- **G1 — Design ratification.** Owner signs the ratification text (§14) at a named commit/tree. Not a G2/G3/G4 grant.
-- **G2 — Provisioning authorization.** Owner authorizes the offline two-keypair Ed25519 provisioning + trust-file pinning + anchor selection (§8–§9). Provisioning is not execution.
-- **G2.5 — Disabled candidate implementation and verification.** A separately reviewed implementation lands the §3.1 seams (`historical_loading_seam`, `high_water_anchor`, `contemporary_evidence` parser) exercised **only on fabricated synthetic artifacts** with the A1.3-style isolated IPC harness; the historical path remains closed throughout. CE independently verifies. This step exists so that the first historical execution ever attempted is not the first execution of the seam.
-- **G3 — Exact owner-local execution authorization.** Owner grants, in writing: commit/tree, deployment id, owner + reviewer boundary identities, attempt budget (**one**), §7.2 seam in force, anchor class, trusted-clock source. Output: the **unsigned** G3 aggregate of §10.3 (never a signature).
-- **G4 — Issuance/admission consequence authorization.** After independent CE review of the G3 record, the owner separately authorizes (or declines) minting the `term1.contemporary-admission-evidence/v1` record and any later consequence. Only G4 can open the contemporary issuance seam; `historical_evidence_issuance_closed` in `empirical_authorization.py` remains the default for the v1 path regardless.
+- **G1 — Owner design ratification.** Owner signs the ratification text (§14) at a named commit/tree. Not a provisioning, implementation, execution or issuance grant.
+- **G2 — Disabled-candidate implementation and independent fabricated-artifact verification.** A separately reviewed implementation lands the §3.1 seams (`historical_loading_seam`, `contemporary_evidence` parser, witness/anchor client) exercised **only on fabricated synthetic artifacts** and **only with test keys** (generated, used and destroyed inside the implementation harness; never provisioned keys), using the A1.3-style isolated IPC harness. The historical path remains closed throughout; the operational worker/backend remain disabled; no real key material exists yet. CE independently verifies the fabricated-candidate evidence. G2 exists so the first historical execution is not the first execution of the seam; it also freezes the exact-seam source that G3 provisions against.
+- **G3 — Real provisioning authorization.** Only after G2 verification passes: owner authorizes offline two-keypair Ed25519 provisioning (§8–§9): key generation, §8.5 trust-file pinning ceremony, deployment-id selection, witness-book genesis entry, private custody verification. Provisioning is not execution; provisioning creates no admissible evidence.
+- **G4 — Exact owner-local execution authorization.** Owner grants, in writing: commit/tree, `deployment_id`, owner + reviewer boundary identities, attempt budget (**one**), trusted-clock source, witness for the sitting. The execution runs the ordered sequence below with test-produced code only; the first historical deserialization ever attempted happens here, exactly once, under witness. Output: nothing signed; the chained transcript and its witnessed `transcript_head_sha256` (§10.4) plus the cleanup report and preconditions log.
+- **G5 — Independent evidence review.** CE re-verifies the G4 attempt end-to-end against the witness book and the chained transcript (recompute head, compare to witnessed binding, audit preconditions/cleanup). Review failure ⇒ the attempt is terminal; the witness floor is not raised; nothing is issued; design revision required before any new grant.
+- **G6 — Issuance/admission consequence authorization.** After G5 passes, the owner separately authorizes (or declines) minting `term1.contemporary-admission-evidence/v1` from the RECOMPUTED transcript (§10.4) — and separately any later admission/activation consequence, which is never implied. Only G6 can open the contemporary issuance seam; `historical_evidence_issuance_closed` in `empirical_authorization.py` remains the default for the v1 path regardless. Absent G6, the unsigned chained transcript + witness entries are the terminal artifacts and nothing is admissible for anything.
 
-**G3 sequence (fail-closed; one attempt; every step emits a record line):**
+**G4 sequence (fail-closed; one attempt; every step emits a transcript event, §10.4):**
 
 1. Preflight: `git fetch`; HEAD/tree/ancestry vs the granted commit; worktree clean; `pip check` and `pip freeze` verbatim on the full ML runtime; `sys.executable`/`sys.version`/distributions recorded; runtime pins exact equality; `python -V` recorded. Any deviation ⇒ STOP, `environment_mismatch`.
-2. Handle-pinned capture; snapshot bounds (`MAX_FILE`/`MAX_TOTAL`, planted-sentinel fast path, unknown inventory refused). ⇒ STOP, `snapshot_rejected`.
-3. Present-day authentication per §2 (digests+sizes exact; identity mapping match **before** loader; directory-name binding). ⇒ STOP, `authentication_refused`.
-4. Producer HMAC per §4 (§4.2 if key absent). ⇒ STOP, refusal.
-5. Marker consistency and witnessed pin per §5. ⇒ STOP, refusal.
-6. Authorization verification per §8 (parse, boundary binding, anchor-fresh epoch check, review-record presence, symmetric expected-reference check, validity window). ⇒ STOP, refusal.
+2. Handle-pinned capture; snapshot bounds (`MAX_FILE`/`MAX_TOTAL`, planted-sentinel fast path, unknown inventory refused). ⇒ STOP, `capture_authentication_failed`.
+3. Present-day authentication per §2 (digests+sizes exact; identity mapping match **before** loader; directory-name binding). ⇒ STOP, `expected_artifact_binding_mismatch`.
+4. Producer HMAC per §4 (§4.2 if key absent). ⇒ STOP, refusal (`producer_key_not_in_owner_custody` / `producer_hmac_mismatch`).
+5. Marker consistency and witnessed pin per §5. ⇒ STOP, refusal (`marker_consistency_failed` / `marker_pin_mismatch`).
+6. Authorization verification per §8–§9: parse; boundary binding; witness-book/head binding; reviewed-epoch freshness (witnessed floor ≥ grant's `revocation_epoch`); `verification_execution_id` match; review-record match; validity window. ⇒ STOP, refusal (`authorization_*` / `revocation_epoch_stale` / `high_water_*`).
 7. Two-account staged handoff per §7.2 (source↔stage byte-equal; custody counter 0). ⇒ STOP, `custody_breach`.
-8. Warnings-strict scope entered; deserialization via the §7.2 seam only; scope exited. Any warning-as-error ⇒ STOP, `warning_under_deserialization`.
-9. Fixture verification per §11 (oracle; exact inventory; LIME policy; missingness; repeatability). ⇒ STOP, verdict inventory mismatch.
-10. The §10.3 unsigned aggregate is assembled by the pipeline from actual outcomes; it either carries `CONTEMPORARY_ADMISSION_VERIFIED` or `REFUSED` with closed reason code; it always carries `marker_provenance: UNRESOLVED`.
-11. Cleanup verified: buffers released; captured/staged inventories destroyed; handles closed; processes gone; directories empty/removed; ACLs restored. `cleanup_verdict` must be `VERIFIED`.
-12. Outputs: exactly the §10.3 aggregate plus the preconditions log. Nothing else is written anywhere; nothing is transmitted.
+8. Warnings-strict scope entered; deserialization via the §7.2 seam only; scope exited. Any warning-as-error ⇒ STOP, `warnings_strict_refusal`.
+9. Fixture verification per §11 (oracle; exact inventory; LIME policy; missingness; repeatability). ⇒ STOP, `fixture_inventory_mismatch` / `numeric_oracle_mismatch` / `lime_policy_mismatch` / `repeatability_mismatch`.
+10. The chained transcript (§10.4) is assembled by the pipeline from actual outcomes; the pipeline NEVER emits a signature; the events either chain to a witnessed head with `cleanup_verdict: VERIFIED` or the attempt is refused with the matching closed reason code.
+11. Cleanup verified: buffers released; captured/staged inventories destroyed; handles closed; processes gone; directories empty/removed; ACLs restored. `cleanup_verdict` must be `VERIFIED`; otherwise no witness entry, no G5, no G6.
+12. Witnessing: owner + reviewer compute the head inside the boundary per §10.4 and record it on the witness book together with the authorization digest, execution id, deployment id and cleanup verdict. Outputs: the protected `transcript.json`, the cleanup report, the preconditions log, the witness entry. Nothing else is written anywhere; nothing is transmitted.
 
-**Stop conditions voiding an attempt outright (no retry without a new G3):** custody breach; any digest/identity mismatch; any warning escaping the strict scope; missing producer key; anchor unavailable or rolled back; revocation found mid-attempt; unknown inventory; any step reaching network/DB/subprocess it was not granted; any output missing the §0 statement; any signature produced before G4.
+**Stop conditions voiding an attempt outright (no retry without a new G4):** custody breach; any digest/identity mismatch; any warning escaping the strict scope; missing producer key; witness book unavailable, behind or regressed; revocation found mid-attempt (witnessed floor raised during the sitting ⇒ refuse `revocation_epoch_stale`); unknown inventory; any step reaching network/DB/subprocess it was not granted; any output missing the §0 statement; any signature produced before G6.
 
 ## 13. Proposed policy amendments (exact texts; for independent review; NOT applied)
 
@@ -279,7 +381,7 @@ Gates are owner acts; review gates are CE acts; each is fail-closed and ordered.
 
 **CA-ADM-03 — issuance-seam reachability.** Add:
 
-> Opening the historical evidence-issuance seam (`build_empirical_evidence_record`) or the contemporary issuance seam is a separate, explicit, owner-granted ratification (a G4-class decision each). Neither is implied by design review, design ratification, provisioning authorization, implementation of the disabled candidate, execution grant, execution success, or any signature validity. Until such a grant exists, `historical_evidence_issuance_closed` stands for v1 and the contemporary parser remains absent/unratified; any code path reaching either is a defect.
+> Opening the historical evidence-issuance seam (`build_empirical_evidence_record`) or the contemporary issuance seam is a separate, explicit, owner-granted ratification (a G6/ESC-class decision each). Neither is implied by design review, design ratification, provisioning authorization, implementation of the disabled candidate, execution grant, execution success, or any signature validity. Until such a grant exists, `historical_evidence_issuance_closed` stands for v1 and the contemporary parser remains absent/unratified; any code path reaching either is a defect.
 
 **CA-ADM-04 — no parallel verification architecture (narrowed).** Add:
 
@@ -287,27 +389,27 @@ Gates are owner acts; review gates are CE acts; each is fail-closed and ordered.
 
 **CA-ADM-05 — production-gate freeze.** Reaffirm in `term1_ai_worker/verify_local_bundle.py`'s review notes: the three production refusals stay unmodified until an owner grant explicitly names them; removal in any other context is out of scope for A1.x.
 
-## 14. Owner ratification text (the design itself — NOT a G2/G3/G4 grant)
+## 14. Owner ratification text (the design itself — NOT a G2–G6 grant)
 
 Any owner choosing to ratify this design signs a text of exactly this shape (stored with the owner's decision record; never committed to this repository):
 
 > I, the owner of CardioAssist-AI, having read `docs/term1/TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_DESIGN.md` at commit `<commit>` tree `<tree>`, ratify it as the design of record for a possible future contemporary admission of `cai_real_cleveland_d047_20261027T070610Z_deffa577`.
 > I ratify design content only. I do **not** grant provisioning, implementation, execution, evidence issuance, historical deserialization, A2, A3, B, any migration, any patient-visible display, any clinical claim, or any merge by this ratification.
 > I acknowledge `historical provenance: UNRESOLVED`; `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`; `HISTORICAL_REPRODUCIBILITY=UNPROVEN`; `HISTORICAL_ADMISSION=CLOSED`; and that no present-day evidence can establish historical provenance.
-> I retain final ratification and authorization over every later gate (G2, G2.5, G3, G4), each of which requires its own separate written grant.
+> I retain final ratification and authorization over every later gate (G2, G3, G4, G5, G6), each of which requires its own separate written grant.
 > Reviewers of record: Central Engineering (independent design review). Historical marker provenance discovery is out of scope and not reopened by this ratification.
 
 **Central Engineering sign-off for design review, when given, must be explicit, dated and name the reviewed commit/tree; silence is rejection, not approval.**
 
 ## 15. Open questions for the owner and Central Engineering (blocking ratification)
 
-1. §9.3 anchor class: (i) witnessed WORM/printout, (ii) external append-only transparency log, or (iii) hardware monotonic counter? One selection, in writing.
-2. §8.6 trusted-clock source and acceptable freshness interval for authorization validity at G3 time.
-3. §9.2 separation: confirm the contemporary authorities are distinct from any A3 activation keypair.
+1. §9 witness-book anchor: confirm the single selected mechanism (owner/reviewer-witnessed append-only book; witnessed deployment/epoch/head binding; the ahead-of-witness and behind-ledger refusals; the 24 h bounded freshness rule for this offline prototype) or name specific amendments to the mechanism. An online transparency-log variant is out of scope for this prototype and needs its own review.
+2. §9.2/§8.6 trusted-clock source: confirm the witnessed-ceremony-time rule plus the 24 h bounded window at job start, or name the amendment, and accept that no network time is consulted ever.
+3. §9.1/§8: confirm the contemporary authorities are distinct from any A3 activation keypair, and the deployment-id/binding scheme above.
 4. CA-ADM-01…05: approve, amend, or reject — one decision each, in writing.
 5. Contemporary schema (§10.2): ratify the proposed id/fields as-is, or direct amendments; and is v1 anticipated to be ratified at all, or is the contemporary record the terminal artifact?
-6. §7.2 seam scope approval (the only deserialization location that may ever open, pending G2.5).
-7. G4 disposition, in principle: is the owner willing ever to authorize minting `term1.contemporary-admission-evidence/v1` for this artifact, or should the unsigned G3 aggregate be the terminal artifact? (No operational effect now; avoids false expectations later.)
+6. §7.2 seam scope approval (the only deserialization location that may ever open, pending G2's fabricated-artifact verification).
+7. G6 disposition, in principle: is the owner willing ever to authorize minting `term1.contemporary-admission-evidence/v1` for this artifact, or should the unsigned chained transcript plus the witness entry be the terminal artifact? (No operational effect now; avoids false expectations later.)
 8. Confirmation that no clause above is to be read as schema ratification, A2 ratification, schema/admission authorization, or A3/B authorization of any kind.
 
 ## 16. Marker preservation statement (binding, verbatim)
@@ -320,12 +422,17 @@ Nothing in this design, citing it, reviewing it, or (hypothetically) ratifying i
 
 One decision per numbered item; each may be taken or declined independently. Signature of §14 alone does not decide any of these; a "yes" here still creates no operational effect without its own explicit grant:
 
-1. **G1 (ratify design):** "I ratify `docs/term1/TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_DESIGN.md` at `<resolved after CE acceptance of this revision>` as the design of record (design only)." ☐ Yes ☐ No ☐ Amended (amendments named)
-2. **G2 (provisioning authorization):** "I authorize offline provisioning of the two Ed25519 contemporary authorities and the §8.5 trust file, and I select anchor class §9.3 ____." ☐ Yes ☐ No (not now)
-3. **G2.5 (disabled-candidate implementation):** "I authorize a separately reviewed implementation PR limited to the §3.1 seams and fabricated-artifact verification." ☐ Yes ☐ No (not now)
-4. **G3 (exact owner-local execution authorization):** not grantable yet; wording fixed at grant time per §12. Noted, not granted by this block.
-5. **G4 (issuance/admission consequence):** not grantable yet; wording fixed at grant time per §12. Noted, not granted by this block.
-6. **CA-ADM-01…05:** five individual decisions recorded with this block.
-7. **Explicit non-grant reaffirmation:** "Nothing in this block authorizes historical artifact access, historical deserialization, private key provisioning outside G2's scope, A2, A3, B, migration, persistence, patient-visible display, clinical claim or merge."
+1. **G1 (ratify design):** "I ratify `docs/term1/TERM1_A1_2_R2_CONTEMPORARY_ADMISSION_DESIGN.md` at `<resolved after CE acceptance of this revision>` as the design of record (design only), including the CA-R2 corrections (transcript integrity §10.3–§10.4; gate order §12; witness-book anchor §9; closed contracts §10.2–§10.6)." ☐ Yes ☐ No ☐ Amended (amendments named)
+2. **G2 (disabled-candidate implementation with test keys only):** "I authorize a separately reviewed implementation PR limited to the §3.1 seams and fabricated-artifact verification with test keys only (no real key material)." ☐ Yes ☐ No (not now)
+3. **G3 (real provisioning authorization):** "I authorize offline provisioning of the two Ed25519 contemporary authorities, the §8.5 trust-file ceremony, the deployment-id selection and the witness-book genesis entry — only after G2 verification passes." ☐ Yes ☐ No (not now)
+4. **G4 (exact owner-local execution authorization):** not grantable yet; wording fixed at grant time per §12 (attempt budget one; trusted-clock source; witness present). Noted, not granted by this block.
+5. **G5 (independent evidence review):** not grantable yet; wording fixed at review time; noted, not granted by this block.
+6. **G6 (issuance/admission consequence):** not grantable yet; wording fixed at grant time per §12; noted, not granted by this block. In principle (advisory only), the owner may indicate a preference for the unsigned chained transcript + witness entry as the terminal artifact, or willingness to consider minting `term1.contemporary-admission-evidence/v1` later — recorded as preference, creating no grant.
+7. **CA-ADM-01 (verification-document status header):** ☐ Approve ☐ Amend (named) ☐ Reject
+8. **CA-ADM-02 (mandatory UNRESOLVED clause for all contemporary records):** ☐ Approve ☐ Amend (named) ☐ Reject
+9. **CA-ADM-03 (issuance-seam reachability clause; G6-class ratification each):** ☐ Approve ☐ Amend (named) ☐ Reject
+10. **CA-ADM-04 (no parallel verification architecture; narrowly reviewed §3.1 extensions; unamended A1.1 custody not re-opened):** ☐ Approve ☐ Amend (named) ☐ Reject
+11. **CA-ADM-05 (production-gate freeze reaffirmed until explicit owner grant names the three refusals):** ☐ Approve ☐ Amend (named) ☐ Reject
+12. **Explicit non-grant reaffirmation:** "Nothing in this block authorizes historical artifact access, historical deserialization, private-key provisioning outside the G3 sentence above, A2, A3, B, migration, persistence, patient-visible display, clinical claim or merge. The historical D-047 identity validator is unaffected; no sealed artifact behavior changes."
 
 *Central Engineering records this block only as received; it does not infer, pre-fill or default any item.*
