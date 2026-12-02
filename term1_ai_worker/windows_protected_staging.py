@@ -508,8 +508,22 @@ def execute_protected_stage_session(
     cleanup_fault_injector: Callable[[Path], None] | None = None,
     workflow_id: str = "vertical_synthetic_staging",
     diagnostic_stop_after: str | None = None,
+    untrusted_report_validator: (
+        "Callable[[bytes, dict[str, Any]], dict[str, Any]] | None"
+    ) = None,
 ) -> dict[str, Any]:
-    """Execute one complete custodian -> cross-process worker -> post-verify -> cleanup session."""
+    """Execute one complete custodian -> cross-process worker -> post-verify -> cleanup session.
+
+    ``untrusted_report_validator`` is a BOUNDED extension point (B01). When it is
+    ``None`` -- the default, and the only path the accepted A1.1-R2 verification
+    takes -- the worker report is judged by ``validate_worker_probe_report`` exactly
+    as before. When a caller supplies one, it is used to judge the report instead,
+    for a caller that stages a DIFFERENT worker program through this same lifecycle.
+    Nothing else changes: the fixture map is still written and sealed by the
+    accepted protected-file path, the handles are still pinned, the custody and
+    containment checks below still run, and cleanup still runs. The validator is
+    custodian-side code, so it may not be the thing that widens worker access.
+    """
     require_windows_nt()
     if (
         type(fixture_files) is not dict
@@ -912,18 +926,34 @@ def execute_protected_stage_session(
                     ),
                 )
 
+            validation_context = {
+                "run_nonce": run_nonce,
+                "custodian_pid": custodian_pid,
+                "worker_pid": exec_res.worker_pid,
+                "worker_creation_filetime": exec_res.worker_creation_filetime,
+                "custodian_sid": custodian_sid,
+                "worker_sid": worker_sid,
+                "file_count": len(fixture_files),
+                "identities_commitment": expected_identities_commitment,
+                "exit_code": exec_res.exit_code,
+            }
             try:
-                validated_probe = validate_worker_probe_report(
-                    exec_res.raw_report_bytes,
-                    expected_nonce=run_nonce,
-                    custodian_pid=custodian_pid,
-                    expected_worker_pid=exec_res.worker_pid,
-                    expected_worker_creation_filetime=exec_res.worker_creation_filetime,
-                    custodian_sid=custodian_sid,
-                    expected_worker_sid=worker_sid,
-                    expected_file_count=len(fixture_files),
-                    expected_identities_commitment=expected_identities_commitment,
-                )
+                if untrusted_report_validator is None:
+                    validated_probe = validate_worker_probe_report(
+                        exec_res.raw_report_bytes,
+                        expected_nonce=run_nonce,
+                        custodian_pid=custodian_pid,
+                        expected_worker_pid=exec_res.worker_pid,
+                        expected_worker_creation_filetime=exec_res.worker_creation_filetime,
+                        custodian_sid=custodian_sid,
+                        expected_worker_sid=worker_sid,
+                        expected_file_count=len(fixture_files),
+                        expected_identities_commitment=expected_identities_commitment,
+                    )
+                else:
+                    validated_probe = untrusted_report_validator(
+                        exec_res.raw_report_bytes, validation_context
+                    )
             except WorkerProbeValidationError as exc:
                 validation_stage = "worker_report_validation"
                 raise ProtectedStagingError(
@@ -1130,6 +1160,64 @@ def execute_protected_stage_session(
                 "worker_job_bound": exec_res.job_bound,
                 "worker_job_bound_before_resume": exec_res.job_bound_before_resume,
                 "worker_descendants_cleaned_verified": exec_res.descendants_terminated_verified,
+                "active_job_processes_remaining": exec_res.active_job_processes_remaining,
+                "run_root_removed_verified": run_root_removed,
+                "cleanup_ok": cleanup_ok,
+            },
+        }
+
+    if untrusted_report_validator is not None:
+        # A caller's program ran through this lifecycle. No probe control was
+        # claimed, so none is reported: only what was actually measured here.
+        return {
+            "schema_version": AGGREGATE_REPORT_SCHEMA_VERSION,
+            "status": "PASS",
+            "workflow": workflow_id,
+            "report_kind": "caller_staged_program",
+            "identity_separation": {
+                "custodian_and_worker_distinct_sids": custodian_sid != worker_sid,
+                "custodian_and_worker_distinct_pids": exec_res.worker_pid != custodian_pid,
+                "launched_worker_process_matched_report": (
+                    validated_probe.get("worker_pid") == exec_res.worker_pid
+                ),
+                "worker_integrity_rid": int(
+                    validated_probe.get("token_verification", {}).get(
+                        "integrity_rid", -1
+                    )
+                ),
+            },
+            "stage_protection": {
+                "ntfs_persistent_acls_verified": True,
+                "created_fresh_with_security_descriptor": True,
+                "populated_under_custodian_only_dacl": True,
+                "handle_bound_sd_verified": True,
+                "dacl_protected_against_inheritance": True,
+                "trusted_owner_verified": True,
+                "custodian_effective_access_check_worker_readonly": True,
+                "worker_live_effective_access_check_readonly": True,
+                "worker_stage_dir_granted_mask_hex": f"0x{dir_ac.granted_mask:08x}",
+                "worker_stage_file_granted_mask_hex": f"0x{sample_file_granted_mask:08x}",
+                "expected_dir_mask_hex": f"0x{WORKER_ALLOWED_DIR_MASK:08x}",
+                "expected_file_mask_hex": f"0x{WORKER_ALLOWED_FILE_MASK:08x}",
+            },
+            "staged_file_count": len(fixture_files),
+            "caller_program_report": _bounded_diagnostics(validated_probe),
+            "post_worker_custodian_verification": {
+                "inventory_unchanged": True,
+                "file_indices_unchanged": True,
+                "hardlink_counts_all_one": True,
+                "bytes_unchanged_sha256_verified": True,
+                "security_descriptors_unchanged": True,
+            },
+            "resource_and_cleanup": {
+                "pinned_handles_opened": pinned_handles_opened,
+                "open_handles_remaining": open_handles_remaining,
+                "worker_created_suspended": exec_res.created_suspended,
+                "worker_job_bound": exec_res.job_bound,
+                "worker_job_bound_before_resume": exec_res.job_bound_before_resume,
+                "worker_descendants_cleaned_verified": (
+                    exec_res.descendants_terminated_verified
+                ),
                 "active_job_processes_remaining": exec_res.active_job_processes_remaining,
                 "run_root_removed_verified": run_root_removed,
                 "cleanup_ok": cleanup_ok,

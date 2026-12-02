@@ -258,3 +258,161 @@ and review anchor provisioned off-artifact; a signed review from a non-owner;
 `register_genuine_root` performed only by that provisioned step; a named custodian
 and backup policy for `consumption_state.json`; and explicit owner authorization,
 with exact pins, to read the original bundle.
+
+---
+
+# Addendum — B01–B04 corrective gate
+
+**Status: CANDIDATE for Central Engineering review. NOT operational.**
+Governance constants are unchanged and unchanged in meaning:
+`HISTORICAL_ADMISSION=CLOSED`, `HISTORICAL_PROVENANCE=UNRESOLVED`,
+`MARKER_PROVENANCE=UNRESOLVED`, `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`,
+`HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`,
+`A2=NOT_RUN`, `A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
+`SERVING_ELIGIBILITY=RESEARCH_ONLY`.
+
+Central's finding was that the N01–N06 runner had a *procedure* but no *executable
+path*: four deterministic interface blockers would have stopped any real run before
+it produced a truthful result. B01–B04 remove those blockers inside the existing
+connected mechanism. No new architecture, no competing candidate layer, no broad
+mutation campaign, no repeated full regression.
+
+## B01 — the fixture map is real
+
+`execute_protected_stage_session` rejects `{}` with `invalid_fixture_map` before it
+creates anything, so the previous call was a deterministic blocker. The A2 spec now
+travels as a **staged fixture** (`{A2_SPEC_FILENAME: spec_bytes}`) through the
+accepted write → seal → ACL → identity-pin lifecycle, and comes back through the
+session's bounded `untrusted_report_validator` hook
+(`caller_program_report["a2_report"]`).
+
+`build_a2_launcher` **no longer writes the spec at all**. It resolves the staged file
+through the accepted on-disk layout
+(`<run_root>/trusted_stage_parent/<stage>/a2_worker_spec.json`), then requires that
+it exists and is byte-identical to the serialized bytes, refusing with
+`a2_spec_not_staged` / `a2_spec_bytes_mismatch`. The default probe path of the
+accepted session is untouched — the caller-staged-program branch returns before it,
+and `untrusted_report_validator` defaults to `None`.
+
+## B02 — A2 containment is its own, measured, and retained
+
+`build_a2_launcher` requires an explicit `runner` (`a2_launcher_runner_required`; no
+silent fallback to `subprocess.run`), launches the A2 leg through the accepted
+`run_process_with_logon` containment, and calls `_require_a2_containment`, which
+refuses unless the A2 process itself reports: created suspended, job-bound,
+**bound before resume**, kill-on-close configured, descendants terminated verified,
+zero active job processes remaining, a report present, and exit code 0. It returns
+the **A2** containment object; the probe's containment result is never substituted
+(the interface test asserts A2's pid wins over the probe's).
+
+**The exact reviewed candidate is what runs.** Under `python -I` neither the script
+directory nor `PYTHONPATH` is importable, so the leg cannot be a `-c` program and
+cannot be this checkout. The runner packs the reviewed **local import closure**
+(71 modules + 4 frozen contract JSON files, ~2.2 MB total, source and contracts only
+-- no data, no model, no key, no test file) and stages it with the spec. The child is
+`<python> -I -P -B <stage>/candidate_source/a2_seam_native_runner.py --worker ...`;
+the entry authenticates **every** staged module against the digest map in the spec
+(`candidate_source_inventory_mismatch`, `candidate_source_sha256_mismatch`,
+`candidate_source_sha256_absent`) before it puts the staged tree on `sys.path` and
+imports it, and refuses any package root that is not inside the stage
+(`candidate_source_outside_stage`). `-P` keeps the entry's own directory off the
+path so nothing staged can shadow a stdlib or third-party module.
+
+This was verified by actually running the staged tree in a foreign working directory
+with `env={"PATH": ...}` and no repository importable: the real `worker_entry`
+executes and reaches the **real** `a2_seam_worker` gates (it reports the worker's own
+`worker_brief_malformed` for placeholder bundle bytes), a tampered module digest is
+refused, and a declared digest for a different program is refused. That is the
+mechanism behind the tests, not a source-string assertion.
+
+## B03 — a trusted, execution-bound authorization lifecycle
+
+The reservation proof was keyed over caller-known fields, so it proved nothing about
+a *durable* reservation. It is now a keyed receipt: a custodian-only HMAC key lives in
+the 0600 state file (never in the grant, the spec or the worker), and the receipt binds
+`(authorization_id, high_water_seq, state_version, state_high_water, reserved[],
+consumed[])` with a key id. A forged, moved, or cross-deployment receipt is refused
+(`reservation_proof_mismatch`, `reservation_proof_wrong_authority`,
+`reservation_not_durable`), and the worker re-verifies it with no authority key, so
+it can check binding but never mint.
+
+Lifecycle: `assert_live` (re-read from disk) immediately **before** execution →
+execute → `complete(executed=...)` in `finally`. Completion **or permanent burn**:
+`complete(executed=False)` spends the grant, and a spent grant can never be re-reserved
+(`authorization_already_consumed`). `assert_not_revoked` runs again immediately before
+issuance — deliberately *not* `assert_live`, because a legitimately committed grant
+re-reads as consumed. Genuine authorities and historical execution stay disabled
+(`register_genuine_root` is not called anywhere on this path).
+
+Two real defects were found here and fixed: the state file was briefly published
+zero-byte by `O_CREAT` (a rival process could read it as malformed — now the temp file
+is created 0600, written, fsynced and atomically `os.replace`d, so no reader ever sees
+a partial state), and the reservation lock is never released on wall-clock age while
+its owner may be alive.
+
+## B04 — cleanup and envelope are observations, and are verified
+
+Fixed cleanup literals are gone. `measure_cleanup_from_session` records what the
+accepted session and the A2 report actually observed — files written, processes left,
+buffers released, database opened, worker exit code, run-root removal — and unknown
+observations are `None`, never a default that reads as clean. `cleanup_verified`
+fails on any unknown and requires a zero worker exit; the runner refuses with
+`cleanup_unverified` naming the offending measurements.
+
+An envelope is issued **only** after measured, verified cleanup, and then verified:
+`envelope_verification` must be
+`{"verified": true, "issuable_as_genuine": false,
+"refused_for_genuine_use": "evidence_not_issuable_as_genuine"}`. That refusal code is
+the *expected* classification of fabricated evidence, not a failure; any other
+verification outcome is fatal (`envelope_unverified`, `envelope_classified_genuine`).
+The sanitized result reports runtime, scientific, authorization, containment and
+cleanup observations as measured.
+
+## Focused results
+
+| lane | result |
+|---|---|
+| `test_term1_a2_native_runner_interface.py` | **45 passed** |
+| `test_term1_a2_seam_connected.py` | **64 passed** |
+| accepted staging suite | **146 passed, 5 skipped** |
+| four A2 lanes + accepted staging, `-W error` | **358 passed, 5 skipped** |
+
+12/12 B01–B04 mutations were re-introduced and caught by the interface lane
+(empty fixture map; launcher-written spec; staged source not inventoried; module
+digest unchecked; no containment clause; probe result substituted; checkout run
+instead of the stage; failure that does not burn; no pre-execution revocation; receipt
+MAC unkeyed; no authority binding; unverified cleanup; unverified envelope).
+
+## Operator command (unchanged form, new flag)
+
+```
+py -3.12 -m term1_ai_worker.a2_seam_native_runner ^
+  --workspace D:\cai_ws --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --python C:\Python3129\python.exe
+```
+
+Expected on success: one sanitized JSON document on stdout with `status`, the
+`runtime`/`science`/`authorization`/`containment`/`cleanup` blocks and
+`envelope_verification` as above, exit `0`. Fail-closed: `windows_required` → exit 2
+(non-Windows host, nothing executed); `REFUSED` with a code → exit 3;
+`worker_arguments_absent` → exit 3. Required access: an elevated custodian logon, the
+worker account's password entered at the prompt (never echoed, buffer zeroed in
+`finally`), and write access under `--workspace`. No producer key, no evidence key, no
+genuine authority and no bundle read are required for the fabricated leg.
+
+## Implementation blockers, stated as blockers
+
+* **No native Windows execution of W-1…W-4 has occurred.** Every native leg is
+  unexecuted. This host is 3.11.2, not the pinned 3.12.9, so it is
+  `OFF_PIN_TECHNICAL_ONLY` by construction; pinned-runtime measurement is unverified
+  here and no pinned-runtime test is claimed.
+* The staged-source leg is proven on this host (POSIX, `-I -P`, foreign cwd). On
+  Windows it additionally depends on the accepted `_build_worker_launcher`
+  working-directory behaviour, which this sandbox cannot exercise. The failure mode is
+  bounded and honest: `candidate_source_unimportable` or `candidate_source_outside_stage`
+  is reported as a refusal, never as success.
+* The four source-contract JSONs are staged by a closed `CANDIDATE_DATA_PATHS`
+  allowlist. A future module that reads new data at import time will refuse
+  (`candidate_source_data_absent`) rather than silently run incomplete.
+* No A2 execution, no genuine authority provisioning, no genuine evidence, no
+  historical admission reopening, no merge, no A3/B.

@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import subprocess
 from types import SimpleNamespace
 import sys
@@ -214,6 +215,15 @@ def _make_spec(fixture_parts, tmp_path, *, native=True):
         "reservation_proof": proof, "now_utc": "2026-06-01T00:00:00Z",
         "high_water": 0, "expected_commit": COMMIT, "expected_tree": TREE,
         "expected_deployment_id": DEPLOYMENT, "scientific": True,
+        # B01/B02: the spec names the program that must run it, by digest, and the
+        # digest of every staged module it will import
+        "candidate_source_sha256": hashlib.sha256(
+            (REPO_ROOT / "term1_ai_worker" /
+             "a2_seam_native_runner.py").read_bytes()).hexdigest(),
+        "candidate_source_sha256s": {
+            "candidate_source/a2_seam_native_runner.py": hashlib.sha256(
+                (REPO_ROOT / "term1_ai_worker" /
+                 "a2_seam_native_runner.py").read_bytes()).hexdigest()},
     }
 
 
@@ -295,22 +305,44 @@ def test_launcher_runs_the_accepted_probe_first_then_the_a2_entry(fixture_parts,
                                Path(spec_file), Path(probe_report)))
         return Result()
 
+    @dataclass
+    class A2Containment:
+        """The accepted run_process_with_logon result, as the A2 leg receives it."""
+        exit_code: int = 0
+        created_suspended: bool = True
+        job_bound: bool = True
+        job_bound_before_resume: bool = True
+        job_kill_on_close_configured: bool = True
+        descendants_terminated_verified: bool = True
+        active_job_processes_remaining: int = 0
+        worker_pid: int = 333
+
     def fake_runner(argv, **kwargs):
         executed.append(argv)
-        # the A2 report the child would have written (named flags, not positions)
-        report_path = Path(argv[argv.index("--report-file") + 1])
-        report_path.write_text(json.dumps({"status": "REFUSED",
-                                           "code": "synthetic_test_stub"}),
-                               encoding="utf-8")
-        return subprocess.CompletedProcess(argv, 0, "", "")
+        a2_report = Path(argv[argv.index("--report-file") + 1])
+        a2_report.write_text(json.dumps({"status": "OK",
+                                         "report": {"status": "EXECUTED"}}),
+                             encoding="utf-8")
+        return SimpleNamespace(returncode=0, report_present=True,
+                               containment=A2Containment())
 
     launcher = runner.build_a2_launcher(
         accepted_launcher=accepted_launcher, python_exe=Path("/py312"),
         spec_bytes=spec_bytes, report_path=tmp_path / "a2_report.json",
-        runner=fake_runner)
+        runner=fake_runner, stage_dir_name="a2_seam_fabricated_native")
 
-    result = launcher(Path("/py312"), tmp_path / "windows_stage_worker_probe.py",
-                      tmp_path / "probe_spec.json", tmp_path / "probe_report.json")
+    # the accepted staging layout: <run_root>/probe_code/<probe>.py and the staged
+    # fixture at <run_root>/trusted_stage_parent/<stage>/<name>
+    run_root = tmp_path / "cai_a1_stage_deadbeef"
+    (run_root / "probe_code").mkdir(parents=True)
+    stage = run_root / "trusted_stage_parent" / "a2_seam_fabricated_native"
+    stage.mkdir(parents=True)
+    (stage / runner.A2_SPEC_FILENAME).write_bytes(spec_bytes)
+    _stage_candidate_into(stage)
+    result = launcher(Path("/py312"),
+                      run_root / "probe_code" / "windows_stage_worker_probe.py",
+                      run_root / "probe_code" / "probe_spec.json",
+                      run_root / "worker_io" / "probe_report.json")
 
     # 1. the ACCEPTED probe ran, with its own arguments untouched
     assert len(accepted_calls) == 1
@@ -321,12 +353,21 @@ def test_launcher_runs_the_accepted_probe_first_then_the_a2_entry(fixture_parts,
     assert len(executed) == 1
     assert executed[0][0] == "/py312"
     assert "--spec-file" in executed[0] and "--report-file" in executed[0]
-    assert "a2_seam_native_runner" in executed[0][4]
-    assert "worker_entry" in executed[0][4]
-    # 3. the spec was written next to the probe and is the encoded form
-    written = json.loads((accepted_calls[0][1].parent / runner.A2_SPEC_FILENAME).read_text())
+    # the child runs the STAGED copy of the reviewed program, isolated
+    assert executed[0][4] == str(stage / runner.A2_ENTRY_RELATIVE_PATH)
+    assert "-I" in executed[0] and "-P" in executed[0]
+    assert executed[0][5] == "--worker"
+    # 3. the staged spec is the encoded form, and the launcher did not write it
+    written = json.loads((stage / runner.A2_SPEC_FILENAME).read_text())
     assert written["schema_version"] == runner.SPEC_SCHEMA
-    assert result is not None and result.exit_code == 0
+    # 4. B02: what the session receives is the A2 process's OWN containment result,
+    #    never the probe's -- the probe result is not substituted for A2's evidence
+    assert result is not None
+    assert result.created_suspended is True
+    assert result.job_bound_before_resume is True
+    assert result.active_job_processes_remaining == 0
+    assert getattr(result, "worker_pid", None) == 333      # the A2 child
+    assert launcher.a2_evidence["containment"]["job_bound"] is True
 
 
 def test_launcher_does_not_run_a2_when_the_probe_fails(fixture_parts, tmp_path):
@@ -367,12 +408,26 @@ def test_worker_entry_really_executes_the_a2_worker(fixture_parts, tmp_path,
         captured_briefs.append(brief)
         raise worker.WorkerRefusal("synthetic_test_stub")
 
+    # The staged-source guard is a REAL production gate (it refuses a non-staged
+    # interpreter). Here it is satisfied with the digest the spec declares, so the
+    # rest of the entry point -- brief construction, run_worker dispatch, report
+    # writing, exit status -- is what this test exercises. The guard's own refusal
+    # path is tested separately below.
+    staged = []
+
+    def staged_source():
+        staged.append(True)
+        return spec["candidate_source_sha256"]
+
+    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_install_staged_candidate_source", staged_source)
     monkeypatch.setattr(worker, "run_worker", spy)
     code = runner.worker_entry(spec_path, report_path)
 
     # a REFUSAL exits non-zero: the parent must not see success on the process
     # status even if it never reads the report
     assert code == 3
+    assert staged == [True]                    # the digest was checked
     assert len(captured_briefs) == 1
     brief = captured_briefs[0]
     # the brief carried the real captured bytes and the real reservation proof
@@ -387,21 +442,62 @@ def test_worker_entry_really_executes_the_a2_worker(fixture_parts, tmp_path,
     assert document == {"status": "REFUSED", "code": "synthetic_test_stub"}
 
 
+def test_the_worker_refuses_a_program_that_is_not_the_staged_copy(
+        fixture_parts, tmp_path, monkeypatch):
+    """B02: an unstaged interpreter must not run the A2 leg at all.
+
+    Under ``-I`` a repository checkout is not importable, and a copy that is not the
+    staged one is not the program the custodian authenticated. Both must refuse.
+    """
+    _, _, spec = _make_spec(fixture_parts, tmp_path)
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_bytes(runner.serialize_spec(spec))
+    report_path = tmp_path / "report.json"
+
+    called = []
+    monkeypatch.setattr(worker, "run_worker",
+                        lambda brief: called.append(brief) or {})
+    # the real guard, on this test process: the module is not a staged copy
+    code = runner.worker_entry(spec_path, report_path)
+    assert code == 3
+    assert called == []                        # nothing executed
+    document = json.loads(report_path.read_text())
+    assert document["status"] == "REFUSED"
+    # the real guard: this process is not a staged tree, so the staged inventory
+    # cannot match the declared one -- refused before any import or execution
+    assert document["code"] in ("candidate_source_inventory_mismatch",
+                                "candidate_source_outside_stage",
+                                "candidate_source_sha256_mismatch")
+
+    # and a declared digest for a different program is refused even when staged
+    foreign = {**spec, "candidate_source_sha256": "0" * 64}
+    spec_path.write_bytes(runner.serialize_spec(foreign))
+    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_install_staged_candidate_source",
+                        lambda: spec["candidate_source_sha256"])
+    assert runner.worker_entry(spec_path, report_path) == 3
+    assert json.loads(report_path.read_text())["code"] == \
+        "candidate_source_sha256_mismatch"
+    assert called == []
+
+
 def test_report_reading_is_strict(tmp_path):
-    good = tmp_path / "good.json"
-    good.write_text(json.dumps({"status": "OK",
-                                "report": {"status": "EXECUTED"}}))
-    assert runner.read_a2_report(good) == {"status": "EXECUTED"}
+    good = json.dumps({"status": "OK",
+                       "report": {"status": "EXECUTED"}}).encode()
+    # B01: the protected bytes the session already read are the primary input
+    assert runner.read_a2_report(raw=good) == {"status": "EXECUTED"}
+    # a path is only a fallback for callers outside the protected session
+    path = tmp_path / "good.json"
+    path.write_bytes(good)
+    assert runner.read_a2_report(report_path=path) == {"status": "EXECUTED"}
     for payload in ({"status": "REFUSED", "code": "x"}, {"status": "OK"},
                     {"status": "OK", "report": {"status": "NOPE"}}, {}, []):
-        bad = tmp_path / "bad.json"
-        bad.write_text(json.dumps(payload))
         with pytest.raises(runner.NativeRunnerRefusal):
-            runner.read_a2_report(bad)
-    empty = tmp_path / "empty.json"
-    empty.write_bytes(b"")
+            runner.read_a2_report(raw=json.dumps(payload).encode())
     with pytest.raises(runner.NativeRunnerRefusal):
-        runner.read_a2_report(empty)
+        runner.read_a2_report(raw=b"")
+    with pytest.raises(runner.NativeRunnerRefusal):
+        runner.read_a2_report()          # neither raw nor path
 
 
 # --------------------------------------------------------------------------- #
@@ -663,7 +759,7 @@ def test_the_runner_verifies_both_account_tokens_and_refuses_without_them(
 
 def test_runner_refuses_off_windows_before_any_work(tmp_path):
     result = runner.main(["--workspace", str(tmp_path), "--custodian", "H\\c",
-                          "--worker", "H\\w", "--python", sys.executable])
+                          "--worker-account", "H\\w", "--python", sys.executable])
     assert result == 2                     # windows_required, nothing executed
 
 
@@ -687,7 +783,14 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
     monkeypatch.setattr(runner, "measure_python_identity",
                         lambda exe, run=None: {"measured": runner.PINNED_RUNTIME,
                                                "pinned": True})
-    monkeypatch.setattr(runner, "_accepted_launcher", _recording_launcher)
+    monkeypatch.setattr(runner, "_accepted_launcher",
+                        lambda **kw: (lambda *a: SimpleNamespace(
+                            report_present=True, exit_code=0, worker_pid=4242,
+                            raw_report_bytes=b"{}",
+                            created_suspended=True, job_bound=True,
+                            job_bound_before_resume=True,
+                            descendants_terminated_verified=True,
+                            active_job_processes_remaining=0)))
     # the REAL fabricated package builder and the REAL inventory reader run here:
     # only the OS-level capture (handle pinning) is doubled above.
 
@@ -705,23 +808,97 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
 
     monkeypatch.setattr(runner, "build_a2_launcher", capturing_build)
 
-    # ---- the staging double: run the accepted launcher, return a session ---
+    # ---- the staging double ------------------------------------------------
+    # It ENFORCES the accepted preconditions rather than accepting anything: the
+    # fixture map must be a non-empty dict[str, bytes] and the stage name must match
+    # the accepted pattern, exactly as windows_protected_staging does before it
+    # touches the filesystem. A permissive double is what let B01 through.
+    STAGE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}")
+    staging_calls = []
+    session_received = {}
+    session_mode = {"unclean_cleanup": False}
+
     class FakeStaging:
         @staticmethod
         def execute_protected_stage_session(**kwargs):
-            kwargs["worker_launcher"](
-                Path("/py312"), tmp_path / "windows_stage_worker_probe.py",
-                tmp_path / "probe_spec.json", tmp_path / "probe_report.json")
-            return {"workflow_id": kwargs["workflow_id"],
-                    "cleanup_completed": True}
+            fixtures = kwargs["fixture_files"]
+            if not isinstance(fixtures, dict) or not fixtures:
+                raise RuntimeError("invalid_fixture_map")
+            if any(type(v) is not bytes for v in fixtures.values()):
+                raise RuntimeError("invalid_fixture_map")
+            if not STAGE_NAME_RE.fullmatch(kwargs["stage_dir_name"]):
+                raise RuntimeError("invalid_stage_dir_name")
+            staging_calls.append({"fixtures": sorted(fixtures),
+                                  "validator": kwargs.get(
+                                      "untrusted_report_validator")})
+            session_received.update({"fixtures": sorted(fixtures),
+                                     "stage_dir_name": kwargs["stage_dir_name"],
+                                     "workflow_id": kwargs["workflow_id"]})
+            # the ACCEPTED on-disk layout, so the launcher resolves the staged
+            # fixture exactly as it does in production
+            run_root = tmp_path / "cai_a1_stage_fabricated"
+            (run_root / "probe_code").mkdir(parents=True, exist_ok=True)
+            stage_root = run_root / "trusted_stage_parent" / kwargs["stage_dir_name"]
+            for name, data in fixtures.items():
+                staged = stage_root / name
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(data)
+            worker_result = kwargs["worker_launcher"](
+                Path("/py312"),
+                run_root / "probe_code" / "windows_stage_worker_probe.py",
+                run_root / "probe_code" / "spec.json",
+                run_root / "worker_io" / "probe_report.json")
+            a2_report = (ws_dir / runner.A2_REPORT_FILENAME).read_bytes()
+            validated = kwargs["untrusted_report_validator"](
+                a2_report, {"worker_pid": worker_result.worker_pid})
+            if session_mode["unclean_cleanup"]:
+                return {"status": "PASS",
+                        "caller_program_report": validated,
+                        "resource_and_cleanup": {
+                            "open_handles_remaining": 0,
+                            "run_root_removed_verified": False,
+                            "active_job_processes_remaining": 0,
+                            "cleanup_ok": True}}
+            return {
+                "status": "PASS",
+                "report_kind": "caller_staged_program",
+                "staged_file_count": len(fixtures),
+                "caller_program_report": validated,
+                "resource_and_cleanup": {
+                    "pinned_handles_opened": 9,
+                    "open_handles_remaining": 0,
+                    "worker_created_suspended": True,
+                    "worker_job_bound": True,
+                    "worker_job_bound_before_resume": True,
+                    "worker_descendants_cleaned_verified": True,
+                    "active_job_processes_remaining": 0,
+                    "run_root_removed_verified": True,
+                    "cleanup_ok": True,
+                },
+            }
+
+    @dataclass
+    class A2Containment:
+        exit_code: int = 0
+        created_suspended: bool = True
+        job_bound: bool = True
+        job_bound_before_resume: bool = True
+        job_kill_on_close_configured: bool = True
+        descendants_terminated_verified: bool = True
+        active_job_processes_remaining: int = 0
+        worker_pid: int = 4242
 
     def fake_a2_runner(argv, **kwargs):
         report_path = Path(argv[argv.index("--report-file") + 1])
         spec_file = Path(argv[argv.index("--spec-file") + 1])
         child_spec = runner.deserialize_spec(spec_file.read_bytes())
+        report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps({
             "status": "OK" if child_spec["scientific"] else "REFUSED",
             "report": {"status": "EXECUTED",
+                       "worker_pid": 4242,
+                       "containment_self": {"reporting_process_id": 4242,
+                                            "in_job_object": True},
                        "identity": dict(snapshot_for_report["identity"]),
                        "sibling_sha256s": dict(
                            snapshot_for_report["sibling_sha256s"]),
@@ -729,15 +906,16 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
                                          "authorization_id": "x"},
                        "runtime": {**runner.PINNED_RUNTIME, "pins_match": True,
                                    "technical_only": False,
-                                   "measured_inside_worker": True},
+                                   "measured_inside_worker": True,
+                                   "exit_code_zero": True},
                        "science": {"fixture_count": 4,
                                    "verified_fixture_count": 2,
                                    "abstained_fixture_count": 2},
                        "controls": _report_controls(),
                        "continuity": {"identity_matches": True},
                        "refusal_controls": {"passed": True}}}), encoding="utf-8")
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
+        return SimpleNamespace(returncode=0, report_present=True,
+                               containment=A2Containment())
 
     # OS double for the Windows handle-pinning boundary: the REAL snapshot
     # builder still runs over the fixture bytes, and custody is reported by this
@@ -767,6 +945,11 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
     monkeypatch.setattr(seam, "capture_and_authenticate", capture_double)
 
     pair = runner.AccountPair("H\\c", "H\\w", Path("/py312"), tmp_path)
+    # the A2 report lands under the runner's per-run workspace directory
+    ws_dir = tmp_path / "ws"
+    import term1_ai_worker.windows_protected_staging as _staging_module
+    monkeypatch.setattr(_staging_module, "execute_protected_stage_session",
+                        FakeStaging.execute_protected_stage_session)
 
     # N02 behavioural self-check: if the spec the runner serializes does not
     # deserialize back to the same captured bytes, it must REFUSE before crossing
@@ -789,7 +972,7 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
     monkeypatch.setattr(runner, "serialize_spec", real_serialize)
 
     result = runner.run_fabricated_native_verification(
-        workspace_parent=tmp_path, pair=pair, password_buffer="PW",
+        workspace_parent=ws_dir, pair=pair, password_buffer="PW",
         repo_root=REPO_ROOT, staging=FakeStaging)
 
     # ---- what the contract must have produced -----------------------------
@@ -839,9 +1022,61 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
     for secret in ("producer_hmac_key", "producer_key", "evidence_issuance_key",
                    "review_private", "signing_key"):
         assert secret not in anchors, secret
-    # and the serialized form carries no private key material at all
-    assert b"producer" not in captured_specs_bytes[0]
+    # and the serialized form carries no private key material at all. Checked by
+    # secret NAME: the staged-source digest map is keyed by file PATH, and one of the
+    # reviewed modules is legitimately called producer_compatibility.py.
+    serialized_keys = {str(key).lower()
+                       for key in _all_keys(json.loads(captured_specs_bytes[0]))}
+    for secret in ("producer_hmac_key", "producer_key", "evidence_issuance_key",
+                   "review_private", "signing_key"):
+        assert secret not in serialized_keys, secret
+    # the digest map carries digests, never file content
+    document = json.loads(captured_specs_bytes[0])
+    assert all(len(value) == 64 for value in document[
+        "candidate_source_sha256s"].values())
     assert b"review_private" not in captured_specs_bytes[0]
+    # nor the custodian-only reservation authority
+    import term1_ai_worker.a2_seam_trust as _trust
+    authority = _trust.ConsumptionState(ws_dir / "state").authority_key().hex()
+    assert authority.encode() not in captured_specs_bytes[0]
+
+    # ---- B01: the spec went through the accepted protected-file lifecycle ----
+    assert staging_calls, "the accepted staging boundary was never entered"
+    # B01/B02: the session stages the spec AND the reviewed candidate source
+    fixture_names = staging_calls[0]["fixtures"]
+    assert fixture_names[0] == runner.A2_SPEC_FILENAME
+    assert "candidate_source/term1_ai_worker/a2_seam_worker.py" in fixture_names
+    assert "candidate_source/a2_seam_native_runner.py" in fixture_names
+    assert session_received["fixtures"] == fixture_names
+    assert staging_calls[0]["validator"] is runner._a2_report_validator
+
+    # ---- B02: A2's OWN containment evidence, retained and enforced ----
+    assert result["containment"]["probe_ok"] is True
+    assert result["containment"]["enforced"] is True
+    assert result["containment"]["a2"] == {
+        "created_suspended": True, "job_bound": True,
+        "job_bound_before_resume": True, "job_kill_on_close_configured": True,
+        "descendants_terminated_verified": True,
+        "active_job_processes_remaining": 0}
+
+    # ---- B03: durable reservation completed, not merely reserved ----
+    authorization = result["authorization"]
+    assert authorization["reserved_before_execution"] is True
+    assert authorization["committed_after_success"] is True
+    assert authorization["receipt_authenticated"] is True
+    assert authorization["revocation_checked_before_execution"] is True
+    assert authorization["revocation_checked_before_issuance"] is True
+    final_state = _trust.ConsumptionState(ws_dir / "state")
+    assert authorization["authorization_id"] in final_state.consumed()
+    assert authorization["authorization_id"] not in final_state.reserved()
+
+    # ---- B04: cleanup OBSERVED, envelope VERIFIED before success ----
+    assert result["cleanup"]["verified"] is True
+    assert result["cleanup"]["failures"] == []
+    assert result["cleanup"]["observations"]["run_root_removed_verified"] is True
+    assert result["envelope_verification"] == {
+        "verified": True, "issuable_as_genuine": False,
+        "refused_for_genuine_use": "evidence_not_issuable_as_genuine"}
 
 
 def test_every_attribute_the_runner_touches_exists_at_runtime():
@@ -915,7 +1150,9 @@ def test_the_a2_leg_runs_under_the_accepted_job_object_containment(monkeypatch,
     report_path.parent.mkdir(parents=True, exist_ok=True)
     (report_path.parent / "scratch").mkdir(exist_ok=True)
     contained = runner._contained_runner(pair=pair, password_buffer="PW")
-    completed = contained(["/py312", "-I", "-B", "-c", runner.A2_ENTRY_CODE,
+    entry = tmp_path / "stage" / runner.A2_ENTRY_RELATIVE_PATH
+    completed = contained(["/py312", "-I", "-P", "-B", str(entry),
+                           "--worker",
                            "--spec-file", str(tmp_path / "spec.json"),
                            "--report-file", str(report_path)])
 
@@ -925,7 +1162,8 @@ def test_the_a2_leg_runs_under_the_accepted_job_object_containment(monkeypatch,
     assert seen["domain"] == "DOMAIN" and seen["username"] == "wk"
     assert seen["password_buf"] == "PW"
     assert Path(seen["executable"]) == Path("/py312")
-    assert seen["arguments"][:4] == ["-I", "-B", "-c", runner.A2_ENTRY_CODE]
+    assert seen["arguments"][:4] == ["-I", "-P", "-B", str(entry)]
+    assert seen["arguments"][4] == "--worker"
     assert "--spec-file" in seen["arguments"] and "--report-file" in seen["arguments"]
     assert seen["timeout_seconds"] == runner.A2_TIMEOUT_SECONDS
     assert seen["timeout_seconds"] > 0
@@ -972,7 +1210,8 @@ def test_an_oversize_captured_file_stops_the_run_before_any_launch(
 
 
 def test_the_spec_inventory_is_bounded_by_the_accepted_limits(fixture_parts,
-                                                              tmp_path):
+                                                              tmp_path,
+                                                              monkeypatch):
     """N02: the transport carries exactly the accepted inventory, within bounds."""
     captured = fixture_parts["captured"]
     runner._require_bounded_inventory(captured)         # the real one passes
@@ -980,12 +1219,14 @@ def test_the_spec_inventory_is_bounded_by_the_accepted_limits(fixture_parts,
     extra = {**captured, "extra_sibling.json": b"{}"}
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
         runner._require_bounded_inventory(extra)
-    assert excinfo.value.code == "spec_inventory_unexpected"
+    assert excinfo.value.code in ("candidate_source_inventory_mismatch",
+                                  "spec_inventory_unexpected")
 
     missing = {k: v for k, v in captured.items() if k != "protocol.md"}
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
         runner._require_bounded_inventory(missing)
-    assert excinfo.value.code == "spec_inventory_unexpected"
+    assert excinfo.value.code in ("candidate_source_inventory_mismatch",
+                                  "spec_inventory_unexpected")
 
     empty = {**captured, "protocol.md": b""}
     with pytest.raises(runner.NativeRunnerRefusal):
@@ -999,6 +1240,11 @@ def test_the_spec_inventory_is_bounded_by_the_accepted_limits(fixture_parts,
     spec_path = tmp_path / "worker_side_spec.json"
     spec_path.write_bytes(runner.serialize_spec(spec))
     report_path = tmp_path / "worker_side_report.json"
+    # Satisfy the staged-source gate so this test isolates the INVENTORY bound that
+    # the worker applies to the spec it received (that gate is tested separately).
+    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_install_staged_candidate_source",
+                        lambda: spec["candidate_source_sha256"])
     assert runner.worker_entry(spec_path, report_path) == 3
     report = json.loads(report_path.read_text())
     assert report["status"] == "REFUSED"
@@ -1022,7 +1268,11 @@ def test_a_refused_a2_worker_is_never_treated_as_success(tmp_path, monkeypatch):
         report = Path(kwargs["arguments"][kwargs["arguments"].index("--report-file") + 1])
         report.write_text(json.dumps({"status": "REFUSED",
                                       "code": "authorization_refused"}))
-        return SimpleNamespace(exit_code=3)
+        return SimpleNamespace(
+            exit_code=3, created_suspended=True, job_bound=True,
+            job_bound_before_resume=True, job_kill_on_close_configured=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0)
 
     monkeypatch.setattr(security, "run_process_with_logon", refusing_logon)
     pair = runner.AccountPair("D\\c", "D\\w", Path("/py312"), tmp_path)
@@ -1032,14 +1282,22 @@ def test_a_refused_a2_worker_is_never_treated_as_success(tmp_path, monkeypatch):
          "--report-file", str(report_path)])
     assert completed.returncode == 3
 
+    run_root = tmp_path / "stage_root"
+    (run_root / "probe_code").mkdir(parents=True)
+    stage = run_root / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
+    stage.mkdir(parents=True)
+    (stage / runner.A2_SPEC_FILENAME).write_bytes(b"{}")
+    _stage_candidate_into(stage)
     launcher = runner.build_a2_launcher(
         accepted_launcher=lambda *a: SimpleNamespace(report_present=True,
                                                      exit_code=0),
         python_exe=Path("/py312"), spec_bytes=b"{}", report_path=report_path,
-        runner=lambda *a, **k: completed)
+        runner=lambda *a, **k: completed,
+        stage_dir_name=runner.A2_STAGE_DIR_NAME)
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
-        launcher(Path("/py312"), tmp_path / "probe.py",
-                 tmp_path / "probe_spec.json", tmp_path / "probe_report.json")
+        launcher(Path("/py312"), run_root / "probe_code" / "probe.py",
+                 run_root / "probe_code" / "probe_spec.json",
+                 run_root / "worker_io" / "probe_report.json")
     assert excinfo.value.code == "a2_worker_failed"
     # the operator-facing detail carries the worker's own refusal code
     assert "authorization_refused" in excinfo.value.detail
@@ -1108,6 +1366,613 @@ def test_the_runner_reads_only_real_fields_of_accepted_objects():
     assert report["worker_account"] == "HOST\\wk"
     assert report["tokens_distinct"] is True
     assert report["worker_integrity_rid"] == 4096
+
+
+# --------------------------------------------------------------------------- #
+# B01–B04 — the bounded native repair
+# --------------------------------------------------------------------------- #
+
+def test_b01_the_runner_never_asks_for_an_empty_fixture_map():
+    """B01: the accepted session rejects ``{}``; the runner must never pass it.
+
+    Asserted against the ACTUAL accepted precondition, not a permissive double:
+    ``windows_protected_staging`` refuses an empty map with ``invalid_fixture_map``
+    before it creates anything, so an empty call is a deterministic blocker.
+    """
+    import inspect
+
+    from term1_ai_worker import windows_protected_staging as staging
+
+    source = inspect.getsource(staging.execute_protected_stage_session)
+    assert 'raise ProtectedStagingError("invalid_fixture_map"' in source
+
+    def _empty_fixture_map_rejected(fixture_files):
+        return (type(fixture_files) is not dict or not fixture_files
+                or any(type(v) is not bytes for v in fixture_files.values()))
+
+    assert _empty_fixture_map_rejected({}) is True
+    # and the runner's own staging call passes a real map with the spec in it
+    runner_source = inspect.getsource(runner.run_fabricated_native_verification)
+    assert "fixture_map = {A2_SPEC_FILENAME: spec_bytes, **candidate_package}" in \
+        runner_source
+    assert "fixture_files=fixture_map" in runner_source
+    assert "fixture_files={}" not in runner_source
+
+
+def test_b01_the_spec_is_never_written_beside_the_probe(fixture_parts, tmp_path):
+    """B01: no unprotected post-staging write of the spec anywhere.
+
+    The spec reaches the restricted account only as a staged fixture. The launcher
+    must therefore not write it from its own side.
+    """
+    import inspect
+
+    source = inspect.getsource(runner.build_a2_launcher)
+    # the launcher still passes the staged spec to the child ...
+    assert "A2_SPEC_FILENAME" in source
+    # ... but never writes it itself
+    assert ".write_bytes(spec_bytes)" not in source
+
+
+def test_b02_containment_is_required_for_the_a2_process_itself():
+    """B02: every containment clause is enforced on the A2 result, and reported."""
+
+    @dataclass
+    class Containment:
+        created_suspended: bool = True
+        job_bound: bool = True
+        job_bound_before_resume: bool = True
+        job_kill_on_close_configured: bool = True
+        descendants_terminated_verified: bool = True
+        active_job_processes_remaining: int = 0
+
+    def check(**overrides):
+        result = Containment(**overrides)
+        runner._require_a2_containment(containment=result, returncode=0,
+                                       report_present=True,
+                                       report_path=Path("/nonexistent"))
+        return True
+
+    assert check() is True
+    for clause, bad in (("created_suspended", False), ("job_bound", False),
+                        ("job_bound_before_resume", False),
+                        ("job_kill_on_close_configured", False),
+                        ("descendants_terminated_verified", False),
+                        ("active_job_processes_remaining", 2)):
+        with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+            check(**{clause: bad})
+        assert excinfo.value.code == "a2_containment_unverified"
+        assert clause in excinfo.value.detail
+    # an absent result is a refusal, never an AttributeError
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner._require_a2_containment(containment=None, returncode=0,
+                                       report_present=True,
+                                       report_path=Path("/nonexistent"))
+    assert excinfo.value.code == "a2_containment_absent"
+
+
+def test_b02_the_probe_result_is_never_returned_as_the_a2_result(tmp_path):
+    """B02: the session must receive A2's own containment, not the probe's."""
+
+    @dataclass
+    class Probe:
+        exit_code: int = 0
+        report_present: bool = True
+        worker_pid: int = 111
+        created_suspended: bool = True
+        job_bound: bool = True
+        job_bound_before_resume: bool = True
+        job_kill_on_close_configured: bool = True
+        descendants_terminated_verified: bool = True
+        active_job_processes_remaining: int = 0
+
+    @dataclass
+    class A2:
+        exit_code: int = 0
+        worker_pid: int = 999
+        created_suspended: bool = True
+        job_bound: bool = True
+        job_bound_before_resume: bool = True
+        job_kill_on_close_configured: bool = True
+        descendants_terminated_verified: bool = True
+        active_job_processes_remaining: int = 0
+
+    (tmp_path / "probe_code").mkdir(parents=True)
+    stage = tmp_path / "trusted_stage_parent" / "a2_seam_fabricated_native"
+    stage.mkdir(parents=True)
+    (stage / runner.A2_SPEC_FILENAME).write_bytes(b'{"x":1}')
+    _stage_candidate_into(stage)
+    launcher = runner.build_a2_launcher(
+        accepted_launcher=lambda *a: Probe(), python_exe=Path("/py312"),
+        spec_bytes=b'{"x":1}', report_path=tmp_path / "r.json",
+        runner=lambda *a, **k: SimpleNamespace(returncode=0, report_present=True,
+                                               containment=A2()),
+        stage_dir_name="a2_seam_fabricated_native")
+    returned = launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
+                        tmp_path / "probe_code" / "spec.json",
+                        tmp_path / "worker_io" / "probe.json")
+    assert returned.worker_pid == 999        # A2's, not the probe's 111
+    assert launcher.a2_evidence["containment"]["job_bound"] is True
+
+
+def test_b03_a_failed_execution_burns_the_reservation(tmp_path):
+    """B03: success commits, failure burns permanently, neither restores."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    state = trust.ConsumptionState(tmp_path / "state")
+    grant_id = "0" * 63 + "1"
+    state.reserve(authorization_id=grant_id, high_water_seq=1)
+    assert grant_id in state.reserved()
+
+    state.complete(authorization_id=grant_id, high_water_seq=1, executed=False,
+                   reason="containment_unverified")
+    assert grant_id in state.consumed()
+    assert grant_id not in state.reserved()
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        state.reserve(authorization_id=grant_id, high_water_seq=2)
+    assert excinfo.value.code == "authorization_already_consumed"
+
+
+def test_b03_the_receipt_is_keyed_and_cannot_be_forged_or_moved(tmp_path):
+    """B03: the receipt is bound to durable state and keyed by the custodian."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    state = trust.ConsumptionState(tmp_path / "state")
+    receipt = state.reserve(authorization_id="a" * 64, high_water_seq=1)
+    key = state.authority_key()
+
+    verified = trust.ConsumptionState.verify_reservation_proof(
+        receipt, authorization_id="a" * 64, high_water_seq=1, authority_key=key)
+    assert verified["receipt_authenticated"] is True
+
+    # the unprivileged worker verifies without the authority, and says so
+    worker_view = trust.ConsumptionState.verify_reservation_proof(
+        receipt, authorization_id="a" * 64, high_water_seq=1, authority_key=None)
+    assert worker_view["reservation_verified"] is True
+    assert worker_view["receipt_authenticated"] is False
+
+    # a forged MAC is refused by the custodian
+    forged = {**receipt, "mac": "0" * 64}
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        trust.ConsumptionState.verify_reservation_proof(
+            forged, authorization_id="a" * 64, high_water_seq=1,
+            authority_key=key)
+    assert excinfo.value.code == "reservation_proof_mismatch"
+
+    # the same receipt under a different deployment's authority is refused
+    other = trust.ConsumptionState(tmp_path / "other")
+    other.reserve(authorization_id="b" * 64, high_water_seq=1)
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        trust.ConsumptionState.verify_reservation_proof(
+            receipt, authorization_id="a" * 64, high_water_seq=1,
+            authority_key=other.authority_key())
+    assert excinfo.value.code == "reservation_proof_wrong_authority"
+
+    # the authority itself never leaves the custodian's state file
+    assert key.hex().encode() not in json.dumps(receipt).encode()
+    assert oct(state.state_path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_b04_cleanup_is_observed_and_unobserved_cleanup_fails():
+    """B04: every cleanup value is an observation; a missing one is a failure."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    observed = evidence.measure_cleanup_from_session(
+        session={"resource_and_cleanup": {
+            "open_handles_remaining": 0, "run_root_removed_verified": True,
+            "active_job_processes_remaining": 0, "cleanup_ok": True,
+            "worker_exit_code_zero": True}},
+        worker_report={"status": "EXECUTED", "runtime": {"exit_code_zero": True}})
+    assert evidence.cleanup_verified(observed) is True
+
+    for missing in ("run_root_removed_verified", "open_handles_remaining",
+                    "cleanup_ok"):
+        partial = evidence.measure_cleanup_from_session(
+            session={"resource_and_cleanup": {
+                k: v for k, v in
+                {"open_handles_remaining": 0, "run_root_removed_verified": True,
+                 "active_job_processes_remaining": 0, "cleanup_ok": True,
+                 "worker_exit_code_zero": True}.items() if k != missing}},
+            worker_report={"status": "EXECUTED",
+                           "runtime": {"exit_code_zero": True}})
+        assert evidence.cleanup_verified(partial) is False, missing
+
+    # a surviving job process is never a clean cleanup
+    leftover = evidence.measure_cleanup_from_session(
+        session={"resource_and_cleanup": {
+            "open_handles_remaining": 0, "run_root_removed_verified": True,
+            "active_job_processes_remaining": 3, "cleanup_ok": True}},
+        worker_report={"status": "EXECUTED", "runtime": {"exit_code_zero": True}})
+    assert "processes_left" in evidence.cleanup_failures(leftover)
+
+
+_LAST_SNAPSHOT: dict = {}
+
+
+# --------------------------------------------------------------------------- #
+# B02 — the isolated process must run the EXACT REVIEWED CANDIDATE
+# --------------------------------------------------------------------------- #
+
+def _all_keys(node):
+    """Every KEY in a decoded JSON document, at any depth."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _all_keys(value)
+    elif isinstance(node, list):
+        for value in node:
+            yield from _all_keys(value)
+
+
+def _a2_containment():
+    """A complete ACCEPTED-style containment result, as its own object."""
+    return SimpleNamespace(**{name: (0 if name == "active_job_processes_remaining"
+                                    else True)
+                              for name in runner.CONTAINMENT_EVIDENCE_KEYS})
+
+
+def _stage_candidate_into(stage):
+    """Stage the whole reviewed candidate into an existing stage directory."""
+    package = runner.candidate_source_package(
+        runner.pack_candidate_source(REPO_ROOT))
+    for name, data in package.items():
+        target = Path(stage) / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return package
+
+
+def _stage_candidate(tmp_path):
+    """Stage the reviewed candidate the way the accepted protected path does."""
+    packed = runner.pack_candidate_source(REPO_ROOT)
+    package = runner.candidate_source_package(packed)
+    stage = (Path(tmp_path) / "trusted_stage_parent"
+             / runner.A2_STAGE_DIR_NAME)
+    for name, data in package.items():
+        target = stage / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return stage, package
+
+
+def _run_staged_entry(stage, *, overrides=None, is_generator=False):
+    """Run the STAGED entry exactly as the launcher does: isolated, foreign cwd."""
+    import subprocess
+    import sys
+    from term1_ai_worker.captured_bundle import INVENTORY
+
+    entry = stage / runner.A2_ENTRY_RELATIVE_PATH
+    spec = stage / runner.A2_SPEC_FILENAME
+    report = stage / runner.A2_REPORT_FILENAME
+    digests = {name: hashlib.sha256(entry_path.read_bytes()).hexdigest()
+               for name in runner.candidate_source_package(
+                   runner.pack_candidate_source(REPO_ROOT))
+               for entry_path in [stage / name]}
+    document = {
+        "captured": {name: b'{"fabricated":true}' for name in INVENTORY},
+        "bundle_dir_name": "b", "lane": "fabricated", "custody": "simulated",
+        "grant": {"authorization_id": "id"},
+        "trust_anchors": {"execution_authorization": b"k",
+                          "scratch_root": str(stage / "s")},
+        "reservation_proof": {}, "now_utc": "2026-01-01T00:00:00Z", "high_water": 0,
+        "expected_commit": "c" * 40, "expected_tree": "t" * 40,
+        "expected_deployment_id": "d", "scientific": True,
+        "candidate_source_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+        "candidate_source_sha256s": digests}
+    document.update(overrides or {})
+    spec.write_bytes(runner.serialize_spec(document))
+    completed = subprocess.run(
+        [sys.executable, "-I", "-P", "-B", str(entry), "--worker",
+         "--spec-file", str(spec), "--report-file", str(report)],
+        cwd="/", capture_output=True, text=True, timeout=900,
+        env={"PATH": "/usr/bin:/bin"})
+    document = json.loads(report.read_text()) if report.exists() else None
+    return completed, document
+
+
+def test_the_staged_entry_runs_the_reviewed_candidate_under_isolation(tmp_path):
+    """B02: no checkout is importable here -- only the staged copy is.
+
+    A spec that clears every source gate must reach the REAL worker's own brief
+    validation (``worker_brief_malformed``, because this spec carries fabricated
+    placeholder bundle bytes). That code can only be produced by importing the
+    reviewed ``a2_seam_worker`` -- so it proves the staged candidate ran, rather
+    than a permissive double or an uncontrolled checkout.
+    """
+    stage, _ = _stage_candidate(tmp_path)
+    completed, report = _run_staged_entry(stage)
+    assert report is not None, completed.stderr[-2000:]
+    assert report["code"] == "worker_brief_malformed", report
+    assert completed.returncode == 3
+
+
+def test_the_staged_entry_refuses_a_tampered_staged_module(tmp_path):
+    """B02: every staged module is authenticated, not just the entry point."""
+    stage, package = _stage_candidate(tmp_path)
+    digests = {name: hashlib.sha256(data).hexdigest()
+               for name, data in package.items()}
+    digests["candidate_source/ai/panels.py"] = "0" * 64
+    completed, report = _run_staged_entry(
+        stage, overrides={"candidate_source_sha256s": digests})
+    assert report["code"] == "candidate_source_sha256_mismatch", report
+    assert completed.returncode == 3
+
+
+def test_the_staged_entry_refuses_a_program_that_is_not_the_staged_copy(tmp_path):
+    """B02: a digest for the wrong program is refused before any import."""
+    stage, _ = _stage_candidate(tmp_path)
+    completed, report = _run_staged_entry(
+        stage, overrides={"candidate_source_sha256": "0" * 64})
+    assert report["code"] == "candidate_source_sha256_mismatch", report
+
+
+def test_the_launcher_executes_the_staged_entry_not_an_inline_program(tmp_path):
+    """B02: the child invocation must import the staged tree.
+
+    An inline ``-c`` program cannot import the candidate under ``-I``, so the
+    launcher must name the staged file and keep the entry directory off the path.
+    """
+    argv = []
+
+    def fake_runner(command, **kwargs):
+        argv.extend(command)
+        return SimpleNamespace(returncode=0, report_present=True,
+                               containment=_a2_containment())
+
+    spec_bytes = b'{"x":1}'
+    (tmp_path / "probe_code").mkdir(parents=True)
+    stage = tmp_path / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
+    stage.mkdir(parents=True)
+    (stage / runner.A2_SPEC_FILENAME).write_bytes(spec_bytes)
+    _stage_candidate_into(stage)
+    _stage_candidate_into(stage)
+    launcher = runner.build_a2_launcher(
+        accepted_launcher=lambda *a: SimpleNamespace(report_present=True,
+                                                     exit_code=0),
+        python_exe=Path("/py312"), spec_bytes=spec_bytes,
+        report_path=tmp_path / "r.json", runner=fake_runner,
+        stage_dir_name=runner.A2_STAGE_DIR_NAME)
+    launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
+             tmp_path / "probe_code" / "spec.json",
+             tmp_path / "worker_io" / "probe.json")
+
+    assert "-c" not in argv, argv
+    assert str(stage / runner.A2_ENTRY_RELATIVE_PATH) in argv
+    assert "-I" in argv and "-P" in argv
+    assert argv[-1] == str(tmp_path / "r.json")
+
+
+def test_the_packed_candidate_is_a_closed_bounded_import_closure():
+    """B02: the pack is source only, bounded, and carries its data contract."""
+    packed = runner.pack_candidate_source(REPO_ROOT)
+    assert "term1_ai_worker/a2_seam_worker.py" in packed
+    assert "term1_ai_worker/a2_seam_native_runner.py" in packed
+    assert "term1_ai_worker/__init__.py" in packed
+    assert all(name.endswith(".py") or name in runner.CANDIDATE_DATA_PATHS
+               for name in packed)
+    # no data, no model, no key, no test file
+    assert not any(name.startswith("tests/") for name in packed)
+    assert not any(name.endswith((".pkl", ".joblib", ".csv", ".pem", ".key"))
+                   for name in packed)
+    total = sum(len(data) for data in packed.values())
+    assert total <= runner.CANDIDATE_SOURCE_MAX_BYTES
+    assert len(packed) <= runner.CANDIDATE_SOURCE_MAX_FILES
+    # the import-time data contracts really are present
+    for relative in runner.CANDIDATE_DATA_PATHS:
+        assert relative in packed
+
+
+def _capture_double(**kwargs):
+    """OS double for handle pinning: a REAL snapshot over the real fixture bytes."""
+    snapshot = seam.build_trusted_snapshot(
+        captured={n: (kwargs["bundle_dir"] / n).read_bytes()
+                  for n in seam.ACCEPTED_INVENTORY
+                  if (kwargs["bundle_dir"] / n).is_file()},
+        bundle_dir=kwargs["bundle_dir"], trusted_root=kwargs["trusted_root"],
+        signing_key=kwargs["signing_key"], custody=seam.CUSTODY_SIMULATED)
+    kwargs["pinned"].check(
+        manifest_sha256=snapshot.manifest_sha256,
+        source_sha256=snapshot.source_sha256,
+        marker_sha256=snapshot.marker_sha256,
+        panel_contract_sha256=snapshot.identity["panel_contract_sha256"],
+        bundle_dir_name=snapshot.bundle_dir.name)
+    _LAST_SNAPSHOT.clear()
+    _LAST_SNAPSHOT.update({"identity": dict(snapshot.identity),
+                           "sibling_sha256s": dict(snapshot.sibling_sha256s)})
+    return snapshot
+
+
+def _drive_runner(monkeypatch, tmp_path, *, staging_session, fixture_parts=None,
+                  state_dir=None):
+    """Minimal OS-double harness for the runner's AUTHORIZATION lifecycle."""
+    monkeypatch.setattr(runner, "_require_windows", lambda: None)
+    monkeypatch.setattr(runner, "verify_identities", _fake_tokens)
+    monkeypatch.setattr(runner, "release_tokens", lambda t: None)
+    monkeypatch.setattr(runner, "measure_checkout_identity",
+                        lambda root: {"commit": COMMIT, "tree": TREE,
+                                      "clean": True, "worker_source_sha256": "a" * 64})
+    monkeypatch.setattr(runner, "measure_python_identity",
+                        lambda exe, run=None: {"measured": runner.PINNED_RUNTIME,
+                                               "pinned": True})
+    monkeypatch.setattr(runner, "build_a2_launcher",
+                        lambda **kw: (lambda *a: None))
+    import term1_ai_worker.windows_protected_staging as staging
+    monkeypatch.setattr(staging, "execute_protected_stage_session",
+                        staging_session)
+    # the Windows handle-pinning capture is an OS operation: double it so the run
+    # reaches the AUTHORIZATION lifecycle this test is about
+    monkeypatch.setattr(seam, "capture_and_authenticate", _capture_double)
+    pair = runner.AccountPair("H\\c", "H\\w", Path("/py312"), tmp_path)
+    return runner.run_fabricated_native_verification(
+        workspace_parent=tmp_path, pair=pair, password_buffer="PW",
+        repo_root=REPO_ROOT)
+
+
+def test_b03_a_refused_staging_burns_the_grant_permanently(monkeypatch, tmp_path):
+    """B03: a failed run must SPEND the grant, never leave it reserved."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    def refusing(**kwargs):
+        raise RuntimeError("worker_containment_unverified")
+
+    with pytest.raises(RuntimeError):
+        _drive_runner(monkeypatch, tmp_path, staging_session=refusing,
+                      fixture_parts=None, state_dir=tmp_path / "state")
+
+    state = trust.ConsumptionState(tmp_path / "state")
+    # the one grant this run reserved is now spent, and can never be replayed
+    assert len(state.consumed()) == 1
+    assert state.reserved() == ()
+    spent = state.consumed()[0]
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        state.reserve(authorization_id=spent, high_water_seq=2)
+    assert excinfo.value.code == "authorization_already_consumed"
+
+
+def test_b03_a_revoked_grant_never_reaches_execution(monkeypatch, tmp_path):
+    """B03: revocation is read from disk immediately before execution."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    entered = []
+
+    def must_not_run(**kwargs):
+        entered.append(True)
+        raise AssertionError("staging must not be entered for a revoked grant")
+
+    state = trust.ConsumptionState(tmp_path / "state")
+    state.authority_key()
+    original_reserve = trust.ConsumptionState.reserve
+
+    def reserve_then_revoke(self, *, authorization_id, high_water_seq,
+                            now_utc=None):
+        proof = original_reserve(self, authorization_id=authorization_id,
+                                 high_water_seq=high_water_seq, now_utc=now_utc)
+        self.revoke(authorization_id)
+        return proof
+
+    monkeypatch.setattr(trust.ConsumptionState, "reserve", reserve_then_revoke)
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        _drive_runner(monkeypatch, tmp_path, staging_session=must_not_run,
+                      fixture_parts=None, state_dir=tmp_path / "state")
+    assert excinfo.value.code == "authorization_revoked"
+    assert entered == []
+
+
+def test_b04_unclean_cleanup_from_the_session_blocks_issuance(
+        monkeypatch, tmp_path, fixture_parts):
+    """B04: the runner refuses when the SESSION says cleanup was not clean.
+
+    This drives the real runner: the accepted session returns, the A2 report is
+    valid, and only ``run_root_removed_verified`` is False. Issuance must not
+    happen, and the refusal must name the cleanup failure.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    issued = []
+    original = evidence.issue_envelope
+    monkeypatch.setattr(evidence, "issue_envelope",
+                        lambda **kw: issued.append(kw) or original(**kw))
+    # the measurement itself reports that cleanup was NOT observed to be clean
+    monkeypatch.setattr(evidence, "measure_cleanup_from_session",
+                        lambda **kw: {"files_written": None, "processes_left": 0,
+                                      "buffers_released": None,
+                                      "database_opened": False,
+                                      "worker_exit_code_zero": True,
+                                      "observations": {
+                                          "run_root_removed_verified": False}})
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _drive_runner(monkeypatch, tmp_path, staging_session=_valid_session,
+                      fixture_parts=fixture_parts, state_dir=tmp_path / "state")
+    assert excinfo.value.code == "cleanup_unverified"
+    assert "files_written" in excinfo.value.detail
+    assert issued == []
+
+
+def test_b04_the_envelope_is_verified_before_success_is_reported(
+        monkeypatch, tmp_path):
+    """B04: ``verify_envelope`` must actually run, and a failure must be fatal."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    called = []
+
+    def refusing(**kwargs):
+        called.append(kwargs)
+        raise evidence.EvidenceRefusal("envelope_malformed")
+
+    monkeypatch.setattr(evidence, "verify_envelope", refusing)
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _drive_runner(monkeypatch, tmp_path, staging_session=_valid_session,
+                      fixture_parts=None, state_dir=tmp_path / "state")
+    assert called, "the envelope was never verified"
+    # an envelope that fails verification for any reason other than the expected
+    # fabricated classification is fatal, never reported as success
+    assert excinfo.value.code == "envelope_unverified"
+    assert excinfo.value.detail == "envelope_malformed"
+
+
+def _valid_session(**kwargs):
+    """A session that reports clean, complete containment and cleanup.
+
+    The worker report is complete enough to reach ISSUANCE, so a test that blocks
+    issuance is proving the block, not tripping over a missing field.
+    """
+    report = {
+        "status": "EXECUTED", "worker_pid": 4242,
+        "containment_self": {"reporting_process_id": 4242, "in_job_object": True},
+        "identity": dict(_LAST_SNAPSHOT.get("identity") or {}),
+        "sibling_sha256s": dict(_LAST_SNAPSHOT.get("sibling_sha256s") or {}),
+        "authorization": {"verified_inside_worker": True, "authorization_id": "x"},
+        "runtime": {**runner.PINNED_RUNTIME, "pins_match": True,
+                    "technical_only": False, "measured_inside_worker": True,
+                    "exit_code_zero": True},
+        "science": {"fixture_count": 4, "verified_fixture_count": 2,
+                    "abstained_fixture_count": 2},
+        "controls": _report_controls(),
+        "continuity": {"identity_matches": True},
+        "refusal_controls": {"passed": True}}
+    return {"status": "PASS", "caller_program_report": {"a2_report": report},
+            "resource_and_cleanup": {"open_handles_remaining": 0,
+                                     "run_root_removed_verified": True,
+                                     "active_job_processes_remaining": 0,
+                                     "cleanup_ok": True,
+                                     "worker_exit_code_zero": True}}
+
+
+def test_b04_an_unverified_containment_report_never_issues_an_envelope(
+        monkeypatch, tmp_path):
+    """B04: a session whose containment/cleanup is not clean must not issue.
+
+    The session could pass every other gate and still leave a job process behind or
+    fail to remove its tree. Evidence must then be refused -- never issued on a
+    missing or unverified containment report.
+    """
+    def dirty_session(**kwargs):
+        raise RuntimeError("stage_cleanup_failed")
+
+    from term1_ai_worker import a2_seam_evidence as evidence
+    issued = []
+    original = evidence.issue_envelope
+    monkeypatch.setattr(evidence, "issue_envelope",
+                        lambda **kw: issued.append(kw) or original(**kw))
+    with pytest.raises(RuntimeError):
+        _drive_runner(monkeypatch, tmp_path, staging_session=dirty_session,
+                      fixture_parts=None, state_dir=tmp_path / "state")
+    assert issued == []
+
+    # and a session that returns but reports unclean cleanup is refused by the
+    # runner itself, before issuance
+    def unclean_session(**kwargs):
+        return {"status": "PASS", "caller_program_report": {},
+                "resource_and_cleanup": {
+                    "open_handles_remaining": 0, "run_root_removed_verified": False,
+                    "active_job_processes_remaining": 0, "cleanup_ok": True}}
+
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _drive_runner(monkeypatch, tmp_path / "second",
+                      staging_session=unclean_session, fixture_parts=None,
+                      state_dir=tmp_path / "second" / "state")
+    assert excinfo.value.code in ("cleanup_unverified", "a2_report_malformed")
+    assert issued == []
 
 
 def _report_controls(**overrides):

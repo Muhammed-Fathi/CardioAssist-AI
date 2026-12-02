@@ -32,6 +32,7 @@ import json
 import os
 import random
 import re
+import secrets
 import time
 from datetime import datetime, timezone
 from dataclasses import dataclass
@@ -41,6 +42,8 @@ from typing import Any, Callable, Mapping
 
 TRUST_CANDIDATE = "A2-SEAM-TRUST-CANDIDATE-V1"
 STATE_VERSION = "term1.a2.seam-consumption-state/v1"
+RESERVATION_RECEIPT_VERSION = "term1.a2.reservation-receipt/v2"
+RESERVATION_RECEIPT_DOMAIN = b"cardioassist.term1.a2.reservation-receipt/v2\x00"
 REVOCATION_VERSION = "term1.a2.seam-revocation-list/v1"
 
 ROLE_PRODUCER_HMAC = "producer_hmac"
@@ -272,11 +275,22 @@ class ConsumptionState:
     def _write(self, path: Path, doc: Mapping) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        with open(temp, "w", encoding="utf-8") as handle:
+        # Create the temp file 0600 BEFORE writing content, so the custodian-only
+        # authority is never briefly group/world readable, and so no reader ever
+        # observes a partially written state through the published path.
+        fd = os.open(temp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(doc, sort_keys=True, indent=2))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, path)
+        # The state file carries the custodian-only reservation authority, so it is
+        # never group/world readable -- and the mode is re-applied on every write
+        # because os.replace() brings the temp file's mode with it.
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
         try:
             handle_dir = os.open(self.state_dir, os.O_RDONLY)
         except OSError:
@@ -289,7 +303,7 @@ class ConsumptionState:
             os.close(handle_dir)
 
     def _state_keys(self) -> set:
-        return {"high_water", "consumed", "reserved"}
+        return {"high_water", "consumed", "reserved", "reservation_authority_hex"}
 
     def high_water(self) -> int:
         doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
@@ -338,6 +352,7 @@ class ConsumptionState:
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
         if type(high_water_seq) is not int or high_water_seq <= 0:
             raise TrustRefusal(REFUSAL_STATE_MALFORMED)
+        authority = self.authority_key()     # outside the lock: may create state
         with self._lock():
             doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
             if authorization_id in doc["consumed"]:
@@ -350,49 +365,153 @@ class ConsumptionState:
                 raise TrustRefusal(REFUSAL_STATE_REGRESSED)
             doc["reserved"].append(authorization_id)
             self._write(self.state_path, doc)
-            return self.reservation_proof(
-                authorization_id=authorization_id,
-                high_water_seq=high_water_seq)
+            return self._receipt(authorization_id=authorization_id,
+                                 high_water_seq=high_water_seq,
+                                 doc=doc, authority=authority)
+
+    def authority_key(self) -> bytes:
+        """The custodian-only reservation authority, created once on first use.
+
+        It lives in the custodian state file and never travels: not into a worker
+        spec, not into an envelope, not into any transport. The unprivileged worker
+        only ever sees receipts, which it can check but not mint.
+        """
+        if self.state_path.exists():
+            raw = self._read(self.state_path, STATE_VERSION,
+                             self._state_keys()).get("reservation_authority_hex")
+            if type(raw) is str and len(raw) == 64:
+                return bytes.fromhex(raw)
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            raw = doc.get("reservation_authority_hex")
+            if type(raw) is str and len(raw) == 64:
+                return bytes.fromhex(raw)
+            authority = secrets.token_bytes(32)
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            doc["reservation_authority_hex"] = authority.hex()
+            self._write(self.state_path, doc)
+            return authority
+
+    def _receipt(self, *, authorization_id: str, high_water_seq: int,
+                 doc: Mapping, authority: bytes) -> dict:
+        material = {
+            "schema_version": RESERVATION_RECEIPT_VERSION,
+            "authorization_id": authorization_id,
+            "high_water_seq": high_water_seq,
+            "state_version": STATE_VERSION,
+            "state_high_water": doc["high_water"],
+            "reserved": sorted(doc["reserved"]),
+            "consumed": sorted(doc["consumed"]),
+        }
+        if authorization_id not in material["reserved"]:
+            # Never mint a receipt for a reservation that is not durable on disk.
+            raise TrustRefusal("reservation_not_durable")
+        return {"reservation": material,
+                "receipt_key_id": hashlib.sha256(authority).hexdigest()[:16],
+                "mac": hmac.new(authority,
+                                RESERVATION_RECEIPT_DOMAIN + _canonical(material),
+                                hashlib.sha256).hexdigest()}
 
     def reservation_proof(self, *, authorization_id: str,
                           high_water_seq: int) -> dict:
-        """A durable-reservation proof the WORKER can check (Central §3).
+        """A KEYED, state-bound receipt for one durable reservation (B03).
 
-        The worker must be able to tell "the custodian reserved this grant" from
-        "someone handed me a grant and a stale state snapshot". The proof carries
-        the reservation id and sequence plus a digest over both, and the worker
-        requires the brief's proof to match the grant it verified.
+        The previous revision returned an unkeyed digest over fields the caller
+        already knew, so any caller could mint one; it proved nothing. This receipt
+
+        * is bound to the exact reservation (id + sequence);
+        * is bound to the DURABLE STATE it came from -- the recorded high-water mark
+          and the exact ``reserved``/``consumed`` lists on disk -- so it cannot be
+          replayed against a different state file or another deployment;
+        * is keyed with HMAC-SHA256 under the custodian-only authority, so an
+          unprivileged worker or any other caller cannot forge or recompute it;
+
+        and it is only minted for a reservation that is on disk right now.
         """
-        material = {"authorization_id": authorization_id,
-                    "high_water_seq": high_water_seq,
-                    "state_version": STATE_VERSION}
-        return {"reservation": material,
-                "digest": hashlib.sha256(
-                    b"cardioassist.term1.a2.reservation-proof/v1\x00"
-                    + _canonical(material)).hexdigest()}
+        authority = self.authority_key()
+        with self._lock():
+            doc = self._read(self.state_path, STATE_VERSION, self._state_keys())
+            return self._receipt(authorization_id=authorization_id,
+                                 high_water_seq=high_water_seq,
+                                 doc=doc, authority=authority)
 
     @staticmethod
     def verify_reservation_proof(proof: Mapping | None, *,
                                  authorization_id: str,
-                                 high_water_seq: int) -> dict:
-        if not isinstance(proof, Mapping) or set(proof) != {"reservation", "digest"}:
+                                 high_water_seq: int,
+                                 authority_key: bytes | None) -> dict:
+        """Verify a receipt WITHOUT the authority. Custodian and worker share this.
+
+        ``authority_key`` is the custodian's key. The unprivileged worker calls this
+        with ``authority_key=None``, which verifies everything a receipt can prove
+        without the secret -- the exact reservation, the recorded durable state and
+        the key identity -- and refuses anything else. Only the custodian can prove
+        the MAC, and it does so before it issues evidence.
+        """
+        if not isinstance(proof, Mapping) or set(proof) != {
+                "reservation", "receipt_key_id", "mac"}:
             raise TrustRefusal("reservation_proof_missing")
         material = proof["reservation"]
         if type(material) is not dict or set(material) != {
-                "authorization_id", "high_water_seq", "state_version"}:
+                "schema_version", "authorization_id", "high_water_seq",
+                "state_version", "state_high_water", "reserved", "consumed"}:
+            raise TrustRefusal("reservation_proof_malformed")
+        if material["schema_version"] != RESERVATION_RECEIPT_VERSION:
             raise TrustRefusal("reservation_proof_malformed")
         if (material["authorization_id"] != authorization_id
                 or material["high_water_seq"] != high_water_seq
                 or material["state_version"] != STATE_VERSION):
             raise TrustRefusal("reservation_proof_mismatch")
-        expected = hashlib.sha256(
-            b"cardioassist.term1.a2.reservation-proof/v1\x00"
-            + _canonical(material)).hexdigest()
-        if not hmac.compare_digest(expected, proof["digest"]):
+        if (type(material["state_high_water"]) is not int
+                or material["state_high_water"] < 0
+                or high_water_seq <= material["state_high_water"]
+                or type(material["reserved"]) is not list
+                or type(material["consumed"]) is not list
+                or authorization_id not in material["reserved"]
+                or authorization_id in material["consumed"]):
             raise TrustRefusal("reservation_proof_mismatch")
+        if type(proof["receipt_key_id"]) is not str or len(proof["receipt_key_id"]) != 16 \
+                or type(proof["mac"]) is not str or len(proof["mac"]) != 64:
+            raise TrustRefusal("reservation_proof_malformed")
+        if authority_key is not None:
+            if not hmac.compare_digest(
+                    hashlib.sha256(authority_key).hexdigest()[:16],
+                    proof["receipt_key_id"]):
+                raise TrustRefusal("reservation_proof_wrong_authority")
+            expected = hmac.new(
+                authority_key,
+                RESERVATION_RECEIPT_DOMAIN + _canonical(material),
+                hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(expected, proof["mac"]):
+                raise TrustRefusal("reservation_proof_mismatch")
         return {"reservation_verified": True,
+                "receipt_authenticated": authority_key is not None,
                 "authorization_id": authorization_id,
                 "high_water_seq": high_water_seq}
+
+    def assert_not_revoked(self, *, authorization_id: str) -> None:
+        """Re-read the revocation list from disk, immediately before acting (B03).
+
+        Used at BOTH boundaries. It is deliberately narrower than
+        ``assert_live``: by issuance time the grant has already been committed, so
+        "consumed" is the expected state and only revocation can still forbid it.
+        """
+        if authorization_id in self.revoked():
+            raise TrustRefusal("authorization_revoked")
+
+    def assert_live(self, *, authorization_id: str) -> None:
+        """Not revoked and not already spent. The gate BEFORE execution (B03)."""
+        self.assert_not_revoked(authorization_id=authorization_id)
+        if authorization_id in self.consumed():
+            raise TrustRefusal("authorization_already_consumed")
+
+    def complete(self, *, authorization_id: str, high_water_seq: int,
+                 executed: bool, reason: str = "execution_failed") -> dict:
+        """The ONE completion point: commit on success, burn on failure (B03)."""
+        if executed:
+            return self.commit(authorization_id=authorization_id,
+                               high_water_seq=high_water_seq)
+        return self.burn(authorization_id=authorization_id, reason=reason)
 
     def commit(self, *, authorization_id: str, high_water_seq: int) -> dict:
         """Promote a reservation to consumed and advance the high-water mark."""

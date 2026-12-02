@@ -464,9 +464,14 @@ def test_restored_state_is_detected_and_limitation_is_declared(anchors):
     assert trust.ROLLBACK_TRUST_ASSUMPTIONS["limits"] == (
         "NOT_PROOF_AGAINST_FULL_SYSTEM_RESTORE")
     restored = anchors.state_dir / "consumption_state.json"
+    # B03: the state file also carries the custodian-only reservation authority, so a
+    # faithfully restored file keeps it. A restore that DROPS it is malformed and
+    # refuses outright -- the rollback limitation is declared, not hidden.
+    authority = trust.ConsumptionState(anchors.state_dir).authority_key().hex()
     restored.write_text(json.dumps({"schema_version": trust.STATE_VERSION,
                                     "high_water": 2, "consumed": [],
-                                    "reserved": []}))
+                                    "reserved": [],
+                                    "reservation_authority_hex": authority}))
     regressed = trust.ConsumptionState(anchors.state_dir)
     assert regressed.high_water() == 2
     with pytest.raises(trust.TrustRefusal) as excinfo:
@@ -1188,7 +1193,7 @@ def test_native_runner_exists_and_refuses_off_windows(tmp_path):
     assert runner.HISTORICAL_GATE == "CLOSED"
     result = runner.main(["--workspace", str(tmp_path),
                           "--custodian", "D\\custodian",
-                          "--worker", "D\\worker",
+                          "--worker-account", "D\\worker",
                           "--python", sys.executable])
     assert result == 2               # windows_required, nothing executed
 
@@ -1271,6 +1276,11 @@ def test_native_runner_worker_spec_carries_no_producer_key(twin, pinned, anchors
         "now_utc": NOW, "high_water": 0,
         "expected_commit": COMMIT, "expected_tree": TREE,
         "expected_deployment_id": DEPLOYMENT, "scientific": True,
+        "candidate_source_sha256": hashlib.sha256(
+            (REPO_ROOT / "term1_ai_worker" /
+             "a2_seam_native_runner.py").read_bytes()).hexdigest(),
+        "candidate_source_sha256s": {"candidate_source/__main__.py":
+                                     "a" * 64},
     }
     blob = runner.serialize_spec(spec)
     decoded = runner.deserialize_spec(blob)

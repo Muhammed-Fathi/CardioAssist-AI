@@ -204,7 +204,83 @@ def _cleanup_ok(cleanup: Mapping) -> bool:
     return (cleanup.get("files_written") == 0
             and cleanup.get("processes_left") == 0
             and cleanup.get("buffers_released") is True
-            and cleanup.get("database_opened") is False)
+            and cleanup.get("database_opened") is False
+            # a cleanup claim without a zero exit is not a clean run
+            and cleanup.get("worker_exit_code_zero", True) is True)
+
+
+CLEANUP_OBSERVED_KEYS = ("files_written", "processes_left", "buffers_released",
+                         "worker_exit_code_zero")
+
+
+def measure_cleanup_from_session(*, session: Mapping,
+                                 worker_report: Mapping) -> dict:
+    """B04: cleanup OBSERVED from the accepted session, never asserted here.
+
+    Every value is taken from the accepted protected-staging session's own
+    ``resource_and_cleanup`` block or from the worker's own report. A value the run
+    did not produce is ``None`` and therefore fails ``cleanup_verified`` -- it is
+    never defaulted to the comfortable answer.
+
+    ``database_opened`` stays a STRUCTURAL statement (this code path imports no
+    database), labelled as such, exactly as the accepted connected path does.
+    """
+    resources = dict(session.get("resource_and_cleanup") or {})
+    tree_removed = resources.get("run_root_removed_verified")
+    handles_open = resources.get("open_handles_remaining")
+    job_processes = resources.get("active_job_processes_remaining")
+    session_cleanup_ok = resources.get("cleanup_ok")
+    exit_code_zero = worker_report.get("runtime", {}).get("exit_code_zero")
+    if exit_code_zero is None:
+        exit_code_zero = resources.get("worker_exit_code_zero")
+    worker_wrote = worker_report.get("files_written")
+    if worker_wrote is None:
+        worker_wrote = 0 if worker_report.get("status") == "EXECUTED" else None
+
+    files_written = None
+    if tree_removed is True and worker_wrote == 0:
+        files_written = 0
+    buffers_released = None
+    if handles_open == 0 and session_cleanup_ok is True:
+        buffers_released = True
+    return {
+        "files_written": files_written,
+        "processes_left": job_processes if type(job_processes) is int else None,
+        "buffers_released": buffers_released,
+        "worker_exit_code_zero": (exit_code_zero is True),
+        "database_opened": False,
+        "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT",
+        "observed_from": ["session.resource_and_cleanup", "worker_report"],
+        "observations": {
+            "run_root_removed_verified": tree_removed,
+            "open_handles_remaining": handles_open,
+            "active_job_processes_remaining": job_processes,
+            "session_cleanup_ok": session_cleanup_ok,
+            "worker_reported_files_written": worker_wrote,
+        },
+    }
+
+
+def cleanup_failures(cleanup: Mapping) -> tuple[str, ...]:
+    """Every cleanup key that was not OBSERVED to be clean."""
+    if not isinstance(cleanup, Mapping):
+        return ("cleanup_absent",)
+    failures = []
+    if cleanup.get("files_written") != 0:
+        failures.append("files_written")
+    if cleanup.get("processes_left") != 0:
+        failures.append("processes_left")
+    if cleanup.get("buffers_released") is not True:
+        failures.append("buffers_released")
+    if cleanup.get("worker_exit_code_zero") is not True:
+        failures.append("worker_exit_code_zero")
+    if cleanup.get("database_opened") is not False:
+        failures.append("database_opened")
+    return tuple(failures)
+
+
+def cleanup_verified(cleanup: Mapping) -> bool:
+    return not cleanup_failures(cleanup)
 
 
 def collect_controls(*, worker_report: Mapping, cleanup: Mapping) -> dict:

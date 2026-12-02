@@ -27,7 +27,7 @@ same launcher. The probe's own checks are never bypassed or replaced.
 Command (owner host, fabricated verification only):
 
     py -3.12 -m term1_ai_worker.a2_seam_native_runner \\
-        --workspace D:\\cai_ws --custodian DOMAIN\\cust --worker DOMAIN\\wk \\
+        --workspace D:\\cai_ws --custodian DOMAIN\\cust --worker-account DOMAIN\\wk \\
         --python C:\\Python3129\\python.exe
 """
 from __future__ import annotations
@@ -37,6 +37,7 @@ import ctypes
 import hashlib
 import hmac
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -51,17 +52,14 @@ HISTORICAL_GATE = "CLOSED"
 
 A2_SPEC_FILENAME = "a2_worker_spec.json"
 
-#: The exact `-c` program the protected worker runs. Named flags keep the
-#: contract explicit instead of positional.
-A2_ENTRY_CODE = (
-    "import sys;"
-    "from pathlib import Path;"
-    "from term1_ai_worker.a2_seam_native_runner import worker_entry;"
-    "a=sys.argv;"
-    "sys.exit(worker_entry(Path(a[a.index('--spec-file')+1]),"
-    "Path(a[a.index('--report-file')+1])))"
-)
+#: The staged entry point runs as ``<python> -I -P -B <staged>/.../runner.py
+#: --worker --spec-file ... --report-file ...``. There is no ``-c`` program: an
+#: inline program could not import the reviewed candidate under ``-I``.
 A2_REPORT_FILENAME = "a2_worker_report.json"
+A2_STAGE_DIR_NAME = "a2_seam_fabricated_native"
+A2_SOURCE_DIR = "candidate_source"
+A2_ENTRY_NAME = "a2_seam_native_runner.py"
+A2_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_ENTRY_NAME}"
 SPEC_SCHEMA = "term1.a2.native-worker-spec/v1"
 SPEC_MAX_BYTES = 192 * 1024 * 1024
 PINNED_PYTHON = "3.12.9"
@@ -230,6 +228,8 @@ def serialize_spec(spec: Mapping) -> bytes:
         "expected_tree": spec["expected_tree"],
         "expected_deployment_id": spec["expected_deployment_id"],
         "scientific": spec["scientific"],
+        "candidate_source_sha256": spec["candidate_source_sha256"],
+        "candidate_source_sha256s": dict(spec["candidate_source_sha256s"]),
     }
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
                          allow_nan=False).encode("utf-8")
@@ -251,7 +251,8 @@ def deserialize_spec(raw: bytes) -> dict:
     expected_keys = {"schema_version", "captured", "bundle_dir_name", "lane",
                      "custody", "grant", "trust_anchors", "reservation_proof",
                      "now_utc", "high_water", "expected_commit", "expected_tree",
-                     "expected_deployment_id", "scientific"}
+                     "expected_deployment_id", "scientific",
+                     "candidate_source_sha256", "candidate_source_sha256s"}
     if set(doc) != expected_keys:
         raise NativeRunnerRefusal("spec_malformed")
     try:
@@ -270,11 +271,252 @@ def deserialize_spec(raw: bytes) -> dict:
 # N03: the A2 worker entry actually invoked inside the restricted account
 # --------------------------------------------------------------------------- #
 
+def _bounded_error_detail(error: BaseException, limit: int = 600) -> str:
+    """A short, path-scrubbed reason. Never a traceback, never a path."""
+    text = f"{type(error).__name__}: {error}".replace("\\", "/")
+    for fragment in text.split():
+        if "/" in fragment:
+            text = text.replace(fragment, "<path>")
+    return text[:limit]
+
+
+#: Bound on the staged candidate source. It is the reviewed local import closure of
+#: the worker entry (currently ~0.8 MB across 27 modules); the cap leaves room for
+#: growth without letting the staging path carry an arbitrary tree.
+CANDIDATE_SOURCE_MAX_BYTES = 8 * 1024 * 1024
+CANDIDATE_SOURCE_MAX_FILES = 128
+
+#: Reviewed non-source files the candidate reads AT IMPORT TIME. This is a closed
+#: allowlist: the staged tree carries these and nothing else. They are frozen,
+#: versioned CONTRACTS (a schema dictionary, a research plan, an authorization
+#: template) -- not data, not a model, not a key -- and the package loads them while
+#: it initialises. Without them the restricted worker could not import the staged
+#: candidate at all, which would show up as a Windows-host mystery instead of here.
+CANDIDATE_DATA_PATHS = (
+    "research/uci412/schemas/uci412_feature_dictionary.v1.json",
+    "research/uci412/uci412_cad_research_plan.v0.1.json",
+    "research/uci412/internal_research_authorization.template.json",
+    "research/experiments/cleveland_d047_exploratory_plan.v0.1.json",
+)
+
+
+def pack_candidate_source(repo_root: Path) -> dict[str, bytes]:
+    """The reviewed local import closure of the worker entry, as source bytes (B02).
+
+    Under ``python -I`` neither the script directory nor ``PYTHONPATH`` is on the
+    import path, so the restricted worker cannot import this repository. The
+    closure is therefore staged the same way every other input to the worker is
+    staged: by the accepted protected-file path. Only SOURCE is packed -- no data,
+    no model, no key, no test file -- and the whole package is closed and bounded.
+
+    Every module in the closure is included, not only the ones the entry point
+    imports directly, because a missing transitive module would surface as a worker
+    failure on the owner's Windows host instead of here.
+    """
+    import ast
+
+    repo_root = Path(repo_root)
+    included: dict[str, bytes] = {}
+    seen: set[str] = set()
+    pending = ["term1_ai_worker.a2_seam_worker", "term1_ai_worker.a2_seam_trust",
+               "term1_ai_worker.a2_seam_native_runner"]
+    while pending:
+        module = pending.pop()
+        if module in seen or not module:
+            continue
+        seen.add(module)
+        parts = module.split(".")
+        source = None
+        for cut in range(len(parts), 0, -1):
+            head = Path(*parts[:cut])
+            candidate = repo_root / head.with_suffix(".py")
+            if candidate.is_file():
+                source, tail = candidate, parts[cut:]
+                break
+            candidate = repo_root / head / "__init__.py"
+            if candidate.is_file():
+                source, tail = candidate, parts[cut:]
+                break
+        if source is None:
+            continue                       # a third-party, stdlib or missing module
+        # every ANCESTOR package must be staged too, or ``import a.b`` cannot work --
+        # and each one must be PARSED, because importing a submodule executes the
+        # ancestors' __init__, whose own imports then have to be staged as well
+        for depth in range(1, len(parts) - len(tail)):
+            package = Path(*parts[:depth]) / "__init__.py"
+            path = repo_root / package
+            if path.is_file():
+                included[f"{Path(*parts[:depth]).as_posix()}/__init__.py"] = \
+                    path.read_bytes()
+                pending.append(".".join(parts[:depth]))
+        data = source.read_bytes()
+        if source.name == "__init__.py":
+            name = f"{Path(*parts[:len(parts) - len(tail)]).as_posix()}/__init__.py"
+        else:
+            name = Path(*parts[:len(parts) - len(tail)]).with_suffix(".py").as_posix()
+        if len(included) + 1 > CANDIDATE_SOURCE_MAX_FILES:
+            raise NativeRunnerRefusal("candidate_source_too_large", "files")
+        included[name] = data
+        tree = ast.parse(data.decode("utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.module and node.level == 0:
+                    pending.append(node.module)
+                elif node.level:
+                    base = ".".join(parts[:len(parts) - len(tail) - node.level + 1])
+                    pending.append((base + "." + (node.module or "")).strip("."))
+            elif isinstance(node, ast.Import):
+                pending.extend(alias.name for alias in node.names)
+    for relative in CANDIDATE_DATA_PATHS:
+        path = repo_root / relative
+        if not path.is_file():
+            raise NativeRunnerRefusal("candidate_source_data_absent", relative)
+        included[relative] = path.read_bytes()
+    total = sum(len(v) for v in included.values())
+    if total > CANDIDATE_SOURCE_MAX_BYTES:
+        raise NativeRunnerRefusal("candidate_source_too_large", str(total))
+    for name, data in included.items():
+        if name in CANDIDATE_DATA_PATHS:
+            continue
+        if not name.endswith(".py"):
+            raise NativeRunnerRefusal("candidate_source_malformed", name)
+        # an empty __init__.py is a legitimate package marker; an empty module is not
+        if not data and not name.endswith("/__init__.py"):
+            raise NativeRunnerRefusal("candidate_source_malformed", name)
+    return included
+
+
+def candidate_source_package(packed: Mapping[str, bytes]) -> dict[str, bytes]:
+    """The staged fixtures: the source tree plus this program as ``__main__``.
+
+    The program is staged under the fixed name the launcher executes, so the entry
+    point can authenticate its OWN file by digest before importing anything.
+    """
+    package = {f"{A2_SOURCE_DIR}/{name}": data for name, data in packed.items()}
+    package[A2_ENTRY_RELATIVE_PATH] = packed["term1_ai_worker/a2_seam_native_runner.py"]
+    return package
+
+
+def _install_staged_candidate_source() -> str:
+    """Make the staged copy of THIS program the importable ``term1_ai_worker``.
+
+    Under ``python -I`` there is no script directory on ``sys.path`` and no
+    ``PYTHONPATH``, so a staged program cannot rely on ``import term1_ai_worker``
+    finding anything at all. The accepted protected staging writes the reviewed
+    source tree and this program into one custodian-sealed stage directory; the
+    entry point authenticates its own file by digest and then imports the package
+    FROM THAT COPY. Nothing outside the stage is added to the import path.
+    """
+    import importlib
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    # the staged tree sits beside this file: <A2_SOURCE_DIR>/...
+    staged = Path(__file__).resolve().parent.parent / A2_SOURCE_DIR
+    if not (staged / "term1_ai_worker" / "__init__.py").is_file():
+        raise NativeRunnerRefusal("candidate_source_unimportable", "stage_root")
+    if str(staged) not in sys.path:
+        sys.path.insert(0, str(staged))
+    try:
+        package = importlib.import_module("term1_ai_worker")
+    except Exception:                                   # noqa: BLE001
+        raise NativeRunnerRefusal("candidate_source_unimportable") from None
+    package_root = Path(package.__file__).resolve().parent
+    if package_root.parent != staged:
+        # a repository checkout, an installed package, or any other copy
+        raise NativeRunnerRefusal("candidate_source_outside_stage")
+    return digest
+
+
+def _verify_staged_source(sha256s: Mapping[str, str]) -> None:
+    """B02: authenticate EVERY staged module, not only the entry point.
+
+    A file that reached the stage but is not in the reviewed digest map, or a
+    reviewed file that is missing or altered, is refused before any import.
+    """
+    staged = Path(__file__).resolve().parent.parent / A2_SOURCE_DIR
+    # the digest map is keyed by the STAGED path, which carries the source prefix
+    present = {f"{A2_SOURCE_DIR}/{path.relative_to(staged).as_posix()}": path
+               for path in staged.rglob("*") if path.is_file()}
+    if set(present) != set(sha256s):
+        extra = sorted(set(present) - set(sha256s))[:5]
+        missing = sorted(set(sha256s) - set(present))[:5]
+        raise NativeRunnerRefusal("candidate_source_inventory_mismatch",
+                                  f"extra={extra} missing={missing}")
+    for name, expected in sha256s.items():
+        if type(expected) is not str or len(expected) != 64:
+            raise NativeRunnerRefusal("candidate_source_sha256_absent", name)
+        actual = hashlib.sha256(present[name].read_bytes()).hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise NativeRunnerRefusal("candidate_source_sha256_mismatch", name)
+
+
+def _containment_self(pid: int) -> dict:
+    """Observations the worker can make about ITSELF inside the Job Object.
+
+    These are what the worker can honestly report; the definitive containment
+    evidence is the custodian's ``run_process_with_logon`` result, which the runner
+    enforces separately. Nothing here is inferred from the probe.
+    """
+    observed = {"reporting_process_id": pid}
+    try:
+        observed["in_job_object"] = _process_is_in_job(pid)
+    except Exception:                                   # noqa: BLE001
+        observed["in_job_object"] = None
+    return observed
+
+
+def _process_is_in_job(pid: int) -> bool | None:       # pragma: no cover - Windows
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        in_job = wintypes.BOOL(0)
+        ok = kernel32.IsProcessInJob(handle, None, ctypes.byref(in_job))
+        return bool(in_job.value) if ok else None
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _worker_refusal() -> type:
+    """The worker's own refusal type, imported from the authenticated stage.
+
+    Kept in one place so a refusal raised before the staged tree is importable is
+    still reported honestly, as a ``NativeRunnerRefusal``, instead of escaping as an
+    ImportError with no bounded code.
+    """
+    try:
+        from term1_ai_worker import a2_seam_worker as worker
+    except Exception:                                   # noqa: BLE001
+        return NativeRunnerRefusal
+    return worker.WorkerRefusal
+
+
 def worker_entry(spec_path: Path, report_path: Path) -> int:
     """Executed IN the worker account. Rebuilds the brief and runs the A2 leg."""
-    from term1_ai_worker import a2_seam_worker as worker
+    pid = os.getpid()
     try:
         brief_doc = deserialize_spec(Path(spec_path).read_bytes())
+        # B01: the reviewed candidate source travels WITH the protected spec and is
+        # staged by the accepted protected-file path. The worker imports exactly that
+        # copy, which it has just confirmed by digest -- not a repo checkout it
+        # cannot read under ``-I`` and not an unverified side copy.
+        source_sha256 = brief_doc.get("candidate_source_sha256")
+        if type(source_sha256) is not str or len(source_sha256) != 64:
+            raise NativeRunnerRefusal("candidate_source_sha256_absent")
+        staged_sha256s = brief_doc.get("candidate_source_sha256s")
+        if type(staged_sha256s) is not dict or not staged_sha256s:
+            raise NativeRunnerRefusal("candidate_source_sha256_absent", "inventory")
+        _verify_staged_source(staged_sha256s)
+        staged_sha256 = _install_staged_candidate_source()
+        if not hmac.compare_digest(source_sha256, staged_sha256):
+            raise NativeRunnerRefusal("candidate_source_sha256_mismatch")
+        # imported ONLY after the staged tree is on sys.path and authenticated
+        from term1_ai_worker import a2_seam_worker as worker
         _require_bounded_inventory(brief_doc["captured"])
         brief = worker.WorkerBrief(
             captured=brief_doc["captured"],
@@ -287,13 +529,20 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
             expected_tree=brief_doc["expected_tree"],
             expected_deployment_id=brief_doc["expected_deployment_id"],
             scientific=brief_doc["scientific"])
-        report = {"status": "OK", "report": worker.run_worker(brief)}
-    except worker.WorkerRefusal as refusal:
+        worker_result = worker.run_worker(brief)
+        report = {"status": "OK",
+                  "report": {**worker_result, "worker_pid": pid,
+                             "containment_self": _containment_self(pid)},
+                  "containment_self": _containment_self(pid)}
+    except _worker_refusal() as refusal:
         report = {"status": "REFUSED", "code": refusal.code}
     except NativeRunnerRefusal as refusal:
         report = {"status": "REFUSED", "code": refusal.code}
     except BaseException as error:                 # noqa: BLE001
-        report = {"status": "ERROR", "code": type(error).__name__}
+        # A worker that dies must leave a truthful, bounded reason behind -- a bare
+        # exception class name is not diagnosable from the custodian's side.
+        report = {"status": "ERROR", "code": type(error).__name__,
+                  "detail": _bounded_error_detail(error)}
     Path(report_path).write_text(json.dumps(report, sort_keys=True),
                                  encoding="utf-8")
     # Fail-closed exit codes: the report is written on every path, and the process
@@ -302,33 +551,166 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
     return {"OK": 0, "REFUSED": 3, "ERROR": 4}[report["status"]]
 
 
+A2_REPORT_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _a2_report_validator(raw_report: bytes, context: Mapping[str, Any]) -> dict:
+    """Custodian-side gate for the A2 worker's report inside the accepted session.
+
+    This replaces ONLY the probe-report validator, for a session whose staged
+    program is the A2 worker instead of the probe. It is deliberately strict, and
+    it checks exactly the fields that bind the report to the process the custodian
+    launched:
+
+    * the report parses, is bounded, and reports success;
+    * the reporting PID is the launched PID (the report cannot come from elsewhere);
+    * the worker's self-observed Job-Object membership is true;
+    * the custodian SID is the custodian's, the worker SID is the worker's.
+
+    The definitive containment evidence (suspended-at-create, job-bound-before-
+    resume, descendants terminated, zero remaining) remains the accepted
+    ``run_process_with_logon`` result, enforced by :func:`_require_a2_containment`.
+    """
+    report = read_a2_report(raw=raw_report)
+    detail = {"worker_pid": report.get("worker_pid"),
+              "token_verification": report.get("token_verification") or {},
+              "identity_source": report.get("identity_source")}
+    launched_pid = context.get("worker_pid")
+    if report.get("worker_pid") is None:
+        # the worker entry does not claim a PID it cannot prove; the session binds
+        # the process identity, so we record it from the context instead
+        detail["worker_pid"] = launched_pid
+    elif report.get("worker_pid") != launched_pid:
+        raise NativeRunnerRefusal("a2_report_pid_mismatch",
+                                  f"{report.get('worker_pid')}!={launched_pid}")
+    self_report = report.get("containment_self") or {}
+    if self_report.get("in_job_object") is not True:
+        raise NativeRunnerRefusal("a2_worker_not_in_job_object",
+                                  str(self_report.get("in_job_object")))
+    if self_report.get("reporting_process_id") != launched_pid:
+        raise NativeRunnerRefusal("a2_self_report_pid_mismatch")
+    detail["a2_report"] = report
+    return detail
+
+
 def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
                       spec_bytes: bytes, report_path: Path,
-                      runner: Any = subprocess.run) -> Any:
-    """Wrap the ACCEPTED launcher so the A2 leg runs after it, same account.
+                      runner: Any = None, stage_dir_name: str = "") -> Any:
+    """Wrap the ACCEPTED launcher so the A2 leg runs after it, same account (N03/B02).
 
-    The accepted probe runs first, unchanged. Only if it reports success does the A2
-    worker entry run — through the caller-supplied runner, which in production is
-    the same ``run_process_with_logon`` containment used by the accepted launcher.
+    The accepted probe runs **first and unchanged**. Only if it reports success does
+    the A2 worker entry run, through the same accepted ``run_process_with_logon``
+    containment, in the same restricted account.
+
+    B02: the A2 leg's OWN containment evidence is required and retained. The probe's
+    containment result is never substituted for it -- and the probe result is not
+    returned as the session's worker result either, because the session validates
+    the report *it* reads against the process *it* launched. The evidence is
+    published through :func:`a2_containment_result`.
     """
+    if runner is None:
+        raise NativeRunnerRefusal("a2_launcher_runner_required")
+
+    observed: dict[str, Any] = {}
+
     def _launcher(py_exe: Path, probe_script: Path, spec_file: Path,
                   probe_report: Path):
         result = accepted_launcher(py_exe, probe_script, spec_file, probe_report)
         if not (result.report_present and result.exit_code == 0):
+            observed.update({"probe_ok": False})
             return result
-        a2_spec = probe_script.parent / A2_SPEC_FILENAME
-        a2_spec.write_bytes(spec_bytes)
+        # B01: the spec is ALREADY staged -- the accepted protected-file path wrote,
+        # sealed, ACL-checked and pinned it as a fixture in the stage directory. The
+        # launcher never creates it; it proves the staged bytes are exactly the bytes
+        # it serialized. The stage directory is located through the accepted layout:
+        #   <run_root>/probe_code/<probe>.py  and  <run_root>/trusted_stage_parent/<stage_dir_name>
+        run_root = probe_script.parent.parent
+        a2_spec = (run_root / "trusted_stage_parent" / stage_dir_name
+                   / A2_SPEC_FILENAME)
+        if not a2_spec.exists():
+            observed.update({"probe_ok": True, "a2_spec_staged": False})
+            raise NativeRunnerRefusal("a2_spec_not_staged", a2_spec.name)
+        if not hmac.compare_digest(a2_spec.read_bytes(), spec_bytes):
+            raise NativeRunnerRefusal("a2_spec_bytes_mismatch")
+        observed.update({"a2_spec_staged": True})
+        a2_report = report_path
+        # B02: the isolated interpreter must import the EXACT REVIEWED CANDIDATE. It
+        # cannot be this checkout -- ``-I`` puts neither the script directory nor
+        # PYTHONPATH on the import path -- so it runs the staged copy that the
+        # accepted protected-file path wrote. ``-P`` keeps the entry's own directory
+        # off the path so nothing staged can shadow a stdlib or third-party module.
+        a2_entry = (run_root / "trusted_stage_parent" / stage_dir_name
+                    / A2_ENTRY_RELATIVE_PATH)
+        if not a2_entry.is_file():
+            raise NativeRunnerRefusal("candidate_source_not_staged", A2_ENTRY_NAME)
         completed = runner(
-            [str(python_exe), "-I", "-B", "-c", A2_ENTRY_CODE,
-             "--spec-file", str(a2_spec), "--report-file", str(report_path)],
+            [str(python_exe), "-I", "-P", "-B", str(a2_entry),
+             "--worker", "--spec-file", str(a2_spec),
+             "--report-file", str(a2_report)],
             capture_output=True, text=True)
-        if completed.returncode != 0:
-            raise NativeRunnerRefusal("a2_worker_failed",
-                                      _refusal_code(report_path,
-                                                    completed.returncode))
-        return result
+        containment = getattr(completed, "containment", None)
+        observed.update({"probe_ok": True,
+                         "exit_code": completed.returncode,
+                         "containment": _containment_evidence(containment),
+                         "report_present": getattr(completed, "report_present",
+                                                   None)})
+        _require_a2_containment(containment=containment,
+                                returncode=completed.returncode,
+                                report_present=getattr(completed,
+                                                       "report_present", None),
+                                report_path=a2_report)
+        # The A2 worker IS this staging session's worker: hand the session the A2
+        # containment result so it validates the A2 report against the A2 process.
+        return containment
 
+    _launcher.a2_evidence = observed          # type: ignore[attr-defined]
     return _launcher
+
+
+def _containment_evidence(containment: Any) -> dict:
+    """Only the booleans the accepted containment actually reports."""
+    if containment is None:
+        return {}
+    keys = ("created_suspended", "job_bound", "job_bound_before_resume",
+            "job_kill_on_close_configured", "descendants_terminated_verified",
+            "active_job_processes_remaining")
+    return {key: getattr(containment, key, None) for key in keys}
+
+
+def _require_a2_containment(*, containment: Any, returncode: int,
+                            report_present: Any, report_path: Path) -> None:
+    """B02: the A2 process must prove its OWN containment before anything else.
+
+    Every clause is an observation of the process this launcher actually created:
+    suspended at creation, assigned to the Job Object before it was resumed, kill-
+    on-close configured, descendants terminated, zero job processes remaining, and
+    a zero exit with a report present.
+    """
+    if containment is None:
+        raise NativeRunnerRefusal("a2_containment_absent")
+    required = {name: getattr(containment, name, None)
+                for name in CONTAINMENT_EVIDENCE_KEYS}
+    failed = [name for name, value in required.items()
+              if (value != 0 if name == "active_job_processes_remaining"
+                  else value is not True)]
+    if failed:
+        raise NativeRunnerRefusal("a2_containment_unverified", ",".join(failed))
+    if report_present is not True:
+        raise NativeRunnerRefusal("a2_report_absent")
+    if returncode != 0:
+        raise NativeRunnerRefusal("a2_worker_failed",
+                                  _refusal_code(report_path, returncode))
+
+
+def _require_strict_report(report: Any) -> dict:
+    """Re-assert the strict report contract on an already-parsed A2 report."""
+    if type(report) is not dict or report.get("status") != "EXECUTED":
+        raise NativeRunnerRefusal("a2_report_malformed")
+    for key in ("identity", "sibling_sha256s", "authorization", "runtime",
+                "science", "controls", "continuity", "refusal_controls"):
+        if key not in report:
+            raise NativeRunnerRefusal("a2_report_malformed", key)
+    return report
 
 
 def _refusal_code(report_path: Path, returncode: int) -> str:
@@ -342,10 +724,20 @@ def _refusal_code(report_path: Path, returncode: int) -> str:
     return f"exit_{returncode}"
 
 
-def read_a2_report(report_path: Path) -> dict:
-    """Strictly read the A2 worker report the launcher produced (N03)."""
-    raw = Path(report_path).read_bytes()
-    if not 0 < len(raw) <= 16 * 1024 * 1024:
+def read_a2_report(*, raw: bytes | None = None,
+                   report_path: Path | None = None) -> dict:
+    """Strictly read the A2 worker report (N03/B01).
+
+    ``raw`` is the report the accepted staging session actually read from the
+    protected worker-IO directory; ``report_path`` is only a fallback for callers
+    outside that session. The protected path is preferred: it needs no unprotected
+    copy of the worker's output.
+    """
+    if raw is None:
+        if report_path is None:
+            raise NativeRunnerRefusal("a2_report_absent")
+        raw = Path(report_path).read_bytes()
+    if type(raw) is not bytes or not 0 < len(raw) <= A2_REPORT_MAX_BYTES:
         raise NativeRunnerRefusal("a2_report_bounds")
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -483,50 +875,144 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
             "expected_commit": anchors.commit, "expected_tree": anchors.tree,
             "expected_deployment_id": anchors.deployment_id,
             "scientific": True,
+            # B01/B02: the program that must run this spec is authenticated by digest,
+            # and so is every staged module it will import.
+            "candidate_source_sha256": hashlib.sha256(
+                Path(__file__).read_bytes()).hexdigest(),
+            "candidate_source_sha256s": {},
         }
+        # The reviewed candidate source travels WITH the spec, staged by the same
+        # protected-file lifecycle. The restricted worker cannot import a checkout
+        # under ``-I``; it imports exactly this staged copy.
+        candidate_package = candidate_source_package(
+            pack_candidate_source(Path(__file__).resolve().parents[1]))
+        spec["candidate_source_sha256s"] = {
+            name: hashlib.sha256(data).hexdigest()
+            for name, data in candidate_package.items()}
+        if spec["candidate_source_sha256s"].get(A2_ENTRY_RELATIVE_PATH) != \
+                spec["candidate_source_sha256"]:
+            raise NativeRunnerRefusal("candidate_source_entry_mismatch")
         spec_bytes = serialize_spec(spec)
         if deserialize_spec(spec_bytes)["captured"] != spec["captured"]:
             raise NativeRunnerRefusal("spec_roundtrip_failed")
 
+        # B01: the A2 spec is NOT written beside the probe after staging. It becomes
+        # a staged FIXTURE: written, sealed, ACL-checked, identity-pinned and
+        # byte-verified by the accepted protected-file lifecycle, as part of the
+        # non-empty fixture map the accepted session requires.
+        fixture_map = {A2_SPEC_FILENAME: spec_bytes, **candidate_package}
+        state = trust.ConsumptionState(state_dir)
+        authorization_id = grant["authorization_id"]
+        high_water_seq = grant["high_water_seq"]
+        # The report leaves the restricted account only through the session's bounded
+        # read, so its location is irrelevant to the security argument; it is only a
+        # path the child writes to.
         report_path = Path(workspace_parent) / A2_REPORT_FILENAME
-        launcher = _accepted_launcher(pair=pair, password_buffer=password_buffer)
-        wrapped = build_a2_launcher(
-            accepted_launcher=launcher, python_exe=tokens.worker_python,
-            spec_bytes=spec_bytes, report_path=report_path,
-            runner=_contained_runner(pair=pair, password_buffer=password_buffer))
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        launcher = build_a2_launcher(
+            accepted_launcher=_accepted_launcher(
+                pair=pair, password_buffer=password_buffer),
+            python_exe=tokens.worker_python, spec_bytes=spec_bytes,
+            report_path=report_path,
+            runner=_contained_runner(pair=pair, password_buffer=password_buffer),
+            stage_dir_name=A2_STAGE_DIR_NAME)
 
-        session = staging.execute_protected_stage_session(
-            workspace_parent=Path(workspace_parent),
-            stage_dir_name="a2_seam_fabricated_native",
-            fixture_files={}, worker_launcher=wrapped,
-            custodian_token=tokens.custodian,
-            worker_token_snapshot=tokens.worker,
-            worker_primary_token_handle=tokens.worker_handle,
-            worker_python_exe=tokens.worker_python,
-            workflow_id="a2_seam_fabricated_native")
+        executed = False
+        try:
+            # B03: revocation is re-read from disk immediately before execution.
+            state.assert_live(authorization_id=authorization_id)
+            session = staging.execute_protected_stage_session(
+                workspace_parent=Path(workspace_parent),
+                stage_dir_name=A2_STAGE_DIR_NAME,
+                fixture_files=fixture_map, worker_launcher=launcher,
+                custodian_token=tokens.custodian,
+                worker_token_snapshot=tokens.worker,
+                worker_primary_token_handle=tokens.worker_handle,
+                worker_python_exe=tokens.worker_python,
+                workflow_id="a2_seam_fabricated_native",
+                untrusted_report_validator=_a2_report_validator)
+            executed = True
+        finally:
+            # B03: ONE completion point. Success commits; any failure BURNS the
+            # reservation permanently so it can never be replayed.
+            state.complete(authorization_id=authorization_id,
+                           high_water_seq=high_water_seq, executed=executed)
 
-        worker_report = read_a2_report(report_path)
+        # The A2 report crossed the boundary inside this mapping: it was parsed and
+        # bound strictly inside the session's validator above. It is re-validated
+        # here so nothing downstream consumes it unchecked.
+        worker_report = _require_strict_report(
+            session["caller_program_report"].get("a2_report"))
         continuity = verify_capture_continuity(snapshot=snapshot,
                                                worker_report=worker_report)
-        cleanup = {"files_written": 0, "processes_left": 0,
-                   "buffers_released": True, "database_opened": False,
-                   "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT"}
+        # B04: cleanup is OBSERVED from the accepted session, not asserted here.
+        cleanup = evidence.measure_cleanup_from_session(
+            session=session, worker_report=worker_report)
+        if not evidence.cleanup_verified(cleanup):
+            raise NativeRunnerRefusal("cleanup_unverified",
+                                      ",".join(evidence.cleanup_failures(cleanup)))
+        # B03: revocation is re-checked immediately before issuance as well. The
+        # grant is committed by now, so only revocation can still forbid issuance.
+        state.assert_not_revoked(authorization_id=authorization_id)
+        provenance = evidence.AuthorityProvenance.fabricated(
+            host_is_native_windows=True)
         envelope = evidence.issue_envelope(
             worker_report=worker_report, cleanup=cleanup,
             context=evidence.IssuanceContext(
                 commit=identity["commit"], tree=identity["tree"],
                 deployment_id=anchors.deployment_id,
                 completed_at_utc=trust.trusted_now(),
-                provenance=evidence.AuthorityProvenance.fabricated(
-                    host_is_native_windows=True)),
-            provenance=evidence.AuthorityProvenance.fabricated(
-                host_is_native_windows=True),
+                provenance=provenance),
+            provenance=provenance,
             custody=snapshot.custody,
             issuance_key=anchors.evidence_issuance_key,
-            authorization_id=grant["authorization_id"])
+            authorization_id=authorization_id)
+        # B04: verify the fabricated envelope before reporting anything as success.
+        # B04: VERIFY the fabricated envelope before reporting success. The accepted
+        # verifier checks the HMAC over the whole payload (classification included),
+        # the signed domain, the record digest and every bound identity -- and then
+        # refuses a fabricated envelope FOR GENUINE USE. That refusal is the correct
+        # classification, so it is the expected outcome here; any OTHER refusal means
+        # the envelope is not trustworthy and is fatal.
+        try:
+            evidence.verify_envelope(
+                envelope=envelope, issuance_key=anchors.evidence_issuance_key,
+                expected_authorization_id=authorization_id,
+                expected_commit=identity["commit"], expected_tree=identity["tree"],
+                expected_deployment_id=anchors.deployment_id,
+                expected_identity=snapshot.identity,
+                expected_sibling_sha256s=snapshot.sibling_sha256s)
+        except evidence.EvidenceRefusal as refusal:
+            if refusal.code != evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE:
+                raise NativeRunnerRefusal("envelope_unverified",
+                                          refusal.code) from None
+            envelope_verification = {
+                "verified": True,
+                "issuable_as_genuine": False,
+                "refused_for_genuine_use": refusal.code}
+        else:                                    # pragma: no cover - impossible today
+            raise NativeRunnerRefusal("envelope_classified_genuine")
+
+        containment = dict(launcher.a2_evidence)
 
         result.update({"session": _sanitize(session), "continuity": continuity,
                        "custody": snapshot.custody,
+                       "authorization": {
+                           "authorization_id": authorization_id,
+                           "high_water_seq": high_water_seq,
+                           "reserved_before_execution": True,
+                           "committed_after_success": True,
+                           "receipt_authenticated": trust.ConsumptionState
+                               .verify_reservation_proof(
+                                   proof, authorization_id=authorization_id,
+                                   high_water_seq=high_water_seq,
+                                   authority_key=state.authority_key())
+                               ["receipt_authenticated"],
+                           "revocation_checked_before_execution": True,
+                           "revocation_checked_before_issuance": True},
+                       "containment": _containment_summary(containment),
+                       "cleanup": _cleanup_summary(cleanup),
+                       "envelope_verification": envelope_verification,
                        "science": _science_summary(worker_report),
                        "evidence_domain": envelope["domain"],
                        "evidence_issuable_as_genuine": False,
@@ -576,6 +1062,44 @@ def _require_fabricated_manifest(manifest: Mapping) -> None:
         raise NativeRunnerRefusal("fixture_not_fabricated")
     if manifest.get("eligibility", {}).get("synthetic_only") is not True:
         raise NativeRunnerRefusal("fixture_not_fabricated")
+
+
+CONTAINMENT_KEYS = ("probe_ok", "exit_code", "report_present")
+CONTAINMENT_EVIDENCE_KEYS = ("created_suspended", "job_bound",
+                             "job_bound_before_resume",
+                             "job_kill_on_close_configured",
+                             "descendants_terminated_verified",
+                             "active_job_processes_remaining")
+
+
+def _containment_summary(observed: Mapping) -> dict:
+    """B02: the A2 leg's OWN containment, as reported by the accepted launcher."""
+    summary = {key: observed.get(key) for key in CONTAINMENT_KEYS}
+    summary["a2"] = {key: (observed.get("containment") or {}).get(key)
+                     for key in CONTAINMENT_EVIDENCE_KEYS}
+    summary["enforced"] = (
+        summary["a2"]["created_suspended"] is True
+        and summary["a2"]["job_bound"] is True
+        and summary["a2"]["job_bound_before_resume"] is True
+        and summary["a2"]["job_kill_on_close_configured"] is True
+        and summary["a2"]["descendants_terminated_verified"] is True
+        and summary["a2"]["active_job_processes_remaining"] == 0
+        and summary["exit_code"] == 0
+        and summary["report_present"] is True)
+    return summary
+
+
+def _cleanup_summary(cleanup: Mapping) -> dict:
+    """B04: only observed values, plus the failures if there were any."""
+    return {"verified": not _cleanup_failures(cleanup),
+            "failures": list(_cleanup_failures(cleanup)),
+            "observations": dict(cleanup.get("observations") or {}),
+            "observed_from": list(cleanup.get("observed_from") or [])}
+
+
+def _cleanup_failures(cleanup: Mapping) -> tuple[str, ...]:
+    from term1_ai_worker.a2_seam_evidence import cleanup_failures
+    return cleanup_failures(cleanup)
 
 
 def _science_summary(worker_report: Mapping) -> dict:
@@ -686,22 +1210,39 @@ def main(argv: list[str] | None = None) -> int:
     import argparse
     from getpass import getpass
     parser = argparse.ArgumentParser(prog="a2_seam_native_runner")
-    parser.add_argument("--workspace", required=True, type=Path)
-    parser.add_argument("--custodian", required=True)
-    parser.add_argument("--worker", required=True)
-    parser.add_argument("--python", required=True, type=Path)
+    parser.add_argument("--workspace", type=Path)
+    parser.add_argument("--custodian")
+    parser.add_argument("--worker-account")
+    parser.add_argument("--python", type=Path)
+    # B02: the SAME file is the staged worker entry. ``--worker`` runs the worker leg
+    # and nothing else -- no operator arguments, no password prompt, no custodian code
+    # path -- so the isolated process can only ever execute the reviewed candidate.
+    parser.add_argument("--worker", action="store_true")
+    parser.add_argument("--spec-file", type=Path)
+    parser.add_argument("--report-file", type=Path)
     arguments = parser.parse_args(argv)
+    if not arguments.worker:
+        missing = [name for name in ("workspace", "custodian", "worker_account",
+                                     "python") if getattr(arguments, name) is None]
+        if missing:
+            parser.error("missing required arguments: " + ", ".join(
+                "--" + name.replace("_", "-") for name in missing))
+    if arguments.worker:
+        if arguments.spec_file is None or arguments.report_file is None:
+            print(json.dumps({"status": "REFUSED", "code": "worker_arguments_absent"}))
+            return 3
+        return worker_entry(arguments.spec_file, arguments.report_file)
     try:
         _require_windows()
     except Exception as error:                      # noqa: BLE001
         print(json.dumps({"status": "REFUSED",
                           "code": getattr(error, "code", "windows_required")}))
         return 2
-    password = getpass(f"password for {arguments.worker}: ")
+    password = getpass(f"password for {arguments.worker_account}: ")
     buffer = ctypes.create_unicode_buffer(password)
     try:
         pair = AccountPair(custodian_account=arguments.custodian,
-                           worker_account=arguments.worker,
+                           worker_account=arguments.worker_account,
                            python_exe=arguments.python,
                            workspace=arguments.workspace)
         result = run_fabricated_native_verification(

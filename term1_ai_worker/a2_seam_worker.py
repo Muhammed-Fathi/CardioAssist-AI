@@ -513,13 +513,18 @@ def run_worker(brief: WorkerBrief) -> dict:
         revoked_authorization_ids=tuple(brief.revoked_authorization_ids),
         consumed_authorization_ids=tuple(brief.consumed_authorization_ids))
     token.assert_bound_to(seal=seal)
-    # Central §3: a supplied grant plus a prior state snapshot is NOT enough. The
-    # custodian must have durably RESERVED this exact grant before execution.
+    # B03: a supplied grant plus a prior state snapshot is NOT enough. The custodian
+    # must have durably RESERVED this exact grant, and the receipt must come from a
+    # keyed, state-bound reservation. The worker holds NO authority key, so it
+    # verifies everything a receipt can prove without it (exact reservation, the
+    # recorded durable state, the receipt key identity) and cannot mint one. The
+    # custodian proves the MAC before it issues evidence.
     from term1_ai_worker.a2_seam_trust import ConsumptionState
-    ConsumptionState.verify_reservation_proof(
+    receipt = ConsumptionState.verify_reservation_proof(
         brief.reservation_proof,
         authorization_id=token.authorization_id,
-        high_water_seq=token.high_water_seq)
+        high_water_seq=token.high_water_seq,
+        authority_key=None)
 
     runtime = measure_runtime()
     from term1_ai_worker.producer_compatibility import CANDIDATE_PINS
@@ -543,6 +548,8 @@ def run_worker(brief: WorkerBrief) -> dict:
         raise WorkerRefusal(REFUSAL_TWO_DESERIALIZATIONS)
 
     controls = scientific_controls(science)
+    controls["reservation_receipt_verified"] = (
+        receipt.get("reservation_verified") is True)
     controls.update({
         "single_deserialization": trace.deserializations == 1,
         "single_loader_invocation": trace.loader_invocations == 1,
