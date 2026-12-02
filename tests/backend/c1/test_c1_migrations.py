@@ -47,7 +47,7 @@ C2_DOCUMENT_TABLES = {
     "assessment_document",
     "document_inflight_operation",
 }
-# Only C3-owned tables remain beyond the integrated 20261128_08 head.
+# Only C3-owned tables remain beyond the integrated 20261201_09 head.
 LATER_STAGE_TABLES = {
     "assessment_review",
     "follow_up_message",
@@ -63,6 +63,7 @@ REVISION_ORDER = [
     "20261126_06",
     "20261128_07",
     "20261128_08",
+    "20261201_09",
 ]
 
 
@@ -75,7 +76,7 @@ def _tables(url: str) -> set[str]:
 
 
 def test_migration_head_graph_is_the_integrated_06_to_08_chain(migrated_url):
-    assert _expected_migration_heads() == ("20261128_08",)
+    assert _expected_migration_heads() == ("20261201_09",)
     config = alembic_config(migrated_url)
     from alembic.script import ScriptDirectory
 
@@ -134,16 +135,7 @@ def test_referenced_tables_are_created_before_dependents():
         declared[revision.revision] = set(
             re.findall(r'op\.create_table\(\s*\n?\s*"([a-z_]+)"', source)
         )
-    order = [
-        "20261017_01",
-        "20261126_02",
-        "20261126_03",
-        "20261126_04",
-        "20261126_05",
-        "20261126_06",
-        "20261128_07",
-        "20261128_08",
-    ]
+    order = list(REVISION_ORDER)
     assert list(declared) == list(reversed(order)) or set(declared) == set(order)
     seen: set[str] = set()
     for revision in order:
@@ -480,7 +472,7 @@ def test_startup_verification_is_read_only(migrated_url):
     finally:
         database.dispose()
     # No repair happened: alembic head and table inventory are unchanged.
-    assert _expected_migration_heads() == ("20261128_08",)
+    assert _expected_migration_heads() == ("20261201_09",)
     assert C1_TABLES <= _tables(migrated_url)
 
 
@@ -550,8 +542,8 @@ def test_bound_c1_downgrade_refused_before_ddl_preserves_all_state(
     assert len(before[1]["identity_key_check"]) == 3
     assert before[1]["durable_idempotency"]
     assert before[1]["patient_profile"]
-    assert before[1]["alembic_version"] == [("20261128_08",)]
-    with pytest.raises(RuntimeError, match="C2 document downgrade refused: persisted state is present"):
+    assert before[1]["alembic_version"] == [("20261201_09",)]
+    with pytest.raises(RuntimeError, match="downgrade refused: persisted state is present"):
         downgrade(migrated_url, "20261126_05")
     # The entire schema and every durable row must be untouched, including
     # Alembic metadata and the security binding; no temporary tables remain.
@@ -567,13 +559,13 @@ def test_admin_only_c1_state_also_refuses_downgrade(app, client, migrated_url):
     from tests.backend.c1.conftest import bootstrap_admin
 
     bootstrap_admin(app)
-    with pytest.raises(RuntimeError, match="C2 document downgrade refused: persisted state is present"):
+    with pytest.raises(RuntimeError, match="downgrade refused: persisted state is present"):
         downgrade(migrated_url, "20261017_01")
     db = Database(migrated_url)
     try:
         db.verify_schema()
         with db.engine.connect() as connection:
             assert connection.execute(text("SELECT COUNT(*) FROM user_account")).scalar_one() == 1
-            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261128_08"
+            assert connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "20261201_09"
     finally:
         db.dispose()

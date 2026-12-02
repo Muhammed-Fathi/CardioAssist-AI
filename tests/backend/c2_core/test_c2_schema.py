@@ -140,4 +140,4 @@ def test_c2_trigger_failures_never_modify_the_database(migrated_database_url):
     with create_engine(migrated_database_url).connect() as connection:
         assert connection.execute(
             text("SELECT version_num FROM alembic_version")
-        ).scalar_one() == "20261128_08"
+        ).scalar_one() == "20261201_09"

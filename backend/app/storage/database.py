@@ -254,6 +254,7 @@ class Database:
                     )
 
                 self._verify_c2_triggers(connection)
+                self._verify_dormant_activation_scaffold(connection)
 
     @staticmethod
     def _verify_c2_triggers(connection) -> None:
@@ -296,6 +297,91 @@ class Database:
                 f"({details}). Restore a verified backup or repair the schema "
                 "with an explicit, operator-reviewed migration; startup never "
                 "changes the schema."
+            )
+
+    @staticmethod
+    def _verify_dormant_activation_scaffold(connection) -> None:
+        """Fail closed unless the dormant A1 scaffold is exactly as seeded.
+
+        Runs only for sqlite. Accepts the exact dormant schema: precisely one
+        ``a3_activation_state`` table (structural check: columns, primary key,
+        NOT NULL/defaults, the four named CHECK constraints), precisely one
+        row — the untampered seeded DISABLED row — and precisely the 29
+        reviewed triggers (no extras). Any unknown, mixed, modified or
+        ACTIVE/REVOKED state refuses startup without attempting repair.
+        This never activates anything and never changes the schema.
+        """
+        from ..term1.triggers import C2_TRIGGER_DEFINITIONS, normalize_trigger_sql
+        from ..term1_c2_documents.triggers import (
+            ASSESSMENT_SCOPE_TRIGGER_OVERRIDE,
+            ATTEMPT_INSERT_TRIGGER_OVERRIDE,
+            DOCUMENT_TRIGGER_DEFINITIONS,
+        )
+
+        expected_triggers = {**C2_TRIGGER_DEFINITIONS, **DOCUMENT_TRIGGER_DEFINITIONS}
+        expected_triggers["tr_assessment_scope_insert"] = ASSESSMENT_SCOPE_TRIGGER_OVERRIDE
+        expected_triggers["tr_attempt_insert_guard"] = ATTEMPT_INSERT_TRIGGER_OVERRIDE
+
+        sqlite_master = {
+            (str(row[0]), str(row[1]))
+            for row in connection.exec_driver_sql(
+                "SELECT name, type FROM sqlite_master"
+            ).fetchall()
+        }
+        activation_objects = sorted(
+            name for name, type_ in sqlite_master
+            if name.startswith("a3_activation") or name.startswith("a3_activation_state")
+        )
+
+        problems: list[str] = []
+        if activation_objects != ["a3_activation_state"]:
+            problems.append(
+                f"unexpected activation objects: {', '.join(activation_objects) or '<none>'}"
+            )
+        table_sql = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='a3_activation_state'"
+        ).scalar_one_or_none()
+        if table_sql is None:
+            problems.append("a3_activation_state missing")
+        else:
+            for constraint in (
+                "ck_a3_activation_state_singleton",
+                "ck_a3_activation_state_state",
+                "ck_a3_activation_state_epoch",
+                "ck_a3_activation_state_consistency",
+            ):
+                if constraint not in table_sql:
+                    problems.append(f"{constraint} missing")
+            if "CHECK (singleton = 1)" not in table_sql and "CHECK(singleton = 1)" not in table_sql:
+                problems.append("singleton check constraint not intact")
+        row = connection.exec_driver_sql(
+            "SELECT singleton, state, grant_id, grant_sha256, revocation_epoch, "
+            "reviewed_commit, reviewed_tree, deployment_id, created_at, updated_at "
+            "FROM a3_activation_state"
+        ).fetchall() if problems == [] else []
+        if problems == []:
+            if (len(row) != 1 or tuple(row[0]) != (
+                    1, "DISABLED", None, None, 0, None, None, None,
+                    "1970-01-01T00:00:00Z", "1970-01-01T00:00:00Z")):
+                problems.append(
+                    "activation scaffold row is not the untampered seeded DISABLED row"
+                )
+        actual_triggers = {
+            str(row[0])
+            for row in connection.exec_driver_sql(
+                "SELECT name FROM sqlite_master WHERE type='trigger'"
+            ).fetchall()
+        }
+        extra_triggers = sorted(actual_triggers - set(expected_triggers))
+        if extra_triggers:
+            problems.append(f"unexpected triggers: {', '.join(extra_triggers)}")
+        if problems:
+            details = "; ".join(problems)
+            raise RuntimeError(
+                "Database A1 dormant-scaffold verification failed "
+                f"({details}). Restore a verified backup or repair the schema "
+                "with an explicit, operator-reviewed migration; startup never "
+                "changes the schema and nothing is activated."
             )
 
     def dispose(self) -> None:

@@ -288,8 +288,9 @@ def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(databa
     engine = create_engine(database_url)
     try:
         inspector = inspect(engine)
-        # Legacy three tables, exact C1 inventory, five 07 core tables, and
-        # six 08 document/OCR tables; no C3 table.
+        # Legacy three tables, exact C1 inventory, five 07 core tables,
+        # six 08 document/OCR tables, and the single dormant A1 scaffold table;
+        # no C3 table.
         assert set(inspector.get_table_names()) == {
             "alembic_version",
             "monitoring_observation",
@@ -322,6 +323,7 @@ def test_fresh_migration_creates_expected_tables_indexes_and_foreign_keys(databa
             "extraction_event",
             "assessment_document",
             "document_inflight_operation",
+            "a3_activation_state",
         }
         assert {item["name"] for item in inspector.get_indexes("monitoring_observation")} == {
             "ix_monitoring_observation_public_id",
