@@ -52,6 +52,7 @@ REFUSAL_REVIEW_CONFLICT = "review_record_conflict"
 REFUSAL_REVIEW_UNVERIFIED = "review_record_unverified"
 REFUSAL_REVIEW_ANCHOR_ABSENT = "review_trust_anchor_absent"
 REFUSAL_GENUINE_ISSUANCE_CLOSED = "genuine_issuance_authority_not_provisioned"
+REFUSAL_PROVENANCE_NOT_CONSTRUCTIBLE = "authority_provenance_not_constructible"
 
 #: Controls that must all be exactly true before any envelope is produced.
 REQUIRED_CONTROLS = (
@@ -71,29 +72,6 @@ class EvidenceRefusal(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
-
-
-@dataclass(frozen=True, slots=True)
-class AuthorityProvenance:
-    """Where the signing authorities came from. Configured, never caller-declared.
-
-    ``test_only`` is true when the boundary was built from authorities generated
-    for this session. A genuine (non-test) boundary cannot be constructed by this
-    candidate at all without ``genuine_authority_ratified=True``, which is set only
-    by the separately ratified provisioning step that does not exist yet.
-    """
-
-    test_only: bool
-    host_is_native_windows: bool
-    review_anchor: Any = None
-    genuine_authority_ratified: bool = False
-
-    def evidence_domain(self, *, custody: str) -> str:
-        if (self.genuine_authority_ratified and not self.test_only
-                and self.host_is_native_windows
-                and custody == "NATIVE_HANDLE_PINNED"):
-            return GENUINE_DOMAIN
-        return FABRICATED_DOMAIN
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,26 +100,101 @@ FABRICATED_DOMAIN = "term1.a2.fabricated-test-evidence/v1"
 GENUINE_DOMAIN = "term1.a2.empirical-evidence/v1"
 
 
-#: Required controls. Every one must be *measured*, not declared (C05).
-REQUIRED_CONTROLS = (
-    "single_deserialization", "single_loader_invocation", "no_pathname_fallback",
-    "fixture_inventory_complete", "repeatability_passed", "exact_coalition_count",
-    "additivity_passed", "calibration_check_passed", "shap_sum_check_passed",
-    "lime_policy_passed", "research_only_eligibility",
-    "discrepancy_within_tolerance", "scientific_requested",
-    "authorization_verified_inside_worker", "runtime_measured_inside_worker",
-    "worker_identity_continuous", "cleanup_verified", "refusal_controls_passed",
-)
-CLEANUP_KEYS = ("files_written", "processes_left", "buffers_released",
-                "database_opened")
-#: Controls that no fabricated run can truthfully satisfy.
-NATIVE_ONLY_CONTROLS = ("windows_custody_verified",)
+AUTHORITY_ROOT_FABRICATED = "FABRICATED_TEST_ROOT"
+AUTHORITY_ROOT_GENUINE = "GENUINE_OPERATIONAL_ROOT"
+
+#: Registered genuine authority roots. Empty by construction: the genuine
+#: operational root does not exist in this candidate, so no caller, flag or
+#: environment setting can create one. Provisioning it is a separate, ratified step.
+_GENUINE_ROOTS: frozenset[str] = frozenset()
 
 
-class EvidenceRefusal(Exception):
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
+def register_genuine_root(root_digest: str) -> None:  # pragma: no cover - deliberate
+    """Refuse. Kept as an explicit, failing symbol rather than a missing one.
+
+    Genuine authority provisioning is out of scope for this assignment; making the
+    attempt fail loudly is safer than leaving callers to invent a flag.
+    """
+    raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+
+
+#: Module-private construction seals: one fresh sentinel per issued provenance,
+#: each registered against the EXACT authority root it was minted for. Object
+#: identity cannot be reproduced outside this module, and ``dataclasses.replace``
+#: cannot retarget a seal: the root it copies travels with the seal it copies, so a
+#: rewritten root refuses instead of laundering a fabricated authority into a
+#: genuine one.
+_AUTHORITY_SEALS: dict[int, str] = {}
+
+
+def _mint_seal(authority_root: str) -> object:
+    seal = object()
+    _AUTHORITY_SEALS[id(seal)] = authority_root
+    return seal
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorityProvenance:
+    """Where the signing authorities came from — established, not declared.
+
+    Central §3: ``AuthorityProvenance`` was directly caller-constructible, so a
+    caller could flip a ratification flag and launder a test authority into a
+    genuine one. It is now constructible ONLY through the two factories below:
+
+    * :meth:`fabricated` — always a fabricated root;
+    * :meth:`genuine` — requires the digest of a **registered** genuine root, and
+      the registry is empty, so it always refuses today.
+
+    ``review_anchor`` is the accepted public key used to verify the independent
+    review signature; it is part of the genuine path's trust, not a label.
+    """
+
+    authority_root: str
+    host_is_native_windows: bool
+    review_anchor: Any = None
+    _seal: Any = None
+
+    def __post_init__(self) -> None:
+        # §3: the seal is a per-process SENTINEL, not a published string. A string
+        # constant would be reusable -- ``dataclasses.replace`` on a fabricated
+        # provenance with the token and ``authority_root`` swapped would mint a
+        # genuine domain. Only this module can produce the object identity.
+        if _AUTHORITY_SEALS.get(id(self._seal)) != self.authority_root:
+            raise EvidenceRefusal(REFUSAL_PROVENANCE_NOT_CONSTRUCTIBLE)
+        if self.authority_root not in (AUTHORITY_ROOT_FABRICATED,
+                                       AUTHORITY_ROOT_GENUINE):
+            raise EvidenceRefusal(REFUSAL_PROVENANCE_NOT_CONSTRUCTIBLE)
+
+    @staticmethod
+    def fabricated(*, host_is_native_windows: bool = False,
+                   review_anchor: Any = None) -> "AuthorityProvenance":
+        return AuthorityProvenance(
+            authority_root=AUTHORITY_ROOT_FABRICATED,
+            host_is_native_windows=host_is_native_windows,
+            review_anchor=review_anchor,
+            _seal=_mint_seal(AUTHORITY_ROOT_FABRICATED))
+
+    @staticmethod
+    def genuine(*, root_digest: str, host_is_native_windows: bool,
+                review_anchor: Any) -> "AuthorityProvenance":
+        if root_digest not in _GENUINE_ROOTS:
+            raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+        return AuthorityProvenance(
+            authority_root=AUTHORITY_ROOT_GENUINE,
+            host_is_native_windows=bool(host_is_native_windows),
+            review_anchor=review_anchor,
+            _seal=_mint_seal(AUTHORITY_ROOT_GENUINE))  # pragma: no cover
+
+    @property
+    def test_only(self) -> bool:
+        return self.authority_root == AUTHORITY_ROOT_FABRICATED
+
+    def evidence_domain(self, *, custody: str) -> str:
+        if (self.authority_root == AUTHORITY_ROOT_GENUINE
+                and self.host_is_native_windows
+                and custody == "NATIVE_HANDLE_PINNED"):
+            return GENUINE_DOMAIN
+        return FABRICATED_DOMAIN
 
 
 def _cleanup_ok(cleanup: Mapping) -> bool:
@@ -157,8 +210,9 @@ def _cleanup_ok(cleanup: Mapping) -> bool:
 def collect_controls(*, worker_report: Mapping, cleanup: Mapping) -> dict:
     """Fold the worker's MEASURED controls with measured cleanup (C05).
 
-    Nothing is asserted on the caller's word: the worker's refusal-control result
-    and identity continuity must be present in its own report.
+    Nothing is accepted on the caller's word: the worker's own refusal-control
+    result and identity continuity must be present in its report, and cleanup must
+    be the measured cleanup structure rather than a caller-authored dict.
     """
     controls = dict(worker_report.get("controls") or {})
     authorization = worker_report.get("authorization") or {}
@@ -181,6 +235,11 @@ def missing_controls(controls: Mapping) -> tuple[str, ...]:
                  if controls.get(name) is not True)
 
 
+#: Controls that no fabricated run can truthfully satisfy. They are required in
+#: addition to REQUIRED_CONTROLS before anything may reach the genuine domain.
+NATIVE_ONLY_CONTROLS = ("windows_custody_verified",)
+
+
 def required_native_controls(controls: Mapping, *, custody: str) -> tuple[str, ...]:
     missing = list(missing_controls(controls))
     if custody != "NATIVE_HANDLE_PINNED":
@@ -189,10 +248,6 @@ def required_native_controls(controls: Mapping, *, custody: str) -> tuple[str, .
         missing.extend(NATIVE_ONLY_CONTROLS)
     return tuple(dict.fromkeys(missing))
 
-
-# --------------------------------------------------------------------------- #
-# C02: AuthorityProvenance replaces caller-declared classification
-# --------------------------------------------------------------------------- #
 
 def classify(*, provenance: AuthorityProvenance, custody: str) -> dict:
     """Classification is DERIVED, and the reason is returned for audit."""
@@ -203,10 +258,10 @@ def classify(*, provenance: AuthorityProvenance, custody: str) -> dict:
                                else EVIDENCE_CLASS_FABRICATED),
             "issuable_as_genuine": domain == GENUINE_DOMAIN,
             "derived_from": {
+                "authority_root": provenance.authority_root,
                 "test_only_authorities": provenance.test_only,
                 "native_host": provenance.host_is_native_windows,
-                "custody": custody,
-                "genuine_authority_ratified": provenance.genuine_authority_ratified}}
+                "custody": custody}}
 
 
 # --------------------------------------------------------------------------- #
@@ -314,9 +369,9 @@ def issue_envelope(*, worker_report: Mapping, cleanup: Mapping,
     record, classification = build_evidence_record(
         worker_report=worker_report, cleanup=cleanup, context=context,
         provenance=provenance, custody=custody, signed_review=signed_review)
-    if domain == GENUINE_DOMAIN and not provenance.genuine_authority_ratified:
-        # Structurally unreachable today: genuine issuance needs separately
-        # ratified and provisioned authority, which this candidate does not create.
+    if domain == GENUINE_DOMAIN:      # pragma: no cover - unreachable today
+        # Genuine issuance needs a registered operational root, which does not
+        # exist in this candidate. Not a flag: a registry entry.
         raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
 
     payload = {

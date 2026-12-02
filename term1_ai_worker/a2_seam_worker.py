@@ -128,6 +128,7 @@ class WorkerBrief:
     revoked_authorization_ids: tuple[str, ...] = ()
     consumed_authorization_ids: tuple[str, ...] = ()
     scientific: bool = True
+    reservation_proof: Mapping | None = None
 
     def __post_init__(self) -> None:
         if type(self.captured) is not dict or not self.captured:
@@ -140,6 +141,8 @@ class WorkerBrief:
         object.__setattr__(self, "captured", dict(self.captured))
         object.__setattr__(self, "grant", dict(self.grant))
         object.__setattr__(self, "trust_anchors", dict(self.trust_anchors))
+        if self.reservation_proof is not None:
+            object.__setattr__(self, "reservation_proof", dict(self.reservation_proof))
         if self.lane not in (LANE_SYNTHETIC_FIXTURE, LANE_HISTORICAL,
                              LANE_CONTEMPORARY_EMPIRICAL):
             raise WorkerRefusal(REFUSAL_BRIEF_MALFORMED)
@@ -510,6 +513,13 @@ def run_worker(brief: WorkerBrief) -> dict:
         revoked_authorization_ids=tuple(brief.revoked_authorization_ids),
         consumed_authorization_ids=tuple(brief.consumed_authorization_ids))
     token.assert_bound_to(seal=seal)
+    # Central §3: a supplied grant plus a prior state snapshot is NOT enough. The
+    # custodian must have durably RESERVED this exact grant before execution.
+    from term1_ai_worker.a2_seam_trust import ConsumptionState
+    ConsumptionState.verify_reservation_proof(
+        brief.reservation_proof,
+        authorization_id=token.authorization_id,
+        high_water_seq=token.high_water_seq)
 
     runtime = measure_runtime()
     from term1_ai_worker.producer_compatibility import CANDIDATE_PINS

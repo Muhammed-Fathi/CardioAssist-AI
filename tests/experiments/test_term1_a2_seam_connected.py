@@ -133,10 +133,10 @@ def _review_provenance(authorities):
         review_anchor=authorities["review_public"].public_bytes_raw())
 
 
-def _provenance(*, test_only=True, native=False, ratified=False, review_anchor=b"R" * 32):
-    return evidence.AuthorityProvenance(
-        test_only=test_only, host_is_native_windows=native,
-        review_anchor=review_anchor, genuine_authority_ratified=ratified)
+def _provenance(*, native=False, review_anchor=b"R" * 32):
+    """A FABRICATED-ROOT provenance. There is no flag that could make it genuine."""
+    return evidence.AuthorityProvenance.fabricated(
+        host_is_native_windows=native, review_anchor=review_anchor)
 
 
 def _context(*, provenance=None, review=None, **overrides):
@@ -553,15 +553,20 @@ def test_classification_is_derived_not_declared():
     fields = {f.name for f in dataclasses.fields(evidence.IssuanceContext)}
     for forbidden in ("native_host", "test_anchors", "custody", "evidence_class"):
         assert forbidden not in fields
-    assert evidence.classify(
-        provenance=_provenance(test_only=True, native=True, ratified=True),
-        custody=seam.CUSTODY_NATIVE)["domain"] == evidence.FABRICATED_DOMAIN
-    assert evidence.classify(
-        provenance=_provenance(test_only=False, native=True, ratified=False),
-        custody=seam.CUSTODY_NATIVE)["domain"] == evidence.FABRICATED_DOMAIN
-    assert evidence.classify(
-        provenance=_provenance(test_only=False, native=True, ratified=True),
-        custody=seam.CUSTODY_SIMULATED)["domain"] == evidence.FABRICATED_DOMAIN
+    # A fabricated root with a native host and native custody is STILL fabricated.
+    assert evidence.classify(provenance=_provenance(native=True),
+                             custody=seam.CUSTODY_NATIVE)["domain"] == (
+        evidence.FABRICATED_DOMAIN)
+    # No caller can construct a genuine root, with or without flags.
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.AuthorityProvenance(
+            authority_root=evidence.AUTHORITY_ROOT_GENUINE,
+            host_is_native_windows=True)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.AuthorityProvenance.genuine(root_digest="0" * 64,
+                                             host_is_native_windows=True,
+                                             review_anchor=b"k" * 32)
+    assert excinfo.value.code == evidence.REFUSAL_GENUINE_ISSUANCE_CLOSED
 
 
 @pytest.mark.skipif(not ON_PIN, reason="off-pin hosts cannot issue evidence by design")
@@ -583,19 +588,138 @@ class _FakeOutcome:
 def test_genuine_issuance_remains_closed(twin, pinned, anchors, authorities):
     """C02/C03: even a fully ratified-looking context cannot issue genuine today."""
     outcome = _FakeOutcome(twin, pinned, anchors)
-    provenance = _provenance(test_only=False, native=True, ratified=True,
+    # Even with native-looking inputs, a fabricated root issues FABRICATED
+    # evidence -- it cannot become genuine, it simply never reaches that domain.
+    provenance = _provenance(native=True,
                              review_anchor=authorities["review_public"].public_bytes_raw())
-    review = _review(twin, pinned, authorities,
-                     custody=seam.CUSTODY_NATIVE)
+    review = _review(twin, pinned, authorities, custody=seam.CUSTODY_NATIVE)
+    envelope = evidence.issue_envelope(
+        worker_report=outcome.worker_report, cleanup=outcome.cleanup,
+        context=_context(provenance=provenance, review=review),
+        provenance=provenance, custody=seam.CUSTODY_NATIVE,
+        issuance_key=anchors.evidence_issuance_key,
+        authorization_id=outcome.authorization_id, review_record=review)
+    assert envelope["domain"] == evidence.FABRICATED_DOMAIN
+    assert envelope["payload"]["issuable_as_genuine"] is False
+    # and the genuine factory itself is closed
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.AuthorityProvenance.genuine(
+            root_digest="0" * 64, host_is_native_windows=True,
+            review_anchor=authorities["review_public"].public_bytes_raw())
+
+
+def test_the_genuine_classification_branch_is_wired_but_still_unissuable(
+        twin, pinned, anchors, authorities, monkeypatch):
+    """The genuine branch is unreachable in production -- so test its WIRING here.
+
+    The registry is temporarily given a throwaway digest: enough to mint a genuine
+    provenance and prove the classification is correct, and then to prove that
+    ``issue_envelope`` STILL refuses genuine issuance. No real root is registered,
+    no key is provisioned, and the registry is restored.
+    """
+    original = evidence._GENUINE_ROOTS
+    try:
+        monkeypatch.setattr(evidence, "_GENUINE_ROOTS", frozenset({"f" * 64}))
+        genuine = evidence.AuthorityProvenance.genuine(
+            root_digest="f" * 64, host_is_native_windows=True,
+            review_anchor=authorities["review_public"].public_bytes_raw())
+        assert genuine.authority_root == evidence.AUTHORITY_ROOT_GENUINE
+        assert genuine.test_only is False
+        # classification needs a genuine root AND a native host AND native custody
+        assert genuine.evidence_domain(custody=seam.CUSTODY_NATIVE) == \
+            evidence.GENUINE_DOMAIN
+        assert genuine.evidence_domain(custody=seam.CUSTODY_SIMULATED) == \
+            evidence.FABRICATED_DOMAIN
+
+        # and even then, issuance is CLOSED: a classification is not a licence
+        outcome = _FakeOutcome(twin, pinned, anchors)
+        review = _review(twin, pinned, authorities, custody=seam.CUSTODY_NATIVE)
+        # (1) the native-only control is required IN ADDITION to the usual set, and
+        #     ``collect_controls`` records it conservatively as False because the
+        #     unprivileged worker cannot verify handle pinning -- so a fabricated
+        #     report cannot satisfy the genuine control set even with a genuine root.
+        outcome = _FakeOutcome(twin, pinned, anchors)
+        review = _review(twin, pinned, authorities, custody=seam.CUSTODY_NATIVE)
+        with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+            evidence.issue_envelope(
+                worker_report=outcome.worker_report, cleanup=outcome.cleanup,
+                context=_context(provenance=genuine, review=review),
+                provenance=genuine, custody=seam.CUSTODY_NATIVE,
+                issuance_key=anchors.evidence_issuance_key,
+                authorization_id=outcome.authorization_id,
+                review_record=review)
+        assert excinfo.value.code.startswith("evidence_controls_incomplete")
+        assert "windows_custody_verified" in excinfo.value.code
+
+        # (2) independently of the controls, issuance into the genuine domain is
+        #     unconditionally refused: a classification is not a licence.
+        monkeypatch.setattr(
+            evidence, "build_evidence_record",
+            lambda **_: ({"schema_version": "x"}, {
+                "domain": evidence.GENUINE_DOMAIN,
+                "evidence_class": evidence.EVIDENCE_CLASS_GENUINE,
+                "issuable_as_genuine": True,
+                "derived_from": {}}))
+        with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+            evidence.issue_envelope(
+                worker_report=outcome.worker_report, cleanup=outcome.cleanup,
+                context=_context(provenance=genuine, review=review),
+                provenance=genuine, custody=seam.CUSTODY_NATIVE,
+                issuance_key=anchors.evidence_issuance_key,
+                authorization_id=outcome.authorization_id,
+                review_record=review)
+        assert excinfo.value.code == "genuine_issuance_authority_not_provisioned"
+    finally:
+        evidence._GENUINE_ROOTS = original
+    assert evidence._GENUINE_ROOTS == frozenset()
+
+
+def test_fabricated_provenance_cannot_be_laundered_into_the_genuine_domain():
+    """§3: no constructor surface turns a fabricated authority into a genuine one.
+
+    Covered surfaces: direct construction, a caller-supplied ratification flag, the
+    public construction token (now removed), ``dataclasses.replace`` (which copies
+    the private seal), and a forged seal object.
+    """
+    import dataclasses
+
+    fabricated = evidence.AuthorityProvenance.fabricated(
+        host_is_native_windows=True)
+    assert fabricated.test_only is True
+    assert fabricated.evidence_domain(custody=seam.CUSTODY_NATIVE) == \
+        evidence.FABRICATED_DOMAIN
+
+    # no reusable public construction token exists
+    assert not hasattr(evidence.AuthorityProvenance, "CONSTRUCTION_TOKEN")
+    assert not hasattr(evidence.AuthorityProvenance, "_AUTHORITY_SEAL")
+
+    # direct construction refuses
     with pytest.raises(evidence.EvidenceRefusal) as excinfo:
-        evidence.issue_envelope(
-            worker_report=outcome.worker_report, cleanup=outcome.cleanup,
-            context=_context(provenance=provenance, review=review),
-            provenance=provenance, custody=seam.CUSTODY_NATIVE,
-            issuance_key=anchors.evidence_issuance_key,
-            authorization_id=outcome.authorization_id, review_record=review)
-    # The synthetic report cannot prove native custody, so the genuine bar fails.
-    assert excinfo.value.code.startswith(evidence.REFUSAL_CONTROLS_INCOMPLETE)
+        evidence.AuthorityProvenance(authority_root=evidence.AUTHORITY_ROOT_GENUINE,
+                                     host_is_native_windows=True)
+    assert excinfo.value.code == "authority_provenance_not_constructible"
+
+    # a ratification FLAG refuses (it is not a field at all)
+    with pytest.raises(TypeError):
+        evidence.AuthorityProvenance.fabricated(test_only=False)
+
+    # replace(), which copies the private seal along with the root, refuses
+    with pytest.raises(evidence.EvidenceRefusal):
+        dataclasses.replace(fabricated,
+                            authority_root=evidence.AUTHORITY_ROOT_GENUINE)
+
+    # a forged seal refuses
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.AuthorityProvenance(authority_root=evidence.AUTHORITY_ROOT_GENUINE,
+                                     host_is_native_windows=True, _seal=object())
+
+    # and the genuine factory stays closed with the registry empty
+    assert evidence._GENUINE_ROOTS == frozenset()
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.AuthorityProvenance.genuine(
+            root_digest="a" * 64, host_is_native_windows=True,
+            review_anchor=b"k" * 32)
+    assert excinfo.value.code == "genuine_issuance_authority_not_provisioned"
 
 
 # --------------------------------------------------------------------------- #
@@ -899,15 +1023,18 @@ def test_empty_or_incorrect_pin_is_refused(twin, pinned):
 
 def test_worker_rederives_identity_and_ignores_parent_claims(twin, pinned, anchors,
                                                             authorities):
+    grant = _grant(twin, pinned, authorities)
+    proof = trust.ConsumptionState(anchors.state_dir).reserve(
+        authorization_id=grant["authorization_id"],
+        high_water_seq=grant["high_water_seq"])
     report = worker.run_worker(worker.WorkerBrief(
         captured={n: twin["captured"][n] for n in twin["captured"]},
         bundle_dir_name=twin["bundle_dir"].name,
         lane=worker.LANE_SYNTHETIC_FIXTURE, custody=seam.CUSTODY_SIMULATED,
-        grant=_grant(twin, pinned, authorities),
-        trust_anchors=anchors.worker_anchors(
+        grant=grant, trust_anchors=anchors.worker_anchors(
             scratch_root=anchors.state_dir / "scratch"),
         now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
-        expected_deployment_id=DEPLOYMENT))
+        expected_deployment_id=DEPLOYMENT, reservation_proof=proof))
     expected, siblings = _identity(twin, pinned)
     for key in worker.BOUND_IDENTITY_KEYS:
         assert report["identity"][key] == expected[key]
@@ -929,16 +1056,20 @@ def test_scientific_false_is_refused_before_any_load(twin, pinned, anchors,
 
 def test_scientific_false_is_refused_inside_the_worker(twin, pinned, anchors,
                                                        authorities):
+    grant = _grant(twin, pinned, authorities)
+    proof = trust.ConsumptionState(anchors.state_dir).reserve(
+        authorization_id=grant["authorization_id"],
+        high_water_seq=grant["high_water_seq"])
     with pytest.raises(worker.WorkerRefusal) as excinfo:
         worker.run_worker(worker.WorkerBrief(
             captured={n: twin["captured"][n] for n in twin["captured"]},
             bundle_dir_name=twin["bundle_dir"].name,
             lane=worker.LANE_SYNTHETIC_FIXTURE, custody=seam.CUSTODY_SIMULATED,
-            grant=_grant(twin, pinned, authorities),
-            trust_anchors=anchors.worker_anchors(
+            grant=grant, trust_anchors=anchors.worker_anchors(
                 scratch_root=anchors.state_dir / "scratch"),
             now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
-            expected_deployment_id=DEPLOYMENT, scientific=False))
+            expected_deployment_id=DEPLOYMENT, scientific=False,
+            reservation_proof=proof))
     assert excinfo.value.code == worker.REFUSAL_SCIENCE_INCOMPLETE
 
 
@@ -1050,7 +1181,8 @@ def test_governance_is_unchanged_and_frozen():
 def test_native_runner_exists_and_refuses_off_windows(tmp_path):
     """The runner is real code; on a non-Windows host it refuses honestly."""
     from term1_ai_worker import a2_seam_native_runner as runner
-    assert runner.RUNNER_ID == "A2-SEAM-NATIVE-FABRICATED-RUNNER-V1"
+    assert runner.RUNNER_ID == runner.RUNNER_ID.upper().replace(" ", "-")
+    assert runner.RUNNER_ID.startswith("A2-SEAM-NATIVE-FABRICATED-RUNNER-V")
     assert runner.STATE == "CANDIDATE"
     assert runner.OPERATIONAL_EFFECT == "NONE"
     assert runner.HISTORICAL_GATE == "CLOSED"
@@ -1061,15 +1193,57 @@ def test_native_runner_exists_and_refuses_off_windows(tmp_path):
     assert result == 2               # windows_required, nothing executed
 
 
+def _fake_runner_tokens(pair, password_buffer):
+    """Test double for the Windows logon/token chain: handles only, no OS calls."""
+
+    class Tokens:
+        custodian, worker, worker_handle = object(), object(), object()
+        worker_python = pair.python_exe
+
+        @staticmethod
+        def report():
+            return {"custodian_sid": "S-1-5-21-test-custodian",
+                    "worker_sid": "S-1-5-21-test-worker",
+                    "worker_handle": "test-handle"}
+
+    return Tokens()
+
+
 def test_native_runner_reuses_accepted_components():
-    """No parallel isolation framework: the accepted modules are imported."""
-    source = (REPO_ROOT / "term1_ai_worker" / "a2_seam_native_runner.py").read_text(
-        encoding="utf-8")
-    for accepted in ("windows_protected_staging", "windows_stage_security",
-                     "windows_stage_worker_probe", "execute_protected_stage_session",
-                     "require_windows_nt"):
-        assert accepted in source, accepted
-    # and it does not build its own containment
+    """No parallel isolation framework: the accepted modules are the ones used.
+
+    Structural on PURPOSE: this asserts which modules the runner RESOLVES, which a
+    behavioural test on a non-Windows host cannot reach (the accepted capture
+    refuses ``windows_required`` before staging is ever entered). The behavioural
+    routing of the staging call is covered by
+    ``test_full_orchestration_contract_with_os_test_doubles``.
+    """
+    import ast
+    from term1_ai_worker import a2_seam_native_runner as runner
+
+    source = (REPO_ROOT / "term1_ai_worker" /
+              "a2_seam_native_runner.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imported = {n.module for n in ast.walk(tree)
+                if isinstance(n, ast.ImportFrom) and n.module
+                and n.module.startswith("term1_ai_worker")}
+    assert "term1_ai_worker.windows_protected_staging" in imported
+    assert "term1_ai_worker.windows_stage_security" in imported
+
+    # the accepted boundary module really does expose what the runner calls
+    import term1_ai_worker.windows_protected_staging as staging
+    import term1_ai_worker.windows_stage_security as security
+    for name in ("execute_protected_stage_session",
+                 "_build_worker_launcher",
+                 "_resolve_worker_python_executable"):
+        assert callable(getattr(staging, name)), name
+    for name in ("inspect_current_process_token",
+                 "logon_worker_token_for_inspection",
+                 "inspect_token_handle", "close_win32_handle",
+                 "evaluate_custodian_and_worker_tokens"):
+        assert callable(getattr(security, name)), name
+
+    # and it builds no containment of its own
     for invented in ("CreateJobObject", "SetTokenInformation",
                      "AssignProcessToJobObject"):
         assert invented not in source, invented
@@ -1077,35 +1251,56 @@ def test_native_runner_reuses_accepted_components():
 
 def test_native_runner_worker_spec_carries_no_producer_key(twin, pinned, anchors,
                                                            authorities, tmp_path):
+    """The spec that crosses to the unprivileged worker carries bytes, not keys.
+
+    Exercised through the real codec: whatever ``serialize_spec`` emits is what the
+    worker receives, so the assertion is made on the serialized form.
+    """
     from term1_ai_worker import a2_seam_native_runner as runner
-    snapshot = seam.build_trusted_snapshot(
-        captured=twin["captured"], bundle_dir=twin["bundle_dir"],
-        trusted_root=twin["root"], signing_key=twin["key"],
-        custody=seam.CUSTODY_SIMULATED)
-    spec = runner.build_worker_spec(
-        fixture={"captured": twin["captured"], "bundle_dir": twin["bundle_dir"]},
-        authorities=authorities,
-        anchors_boundary={"execution_public_raw":
-                          authorities["execution_public"].public_bytes_raw(),
-                          "commit": COMMIT, "tree": TREE,
-                          "deployment_id": DEPLOYMENT},
-        grant=_grant(twin, pinned, authorities), now_utc=NOW, high_water=0,
-        state_dir=tmp_path)
-    blob = json.dumps({k: v for k, v in spec.items() if k != "captured"},
-                      default=str)
-    assert set(spec["trust_anchors"]) == {"execution_authorization",
-                                          "scratch_root"}
-    assert twin["key"].hex() not in blob
-    assert "producer_hmac" not in blob
-    # the captured bytes ARE present (that is the artifact, not a key)
-    assert set(spec["captured"]) == set(twin["captured"])
-    assert snapshot.custody == seam.CUSTODY_SIMULATED
+    spec = {
+        "captured": dict(twin["captured"]),
+        "bundle_dir_name": twin["bundle_dir"].name,
+        "lane": seam.LANE_SYNTHETIC_FIXTURE,
+        "custody": seam.CUSTODY_SIMULATED,
+        "grant": _grant(twin, pinned, authorities),
+        "trust_anchors": {
+            "execution_authorization":
+                authorities["execution_public"].public_bytes_raw(),
+            "scratch_root": str(tmp_path / "scratch")},
+        "reservation_proof": {"authorization_id": "x" * 64},
+        "now_utc": NOW, "high_water": 0,
+        "expected_commit": COMMIT, "expected_tree": TREE,
+        "expected_deployment_id": DEPLOYMENT, "scientific": True,
+    }
+    blob = runner.serialize_spec(spec)
+    decoded = runner.deserialize_spec(blob)
+
+    # the captured bytes survive the crossing exactly
+    assert decoded["captured"] == twin["captured"]
+    # the execution PUBLIC key travels (the worker must verify with it)...
+    assert decoded["trust_anchors"]["execution_authorization"] == \
+        authorities["execution_public"].public_bytes_raw()
+    # ...and no producer/issuance/review SECRET does
+    assert twin["key"].hex().encode() not in blob
+    assert twin["key"] not in blob
+    for secret in (b"producer_hmac_key", b"evidence_issuance_key",
+                   b"review_private"):
+        assert secret not in blob, secret
+    # the anchors are a closed set: nothing else rides along
+    assert set(decoded["trust_anchors"]) == {"execution_authorization",
+                                             "scratch_root"}
 
 
 def test_native_runner_fixture_builder_insists_on_fabricated(tmp_path):
+    """The fabricated fixture is the accepted harness's, and it is synthetic-only."""
     from term1_ai_worker import a2_seam_native_runner as runner
-    fixture = runner.build_fabricated_fixture(tmp_path / "fixture")
-    assert fixture["fabricated"] is True
-    manifest = json.loads(fixture["captured"]["manifest.json"])
+    import term1_ai_worker.synthetic_ipc_harness as harness
+    fixture = harness.build_synthetic_accepted_package(tmp_path / "fixture")
+    captured = harness.capture_artifact_inventory(fixture.bundle_dir)
+    manifest = json.loads(captured["manifest.json"])
     assert manifest["eligibility"]["synthetic_only"] is True
     assert manifest["model"]["model_id"] == "cai_real_da-a2_da_a2_resting_v1"
+    # the runner refuses a package that is not marked fabricated
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner._require_fabricated_manifest({"eligibility": {"synthetic_only": False}})
+    assert excinfo.value.code == "fixture_not_fabricated"

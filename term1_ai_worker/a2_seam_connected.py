@@ -181,8 +181,8 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
 
     # 4b: DURABLE RESERVATION, exclusively locked, BEFORE any deserialization
     try:
-        state.reserve(authorization_id=authorization_id,
-                      high_water_seq=high_water_seq)
+        reservation_proof = state.reserve(
+            authorization_id=authorization_id, high_water_seq=high_water_seq)
     except trust.TrustRefusal as refusal:
         if refusal.code in ("authorization_already_consumed",
                             "authorization_revoked"):
@@ -207,6 +207,7 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
         revoked_authorization_ids=revoked,
         consumed_authorization_ids=consumed,
         scientific=scientific,
+        reservation_proof=reservation_proof,
     )
 
     # 5-8: isolated worker, measured runtime, one load, full science.

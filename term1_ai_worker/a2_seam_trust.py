@@ -171,13 +171,29 @@ class ReservationLock:
     lock file that is created with ``O_CREAT|O_EXCL`` and released in ``finally``.
     """
 
-    def __init__(self, path: Path, *, timeout: float = 30.0, stale_after: float = 120.0):
+    def __init__(self, path: Path, *, timeout: float = 30.0):
         self.path = Path(path)
         self.timeout = timeout
-        self.stale_after = stale_after
         self._handle = None
 
+    def _owner_is_dead(self) -> bool:
+        try:
+            raw = self.path.read_text(encoding="utf-8").strip()
+            pid = int(raw)
+        except (OSError, ValueError):
+            return False                      # unknown owner: assume alive
+        if pid <= 0 or pid == os.getpid():
+            return False
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except (PermissionError, OSError):
+            return False                      # exists but not ours: assume alive
+        return False
+
     def __enter__(self) -> "ReservationLock":
+        self.reclaimed = False
         deadline = time.monotonic() + self.timeout
         self.path.parent.mkdir(parents=True, exist_ok=True)
         while True:
@@ -187,14 +203,14 @@ class ReservationLock:
                 os.fsync(self._handle)
                 return self
             except FileExistsError:
-                # A lock left by a crashed process must not deadlock the boundary.
-                try:
-                    age = time.time() - self.path.stat().st_mtime
-                except OSError:
-                    age = 0.0
-                if age > self.stale_after:
+                # A lock is NEVER removed merely because it is old: its owner may
+                # still be alive and merely slow. It is only reclaimed when the
+                # recorded owner pid is provably gone, and even then the reclaim is
+                # recorded so the caller can see it happened.
+                if self._owner_is_dead():
                     try:
                         self.path.unlink()
+                        self.reclaimed = True
                     except OSError:
                         pass
                     continue
@@ -334,7 +350,49 @@ class ConsumptionState:
                 raise TrustRefusal(REFUSAL_STATE_REGRESSED)
             doc["reserved"].append(authorization_id)
             self._write(self.state_path, doc)
-            return {"reserved": authorization_id, "high_water": doc["high_water"]}
+            return self.reservation_proof(
+                authorization_id=authorization_id,
+                high_water_seq=high_water_seq)
+
+    def reservation_proof(self, *, authorization_id: str,
+                          high_water_seq: int) -> dict:
+        """A durable-reservation proof the WORKER can check (Central §3).
+
+        The worker must be able to tell "the custodian reserved this grant" from
+        "someone handed me a grant and a stale state snapshot". The proof carries
+        the reservation id and sequence plus a digest over both, and the worker
+        requires the brief's proof to match the grant it verified.
+        """
+        material = {"authorization_id": authorization_id,
+                    "high_water_seq": high_water_seq,
+                    "state_version": STATE_VERSION}
+        return {"reservation": material,
+                "digest": hashlib.sha256(
+                    b"cardioassist.term1.a2.reservation-proof/v1\x00"
+                    + _canonical(material)).hexdigest()}
+
+    @staticmethod
+    def verify_reservation_proof(proof: Mapping | None, *,
+                                 authorization_id: str,
+                                 high_water_seq: int) -> dict:
+        if not isinstance(proof, Mapping) or set(proof) != {"reservation", "digest"}:
+            raise TrustRefusal("reservation_proof_missing")
+        material = proof["reservation"]
+        if type(material) is not dict or set(material) != {
+                "authorization_id", "high_water_seq", "state_version"}:
+            raise TrustRefusal("reservation_proof_malformed")
+        if (material["authorization_id"] != authorization_id
+                or material["high_water_seq"] != high_water_seq
+                or material["state_version"] != STATE_VERSION):
+            raise TrustRefusal("reservation_proof_mismatch")
+        expected = hashlib.sha256(
+            b"cardioassist.term1.a2.reservation-proof/v1\x00"
+            + _canonical(material)).hexdigest()
+        if not hmac.compare_digest(expected, proof["digest"]):
+            raise TrustRefusal("reservation_proof_mismatch")
+        return {"reservation_verified": True,
+                "authorization_id": authorization_id,
+                "high_water_seq": high_water_seq}
 
     def commit(self, *, authorization_id: str, high_water_seq: int) -> dict:
         """Promote a reservation to consumed and advance the high-water mark."""
