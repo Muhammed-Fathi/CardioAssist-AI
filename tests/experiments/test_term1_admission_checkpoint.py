@@ -8,6 +8,7 @@ wrong reason. The production refusal in
 ``term1_ai_worker/verify_local_bundle.py::_read_key`` is untouched and is still
 exercised against a genuinely insecure key in the negative coverage below.
 """
+import sys
 from unittest.mock import Mock
 
 import pytest
@@ -142,36 +143,38 @@ def test_identity_mismatch_refuses_before_deserialization(operator_config, monke
     load.assert_not_called()
 
 
-def _insecure_key_policy(monkeypatch, tmp_path):
-    """Make the synthetic key genuinely insecure for the REAL verifier.
+def _apply_negative_policy(path, *, is_directory):
+    """Make ``path`` genuinely non-private for the REAL verifier.
 
-    POSIX: drop the group/other bits *and* the owner-only private policy, which
-    ``verify_access_control`` really inspects (``strict_private``).
-    Windows: present a genuine non-private DACL via the reviewed SDDL helper
-    instead of ``os.chmod``, which establishes nothing there.
+    Windows: the reviewed builder ``build_windows_negative_test_sddl`` produces a
+    *validated* DACL (``D:``-leading, ``sddl.h`` rights tokens only) that grants
+    ``BUILTIN\\Users`` read access; the reviewed ``_win32_apply_sddl_dacl``
+    applies it. No SDDL text is hand-built here - a malformed string could only
+    ever fail inside the helper, never exercise the production refusal.
+    POSIX: relax the owner-only private policy that
+    ``verify_access_control(strict_private=True)`` really inspects.
 
     Only the synthetic fixture's permissions are relaxed - the production
     verification path is not patched, mocked or weakened.
     """
     from ai import filesystem_security
 
-    key = tmp_path / 'keys' / 'fake.key'
     if filesystem_security.is_windows_runtime():
         user_sid, _ = filesystem_security._win32_current_user_sid_and_admin()
-        public_sddl = (
-            f"O:{user_sid}G:{user_sid}D:PAI(A;;FA;;;{user_sid})"
-            "(A;;FR;;;WD)"
+        sddl = filesystem_security.build_windows_negative_test_sddl(
+            user_sid, is_directory=is_directory
         )
-        filesystem_security._win32_apply_sddl_dacl(key, public_sddl)
-        assert not filesystem_security.verify_access_control(
-            key, expect_directory=False, strict_private=True
-        ).ok
+        filesystem_security._win32_apply_sddl_dacl(path, sddl)
     else:
-        filesystem_security.os.chmod(key, 0o644)
-        assert not filesystem_security.verify_access_control(
-            key, expect_directory=False, strict_private=True
-        ).ok, "the relaxed key must really fail the private-policy check"
-    return key
+        filesystem_security.os.chmod(path, 0o755 if is_directory else 0o644)
+    assert not filesystem_security.verify_access_control(
+        path, expect_directory=is_directory, strict_private=True
+    ).ok, "the relaxed fixture must really fail the private-policy check"
+    return path
+
+
+def _insecure_key_policy(tmp_path):
+    return _apply_negative_policy(tmp_path / 'keys' / 'fake.key', is_directory=False)
 
 
 def test_insecure_synthetic_key_permissions_are_still_refused(
@@ -181,7 +184,7 @@ def test_insecure_synthetic_key_permissions_are_still_refused(
     import ai.inference
     import ai.packaging
 
-    _insecure_key_policy(monkeypatch, tmp_path)
+    _insecure_key_policy(tmp_path)
     verify = Mock(side_effect=AssertionError('must not access artifact'))
     load = Mock(side_effect=AssertionError('must not deserialize'))
     monkeypatch.setattr(ai.packaging, 'verify_trusted_local_bundle', verify)
@@ -198,25 +201,78 @@ def test_insecure_synthetic_key_directory_is_still_refused(
     """The key's parent directory policy is verified too, on both platforms."""
     import ai.inference
     import ai.packaging
-    from ai import filesystem_security
 
-    keys = tmp_path / 'keys'
-    if filesystem_security.is_windows_runtime():
-        user_sid, _ = filesystem_security._win32_current_user_sid_and_admin()
-        filesystem_security._win32_apply_sddl_dacl(
-            keys,
-            f"O:{user_sid}G:{user_sid}D:PAI(A;OICI;FA;;;{user_sid})(A;OICI;FR;;;WD)",
-        )
-    else:
-        filesystem_security.os.chmod(keys, 0o755)
-    assert not filesystem_security.verify_access_control(
-        keys, expect_directory=True, strict_private=True
-    ).ok, "the relaxed directory must really fail the private-policy check"
+    _apply_negative_policy(tmp_path / 'keys', is_directory=True)
     verify = Mock(side_effect=AssertionError('must not access artifact'))
+    load = Mock(side_effect=AssertionError('must not deserialize'))
     monkeypatch.setattr(ai.packaging, 'verify_trusted_local_bundle', verify)
+    monkeypatch.setattr(ai.inference.ResearchCadPredictor, 'from_verified_bundle', load)
     with pytest.raises(cli.Refusal, match='signing_key_permissions_invalid'):
         cli.check_admission(operator_config)
     verify.assert_not_called()
+    load.assert_not_called()
+
+
+@pytest.mark.parametrize('is_directory', [False, True])
+def test_the_negative_fixture_uses_a_validated_sddl_dacl(is_directory):
+    """Platform-independent: the exact DACL construction path the negatives use.
+
+    The two negative tests only ever reach the production refusal if the DACL
+    they apply is valid SDDL. This check runs everywhere (including Linux) and
+    exercises the reviewed builder + validator directly, so a malformed
+    construction is caught without needing native Windows execution.
+    """
+    from ai import filesystem_security
+
+    sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    sddl = filesystem_security.build_windows_negative_test_sddl(
+        sid, is_directory=is_directory
+    )
+    # Valid by the reviewed validator, and it is the very string the negative
+    # fixture path would hand to the reviewed applier.
+    filesystem_security.validate_windows_sddl_dacl_string(sddl)
+    assert sddl.startswith('D:'), 'a DACL string must begin with D:'
+    assert not sddl.startswith('O:'), (
+        'an owner/group-prefixed string is rejected by '
+        'validate_windows_sddl_dacl_string before any permission is applied'
+    )
+    assert f'FA;;;{sid}' in sddl, 'the owner keeps full access'
+    assert filesystem_security.SID_BUILTIN_USERS in sddl, (
+        'the negative DACL must grant a broad principal (that is what makes it '
+        'non-private)'
+    )
+    # And the construction path used by both negative tests is exactly this one.
+    # Docstrings are stripped so the check reads executable code only.
+    import ast
+    import inspect
+
+    tree = ast.parse(
+        inspect.getsource(sys.modules[__name__]._apply_negative_policy)
+    )
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                node.body = node.body[1:] or [ast.Pass()]
+    executable = ast.unparse(tree)
+    assert 'build_windows_negative_test_sddl' in executable
+    assert '_win32_apply_sddl_dacl' in executable
+    assert 'O:' not in executable, 'no hand-built SDDL is permitted in the fixture'
+
+
+def test_a_hand_built_owner_prefixed_sddl_is_rejected_by_the_validator():
+    """Regression guard for the exact defect that stopped the owner run."""
+    from ai import filesystem_security
+
+    sid = 'S-1-5-21-1111111111-2222222222-3333333333-1001'
+    with pytest.raises(ValueError, match='Invalid SDDL DACL header'):
+        filesystem_security.validate_windows_sddl_dacl_string(
+            f'O:{sid}G:{sid}D:PAI(A;;FA;;;{sid})(A;;FR;;;WD)'
+        )
 
 
 def test_the_private_fixture_policy_is_the_one_the_verifier_requires(operator_config):

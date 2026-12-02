@@ -5,8 +5,10 @@
   that commit, so it cannot embed its own hash).
 - **Previously owner-verified:** `f197926efe41110df9af410e3ac7d75dda25ddbb` /
   tree `0f2570cd419f47b656171b0503184e49ac3d41c7` (Script 15).
-- **Previous native evidence folder (KEEP — do not delete, do not move):**
-  `C:\Users\wifi\AppData\Local\TERM1UNIFIED-7f67c872edda`
+- **Previous native evidence folders (KEEP — do not delete, do not move, do not write to):**
+  - `C:\Users\wifi\AppData\Local\TERM1UNIFIED-7f67c872edda` (Script 15)
+  - `C:\Users\wifi\AppData\Local\TERM1UNIFIED-2a6caf6cb4c3` (continuation 1: original five
+    resolutions + the two negative-fixture construction failures)
 - **Status:** `WINDOWS_VERIFICATION=HOLD` for the *new* HEAD. Owner execution is requested for the
   bounded continuation only; nothing else changed and no other selection is re-opened.
 
@@ -26,7 +28,7 @@ downstream refusal are unchanged.
 
 This procedure therefore:
 
-* re-runs the **corrected admission suite** (must now be 18 passed, 0 failed);
+* re-runs the **corrected admission suite** (must now be 21 passed, 0 failed);
 * runs the selections Script 15 had **not yet executed** — A1.5, the full backend regression and the
   integrated verification report;
 * **does not repeat** the three selections Script 15 already verified on native Windows, because the
@@ -79,7 +81,8 @@ powershell -ExecutionPolicy Bypass -File scripts/verify_term1_unified_windows.ps
     -FromEvidence  'C:\Users\wifi\AppData\Local\TERM1UNIFIED-7f67c872edda'
 ```
 
-`-FromEvidence` is the continuation staging: for the three owner-verified selections it copies the
+Use the **most recent** carried-forward folder (`TERM1UNIFIED-2a6caf6cb4c3`) — it contains the
+JUnit XML for the three owner-verified selections. `-FromEvidence` is the continuation staging: for the three owner-verified selections it copies the
 prior JUnit XML forward **into the new run folder** (the old folder is only read), records the
 inheritance, and writes `equivalence.json`. Everything else — the corrected admission suite, A1.5,
 the backend regression and the integrated report — runs fresh.
@@ -94,7 +97,7 @@ command then executes all six selections. It is longer, not different in meaning
 | `c3-workflow` (`tests/backend/c3`) | 133 passed, 5 skipped — *carried forward* from Script 15 (byte-identical) |
 | `a1-completion` | 42 passed — *carried forward* |
 | `a1-loading` | 22 passed — *carried forward* |
-| **`a1-admission`** | **18 passed, 0 failed** (was 10 passed / 5 failed; the 5 fixture failures must be gone) |
+| **`a1-admission`** | **21 passed, 0 failed** (Script 15: 10/5 → continuation 1: 16/2 → now: 21/0) |
 | `a1-5` | **first native execution** — expected 18 passed (Linux evidence) |
 | `backend` | **first native execution** — expected 1576 passed / 19 skipped on Linux; native skip counts may differ and are reported, never asserted |
 | integrated | **first native execution** — `10/10 areas passed` |
@@ -119,3 +122,27 @@ per-selection `tests=/failures=/errors=/skipped=` lines printed by the script.
 A2 `NOT_RUN`; A3 `20261202_11` unauthorized and outside `versions/`; B unauthorized; C4 not
 accepted; historical admission `CLOSED`; no real keys, real artifacts, datasets, model changes,
 activation, owner-database access or merge.
+
+## 8. Latest correction (negative-fixture SDDL)
+
+The two negative tests added by the previous correction built their DACL strings by hand
+(`O:{sid}G:{sid}D:PAI...`). `ai.filesystem_security.validate_windows_sddl_dacl_string` requires a
+`D:`-leading DACL, so both failed with `ValueError: Invalid SDDL DACL header` during fixture
+construction — before reaching the production refusal they exist to prove.
+
+They now call the reviewed builder `build_windows_negative_test_sddl(user_sid, is_directory=...)`
+and hand its validated result to the reviewed `_win32_apply_sddl_dacl`. No SDDL text is constructed
+by a test. Both negatives keep the real `verify_access_control` check, the exact
+`signing_key_permissions_invalid` refusal, no artifact access and (now for the directory case too)
+no deserialization.
+
+Two platform-independent guards make this class of defect detectable on Linux:
+
+* `test_the_negative_fixture_uses_a_validated_sddl_dacl[False|True]` — builds both variants with a
+  fixed SID, validates them with the reviewed validator, asserts the `D:` header, the owner ACE and
+  the broad-principal ACE, and asserts (AST-level, docstrings stripped) that the fixture path calls
+  the reviewed builder and applier and contains no hand-built `O:` string.
+* `test_a_hand_built_owner_prefixed_sddl_is_rejected_by_the_validator` — pins the exact defect:
+  the old string shape must raise `Invalid SDDL DACL header`.
+
+Production code, the Windows orchestration, migrations, models and datasets are untouched.
