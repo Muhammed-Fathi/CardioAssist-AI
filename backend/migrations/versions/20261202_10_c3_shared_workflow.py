@@ -42,17 +42,23 @@ stamp. Now:
   ``transaction_per_migration``, so the revision is evaluated inside one real
   transaction;
 * this revision issues an explicit ``BEGIN IMMEDIATE`` (pysqlite otherwise
-  commits DDL statement by statement) and never issues ``COMMIT`` or an
-  ``alembic_version`` update: Alembic's own per-migration commit closes the
-  transaction after writing the stamp, so DDL and stamp are one atomic unit;
-* the only statement that must run outside a transaction - the
-  ``PRAGMA foreign_keys`` toggle SQLite refuses inside one - goes through
-  Alembic's supported ``autocommit_block()``.
+  commits DDL statement by statement) and never issues ``COMMIT``,
+  ``ROLLBACK`` or an ``alembic_version`` update: Alembic's own per-migration
+  commit closes the transaction after writing the stamp, so DDL and stamp are
+  one atomic unit;
+* this revision issues no ``autocommit_block()``. That directive commits the
+  surrounding migration transaction, so using it for the ``PRAGMA
+  foreign_keys`` toggle would commit the C3 DDL *before* the stamp - the
+  premature-commit window. Foreign-key enforcement is therefore governed for
+  the whole revision by ``env.py`` on the DBAPI connection: OFF before the
+  revision transaction starts, ON only after it has ended, on the success and
+  the failure path alike.
 
 A failure anywhere (DDL, row-preservation verification, stamp) rolls back every
 statement: the database stays at ``20261201_09`` with intact predecessor rows
-and no partial C3 schema is stamped. The one remaining window is a process crash
-inside the commit phase; that state is detected, never silently accepted:
+and no partial C3 schema is stamped. This is proven with a real injected failure
+at the stamp UPDATE itself. The one remaining window is a process crash inside
+the commit phase; that state is detected, never silently accepted:
 ``Database.verify_schema()`` reads the schema before the stamp, so a schema
 carrying C3 objects behind a ``20261201_09`` stamp refuses startup, and a re-run
 of this revision refuses it too (``a C3 review table already exists``). Recovery
@@ -294,25 +300,36 @@ def _guard_preconditions(connection) -> None:
 
 
 def upgrade() -> None:
-    """Apply the C3 delta; Alembic's own transaction commits DDL + stamp.
+    """Apply the C3 delta inside Alembic's per-migration transaction.
 
-    The schema/stamp window is closed structurally:
+    The schema/stamp window is closed structurally, and the premature-commit
+    window is closed with it:
 
     * ``env.py`` configures SQLite with ``transactional_ddl`` and
-      ``transaction_per_migration``, so this revision runs inside one real
-      transaction that also carries Alembic's ``alembic_version`` update for
-      this revision.
-    * this function issues **no** ``BEGIN``/``COMMIT`` and no version update of
-      its own; it only reads (preconditions) and writes DDL on Alembic's
-      connection.
-    * the one statement that must run outside a transaction — SQLite's
-      ``PRAGMA foreign_keys`` toggle, which the assessment rebuild needs — is
-      executed through Alembic's supported ``autocommit_block()``, which commits
-      the (still empty) transaction, runs the PRAGMA, and opens a fresh one.
+      ``transaction_per_migration``, so this revision runs inside ONE real
+      database transaction that also carries Alembic's ``alembic_version``
+      update for this revision.
+    * this function issues **no** ``BEGIN``, **no** ``COMMIT``, **no**
+      ``ROLLBACK`` and no version update of its own.
+    * it issues **no** ``autocommit_block()`` and no statement-level ``PRAGMA``:
+      that directive commits the surrounding migration transaction (Alembic's
+      documented behaviour), which would let the C3 DDL commit *before* the
+      revision stamp - the premature-commit window. Foreign-key enforcement is a
+      connection concern, so it is governed for the whole revision by
+      ``env.py`` (see :func:`_foreign_keys_off` there): the flag is set on the
+      DBAPI connection before the revision transaction begins and restored only
+      after it has ended, on the success and the failure path alike.
+
+    pysqlite defers ``BEGIN`` until the first DML statement and does not wrap
+    DDL in a transaction on its own, so the transaction is opened explicitly
+    below. DDL, row-preservation verification, integrity checks and Alembic's
+    stamp then share that single transaction and are committed - or rolled back
+    - exactly once, by Alembic.
 
     Consequence: a failure anywhere in the DDL, in the row-preservation
-    verification, or in the stamp leaves the database at ``20261201_09`` with
-    its predecessor rows and triggers untouched. Nothing partial is stamped.
+    verification, **or in the stamp update itself** leaves the database at
+    ``20261201_09`` with its predecessor rows and triggers untouched. Nothing
+    partial is stamped and nothing is repaired automatically.
     """
     if op.get_context().as_sql:
         raise RuntimeError(
@@ -326,7 +343,6 @@ def upgrade() -> None:
             "Revision 20261202_10 is reviewed for SQLite only "
             f"(found dialect: {bind.dialect.name})."
         )
-    context = op.get_context()
     dbapi = bind.connection.driver_connection
     if not isinstance(dbapi, sqlite3.Connection):
         raise TypeError(
@@ -334,34 +350,11 @@ def upgrade() -> None:
             "reviewed schema helpers and the migration must run on the same "
             "handle so they join one transaction."
         )
-    if dbapi.in_transaction:
-        raise RuntimeError(
-            "Revision 20261202_10 begins its own transaction on Alembic's "
-            "connection; it was invoked with one already open."
-        )
-    # SQLite refuses to change foreign_keys inside a transaction, and the
-    # rebuild must not be observed half-done by another connection. Alembic's
-    # supported escape hatch: commit the (still empty) transaction, run the
-    # PRAGMA outside it, and reopen one.
-    with context.autocommit_block():
-        dbapi.execute("PRAGMA foreign_keys=OFF")
-    try:
-        # An EXPLICIT transaction is required: pysqlite wraps only DML in an
-        # implicit transaction, so DDL issued in autocommit would be committed
-        # statement by statement - the schema/stamp window again. BEGIN here,
-        # DDL + verification below, and let Alembic's own per-migration commit
-        # (which runs the alembic_version UPDATE on this same connection, inside
-        # this same open transaction) close it. Anything raised rolls back.
-        dbapi.execute("BEGIN IMMEDIATE")
-        try:
-            _guard_preconditions(dbapi)
-            _recreate_schema(dbapi, _capture_state(dbapi))
-        except BaseException:
-            dbapi.execute("ROLLBACK")
-            raise
-    finally:
-        with context.autocommit_block():
-            dbapi.execute("PRAGMA foreign_keys=ON")
+    # env.py has already committed any pending implicit transaction on this
+    # connection, so this BEGIN owns exactly one transaction on the driver.
+    dbapi.execute("BEGIN IMMEDIATE")
+    _guard_preconditions(dbapi)
+    _recreate_schema(dbapi, _capture_state(dbapi))
 
 
 def downgrade() -> None:

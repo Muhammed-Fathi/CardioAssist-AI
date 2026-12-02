@@ -276,6 +276,25 @@ def check_sources(area: Area, workdir: Path) -> None:
     )
 
 
+def _executable_source(source: str) -> str:
+    """Source with every docstring removed, so structure checks test code."""
+    import ast
+
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ) and node.body:
+            first = node.body[0]
+            if (
+                isinstance(first, ast.Expr)
+                and isinstance(first.value, ast.Constant)
+                and isinstance(first.value.value, str)
+            ):
+                node.body = node.body[1:] or [ast.Pass()]
+    return ast.unparse(tree)
+
+
 # --------------------------------------------------------------------------- #
 # 2. migration graph + fresh upgrade
 # --------------------------------------------------------------------------- #
@@ -343,10 +362,25 @@ def check_migration(area: Area, workdir: Path) -> None:
         and "transaction_per_migration" in env_source,
         "env.py runs SQLite with transactional DDL, one transaction per revision",
     )
+    # Premature-commit window: the revision must not commit the transaction that
+    # carries the stamp (Alembic's autocommit_block() does), and the
+    # foreign-key boundary must live in env.py, outside every revision.
+    area.check(
+        "autocommit_block" not in _executable_source(revision_source),
+        "the C3 revision never enters autocommit_block (no pre-stamp commit)",
+    )
+    area.check(
+        "_foreign_keys_off" in env_source,
+        "foreign-key enforcement is restored at a transaction-safe boundary",
+    )
     _run_pytest(
         area,
-        ["tests/backend/c3/test_migration_failure_window.py"],
-        "injected migration failures roll back completely (disposable databases)",
+        [
+            "tests/backend/c3/test_migration_failure_window.py",
+            "tests/backend/c3/test_migration_preservation.py",
+        ],
+        "injected migration failures (including the revision-stamp UPDATE) roll "
+        "back completely on disposable databases",
     )
 
     # Fresh upgrade on a disposable database.

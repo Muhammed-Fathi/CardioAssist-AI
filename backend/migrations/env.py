@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import os
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from logging.config import fileConfig
 from typing import Any
 
@@ -60,7 +63,68 @@ def run_migrations_online() -> None:
         engine.dispose()
 
 
+@contextmanager
+def _foreign_keys_off(connection: Any) -> Iterator[None]:
+    """Disable SQLite foreign-key enforcement for one migration run.
+
+    ``PRAGMA foreign_keys`` is a per-connection setting that SQLite silently
+    ignores inside a transaction, and Alembic's ``autocommit_block()`` closes
+    the surrounding migration transaction before entering the block - which
+    would let a revision's DDL commit *before* its ``alembic_version`` stamp
+    (the premature-commit window). Enforcement is therefore owned here, at the
+    environment boundary, instead of by any revision:
+
+    * before any migration runs (so no revision transaction is open): set the
+      pragma OFF and commit it, leaving the connection out of a transaction so a
+      revision can open its own and Alembic can own the commit that carries both
+      the schema delta and the stamp;
+    * after the run, on the success path and on the failure path alike: end any
+      surviving revision transaction (rollback is a no-op when it already
+      committed), restore the pragma, commit, and hand the caller a connection
+      that is again out of a transaction - the same state it had on entry.
+
+    Nothing else is altered, and no revision may stamp, repair or accept an
+    inconsistent database in the process.
+    """
+    if connection.dialect.name != "sqlite":
+        yield
+        return
+    dbapi = connection.connection.driver_connection
+    if not isinstance(dbapi, sqlite3.Connection):
+        raise TypeError(
+            "SQLite migrations require a DBAPI sqlite3 connection so the "
+            "foreign-key boundary and the revisions share one handle."
+        )
+    if dbapi.in_transaction:  # pragma: no cover - guarded by the caller
+        raise RuntimeError(
+            "SQLite migrations require a connection at a transaction boundary; "
+            "the environment must own the transaction so a revision's DDL and "
+            "its stamp commit together."
+        )
+    dbapi.execute("PRAGMA foreign_keys=OFF")
+    dbapi.commit()
+    try:
+        yield
+    finally:
+        if dbapi.in_transaction:
+            dbapi.rollback()
+        dbapi.execute("PRAGMA foreign_keys=ON")
+        dbapi.commit()
+
+
 def _run_with_connection(connection: Any) -> None:
+    # An externally supplied connection is supported, but only at a transaction
+    # boundary: if the caller already opened one, Alembic would treat the run as
+    # living inside an external transaction (no per-revision transaction, and no
+    # single commit carrying the DDL *and* the stamp). Refusing is the only
+    # faithful option - committing or rolling back the caller's work here would
+    # silently change its meaning.
+    if connection.in_transaction():
+        raise RuntimeError(
+            "Externally supplied migration connections must not be inside a "
+            "transaction: the revision's schema delta and its alembic_version "
+            "stamp have to commit in one transaction owned by this environment."
+        )
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -72,10 +136,10 @@ def _run_with_connection(connection: Any) -> None:
         # between, the schema is migrated but the stamp still points at the
         # parent revision (the schema/stamp failure window). Declaring SQLite
         # transactional here makes every revision's DDL and its stamp share one
-        # transaction, which migration 20261202_10 also relies on for its own
-        # BEGIN IMMEDIATE / COMMIT pair. Revisions that must observe foreign-key
-        # state switch PRAGMA foreign_keys=OFF outside their transaction (they
-        # do so through ``context.autocommit_block()``).
+        # transaction. Revisions must not commit that transaction themselves
+        # (no COMMIT/ROLLBACK, no ``autocommit_block()``); cross-transaction
+        # connection state such as foreign-key enforcement is handled by
+        # ``_foreign_keys_off`` around the whole run.
         transactional_ddl=connection.dialect.name == "sqlite",
         # One real transaction per revision: a revision's DDL and the
         # alembic_version update for that same revision commit together, so a
@@ -83,7 +147,7 @@ def _run_with_connection(connection: Any) -> None:
         # whose schema was not committed.
         transaction_per_migration=connection.dialect.name == "sqlite",
     )
-    with context.begin_transaction():
+    with _foreign_keys_off(connection), context.begin_transaction():
         context.run_migrations()
 
 

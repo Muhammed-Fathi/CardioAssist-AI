@@ -5,7 +5,18 @@
 #
 # Usage (PowerShell 5.1+, from any directory):
 #   powershell -ExecutionPolicy Bypass -File scripts/verify_term1_unified_windows.ps1 `
-#       -ExpectedSha <40-hex HEAD> -ExpectedTree <40-hex tree>
+#       -ExpectedSha <40-hex HEAD> -ExpectedTree <40-hex tree> `
+#       [-PythonPath 'D:\cai-venvs\term1\Scripts\python.exe']
+#
+# Interpreter modes:
+#   * -PythonPath given -> the ESTABLISHED owner environment is REUSED (this is
+#     the preferred mode when it already exists). Nothing is installed, nothing
+#     is created, nothing is overwritten: the interpreter passes a strict
+#     preflight (exact Python 3.11/3.12, exact reviewed pins, importable
+#     backend/tests/ai modules, pytest present) or the run stops before touching
+#     the database.
+#   * -PythonPath omitted -> a disposable venv is created inside this run's
+#     unique output folder (never reused across runs).
 #
 # What it does, in order:
 #   1. preflight   - exact HEAD and tree identity, clean tracked worktree
@@ -35,7 +46,10 @@ param(
 
     [Parameter(Mandatory = $true)]
     [ValidatePattern('^[0-9a-f]{40}$')]
-    [string]$ExpectedTree
+    [string]$ExpectedTree,
+
+    # Optional: an established owner interpreter to REUSE (nothing is installed).
+    [string]$PythonPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -98,31 +112,78 @@ if ($LASTEXITCODE -eq 0 -and $stamp) {
 $Out = Join-Path $env:LOCALAPPDATA ('TERM1UNIFIED-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
 New-Item -ItemType Directory -Path $Out -ErrorAction Stop | Out-Null
 $Env:TERM1_WINDOWS_EVIDENCE = $Out
-$Venv = Join-Path $Out 'venv'
-$Python = Join-Path $Venv 'Scripts\python.exe'
 $Tmp = Join-Path $Out 'tmp'
 New-Item -ItemType Directory -Path $Tmp -ErrorAction Stop | Out-Null
 $Env:TMP = $Tmp
 $Env:TEMP = $Tmp
 $Env:PYTHONDONTWRITEBYTECODE = '1'
 Write-Host "Run-bound outputs (never reused, never cleaned up): $Out"
-
-py -3.12 -m venv $Venv
-Check-Exit 'py -3.12 -m venv' $LASTEXITCODE
-Run-Python --version
-& $Python -c "import sys; sys.exit(0 if sys.version_info[:2]==(3,12) else 1)"
-Check-Exit 'python 3.12 required' $LASTEXITCODE
-Run-Python -m pip install --quiet -r backend/requirements.txt -r backend/requirements-dev.txt
-# The A1 completion/loading suites import the numeric stack, and
-# term1_ai_worker.verify_local_bundle refuses ANY other pin than
-# numpy 1.26.4 / scipy 1.15.3 / scikit-learn 1.6.1 / joblib 1.4.2 /
-# threadpoolctl 3.6.0 / Python 3.11|3.12 - so take those exact pins from the
-# reviewed file itself (no test dependency is introduced by it).
-Run-Python -m pip install --quiet -r research/experiments/requirements.txt
-Run-Python -m pip check
-& $Python -c "import sys; from importlib.metadata import version; pins={'numpy':'1.26.4','scipy':'1.15.3','scikit-learn':'1.6.1','joblib':'1.4.2','threadpoolctl':'3.6.0'}; actual={k: version(k) for k in pins}; print(actual); bad={k:(pins[k],actual[k]) for k in pins if actual[k]!=pins[k]}; print('PIN MISMATCH:', bad) if bad else None; sys.exit(1 if bad else 0)"
-Check-Exit 'A1 runtime pins (verify_local_bundle would refuse otherwise)' $LASTEXITCODE
 if ($PSVersionTable.PSVersion.Major -lt 5) { throw 'PowerShell 5.1+ is required.' }
+
+if ($PythonPath) {
+    # REUSE the established owner environment. Nothing is created, installed or
+    # upgraded; a mismatch is reported and the run stops. This is the required
+    # mode when the reviewed dependencies already match.
+    if (-not (Test-Path -LiteralPath $PythonPath -PathType Leaf)) {
+        throw "Supplied interpreter not found: $PythonPath (no environment was created)."
+    }
+    $Python = (Resolve-Path -LiteralPath $PythonPath).Path
+    $Mode = 'reused-owner-environment'
+    Write-Host "Interpreter mode: reusing $Python (no installation will be attempted)"
+    & $Python -m pip check
+    Check-Exit 'pip check (established environment)' $LASTEXITCODE
+} else {
+    $Venv = Join-Path $Out 'venv'
+    $Python = Join-Path $Venv 'Scripts\python.exe'
+    $Mode = 'disposable-venv'
+    Write-Host "Interpreter mode: creating a disposable venv at $Venv"
+    py -3.12 -m venv $Venv
+    Check-Exit 'py -3.12 -m venv' $LASTEXITCODE
+    Run-Python -m pip install --quiet -r backend/requirements.txt -r backend/requirements-dev.txt
+    # The A1 completion/loading suites import the numeric stack, and
+    # term1_ai_worker.verify_local_bundle refuses ANY other pin than
+    # numpy 1.26.4 / scipy 1.15.3 / scikit-learn 1.6.1 / joblib 1.4.2 /
+    # threadpoolctl 3.6.0 / Python 3.11|3.12 - so take those exact pins from the
+    # reviewed file itself (no test dependency is introduced by it).
+    Run-Python -m pip install --quiet -r research/experiments/requirements.txt
+    Run-Python -m pip check
+}
+
+# Strict dependency preflight for BOTH modes: interpreter, reviewed pins,
+# importability of the modules the selections need, and the test runner.
+Write-Host "Interpreter mode: $Mode"
+& $Python --version
+Check-Exit 'interpreter --version' $LASTEXITCODE
+& $Python -c @"
+import sys
+from importlib.metadata import version
+pins = {'numpy': '1.26.4', 'scipy': '1.15.3', 'scikit-learn': '1.6.1',
+        'joblib': '1.4.2', 'threadpoolctl': '3.6.0'}
+problems = []
+if sys.version_info[:2] not in ((3, 11), (3, 12)):
+    problems.append('python ' + '.'.join(map(str, sys.version_info[:3])) + ' not in 3.11/3.12')
+actual = {}
+for name, expected in pins.items():
+    try:
+        actual[name] = version(name)
+    except Exception as exc:
+        problems.append(name + ': ' + str(exc))
+        continue
+    if actual[name] != expected:
+        problems.append(name + ': expected ' + expected + ', found ' + actual[name])
+for module in ('pytest', 'sqlalchemy', 'alembic', 'fastapi', 'httpx', 'numpy', 'scipy', 'sklearn', 'joblib'):
+    try:
+        __import__(module)
+    except Exception as exc:
+        problems.append('import ' + module + ': ' + str(exc))
+print('runtime pins:', actual)
+if problems:
+    for problem in problems:
+        print('PREFLIGHT FAILURE:', problem)
+    sys.exit(1)
+print('preflight: OK')
+"@
+Check-Exit 'dependency preflight (established or disposable interpreter)' $LASTEXITCODE
 Run-Python -m pytest --version
 # Lint tooling is intentionally NOT installed into this environment: `ruff` is
 # a developer-machine tool and is absent from the pinned requirement files. The
@@ -156,6 +217,6 @@ Check-Exit 'git diff --check' $LASTEXITCODE
 Assert-Clean
 
 Write-Host ''
-Write-Host "Completed at HEAD $head (tree $tree)."
+Write-Host "Completed at HEAD $head (tree $tree); interpreter mode: $Mode."
 Write-Host "Retained evidence (do not delete, do not clean up): $Out"
 Write-Host 'Record: python/pip versions, the per-selection counts printed above, the JUnit XML files, and integrated.json.'
