@@ -204,10 +204,28 @@ SCIENTIFIC_BINDING_KEYS = ('assessment_id', 'attempt_id', 'snapshot_id',
 
 _HEX64 = re.compile(r'[0-9a-f]{64}')
 _ID = re.compile(r'[a-z0-9-]{1,64}')
+# TX-R2-03 alignment: the REAL C2 panel identifier (backend constants PANEL_ID
+# = 'da_a2_resting_v1') contains underscores. The ENTITY-identifier rule stays
+# strict (test_identifier_format_refused still refuses 'res_1'); only the
+# panel identifier accepts the real contract's character class.
+_PANEL_ID = re.compile(r'[a-z0-9_-]{1,64}')
 _VER = re.compile(r'[0-9]+(\.[0-9A-Za-z-]+){0,3}')
 SCHEMA_VERSION = 'term1.c2.result/v1'
 # TX-R2-02: explicit "nothing observed yet" sentinel for the durable anchor.
 HIGH_WATER_UNOBSERVED = (-1, -1)
+
+# Default fabricated fabric identifiers — the historical single-assessment
+# fixture shape. ``seed()`` may override every field so the integration
+# candidate can run the WIRE-format contract (canonical UUID identities, the
+# real panel constants) on the same disposable fabric.
+DEFAULT_FABRIC = {
+    'assessment_id': 'asm-1', 'attempt_id': 'atm-1', 'snapshot_id': 'snap-1',
+    'patient_id': 'pat-1', 'assignment_id': 'asg-1', 'consent_id': 'cns-1',
+    'worker_id': 'worker-x', 'fence_token': 'fence-x', 'generation': 3,
+    'snapshot_sha256': '5' * 64,
+    'panel_id': 'da-a2-resting-v1', 'panel_version': '1.0.0',
+    'panel_contract_sha256': 'a' * 64,
+}
 
 
 def _digest_payload(payload):
@@ -286,10 +304,13 @@ def validate_result_payload(result):
     if result['schema_version'] != SCHEMA_VERSION:
         raise ValueError('result_schema_version')
     for key in ('result_id', 'assessment_id', 'snapshot_id',
-                'attempt_id', 'panel_id'):
+                'attempt_id'):
         v = result[key]
         if type(v) is not str or _ID.fullmatch(v) is None:
             raise ValueError('result_identifier')
+    v = result['panel_id']
+    if type(v) is not str or _PANEL_ID.fullmatch(v) is None:
+        raise ValueError('result_identifier')
     v = result['panel_version']
     if type(v) is not str or _VER.fullmatch(v) is None:
         raise ValueError('result_identifier')
@@ -325,6 +346,7 @@ class SyntheticCompletionDatabase:
 
     def __init__(self, path=None, *, busy_timeout=2000):
         self.path = path
+        self.fabric = dict(DEFAULT_FABRIC)
         if path is None:
             self.db = sqlite3.connect(':memory:', isolation_level=None, check_same_thread=False)
             self.db.execute('PRAGMA busy_timeout=5000')
@@ -346,6 +368,7 @@ class SyntheticCompletionDatabase:
         creates). Used solely for genuine-contention tests."""
         obj = cls.__new__(cls)
         obj.path = path
+        obj.fabric = dict(DEFAULT_FABRIC)
         obj.db = connect_independent(path, busy_timeout=busy_timeout)
         return obj
 
@@ -359,24 +382,43 @@ class SyntheticCompletionDatabase:
     # ------------------------------------------------------------------ #
     def seed(self, *, lease_until=1600, marker_state='ACTIVE',
              marker_epoch=1, grant_expires=5000, freshness_expires=2000,
-             seed_high_water=True):
+             seed_high_water=True, **fabric_overrides):
         """Fixture prerequisites. TX-R2-02: the durable high-water anchor is
         established here with the UNOBSERVED sentinel by default (fixture-side
         simulation of the independent authority). Pass
         ``seed_high_water=False`` to prove a completion refuses without an
         anchor, or establish it through ``establish_high_water()`` on a
-        genuinely independent connection (as the TX-R2 tests do)."""
+        genuinely independent connection (as the TX-R2 tests do).
+
+        ``fabric_overrides`` (any ``DEFAULT_FABRIC`` key) re-shapes the seeded
+        identities/panel so the A1.5 integration candidate can run the WIRE
+        contract (canonical UUID identities, real panel constants) on this
+        same disposable fabric. Defaults preserve the historical fixture
+        shape exactly."""
+        unknown = set(fabric_overrides) - set(DEFAULT_FABRIC)
+        if unknown:
+            raise ValueError('unknown_fabric_override')
+        self.fabric = {**DEFAULT_FABRIC, **fabric_overrides}
+        f = self.fabric
         d = self.db
-        d.execute("INSERT INTO assignment VALUES ('asg-1','pat-1','ACTIVE')")
-        d.execute("INSERT INTO consent VALUES ('cns-1','pat-1','GRANTED')")
-        d.execute("INSERT INTO assessment_snapshot VALUES ('snap-1','pat-1',?)", ('5' * 64,))
+        d.execute("INSERT INTO assignment VALUES (?,?,'ACTIVE')",
+                  (f['assignment_id'], f['patient_id']))
+        d.execute("INSERT INTO consent VALUES (?,?,'GRANTED')",
+                  (f['consent_id'], f['patient_id']))
+        d.execute("INSERT INTO assessment_snapshot VALUES (?,?,?)",
+                  (f['snapshot_id'], f['patient_id'], f['snapshot_sha256']))
         d.execute(
-            "INSERT INTO assessment VALUES ('asm-1','pat-1','snap-1','asg-1','cns-1',"
-            "'INFERENCE_RUNNING',3,'atm-1',NULL,"
-            "'da-a2-resting-v1','1.0.0',?)", ('a' * 64,))
+            "INSERT INTO assessment VALUES (?,?,?,?,?,"
+            "'INFERENCE_RUNNING',?,?,NULL,?,?,?)",
+            (f['assessment_id'], f['patient_id'], f['snapshot_id'],
+             f['assignment_id'], f['consent_id'], f['generation'],
+             f['attempt_id'], f['panel_id'], f['panel_version'],
+             f['panel_contract_sha256']))
         d.execute(
-            "INSERT INTO inference_attempt VALUES ('atm-1','asm-1',3,'worker-x','fence-x',?,"
-            "'INFERENCE_RUNNING')", (lease_until,))
+            "INSERT INTO inference_attempt VALUES (?,?,?,?,?,?,"
+            "'INFERENCE_RUNNING')",
+            (f['attempt_id'], f['assessment_id'], f['generation'],
+             f['worker_id'], f['fence_token'], lease_until))
         d.execute("INSERT INTO synthetic_a3_marker VALUES (1,?,?,?,?)",
                   (marker_state, marker_epoch, grant_expires, freshness_expires))
         if seed_high_water:
@@ -413,20 +455,27 @@ class SyntheticCompletionDatabase:
 
     def supersede_attempt(self, attempt_id='atm-2', generation=4, lease_until=2900):
         d = self.db
-        d.execute("INSERT INTO inference_attempt VALUES (?,'asm-1',?,'worker-y','fence-y',?,"
-                  "'INFERENCE_RUNNING')", (attempt_id, generation, lease_until))
+        f = getattr(self, 'fabric', DEFAULT_FABRIC)
+        d.execute("INSERT INTO inference_attempt VALUES (?,?,?,'worker-y','fence-y',?,"
+                  "'INFERENCE_RUNNING')",
+                  (attempt_id, f['assessment_id'], generation, lease_until))
         d.execute("UPDATE assessment SET current_generation=?, active_attempt_id=? "
-                  "WHERE assessment_id='asm-1'", (generation, attempt_id))
+                  "WHERE assessment_id=?",
+                  (generation, attempt_id, f['assessment_id']))
 
     # ------------------------------------------------------------------ #
     # result fabrication (synthetic placeholder — NOT the scientific wire)
     # ------------------------------------------------------------------ #
     def fabricate_result(self, **overrides):
+        f = getattr(self, 'fabric', DEFAULT_FABRIC)
         payload = {
-            'result_id': 'res-1', 'assessment_id': 'asm-1', 'snapshot_id': 'snap-1',
-            'snapshot_sha256': '5' * 64, 'attempt_id': 'atm-1', 'generation': 3,
-            'panel_id': 'da-a2-resting-v1', 'panel_version': '1.0.0',
-            'panel_contract_sha256': 'a' * 64, 'schema_version': SCHEMA_VERSION,
+            'result_id': 'res-1', 'assessment_id': f['assessment_id'],
+            'snapshot_id': f['snapshot_id'],
+            'snapshot_sha256': f['snapshot_sha256'],
+            'attempt_id': f['attempt_id'], 'generation': f['generation'],
+            'panel_id': f['panel_id'], 'panel_version': f['panel_version'],
+            'panel_contract_sha256': f['panel_contract_sha256'],
+            'schema_version': SCHEMA_VERSION,
             'serving_eligibility': 'RESEARCH_ONLY', 'clinical_use_authorized': 0,
         }
         payload.update(overrides)
