@@ -103,7 +103,7 @@ def _child_env():
 
 
 def _spawn(package, *, token=TOKEN, binding_path=None, claims_path=None, load_marker_path=None,
-           ready_timeout_s=30.0):
+           load_entry_marker_path=None, ready_timeout_s=30.0):
     env = _child_env()
     if token is not None:
         env['CARDIOASSIST_AI_SYNTHETIC_IPC_TOKEN'] = token
@@ -118,6 +118,8 @@ def _spawn(package, *, token=TOKEN, binding_path=None, claims_path=None, load_ma
         args += ['--execution-claims-path', str(claims_path)]
     if load_marker_path is not None:
         args += ['--load-marker-path', str(load_marker_path)]
+    if load_entry_marker_path is not None:
+        args += ['--load-entry-marker-path', str(load_entry_marker_path)]
     proc = subprocess.Popen(args, cwd=str(REPO_ROOT), env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     ready: dict[str, bytes] = {}
@@ -191,8 +193,12 @@ def _terminated_cleanly(proc):
 # End-to-end across the real boundary
 # --------------------------------------------------------------------------- #
 
-def test_full_isolated_ipc_pending_review(package, binding_file, identity, siblings, calibration):
-    proc, port = _spawn(package, binding_path=binding_file)
+def test_full_isolated_ipc_pending_review(package, binding_file, identity, siblings, calibration,
+                                          tmp_path):
+    marker = tmp_path / 'loader_completed.marker'
+    entry_marker = tmp_path / 'loader_entered.marker'
+    proc, port = _spawn(package, binding_path=binding_file,
+                        load_marker_path=marker, load_entry_marker_path=entry_marker)
     try:
         request = _request()
         status, body = harness.synthetic_post(port, request, token=TOKEN, deadline_s=30.0)
@@ -205,6 +211,10 @@ def test_full_isolated_ipc_pending_review(package, binding_file, identity, sibli
             request, body, sibling_sha256s=siblings,
             trusted_calibration=calibration, expected_identity=identity)
         assert stored['lime_status'] == 'CERTIFIED'
+        # Positive control: BOTH test-only markers are observable on the
+        # genuine successful synthetic path.
+        assert json.loads(entry_marker.read_text(encoding='utf-8')) == {'loader_entered': True}
+        assert json.loads(marker.read_text(encoding='utf-8')) == {'loader_completed': True}
     finally:
         _teardown(proc)
     proc.wait(timeout=10)
@@ -495,10 +505,12 @@ def test_substituted_valid_package_refused_before_load(
     """A SECOND valid, correctly HMAC-signed synthetic package, spawned with the
     FIRST package's immutable expected binding, must be refused BEFORE any
     deserialization; the loader must not run."""
-    marker = tmp_path / 'loader_invoked.marker'
+    marker = tmp_path / 'loader_completed.marker'
+    entry_marker = tmp_path / 'loader_entered.marker'
     claims = tmp_path / 'execution_claims.txt'
     proc, port = _spawn(substitute_package, binding_path=binding_file,
-                        load_marker_path=marker, claims_path=claims)
+                        load_marker_path=marker,
+                        load_entry_marker_path=entry_marker, claims_path=claims)
     try:
         request = _request()
         status, body = harness.synthetic_post(port, request, token=TOKEN, deadline_s=30.0)
@@ -506,7 +518,10 @@ def test_substituted_valid_package_refused_before_load(
         assert status == 200
         assert doc['status'] == 'INFERENCE_ERROR' and doc['reason_code'] == 'worker_error'
         assert 'calibrated_research_score' not in doc
-        # The loader was never invoked for the substituted package.
+        # The loader was never entered for the substituted package, let alone
+        # completed. The entry marker is the pre-load guarantee; the completion
+        # marker alone would prove only absence of successful completion.
+        assert not entry_marker.exists()
         assert not marker.exists()
         # Execution entered exactly once (the claim), but the artifact load did not happen.
         assert claims.read_text(encoding='ascii') == 'claim 1\n'
@@ -524,13 +539,16 @@ def test_expected_binding_mismatch_refused_in_process(package, tmp_path):
     binding = harness.build_expected_artifact_binding(package.bundle_dir.name, captured)
     foreign = dict(binding)
     foreign['manifest_sha256'] = 'e' * 64
-    marker = tmp_path / 'loader_invoked.marker'
+    marker = tmp_path / 'loader_completed.marker'
+    entry_marker = tmp_path / 'loader_entered.marker'
     with pytest.raises(ValueError, match='expected_artifact_binding_mismatch'):
         harness.executor_handle(
             bundle_dir=package.bundle_dir, trusted_root=package.trusted_root,
             signing_key=package.signing_key,
             expected_source_sha256=harness.SYNTHETIC_ARTIFACT_SOURCE_SHA256,
-            request=_request(), expected_binding=foreign, load_marker_path=marker)
+            request=_request(), expected_binding=foreign,
+            load_marker_path=marker, load_entry_marker_path=entry_marker)
+    assert not entry_marker.exists()
     assert not marker.exists()
 
 

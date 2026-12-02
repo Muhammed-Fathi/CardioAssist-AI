@@ -166,7 +166,8 @@ class SyntheticHandler(BaseHTTPRequestHandler):
                 expected_source_sha256=self.server.context['expected_source_sha256'],
                 request=request,
                 expected_binding=self.server.context['expected_binding'],
-                load_marker_path=self.server.context.get('load_marker_path'))
+                load_marker_path=self.server.context.get('load_marker_path'),
+                load_entry_marker_path=self.server.context.get('load_entry_marker_path'))
         except Exception:
             document = harness.failure_response(request, 'INFERENCE_ERROR', 'worker_error')
         try:
@@ -186,6 +187,7 @@ def main() -> int:
     parser.add_argument('--expected-source-sha256', required=True)
     parser.add_argument('--expected-binding-path', required=True)
     parser.add_argument('--load-marker-path', default=None)
+    parser.add_argument('--load-entry-marker-path', default=None)
     parser.add_argument('--execution-claims-path', default=None)
     parser.add_argument('--port', type=int, default=0)
     args = parser.parse_args()
@@ -221,6 +223,7 @@ def main() -> int:
         'expected_source_sha256': args.expected_source_sha256,
         'expected_binding': expected_binding,
         'load_marker_path': args.load_marker_path,
+        'load_entry_marker_path': args.load_entry_marker_path,
         'execution_claims_path': args.execution_claims_path,
     })
     print(f'READY {server.server_address[1]}', flush=True)

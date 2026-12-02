@@ -201,6 +201,12 @@ def validate_wire_document(request, doc, *, sibling_sha256s, trusted_calibration
 # IDENTITY constants remain a separate, contract-shape boundary.
 # --------------------------------------------------------------------------- #
 
+# Wire-contract placeholder ONLY (see artifact_identity_from_capture). This is
+# invented synthetic test material: not an A1.2 authenticated source digest,
+# not an accepted-bundle binding, and never evidence about any artifact's
+# provenance. The A1.2 accepted-twin fixture below reuses the same literal
+# solely so the twin's research_authorization block is self-consistent fab
+# material; it authenticates nothing about any real or historical source.
 SYNTHETIC_ARTIFACT_SOURCE_SHA256 = 'd' * 64
 
 
@@ -399,8 +405,14 @@ def artifact_identity_from_capture(bundle_name, captured):
             and isinstance(authorization.get('expected_source_sha256'), str)):
         source = authorization['expected_source_sha256']
     else:
-        # A1.2 convention: synthetic development packages carry no
-        # research_authorization; the literal 'd'*64 records exactly that.
+        # Synthetic development packages carry no source binding at all
+        # (A1.2 established exactly this: such packages carry
+        # SYNTHETIC_PACKAGE_SOURCE_UNAUTHENTICATED and no caller-supplied
+        # source metadata is represented as authenticated source evidence).
+        # The literal 'd'*64 is a WIRE-CONTRACT PLACEHOLDER so the proposed
+        # response document has a 64-hex field to carry; it is NOT an A1.2
+        # authenticated source digest, is NOT consistent with any A1.2
+        # accepted-bundle convention, and must never be cited as one.
         source = SYNTHETIC_ARTIFACT_SOURCE_SHA256
     return {
         'model_id': manifest['model']['model_id'],
@@ -465,11 +477,12 @@ def load_artifact_predictor(bundle_dir, captured, *, signing_key, trusted_root,
 
 def executor_handle(*, bundle_dir, trusted_root, signing_key,
                     expected_source_sha256, request, expected_binding=None,
-                    load_marker_path=None):
+                    load_marker_path=None, load_entry_marker_path=None):
     # expected_source_sha256 is accepted for CLI symmetry with the A1.2
     # accepted-INVENTORY route; the synthetic development inventory is
-    # authenticated by manifest pin + HMAC + files table instead, and the
-    # identity's source binding is the documented 'd'*64 placeholder.
+    # authenticated by manifest pin + HMAC + files table instead. The
+    # identity's source binding is a wire-contract placeholder ('d'*64):
+    # not an A1.2-authenticated source digest and never cited as one.
     """Single-request pipeline shared by the test-only isolated synthetic worker.
 
     Authenticates, loads through the real verified-byte loader, computes the
@@ -499,11 +512,19 @@ def executor_handle(*, bundle_dir, trusted_root, signing_key,
         raise ValueError('expected_artifact_binding_mismatch')
     if request['missing_reasons']:
         return failure_response(request, 'INFERENCE_ABSTAINED', 'optional_panel_field_missing')
+    # Loader-entry marker: written ONLY when the verified-byte loader is
+    # actually entered, immediately before the call. This establishes absence
+    # of loader invocation on the refused-substitution path (not merely
+    # absence of successful loader completion). Test-only; never produced or
+    # consumed by any operational path.
+    if load_entry_marker_path is not None:
+        Path(load_entry_marker_path).write_text('{"loader_entered": true}', encoding='utf-8')
     predictor = load_artifact_predictor(bundle_dir, captured, signing_key=signing_key,
                                         trusted_root=trusted_root,
                                         manifest_sha256=manifest_sha)
+    # Loader-completion marker: written only after the loader returns.
     if load_marker_path is not None:
-        Path(load_marker_path).write_text('{"loader_invoked": true}', encoding='utf-8')
+        Path(load_marker_path).write_text('{"loader_completed": true}', encoding='utf-8')
     payload = {'synthetic': True, 'panel_id': PANEL_ID,
                'features': dict(request['inputs']), 'units': dict(request['units']),
                'missing_reasons': dict(request['missing_reasons'])}
