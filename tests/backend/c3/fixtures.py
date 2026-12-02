@@ -278,6 +278,9 @@ class FixtureUnitOfWork:
     def principal(self, user_id: str) -> Principal | None:
         return self.state.principals.get(user_id)
 
+    def account_principal(self, user_id: str) -> Principal | None:
+        return self.state.principals.get(user_id)
+
     def patient_user_id(self, patient_id: str) -> str | None:
         return self.state.patient_users.get(patient_id)
 

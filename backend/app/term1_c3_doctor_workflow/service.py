@@ -1280,11 +1280,12 @@ class C3WorkflowService:
         # Resolve from the existing profile inside the write transaction; never
         # accept a recipient account ID from a request body.
         user_id = uow.patient_user_id(patient_id)
-        recipient = uow.principal(user_id) if user_id is not None else None
+        recipient = uow.account_principal(user_id) if user_id is not None else None
         if (
             recipient is None
             or recipient.user_id != user_id
             or recipient.role != C.ROLE_PATIENT
+            or recipient.account_status != C.ACCOUNT_ACTIVE
             or recipient.patient_id != patient_id
         ):
             fail("internal_error")

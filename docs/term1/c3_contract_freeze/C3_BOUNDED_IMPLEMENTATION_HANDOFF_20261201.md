@@ -59,7 +59,7 @@ All commands ran in the local Python 3.11.2 `.venv`; disposable SQLite databases
 
 | Command/suite | Result |
 |---|---|
-| `.venv/bin/pytest -q tests/backend/c3` | **32 passed**. Includes C3 workflow/domain, privacy, assignment/consent, CAS/version, replay, rollback, concurrency, DOC8/9, cursor/validation, C1 replay-table persistence, and explicit SAFE_SCOPE trigger-preservation checks. Positive D3/D4 paths use only the labelled in-memory fabricated fixture. |
+| `.venv/bin/pytest -q tests/backend/c3` | **85 passed** (76 at first handoff; see §10 for the SQL, migration, OpenAPI and integration-patch extensions). Includes C3 workflow/domain, privacy, assignment/consent, CAS/version, replay, rollback, concurrency, DOC8/9, cursor/validation, C1 replay-table persistence, and explicit SAFE_SCOPE trigger-preservation checks. Positive D3/D4 paths use only the labelled in-memory fabricated fixture. |
 | `.venv/bin/pytest -q tests/backend/c1` | **312 passed**. |
 | `.venv/bin/pytest -q tests/backend/c2` | **234 passed, 14 skipped**. |
 | `.venv/bin/pytest -q tests/backend/c2_core` | **80 passed**, including current composed OpenAPI and schema/preservation checks. |
@@ -147,3 +147,64 @@ All changed paths are new files owned by this bounded C3 package; no existing/sh
 ## 9. Stop condition
 
 This package is ready for independent code/design review as a bounded domain/test contribution. Stop before served-contract integration, owner-database DDL/migration, A1 merge, model/result activation, C4/C5, release claims, or deployment. Central Engineering must first approve the contract/schema deltas, assign the shared integration/migration owners and selected parent, and explicitly accept the corresponding evidence.
+
+## 10. Addendum — SQL adapter, migration candidate and integration patch (report-only evidence)
+
+This addendum records the second bounded increment. It is **evidence**, not a served contract, an accepted migration, or an activation: nothing in this increment is imported by `backend.app.main`, registers a route in the real application, or creates an Alembic revision in `backend/migrations/versions`.
+
+### 10.1 New package files (still candidate-only)
+
+- `sqlalchemy_models.py` — ORM mapping for `assessment_review`, `follow_up_message`, `notification_record`, `document_acknowledgement`; additive to the shared metadata only when imported.
+- `sqlalchemy_adapter.py` — `C3Backend`/`C3UnitOfWork` over the existing C1/C2 `Database`, `tx` helpers, audit writer, idempotency table and private blob store.
+- `migration_candidate.py` — unassigned SQLite upgrade (`upgrade_sqlite`), trigger set and row/schema digests; **not** an Alembic revision.
+- `api.py` / `openapi_candidate.py` / `integration_candidate.py` — route registration and OpenAPI merge that the real app does not call.
+- `integration_patch.py` — the exact, idempotent four-file shared delta for Central Engineering (see §10.4).
+
+### 10.2 Candidate migration behaviour (disposable databases only)
+
+`upgrade_sqlite` accepts exactly one explicitly named accepted predecessor — local revision `20261128_08` by default, or A1's linear successor `20261201_09` when the caller passes `predecessor="20261201_09"` — and refuses anything else with the found revision in the message. It preserves every predecessor row/digest, leaves `alembic_version` untouched, adds the 13 C3 triggers plus the reviewed `tr_assessment_pointer_update` replacement, and re-asserts the unconditional `tr_result_insert_forbidden` barrier before and after. On an A1-parented database: upgrade ok, `a3_activation_state` still `(1, 'DISABLED')`, `PRAGMA integrity_check`/`foreign_key_check` ok, no `inference_result` row created.
+
+### 10.3 ORM ⇄ migration parity (asserted, not assumed)
+
+`tests/backend/c3/test_orm_migration_parity.py` compares the mapped metadata with the migrated schema column-by-column (type/nullability/PK), constraint-by-constraint and trigger-by-trigger for all four tables. The **only** permitted difference is the reciprocal `assessment_review (assessment_id, review_id) → assessment (assessment_id, current_review_id)` RESTRICT constraint: the shared `Assessment` mapping on this branch has no `current_review_id`, so the candidate declares that constraint conditionally. The test fails if the delta grows or shrinks. This is why application startup against a candidate-migrated database is **expected to refuse** (`remove_fk`/`remove_table`) until the shared mapping is patched — startup refusal is the correct fail-closed behaviour, not a defect.
+
+### 10.4 Shared integration patch (coordination-gated, not applied)
+
+`integration_patch.apply_shared_integration(root)` performs exactly four idempotent edits and `assert_shared_integration(root)` re-verifies them:
+
+| Shared file | Edit | Why it is required at startup |
+|---|---|---|
+| `backend/app/term1/constants.py` | add the 4 C3 labels to `WORKFLOW_EVENT_TYPES`, the C3 subject types to `AUDIT_SUBJECT_TYPES` | `audit.record()` rejects unknown labels |
+| `backend/app/term1/models.py` | `ck_assessment_review_state`, `ck_assessment_review_version`, `ux_assessment_id_current_review`, deferred `fk_assessment_current_review`, `Assessment.current_review_id` | otherwise `verify_schema` reports `remove_table`/`remove_column`/`remove_fk` |
+| `backend/app/storage/database.py` | import the C3 metadata; `expected_triggers["tr_assessment_pointer_update"] = c3_pointer_update_trigger()` | otherwise the shared `assessment` table cannot resolve `assessment_review` (mapper configuration error) and the reviewed trigger is reported as modified |
+| `backend/app/main.py` | import + `integrate_c3_candidate(app, handler=term1_handler)` **after** `app.openapi = compose_openapi(contracts)` | candidate OpenAPI paths must layer onto the composed document; registering before the renderer assignment silently drops them |
+
+Order matters and is asserted (`register_document_routes` → `app.openapi = compose_openapi` → `integrate_c3_candidate`). On the active branch the patch is **not** applied: `main.py`, `models.py`, `constants.py` and `database.py` are untouched, `tests/backend/c3/test_integration_patch.py` asserts that (`git grep` plus a composed-OpenAPI path check), and the served document stays at **32 paths / 0 C3 operations**. Applying the patch to a disposable tree makes the served document **43 paths / 11 `x-term1-stage: C3-CANDIDATE` operations**.
+
+### 10.5 Composed-application evidence on a disposable A1-parented tree
+
+An out-of-tree overlay (git-tracked files + candidate files + A1 revision `20261201_09`, test-only secrets and a local OCR worker) was built, patched, and booted with the real `create_app` + `TestClient`:
+
+| Probe | Observed |
+|---|---|
+| startup + `verify_schema` | pass (only the known `sorted_tables` cycle warning for `assessment`/`assessment_review`) |
+| mounted C3 routes | 17 (11 operations + S2 helper bindings) |
+| D2 with no genuine result | `200 []` (SAFE_SCOPE) |
+| D3 without an eligible result | `409 review_transition_conflict` |
+| D3 with an isolated fabricated result | `201`, then same-key replay `201` + `idempotent_replay` |
+| D4 → M1/M2 → M3 | `201` / `1` message / `['FOLLOW_UP_AVAILABLE', 'system_review_recorded']` / `200 READ v2` |
+| H2 / H3 | identical ordered kinds `MESSAGE, NOTIFICATION, REVIEW, NOTIFICATION, ASSESSMENT` |
+| DOC8 | `200 application/pdf`, 2138 bytes |
+| audit rows | exactly `C3_FOLLOW_UP_CREATED`, `C3_NOTIFICATION_READ`, `C3_REVIEW_RECORDED` |
+| result barrier | `tr_result_insert_forbidden` has no `WHEN` clause; no `inference_result` row written by C3 |
+| served OpenAPI | `200`, 43 paths, 11 C3 operations |
+
+This overlay is disposable scratch work outside the repository and is not part of the branch; it demonstrates that the candidate *can* be integrated, it does not integrate it.
+
+### 10.6 Recipient-account regression
+
+The C3 service resolves the notification recipient from the durable patient profile inside the write transaction and refuses when that account is not an active patient. `tests/backend/c3/test_routes_database.py::test_notification_recipient_must_be_an_active_patient_account` covers a suspended (session-revoking) recipient, a profile repointed at a non-patient account, and recovery after restoration: the two refusals answer `500 internal_error` with **no** follow-up, notification or C3 audit row, and the restored account produces exactly one row binding `recipient_user_id = patient_profile.user_id`.
+
+### 10.7 Still not claimed
+
+C3 is still not served, not migrated on any owner database, not activated, and not accepted. Central Engineering must still ratify the contract (§5), assign the migration owner and A1 parent, apply and review `integration_patch`, and separately approve A3 result eligibility. No clinical claim, release authorization, C4 or C5 work is implied by §10.
