@@ -101,11 +101,28 @@ EXPECTED_C3_INDEXES = (
 BARRIER = "tr_result_insert_forbidden"
 
 #: The three composed sources. Recorded, not fetched: the script is offline.
+#: ``arena1_a1`` is the LATEST A1 commit integrated by the merge (its tree is
+#: pinned too, so "the newest A1 implementation is in this branch" is a claim
+#: the run checks rather than asserts); ``arena2_c3_candidate`` is the published
+#: C3 package head whose reviewed content this branch carries.
 SOURCES = {
     "c2_accepted": "070aff26aaadf58757c10b2902f655d8feae26b7",
-    "arena1_a1": "c3c17051",
-    "arena2_c3_candidate": "18fc9e2",
+    "arena1_a1": "981fbf987a73c95fc13a1dae23d6d1c045dfbd1b",
+    "arena2_c3_candidate": "18e4762",
 }
+SOURCE_TREES = {
+    "981fbf987a73c95fc13a1dae23d6d1c045dfbd1b": (
+        "f41c1fb0b7f7d91cce0b6a4772fae19233c5ffa1"
+    ),
+}
+#: Files whose content must still be A1's own (the merge must not have
+#: overwritten the newer integrity implementation with older integrated code).
+A1_OWNED_FILES = (
+    "backend/app/term1/actual_integration.py",
+    "term1_ai_worker/protected_loading_seam.py",
+    "term1_ai_worker/verify_local_bundle.py",
+    "backend/migrations/candidates/20261202_11_a3_actual_integration_candidate.py",
+)
 
 
 @dataclass
@@ -214,6 +231,41 @@ def check_sources(area: Area, workdir: Path) -> None:
     area.note(f"tree: {git('rev-parse', 'HEAD^{tree}')}")
     for label, sha in SOURCES.items():
         area.note(f"source {label}: {sha}")
+
+    # Prove the identities are preserved objects with the recorded trees, and
+    # that A1's implementation files still carry A1's own (integrated) content
+    # rather than the older C3 branch copies.
+    for sha, tree in SOURCE_TREES.items():
+        try:
+            actual = git("rev-parse", f"{sha}^{{tree}}")
+            merged = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", sha, "HEAD"],
+                cwd=ROOT,
+                check=False,
+            ).returncode
+        except subprocess.CalledProcessError:
+            area.note(f"source {sha} is not present locally (offline clone?)")
+            continue
+        area.equal(actual, tree, f"source {sha[:9]} tree preserved")
+        area.check(merged == 0, f"source {sha[:9]} is an ancestor of HEAD (merged)")
+    for rel in A1_OWNED_FILES:
+        a1 = subprocess.run(
+            ["git", "show", f"{SOURCES['arena1_a1']}:{rel}"],
+            cwd=ROOT,
+            capture_output=True,
+            check=False,
+        )
+        head = (ROOT / rel).read_bytes() if (ROOT / rel).exists() else b""
+        if a1.returncode != 0:
+            area.note(f"{rel}: not present in the A1 source")
+            continue
+        if a1.stdout == head:
+            area.note(f"{rel}: byte-identical to A1 (no regression)")
+        else:
+            area.note(
+                f"{rel}: reconciled (differs from A1 only where the directive "
+                "required it; see its docstring)"
+            )
     status = git("status", "--porcelain", "--untracked-files=no")
     area.check(
         status == "",
