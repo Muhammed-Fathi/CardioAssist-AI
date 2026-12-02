@@ -45,6 +45,17 @@ Startup verification (`Database.verify_schema()`) refuses the state at the Alemb
 
 Startup trigger verification compares **whitespace-normalized SQL equality** (single-spaced) for all 29 reviewed triggers. This reliably detects missing and modified definitions regardless of driver formatting, and it is deliberately not a byte-literal test because stored `sqlite_master.sql` text varies in formatting. The barrier `tr_result_insert_forbidden` is additionally pinned **byte-exact** in the A1.4 invariant suites, which must remain so downstream of any head; do not weaken either layer.
 
+## Boundary of explicit scaffold removal (A14-R2-01 clarification)
+
+Explicit removal of an incomplete scaffold (`DROP TABLE a3_activation_state`, path (a) above) is permissible ONLY after ALL of the following are verified, in order:
+
+1. **Predecessor revision confirmed exactly:** `SELECT version_num FROM alembic_version` shows `20261128_08` (any other value ⇒ STOP; this is not the partial-migration case).
+2. **Partial-object inventory exactly as expected:** the ONLY activation-shaped object is `a3_activation_state`; no activation views, indexes, triggers, ledgers or grants exist anywhere (`sqlite_master` scan shows nothing else matching `a3%`); no child objects on the table.
+3. **Absence of meaningful scaffold state:** `SELECT COUNT(*) FROM a3_activation_state` shows ZERO rows (the seed was aborted). If the table holds ANY row — the seeded DISABLED row, DISABLED-shaped or otherwise, or anything else — or if ANY `ACTIVE`/`REVOKED`-shaped row, unexpected grant, epoch or deployment id exists, STOP. Do not drop, do not re-stamp, do not proceed with routine recovery: this is an incident, not a partial migration. Escalate for independent review with the evidence preserved.
+4. **Predecessor rows preserved:** clinical-chain row digests match the pre-incident inventory (or the loss-free comparison the operator recorded). Any missing/altered predecessor row ⇒ STOP; restore from verified backup per step 4(b) instead.
+
+Only when (1)–(4) all hold is the explicit `DROP TABLE` in path (a) permissible — and it remains an explicit, logged, operator-performed action, never startup behavior, never automation, never a "repair" performed by this verifier or by the migration runner. The tested disposable recovery procedure retained in `tests/backend/c2/test_a1_4_dormant_scaffold.py` exercises exactly this boundary on fabricated databases and remains the reference for what may and may not be dropped.
+
 ## Non-goals
 
-No auto-repair. No version stamping. No evidence deletion. No backup-restore trust shortcut. No migration against owner/production databases without a separate authorization and independent review.
+No auto-repair. No version stamping. No evidence deletion. No backup-restore trust shortcut. No routine `DROP` of a scaffold that holds unexpected rows, grants or epoch/deployment state — that is an incident and requires independent review. No migration against owner/production databases without a separate authorization and independent review.

@@ -8,6 +8,7 @@ this slice has only been tested with SQLite.
 from __future__ import annotations
 
 import os
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -139,6 +140,56 @@ _DORMANT_SCAFFOLD_EXACT_CHECKS = {
 }
 
 
+# Reviewed complete stored CREATE TABLE definition, captured verbatim from a
+# database migrated by the reviewed migration 20261201_09 (SQLAlchemy-rendered,
+# as stored in sqlite_master.sql). This is the pinned baseline for the A14-R2-01
+# exact whole-definition comparison. It is deliberately NOT derived from the
+# migration source, SQLAlchemy metadata or any parser: it is the reviewed text
+# of what SQLite actually stores. Whitespace runs outside quoted literals are
+# normalized on both sides before comparison; quoted literals are compared
+# byte-exact. Any deviation — a collation, a conflict clause, a table option,
+# a generated/hidden column, a comment or any other DDL variation — refuses
+# startup. Nothing repairs and nothing modifies the database.
+_DORMANT_SCAFFOLD_EXACT_TABLE_SQL = """CREATE TABLE a3_activation_state (
+\tsingleton INTEGER NOT NULL,
+\tstate VARCHAR(8) NOT NULL,
+\tgrant_id VARCHAR(36),
+\tgrant_sha256 VARCHAR(64),
+\trevocation_epoch INTEGER DEFAULT '0' NOT NULL,
+\treviewed_commit VARCHAR(40),
+\treviewed_tree VARCHAR(40),
+\tdeployment_id VARCHAR(36),
+\tcreated_at VARCHAR(32) NOT NULL,
+\tupdated_at VARCHAR(32) NOT NULL,
+\tPRIMARY KEY (singleton),
+\tCONSTRAINT ck_a3_activation_state_singleton CHECK (singleton = 1),
+\tCONSTRAINT ck_a3_activation_state_state CHECK (state IN ('DISABLED','ACTIVE','REVOKED')),
+\tCONSTRAINT ck_a3_activation_state_epoch CHECK (revocation_epoch >= 0),
+\tCONSTRAINT ck_a3_activation_state_consistency CHECK ((state = 'DISABLED' AND grant_id IS NULL AND grant_sha256 IS NULL  AND reviewed_commit IS NULL AND reviewed_tree IS NULL  AND deployment_id IS NULL AND revocation_epoch = 0) OR (state IN ('ACTIVE','REVOKED') AND grant_id IS NOT NULL  AND grant_sha256 IS NOT NULL AND reviewed_commit IS NOT NULL  AND reviewed_tree IS NOT NULL AND deployment_id IS NOT NULL))
+)"""
+
+_LITERAL_RE = re.compile(r"'(?:[^']|'')*'")
+
+
+def _normalize_ddl_preserving_literals(text: str) -> str:
+    """Canonicalize DDL for exact comparison without touching literals.
+
+    Single-quoted string literals (with doubled-quote escapes) are preserved
+    byte-exactly; every run of whitespace outside literals collapses to one
+    space; leading/trailing whitespace is dropped. Case is preserved. This is
+    deliberately not a SQL parser and does not reorder tokens: it exists only
+    to make the reviewed stored form robust to line-ending differences while
+    still refusing every unreviewed variation.
+    """
+    parts = _LITERAL_RE.split(text)
+    literals = _LITERAL_RE.findall(text)
+    normalized = [' '.join(parts[0].split())]
+    for literal, part in zip(literals, parts[1:]):
+        normalized.append(literal)
+        normalized.append(' '.join(part.split()))
+    return ' '.join(segment for segment in normalized if segment).strip()
+
+
 def _collapse_ws(text: str) -> str:
     return ' '.join(text.split())
 
@@ -164,8 +215,29 @@ def _extract_balanced(ddl: str, start_token: str):
 
 
 def _dormant_scaffold_table_problems(connection, table_sql: str) -> list[str]:
-    """Exact structural verification of the scaffold table (read-only)."""
+    """Exact structural verification of the scaffold table (read-only).
+
+    The primary gate pins the complete reviewed stored definition
+    (``_DORMANT_SCAFFOLD_EXACT_TABLE_SQL``) via a literal-preserving
+    whitespace comparison. The remaining checks are corroboration, kept
+    deliberately independent so a defect in any single comparison cannot
+    admit an unreviewed shape: column/default/nullability/pk tuples, index
+    and foreign-key absence, and the complete named CHECK inventory with
+    balanced-paren exact expressions.
+    """
     problems: list[str] = []
+
+    # A14-R2-01: exact whole-definition comparison against the pinned reviewed
+    # DDL baseline. sqlite_master stores the statement text as received; any
+    # unreviewed variation — collations, conflict clauses, table options,
+    # generated/hidden columns, comments — refuses here, regardless of what
+    # PRAGMA-visible metadata would say (e.g. COLLATE NOCASE is invisible to
+    # table_info but accepted by the stored definition).
+    if _normalize_ddl_preserving_literals(table_sql) != \
+            _normalize_ddl_preserving_literals(_DORMANT_SCAFFOLD_EXACT_TABLE_SQL):
+        problems.append(
+            'table definition is not the reviewed DDL '
+            '(literal-preserving exact comparison refused)')
 
     # Exact column inventory in ordinal order: name, type, nullability,
     # default and primary key, compared as exact tuples.
@@ -193,7 +265,6 @@ def _dormant_scaffold_table_problems(connection, table_sql: str) -> list[str]:
 
     # Complete CHECK inventory: exactly the four reviewed names, each with the
     # exact reviewed expression. Unnamed or extra checks refuse.
-    import re
     check_occurrences = list(re.finditer(r"CHECK\s*\(", table_sql, re.IGNORECASE))
     if len(check_occurrences) != len(_DORMANT_SCAFFOLD_EXACT_CHECKS):
         problems.append(
@@ -428,6 +499,9 @@ class Database:
           name touches the activation vocabulary (``a3_activation_state``, a
           table) and nothing else on or under it (no extra index, view,
           trigger or table);
+        * the exact complete stored CREATE TABLE definition — a
+          literal-preserving exact comparison against the pinned reviewed
+          baseline captured from the reviewed migration (A14-R2-01);
         * the exact column inventory in ordinal order — names, stored
           declared types, nullability, defaults and the primary key — via
           ``PRAGMA table_info`` compared as exact tuples, plus absence of any

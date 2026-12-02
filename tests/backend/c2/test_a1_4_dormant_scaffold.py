@@ -847,3 +847,104 @@ def test_controlled_migration_failure_refuses_startup_and_documented_recovery_pr
         assert seed == [(1, 'DISABLED', 0, '1970-01-01T00:00:00Z')]
     finally:
         db.close()
+
+
+# --------------------------------------------------------------------------- #
+# A14-R2-01 — exact whole-DDL verification (COLLATE NOCASE counterexample)
+# --------------------------------------------------------------------------- #
+
+def test_collate_nocase_refuses_even_though_metadata_is_identical(tmp_path):
+    """Central Engineering's reproduced counterexample, as a refusal control.
+
+    Adding ``COLLATE NOCASE`` preserves the ``PRAGMA table_info`` tuples and
+    leaves the CHECK expressions textually identical, yet changes the stored
+    definition to accept lowercase 'disabled'. The exact whole-definition
+    comparison must refuse it; the metadata corroboration alone cannot.
+    """
+    ddl_transform = lambda sql: sql.replace(
+        'state VARCHAR(8) NOT NULL,',
+        'state VARCHAR(8) COLLATE NOCASE NOT NULL,', 1)
+    path, url = _tampered_scaffold_db(tmp_path, 'collate_nocase', ddl_transform=ddl_transform)
+    # Corroboration signal: metadata really is identical to the pristine shape.
+    reference = _pristine_scaffold_ddl(tmp_path)
+    import sqlite3 as _sqlite3
+    db = _sqlite3.connect(path)
+    try:
+        actual_columns = [
+            (int(r[0]), str(r[1]), str(r[2]), int(r[3]),
+             None if r[4] is None else str(r[4]), int(r[5]))
+            for r in db.execute("PRAGMA table_info('a3_activation_state')").fetchall()]
+    finally:
+        db.close()
+    import sqlite3 as _sqlite3b
+    pristine_path = tmp_path / 'pristine_meta.sqlite3'
+    # (reference DDL strings are stored in pristine_ref file; compare tuples)
+    ref_conn = _sqlite3b.connect(tmp_path / 'pristine_ref.sqlite3')
+    try:
+        expected_columns = [
+            (int(r[0]), str(r[1]), str(r[2]), int(r[3]),
+             None if r[4] is None else str(r[4]), int(r[5]))
+            for r in ref_conn.execute("PRAGMA table_info('a3_activation_state')").fetchall()]
+    finally:
+        ref_conn.close()
+    assert actual_columns == expected_columns, (
+        'COLLATE NOCASE variant unexpectedly changed PRAGMA table_info; '
+        'the A14-R2-01 counterexample no longer holds')
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, r'reviewed DDL')
+    assert _scaffold_artifact(path) == before, 'refusal must not repair or modify'
+
+
+@pytest.mark.parametrize('name,ddl_transform', [
+    ('generated_virtual_column',
+     lambda sql: sql.replace(
+         "\tupdated_at VARCHAR(32) NOT NULL, \n",
+         "\tupdated_at VARCHAR(32) NOT NULL, \n"
+         "\tprobe_col INTEGER GENERATED ALWAYS AS (revocation_epoch + 1) VIRTUAL, \n", 1)),
+    ('without_rowid_option',
+     lambda sql: sql + "\nWITHOUT ROWID"),
+    ('column_conflict_clause',
+     lambda sql: sql.replace(
+         'created_at VARCHAR(32) NOT NULL,',
+         'created_at VARCHAR(32) NOT NULL ON CONFLICT IGNORE,', 1)),
+    ('misleading_comment_constraint_like',
+     lambda sql: sql.replace(
+         "CONSTRAINT ck_a3_activation_state_epoch CHECK (revocation_epoch >= 0),",
+         "-- ck_a3_activation_state_epoch CHECK (revocation_epoch >= 0),", 1)),
+    ('comment_injected_constraint_like',
+     lambda sql: sql.replace(
+         "\tsingleton INTEGER NOT NULL, ",
+         "\t/* CHECK (singleton = 2) */ singleton INTEGER NOT NULL, ", 1)),
+    ('comment_before_close_paren',
+     lambda sql: sql.replace(
+         "\n)", "\n-- CHECK (revocation_epoch >= 999)\n)", 1)),
+], ids=['generated-virtual-column', 'without-rowid', 'column-conflict-clause',
+        'misleading-comment-epoch', 'comment-injected-constraint',
+        'comment-before-close-paren'])
+def test_unreviewed_ddl_variations_refuse_without_repair(
+        tmp_path, name, ddl_transform):
+    path, url = _tampered_scaffold_db(
+        tmp_path, name, ddl_transform=ddl_transform)
+    before = _scaffold_artifact(path)
+    _verify_refuses(path, url, r'reviewed DDL|expected exactly 4 CHECK')
+    assert _scaffold_artifact(path) == before, 'refusal must not repair or modify'
+
+
+def test_normalize_ddl_preserving_literals_rules():
+    from backend.app.storage import database as db_mod
+    baseline = db_mod._DORMANT_SCAFFOLD_EXACT_TABLE_SQL
+    # Internal whitespace inside quoted literals is preserved byte-exactly.
+    variant = baseline.replace("IN ('DISABLED','ACTIVE','REVOKED')",
+                               "IN ('DIS  ABLED','ACTIVE','REVOKED')", 1)
+    assert db_mod._normalize_ddl_preserving_literals(variant) != \
+        db_mod._normalize_ddl_preserving_literals(baseline)
+    # Escaped single quotes are honoured inside literals.
+    escaped = "SELECT 'it''s  spaced'"
+    assert db_mod._normalize_ddl_preserving_literals(escaped) == "SELECT 'it''s  spaced'"
+    # Whitespace outside literals collapses; case is preserved.
+    spaced = "CREATE   TABLE\n\ta3_activation_state (\n\t  singleton   INTEGER )"
+    assert db_mod._normalize_ddl_preserving_literals(spaced) == \
+        "CREATE TABLE a3_activation_state ( singleton INTEGER )"
+    assert db_mod._normalize_ddl_preserving_literals(
+        "CREATE TABLE x (y INT)") != db_mod._normalize_ddl_preserving_literals(
+        "create table x (y INT)")
