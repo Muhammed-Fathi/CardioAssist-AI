@@ -48,7 +48,16 @@ import json
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Protocol
+
+class PinnedIdentityLike(Protocol):
+    """Structural type of an independently pinned identity (a2_seam_trust)."""
+    manifest_sha256: str
+    source_sha256: str
+    marker_sha256: str
+
+    def check(self, **kwargs: Any) -> dict: ...
+
 
 CANDIDATE = "A2-SEAM-SINGLE-PATH-CANDIDATE-V1"
 STATE = "CANDIDATE"
@@ -413,29 +422,47 @@ def build_trusted_snapshot(*, captured: Mapping[str, bytes], bundle_dir: Path,
 
 
 def capture_and_authenticate(*, bundle_dir: Path, trusted_root: Path,
-                             signing_key: bytes, native: bool = True
-                             ) -> TrustedSnapshot:
-    """Capture exact bytes (native handle pinning when requested), then bind.
+                             signing_key: bytes, pinned: "PinnedIdentityLike",
+                             native: bool = True) -> TrustedSnapshot:
+    """Capture exact bytes, then bind against an INDEPENDENTLY PINNED identity.
 
-    ``native=True`` uses the accepted ``WindowsBundleCapture``; off Windows it raises
-    ``windows_required`` rather than silently downgrading to simulated custody.
+    R03/R04 corrections:
+    * the expected manifest **and** source digests come from ``pinned`` (the
+      reviewed records), never from the artifact being admitted, and never as the
+      empty string the accepted verifier rejects;
+    * the native route runs the accepted ``WindowsBundleCapture`` (handle pinning,
+      single-link/volume/inventory checks) *before* anything is read by hand, and
+      the custody class is returned by the capture boundary rather than declared
+      by the caller;
+    * off Windows the native route raises ``windows_required`` — it never
+      downgrades silently to simulated custody.
     """
+    from term1_ai_worker.a2_seam_trust import require_hex64
     bundle_dir, trusted_root = Path(bundle_dir), Path(trusted_root)
+    expected_manifest = require_hex64(pinned.manifest_sha256,
+                                      "pinned_identity_mismatch")
+    expected_source = require_hex64(pinned.source_sha256, "pinned_identity_mismatch")
     if native:
         from term1_ai_worker.windows_bundle_capture import WindowsBundleCapture
-        manifest_sha = hashlib.sha256((bundle_dir / MANIFEST).read_bytes()).hexdigest()
         with WindowsBundleCapture(trusted_root, bundle_dir) as session:
             captured = session.capture_and_verify(
-                expected_manifest_sha256=manifest_sha,
-                expected_source_sha256="", signing_key=signing_key)
+                expected_manifest_sha256=expected_manifest,
+                expected_source_sha256=expected_source, signing_key=signing_key)
+        # Custody is a MEASUREMENT of the boundary that actually ran.
         custody = CUSTODY_NATIVE
     else:
         captured = {n: (bundle_dir / n).read_bytes()
                     for n in ACCEPTED_INVENTORY if (bundle_dir / n).is_file()}
         custody = CUSTODY_SIMULATED
-    return build_trusted_snapshot(captured=captured, bundle_dir=bundle_dir,
-                                  trusted_root=trusted_root, signing_key=signing_key,
-                                  custody=custody)
+    snapshot = build_trusted_snapshot(captured=captured, bundle_dir=bundle_dir,
+                                      trusted_root=trusted_root,
+                                      signing_key=signing_key, custody=custody)
+    pinned.check(manifest_sha256=snapshot.manifest_sha256,
+                 source_sha256=snapshot.source_sha256,
+                 marker_sha256=snapshot.marker_sha256,
+                 panel_contract_sha256=snapshot.identity["panel_contract_sha256"],
+                 bundle_dir_name=snapshot.bundle_dir.name)
+    return snapshot
 
 
 # --------------------------------------------------------------------------- #
