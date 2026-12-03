@@ -978,6 +978,172 @@ nested tree reverted to the flat writer (1); pre-flight audit removed (2); reser
 names admitted (2); inventory segment rule diverging again (3); source-package bound widened
 to the old 127 (1). pyflakes: only the seven pre-existing findings.
 
+## Addendum VI — V6: the closure the worker actually needs
+
+### The failure, reproduced off-pin
+
+The first V6 owner-local run reached the restricted A2 worker and was refused with
+`a2_worker_failed` / `ERROR:ModuleNotFoundError`, leaving no diagnostic. Running the same
+staged entry with `python -I -P -B` from a working directory outside the repository,
+against the V5 packer, reproduced it exactly:
+
+```
+exit 4
+{"code":"ModuleNotFoundError",
+ "detail":"ModuleNotFoundError: No module named 'backend.app.term1_c2.worker_client'"}
+```
+
+So the cause was never a custody or Windows-capture defect: **the staged source closure was
+incomplete**. The V5 packer walked a fixed, hand-maintained surface. Three of the worker's
+real imports were invisible to it, each for a different reason:
+
+* `term1_ai_worker/scientific_wire.py` and `lime_wire.py` import
+  `backend.app.term1_c2.{proposed_response,worker,lime_evidence}` at module level;
+* `term1_ai_worker/independent_checks.py` imports
+  `backend.app.term1_c2.coalition_oracle`;
+* `from pkg import name` was read as an alias, so a **submodule** imported that way was
+  never enqueued (the defect Central named in the illustrative report — real, but not the
+  one that produced this failure).
+
+`backend/app/term1_c2/proposed_response.py` then imports `.worker_client`. That module
+**is present and intact at this HEAD** (`backend/app/term1_c2/worker_client.py`, tracked,
+`BINDING_FIELDS`/`RESPONSE_CAP`/`assert_response_binding` resolve in a plain in-repo
+import) — it was simply never staged, because the V5 packer staged **no `backend` module at
+all**. The missing name in the failure is therefore the *absence of the file from the stage*,
+not a defect in the source tree: no backend source change is needed or made.
+
+### What the walker now does
+
+`pack_candidate_source` computes the closure instead of listing it:
+
+* roots are the worker entry (`a2_seam_native_runner.py`), the worker itself
+  (`a2_seam_worker.py`) and `term1_ai_worker/__init__.py`, plus the reviewed data contract;
+* every `ast.walk` node counts, including imports inside functions and `if TYPE_CHECKING`
+  blocks, because a deferred import fails exactly like a top-level one inside the stage;
+* relative imports resolve against the containing package (`base = package[:len-package_level+1]`,
+  with `__init__.py` treated as its own package), and climbing above the reviewed roots is
+  refused as `candidate_source_bad_relative_import`;
+* an alias is staged only when it names a real local module — a symbol such as
+  `from .x import CONSTANT` is never enqueued, and an absent module is refused as
+  `candidate_source_module_absent` instead of being skipped;
+* ancestor `__init__.py` files are enqueued, so a staged package is always importable;
+* bounds still apply: `8 MiB` and `128` files, checked before anything is written.
+
+The walker is restricted to the trees the worker may legitimately reach. `backend` is
+reached directly by the accepted wire validators, which is why those modules are included;
+the two `research` packages are the accepted schema/contract carriers.
+
+**The test tree is excluded by policy.** Its only reference is
+`term1_ai_worker/synthetic_ipc_harness.py` importing `tests.experiments.diagnostic_fixtures`
+for the custodian-side fixture builders (`_train_package`). Those run in the *custodian's*
+process; shipping test code into a worker account would be wrong as well as pointless, and
+the isolated run proves the worker never imports it. Should a worker path ever need one,
+the refusal above surfaces it as `missing_module` rather than a mystery.
+
+### Revised packaged inventory — 79 files, 2 509 144 bytes
+
+`ai/` 23 · `backend/` 7 (`app/__init__` + `term1_c2/{__init__, coalition_oracle,
+lime_evidence, proposed_response, worker, worker_client}`) · `research/` 27 (23 modules +
+4 JSON/contract files) · `term1_ai_worker/` 22 · `tests/` **0** (excluded by policy).
+Flat digest `cff8dc5156352c390960309abca3c29b761d1f6503bd2156bfa374d6620860c9` over
+`path:sha256` lines in sorted order.
+
+The V5 hand-maintained surface was 75 files; the closure adds the reachable backend
+modules and the reachable `research` modules with their contract files, and drops the
+three test-tree files the prototype packer briefly carried.
+
+### Decisive isolated result (OFF_PIN_TECHNICAL_ONLY)
+
+The real staged program — unmodified, byte-for-byte, no mock of the worker, the science,
+the deserialization or the import system — was executed as:
+
+```
+python -I -P -B <stage>/candidate_source/a2_seam_native_runner.py     --worker --spec-file <stage>/a2_worker_spec.json --report-file <work>/report.json
+```
+
+with the working directory a temporary root **outside** the repository, no `PYTHONPATH`,
+no `PYTHONHOME`, and `-P` keeping even the entry's own directory off `sys.path`.
+
+```
+exit 0
+status OK
+authorization.verified_inside_worker = true, reservation_binding_verified = true,
+  reservation_receipt_structural_only = true (the keyless worker cannot MAC it, by design)
+continuity: identity_matches = true, siblings_match = true, manifest_matches = true
+controls: single_deserialization = true, single_loader_invocation = true, all other
+  accepted controls true
+science: all_coalitions_evaluated = 32, fixture_count = 4,
+  verified_fixture_count = 2, abstained_fixture_count = 2, other_fixture_count = 0,
+  repeatable = true, additivity_passed = true,
+  max_abs_discrepancy = 1.11e-16, shap_sum_check_passed = true,
+  score_calibration_passed = true, lime_status = CERTIFIED,
+  calibrated_research_score = 0.618095484324217,
+  serving_eligibility = RESEARCH_ONLY, clinical_use_authorized = false,
+  approved_for_serving = false
+refusal_controls: measured_in_worker = true, duplicate_refused = true
+runtime: measured inside the worker — python 3.11.2, numpy 2.4.6, scipy 1.17.1,
+  scikit-learn 1.6.1, joblib 1.6.0; pins_match = false,
+  qualification = OFF_PIN_TECHNICAL_ONLY, technical_only = true
+```
+
+This is a **technical** result on a non-pinned host. It is not acceptance, not evidence
+issuance, and not a statement about any real artifact: custody was simulated
+(`SIMULATED_CAPTURE_BYTES`), the fixture is fabricated, and `pins_match=false` is reported
+rather than hidden.
+
+### Diagnostic control
+
+Removing one required packaged submodule (`term1_ai_worker/independent_checks.py`) from
+**both** the staged tree and the reviewed digest map — so every remaining file still
+authenticates and inventory checks pass — yields:
+
+```
+exit 4
+{"status":"ERROR","code":"missing_module",
+ "module":"term1_ai_worker.independent_checks",
+ "detail":"<path> cannot import name 'independent_checks' from 'term1_ai_worker' <path>"}
+```
+
+Never `OK`. The name is bounded to a dotted identifier (`[A-Za-z_][A-Za-z0-9_.]{0,119}`),
+paths are scrubbed to `<path>`, and no artifact byte or traceback is exposed. The custodian
+refusal path now preserves it: `_refusal_code_from_bytes` still returns
+`ERROR:missing_module`, `_refusal_detail_from_bytes` returns
+`module=term1_ai_worker.independent_checks; …`, and `NativeRunnerRefusal.diagnostics`
+carries `worker_detail` to the operator instead of discarding it. The same classification
+covers `ImportError: cannot import name 'X' from 'Y'` (a missing **submodule**), matched
+anchored so an arbitrary message can never be mined for a name.
+
+### Focused tests
+
+`tests/experiments/test_term1_a2_native_runner_interface.py`: **75 passed** (`-W error`),
+four of them new:
+
+1. the packaged set is the worker's actual local import closure — re-walking every packed
+   module finds nothing unpacked, every required shape is present, the test tree is empty,
+   and the only test-tree references are the custodian-side fixture builders;
+2. the isolated subprocess runs the real fabricated worker and reaches `status OK` with the
+   science, continuity, single-deserialization and refusal controls measured;
+3. removing a required packaged submodule is a bounded, named refusal — never success;
+4. `ModuleNotFoundError.name` / `cannot import name` diagnostics are identifier-bounded and
+   path-free, and arbitrary messages are never mined.
+
+Accepted staging lane re-run: **146 passed, 5 skipped**. Single-path + connected lanes:
+**125 passed**. pyflakes: the new code is clean; only the pre-existing findings remain.
+
+### Remaining limitations
+
+Unchanged and by design, all fail closed off Windows: real `run_process_with_logon`
+containment, NTFS nested-directory and root DACL sealing with `AccessCheck`, the worker
+launcher's nested-tree working directory, and the Windows-only runtime manifest. The
+closure is a *static* superset bounded by `8 MiB`/`128` files; a future deferred import that
+escapes every `ast` node the walker can see would still be caught only at run time — which
+is exactly why the `missing_module` diagnostic, not the walker, is the backstop.
+
+The `ModuleNotFoundError` that the owner's V6 run reported is resolved by this change: the
+four reachable `backend/app/term1_c2` modules are now staged and authenticate. A fresh
+owner-local run on the pinned runtime is the remaining step, and it is the owner's.
+
+
 ## Next owner-local run
 
 Reuse the already qualified V4 standalone runtime

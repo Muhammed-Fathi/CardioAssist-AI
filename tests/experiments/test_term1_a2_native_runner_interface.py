@@ -3512,3 +3512,347 @@ def test_v5_a_refused_inventory_names_the_offending_relative_filenames(tmp_path,
     serialized = json.dumps(excinfo.value.diagnostics)
     assert str(tmp_path) not in serialized
     assert "\\\\" not in serialized
+
+
+# --------------------------------------------------------------------------- #
+# V6 -- complete isolated import closure, and a REAL isolated subprocess
+#
+# The first native V6 run reached the restricted A2 worker and was refused with
+# ``a2_worker_failed`` / ``ERROR:ModuleNotFoundError``: the staged source closure was
+# incomplete, so an import that only happens inside the worker could not resolve. The
+# whole closure is now walked, and these tests prove it by executing the REAL worker
+# program, unmodified, as an isolated subprocess that cannot reach this repository.
+#
+# OFF_PIN_TECHNICAL_ONLY: this host is not the pinned 3.12.9 runtime.
+# --------------------------------------------------------------------------- #
+
+V6_ISOLATED_TIMEOUT = 900
+
+
+def _v6_fabricated_spec(work):
+    """Build the REAL fabricated fixture, capture and authorized spec (V6).
+
+    Everything here is the reviewed implementation: the accepted-twin package from the
+    synthetic harness, the accepted capture boundary, the fabricated authorities and
+    grant, the live reservation and its binding, and the real ``serialize_spec``.
+    """
+    from term1_ai_worker import a2_seam as seam
+    from term1_ai_worker import a2_seam_trust as trust
+    from term1_ai_worker import synthetic_ipc_harness as harness
+
+    fixture = harness.build_synthetic_accepted_package(work / "fixture")
+    captured = harness.capture_artifact_inventory(fixture.bundle_dir)
+    manifest = json.loads(captured["manifest.json"])
+    pinned = trust.PinnedArtifactIdentity(
+        bundle_dir_name=fixture.bundle_dir.name,
+        manifest_sha256=hashlib.sha256(captured["manifest.json"]).hexdigest(),
+        source_sha256=manifest["research_authorization"]["expected_source_sha256"],
+        marker_sha256=hashlib.sha256(captured["POST_RUN_ACCEPTANCE.json"]).hexdigest(),
+        panel_contract_sha256=manifest["panel_contract"]["contract_sha256"])
+    # simulated custody: the native capture boundary is Windows-only by design
+    snapshot = seam.capture_and_authenticate(
+        bundle_dir=fixture.bundle_dir, trusted_root=fixture.trusted_root,
+        signing_key=fixture.signing_key, pinned=pinned, native=False)
+    state_dir = work / "state"
+    authorities = runner._test_authorities()
+    anchors = trust.build_trust_anchors(
+        producer_hmac_key=fixture.signing_key,
+        execution_authorization_public_key=authorities["execution_public"],
+        evidence_issuance_key=authorities["evidence_key"],
+        review_anchor=authorities["review_public"].public_bytes_raw(),
+        deployment_id="fabricated-native-deployment-0001",
+        commit="c1" * 20, tree="d2" * 20, state_dir=state_dir)
+    grant = runner._sign_fabricated_grant(
+        snapshot=snapshot, authorities=authorities, anchors=anchors)
+    consumption = trust.ConsumptionState(state_dir)
+    proof = consumption.reserve(authorization_id=grant["authorization_id"],
+                               high_water_seq=grant["high_water_seq"])
+    reservation = consumption.verify_reservation_proof(
+        proof, authorization_id=grant["authorization_id"],
+        high_water_seq=grant["high_water_seq"],
+        authority_key=consumption.authority_key())
+    assert reservation["receipt_authenticated"] is True
+    spec = {
+        "captured": {n: snapshot.buffer(n) for n in snapshot.inventory()},
+        "bundle_dir_name": snapshot.bundle_dir.name,
+        "lane": snapshot.lane, "custody": snapshot.custody, "grant": grant,
+        "trust_anchors": anchors.worker_anchors(
+            scratch_root=state_dir / "worker_scratch"),
+        "reservation_proof": proof,
+        "reservation_binding": consumption.reservation_binding(
+            proof=proof, authorization_id=grant["authorization_id"],
+            high_water_seq=grant["high_water_seq"]),
+        "now_utc": trust.trusted_now(), "high_water": 0,
+        "expected_commit": anchors.commit, "expected_tree": anchors.tree,
+        "expected_deployment_id": anchors.deployment_id,
+        "scientific": True,
+        "candidate_source_sha256": hashlib.sha256(
+            Path(runner.__file__).read_bytes()).hexdigest(),
+        "candidate_source_sha256s": {},
+    }
+    package = runner.candidate_source_package(
+        runner.pack_candidate_source(REPO_ROOT))
+    spec["candidate_source_sha256s"] = {
+        name: hashlib.sha256(data).hexdigest() for name, data in package.items()}
+    assert spec["candidate_source_sha256s"].get(
+        runner.A2_ENTRY_RELATIVE_PATH) == spec["candidate_source_sha256"]
+    return spec, package
+
+
+def _v6_run_isolated(work, package, spec, *, drop=(), expect_entry=True):
+    """Stage ``package`` into a fresh external directory and RUN the real entry.
+
+    ``python -I -P -B``: isolated mode drops the script directory and ``PYTHONPATH``,
+    ``-P`` keeps even the entry's own directory off the path, and ``-B`` writes no
+    bytecode. The working directory is the temporary root, outside this repository, and
+    the environment carries no ``PYTHONPATH``/``PYTHONHOME``.
+    """
+    stage = work / "stage"
+    stage.mkdir(parents=True, exist_ok=True)
+    for name, data in package.items():
+        if name in drop:
+            continue
+        target = stage / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    spec_file = stage / runner.A2_SPEC_FILENAME
+    spec_file.write_bytes(runner.serialize_spec(spec))
+    report_file = work / "report.json"
+    entry = stage / runner.A2_ENTRY_RELATIVE_PATH
+    if expect_entry:
+        assert entry.is_file()
+    import os as _os
+    import subprocess as _subprocess
+
+    environment = {"PATH": _os.environ.get("PATH", ""),
+                   "SYSTEMROOT": _os.environ.get("SYSTEMROOT", "")}
+    completed = _subprocess.run(
+        [sys.executable, "-I", "-P", "-B", str(entry),
+         "--worker", "--spec-file", str(spec_file), "--report-file", str(report_file)],
+        cwd=str(work), capture_output=True, text=True, env=environment,
+        timeout=V6_ISOLATED_TIMEOUT)
+    raw = report_file.read_bytes() if report_file.is_file() else None
+    return completed, raw, work
+
+
+def test_v6_the_packaged_closure_is_the_workers_actual_local_import_closure():
+    """V6: every local module the worker can reach is staged, by the REAL walker."""
+    import ast
+
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+
+    packed = runner.pack_candidate_source(REPO_ROOT)
+    staged = set(packed)
+    # the shapes a naive walk misses are all present
+    for required in ("term1_ai_worker/independent_checks.py",
+                     "term1_ai_worker/synthetic_verification.py",
+                     "term1_ai_worker/scientific_wire.py",
+                     "backend/app/term1_c2/coalition_oracle.py",
+                     "backend/app/term1_c2/worker_client.py",
+                     "backend/app/term1_c2/proposed_response.py",
+                     "ai/__init__.py", "ai/inference.py",
+                     "research/uci412/feature_schema.py",
+                     "research/uci412/schemas/uci412_feature_dictionary.v1.json"):
+        assert required in staged, required
+    # nothing outside the reviewed packages is copied wholesale
+    assert {name.split("/")[0] for name in staged} <= {
+        "ai", "backend", "research", "term1_ai_worker", "tests"}
+    assert len(staged) == len(packed)
+    assert len(staged) <= runner_mod.CANDIDATE_SOURCE_MAX_FILES
+    assert sum(len(v) for v in packed.values()) <= runner_mod.CANDIDATE_SOURCE_MAX_BYTES
+
+    # the closure is CLOSED: re-walking every packed module finds nothing unpacked
+    repo = Path(REPO_ROOT)
+    local_tops = {p.name for p in repo.iterdir()
+                  if p.is_dir() and (p / "__init__.py").is_file()}
+    packed_modules = set()
+    for name in staged:
+        if not name.endswith(".py"):
+            continue
+        parts = name[:-3].split("/")
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        packed_modules.add(".".join(parts))
+    unresolved: list[str] = []
+    test_refs: set[str] = set()
+    for name in sorted(staged):
+        if not name.endswith(".py"):
+            continue
+        tree = ast.parse(packed[name].decode("utf-8"))
+        parts = name[:-3].split("/")
+        package = tuple(parts[:-1] if parts[-1] != "__init__" else parts[:-1])
+        for node in ast.walk(tree):
+            refs: list[str] = []
+            if isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = package[: len(package) - node.level + 1]
+                    refs.append(".".join(base + tuple((node.module or "").split(".")
+                                                      if node.module else ())))
+                elif node.module:
+                    refs.append(node.module)
+                    refs.extend(f"{node.module}.{a.name}" for a in node.names
+                                if a.name != "*")
+            elif isinstance(node, ast.Import):
+                refs.extend(a.name for a in node.names)
+            for ref in refs:
+                if not ref or ref.split(".")[0] not in local_tops:
+                    continue
+                if ref.split(".")[0] == "tests":
+                    # the test tree is EXCLUDED BY POLICY, never staged: the only
+                    # reference is the custodian-side fixture builder, which runs in
+                    # the custodian's process (asserted below and by the isolated run)
+                    test_refs.add(f"{name} -> {ref}")
+                    continue
+                head = repo.joinpath(*ref.split("."))
+                exists = head.with_suffix(".py").is_file() or (head / "__init__.py").is_file()
+                if not exists:
+                    continue                    # a symbol, not a module
+                if ref not in packed_modules and not any(
+                        m == ref or m.startswith(ref + ".") for m in packed_modules):
+                    unresolved.append(f"{name} -> {ref}")
+    assert unresolved == [], unresolved[:10]
+    # the ONLY references into the test tree are the custodian-side fixture builders,
+    # and they are excluded from the stage by policy -- proven by the isolated run below
+    assert test_refs and all(
+        ref.startswith("term1_ai_worker/synthetic_ipc_harness.py -> "
+                       "tests.experiments.diagnostic_fixtures") for ref in test_refs), \
+        sorted(test_refs)
+    assert not any(name.startswith("tests/") for name in staged)
+
+
+def test_v6_the_isolated_subprocess_runs_the_real_fabricated_worker(tmp_path):
+    """V6: the ACTUAL staged worker program runs, isolated, and really computes.
+
+    No mock of the worker, the science, the deserialization or the imports: the real
+    reviewed program is staged byte-for-byte outside the repository and executed with
+    ``-I -P -B`` from a working directory that has no path back to this checkout.
+    """
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+
+    work = tmp_path / "isolated"
+    work.mkdir()
+    spec, package = _v6_fabricated_spec(work)
+    completed, raw, cwd = _v6_run_isolated(work, package, spec)
+
+    # the subprocess really could not see this repository
+    assert str(REPO_ROOT) not in (completed.stdout or "") + (completed.stderr or "")
+    assert "PYTHONPATH" not in (completed.stderr or "")
+    assert raw is not None, completed.stderr
+    report = json.loads(raw.decode("utf-8"))
+    assert report["status"] == "OK", report
+    assert completed.returncode == 0, report
+
+    body = report["report"]
+    # authorization really verified inside the worker, and not by the MAC (keyless)
+    authorization = body["authorization"]
+    assert authorization["verified_inside_worker"] is True
+    assert authorization["reservation_binding_verified"] is True
+    assert authorization["reservation_receipt_structural_only"] is True
+    assert authorization["reservation_receipt_mac_authenticated_here"] is False
+    # continuity: the worker re-derived the identity and every sibling digest
+    assert body["continuity"]["identity_matches"] is True
+    assert body["continuity"]["siblings_match"] is True
+    assert body["continuity"]["manifest_matches"] is True
+    # single deserialization, and the accepted controls all measured true
+    assert body["controls"]["single_deserialization"] is True
+    assert body["controls"]["single_loader_invocation"] is True
+    assert all(value is True for key, value in body["controls"].items()
+               if key not in ("scientific_requested",)), body["controls"]
+    # the science actually ran: 32 coalitions, fixtures, LIME policy, repeatability
+    science = body["science"]
+    assert science["all_coalitions_evaluated"] == 32
+    assert science["fixture_count"] >= 1
+    assert science["verified_fixture_count"] >= 1
+    assert science["repeatable"] is True
+    assert science["additivity_passed"] is True
+    assert science["score_calibration_passed"] is True
+    assert science["shap_sum_check_passed"] is True
+    assert science["lime_status"] in ("CERTIFIED", "WITHHELD")
+    assert science["serving_eligibility"] == "RESEARCH_ONLY"
+    assert science["clinical_use_authorized"] is False
+    assert science["approved_for_serving"] is False
+    assert science["max_abs_discrepancy"] < 1e-9
+    # the refusal battery was measured inside the real worker
+    assert body["refusal_controls"]["measured_in_worker"] is True
+    assert body["refusal_controls"]["passed"] is True
+    # and the runtime classification is honest about this host
+    assert body["runtime"]["measured_inside_worker"] is True
+    assert body["runtime"]["qualification"] in ("OFF_PIN_TECHNICAL_ONLY",
+                                                 "PINNED_QUALIFIED")
+    # the custodian-side reader agrees the report is a real success
+    parsed = runner_mod.read_a2_report(raw=raw)
+    assert parsed["status"] == "EXECUTED"
+    assert runner_mod._require_strict_report(parsed) is parsed
+    # the isolated run left no repository bytecode or staged copy behind
+    assert not (work / "stage" / "__pycache__").exists()
+
+
+def test_v6_a_missing_packaged_submodule_is_a_bounded_refusal(tmp_path):
+    """V6: removing a required module cannot produce success, and is named."""
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+
+    work = tmp_path / "isolated_missing"
+    work.mkdir()
+    spec, package = _v6_fabricated_spec(work)
+    # the defect is an INCOMPLETE CLOSURE: the module is removed from BOTH the staged
+    # tree and the reviewed digest map, so every remaining file still authenticates and
+    # the defect is invisible to inventory and digest checks. Only the import notices.
+    # ``package`` is already prefixed with ``candidate_source/``: the digest map and
+    # the staged tree must agree on that exact key, so the drop uses the prefixed form
+    absent = f"{runner.A2_SOURCE_DIR}/term1_ai_worker/independent_checks.py"
+    spec["candidate_source_sha256s"] = {
+        name: digest for name, digest in spec["candidate_source_sha256s"].items()
+        if name != absent}
+    package = {name: data for name, data in package.items() if name != absent}
+    assert absent not in spec["candidate_source_sha256s"]
+    assert absent not in package
+    completed, raw, _ = _v6_run_isolated(work, package, spec)
+
+    assert completed.returncode != 0
+    report = json.loads(raw.decode("utf-8"))
+    assert report["status"] != "OK"
+    # classified, named, and bounded -- never a traceback, never a path
+    assert report["code"] == "missing_module", report
+    assert report["module"] == "term1_ai_worker.independent_checks"
+    assert str(tmp_path) not in json.dumps(report)
+    assert "Traceback" not in json.dumps(report)
+
+    # the custodian refusal path preserves the classification and the module name
+    code = runner_mod._refusal_code_from_bytes(raw, completed.returncode)
+    detail = runner_mod._refusal_detail_from_bytes(raw)
+    assert code == "ERROR:missing_module"
+    assert "term1_ai_worker.independent_checks" in detail
+    assert str(tmp_path) not in detail
+
+    # and a refusal raised through the launcher carries it, instead of discarding it
+    with pytest.raises(runner_mod.NativeRunnerRefusal) as excinfo:
+        runner_mod._require_a2_containment(
+            containment=_execution_result(_a2_containment()),
+            returncode=completed.returncode, report_present=True,
+            report_bytes=raw)
+    assert excinfo.value.code == "a2_worker_failed"
+    assert "term1_ai_worker.independent_checks" in \
+        excinfo.value.diagnostics["worker_detail"]
+
+
+def test_v6_missing_module_diagnostics_are_identifier_bounded():
+    """V6: only a plain dotted module name is ever echoed."""
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+
+    missing = runner_mod._missing_module_name
+    assert missing(ModuleNotFoundError("No module named 'x'", name="a.b_c")) == "a.b_c"
+    assert missing(ImportError(
+        "cannot import name 'mod' from 'pkg' (/tmp/x/y.py)")) == "pkg.mod"
+    assert missing(ImportError("cannot import name 'mod' from 'pkg'")) == "pkg.mod"
+    # never a path, never unbounded, never an arbitrary message
+    assert missing(ModuleNotFoundError("No module named '/etc/passwd'",
+                                       name="/etc/passwd")) is None
+    assert missing(ModuleNotFoundError("x", name="..a")) is None
+    assert missing(ModuleNotFoundError("x", name="a" * 200)) is None
+    assert missing(ImportError("cannot import name 'a/b' from 'c'")) is None
+    assert missing(ImportError("some other import failure")) is None
+    assert missing(RuntimeError("No module named 'json'")) is None
+    # the scrubber removes paths and bounds the text
+    assert "<path>" in runner_mod._scrub_error_text(
+        "Error at /home/user/secret/file.py")
+    assert len(runner_mod._scrub_error_text("x" * 5000)) == 600

@@ -38,11 +38,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Final, Mapping, Sequence
 
 RUNNER_ID = "A2-SEAM-NATIVE-FABRICATED-RUNNER-V2"
 STATE = "CANDIDATE"
@@ -70,10 +71,14 @@ PINNED_RUNTIME = {"python": "3.12.9", "numpy": "1.26.4", "scipy": "1.15.3",
 
 
 class NativeRunnerRefusal(Exception):
-    def __init__(self, code: str, detail: str = ""):
+    """A bounded refusal. ``diagnostics`` holds only sanitized, classified fields."""
+
+    def __init__(self, code: str, detail: str = "",
+                 diagnostics: Mapping[str, Any] | None = None):
         super().__init__(code)
         self.code = code
         self.detail = detail
+        self.diagnostics: dict[str, Any] = dict(diagnostics or {})
 
 
 def _require_windows() -> None:
@@ -276,11 +281,58 @@ def deserialize_spec(raw: bytes) -> dict:
 
 def _bounded_error_detail(error: BaseException, limit: int = 600) -> str:
     """A short, path-scrubbed reason. Never a traceback, never a path."""
-    text = f"{type(error).__name__}: {error}".replace("\\", "/")
+    return _scrub_error_text(f"{type(error).__name__}: {error}", limit)
+
+
+#: A dotted module name that is safe to echo back to the custodian: identifier
+#: characters and dots only, bounded, and never a path.
+_MODULE_NAME_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,119}$")
+
+#: ``cannot import name 'X' from 'Y' [optional (path)]`` -- ANCHORED, so an arbitrary
+#: message (which may quote a path or artifact content) can never be mined for a name;
+#: only the two identifier groups are ever read, and the trailing path is ignored.
+_CANNOT_IMPORT_RE: Final = re.compile(
+    r"cannot import name '([A-Za-z_][A-Za-z0-9_.]{0,119})' "
+    r"from '([A-Za-z_][A-Za-z0-9_.]{0,119})'"
+    r"(?: \([^()]*\))?")
+
+
+def _scrub_error_text(text: str, limit: int = 600) -> str:
+    """Replace anything path-like, then bound the length."""
+    text = text.replace("\\", "/")
     for fragment in text.split():
         if "/" in fragment:
             text = text.replace(fragment, "<path>")
     return text[:limit]
+
+
+def _missing_module_name(error: BaseException) -> str | None:
+    """The module name an import failure is about, if it is safe to echo.
+
+    Two shapes matter, and both are classified the same way because both mean "the
+    staged closure is incomplete":
+
+    * ``ModuleNotFoundError`` -- the import system could not find ``error.name``;
+    * ``ImportError: cannot import name 'X' from 'Y'`` -- ``Y`` imported fine but the
+      submodule ``X`` is not inside the staged copy, so the missing module is ``Y.X``.
+
+    Only a plain dotted identifier is ever echoed: never a path, never a filesystem
+    separator, bounded by length. Anything else yields ``None``, so the refusal stays
+    classified without quoting untrusted text.
+    """
+    candidates: list[str | None] = []
+    if isinstance(error, ModuleNotFoundError):
+        candidates.append(getattr(error, "name", None))
+    elif isinstance(error, ImportError):
+        message = str(error)
+        match = _CANNOT_IMPORT_RE.fullmatch(message)
+        if match is not None and _MODULE_NAME_RE.fullmatch(match.group(1)):
+            candidates.append(f"{match.group(2)}.{match.group(1)}"
+                              if match.group(2) else match.group(1))
+    for name in candidates:
+        if type(name) is str and _MODULE_NAME_RE.fullmatch(name) is not None:
+            return name
+    return None
 
 
 #: Bound on the staged candidate source. It is the reviewed local import closure of
@@ -303,73 +355,159 @@ CANDIDATE_DATA_PATHS = (
 )
 
 
-def pack_candidate_source(repo_root: Path) -> dict[str, bytes]:
-    """The reviewed local import closure of the worker entry, as source bytes (B02).
+#: The top-level packages whose names may resolve to a LOCAL MODULE in the closure.
+#: Anything else (``sys``, ``json``, ``numpy``, ``cryptography``) is stdlib or
+#: third-party and is never staged by this walker.
+_NAMESPACE_PREFIXES: Final[frozenset[str]] = frozenset({"term1_ai_worker", "ai"})
 
-    Under ``python -I`` neither the script directory nor ``PYTHONPATH`` is on the
-    import path, so the restricted worker cannot import this repository. The
-    closure is therefore staged the same way every other input to the worker is
-    staged: by the accepted protected-file path. Only SOURCE is packed -- no data,
-    no model, no key, no test file -- and the whole package is closed and bounded.
+#: The reviewed trees the worker's executable closure may reach INTO, and the ones it
+#: never may. ``term1_ai_worker`` and ``ai`` are the worker and the science it runs; the
+#: two ``research`` packages are the accepted contract/schema carriers those modules
+#: import (feature dictionary, research plan, field contract) and their init-time
+#: dependencies. ``backend`` is reachable only through the accepted wire validators
+#: (``scientific_wire``/``lime_wire``/``coalition_oracle``) and is admitted by name
+#: because those modules import it directly. The TEST tree is not part of the executable
+#: closure at all: a test helper is development material, never worker code.
+#:
+#: A closure that needed a test-tree module would be a refusal ("the worker cannot run
+#: without test code"), not a reason to ship test code into the restricted stage.
+_TEST_TREE_PREFIXES: Final[tuple[str, ...]] = ("tests",)
 
-    Every module in the closure is included, not only the ones the entry point
-    imports directly, because a missing transitive module would surface as a worker
-    failure on the owner's Windows host instead of here.
+
+def _module_source(repo_root: Path, dotted: str) -> tuple[Path, tuple[str, ...]] | None:
+    """The reviewed source file for a dotted module path, and its package parts."""
+    parts = tuple(dotted.split("."))
+    for cut in range(len(parts), 0, -1):
+        head = Path(*parts[:cut])
+        candidate = repo_root / head.with_suffix(".py")
+        if candidate.is_file():
+            return candidate, parts[:cut]
+        candidate = repo_root / head / "__init__.py"
+        if candidate.is_file():
+            return candidate, parts[:cut]
+    return None
+
+
+def _local_module_references(
+    path: Path, package_parts: tuple[str, ...], repo_root: Path
+) -> set[str]:
+    """Every LOCAL MODULE a source file references, including deferred imports.
+
+    ``ast.walk`` reaches imports inside functions, guards, exception handlers and
+    ``try`` blocks, so deferred imports -- the ones only executed during authorization,
+    construction, prediction, scientific verification or the refusal controls -- are
+    resolved exactly like module-level ones. What is NOT done: treating every imported
+    NAME as a module. ``from term1_ai_worker import independent_checks as ichecks``
+    names a real submodule and must be resolved; ``from sys import argv`` names a
+    symbol and must not. The two cases are told apart by asking the reviewed tree
+    whether the candidate path actually exists as a module. Third-party and stdlib
+    names never resolve here, so nothing outside the reviewed source can be staged.
     """
     import ast
 
+    tree = ast.parse(path.read_bytes().decode("utf-8"))
+    references: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if node.level:
+                # relative import: resolve against this module's CONTAINING package
+                # (an ``__init__`` IS its package), never the filesystem, and refuse
+                # anything that would climb above the reviewed packages
+                package = (package_parts if path.name == "__init__.py"
+                           else package_parts[:-1])
+                base = package[: len(package) - node.level + 1]
+                if not base:
+                    raise NativeRunnerRefusal("candidate_source_bad_relative_import",
+                                              str(node.level))
+                module = ".".join(base + (tuple((node.module or "").split("."))
+                                          if node.module else ()))
+            else:
+                module = node.module or ""
+            if not module:
+                continue
+            references.add(module)
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                candidate = f"{module}.{alias.name}"
+                if candidate.split(".")[0] in _NAMESPACE_PREFIXES:
+                    if _module_source(repo_root, candidate) is not None:
+                        references.add(candidate)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                references.add(alias.name)
+    # The test tree is NOT part of the worker's executable closure. The only references
+    # into it are the custodian-side fixture builders (development material), which run
+    # in the custodian's process and never inside the restricted stage; staging test
+    # code into a worker account would be both wasteful and wrong. If a worker code path
+    # ever needed one of them, the worker refuses with a bounded ``missing_module``
+    # diagnostic naming it -- a defect surfaced honestly, not a silent omission.
+    return {reference for reference in references
+            if reference.split(".")[0] not in _TEST_TREE_PREFIXES}
+
+
+def pack_candidate_source(repo_root: Path) -> dict[str, bytes]:
+    """The COMPLETE bounded local import closure of the fabricated A2 worker (B02/V6).
+
+    Under ``python -I`` neither the script directory nor ``PYTHONPATH`` is on the import
+    path, so the restricted worker cannot import this repository. The closure is staged
+    the same way every other input to the worker is staged: by the accepted
+    protected-file path. Only SOURCE is packed -- no data, no model, no key, no test
+    file -- and the whole package is closed and bounded.
+
+    The walk starts at the worker program and follows EVERY local module reference,
+    including the shapes a naive walk misses:
+
+    * ``from pkg import submodule as alias`` (the alias names a real local module),
+    * relative imports inside a package,
+    * implicit package initializers (``import a.b`` executes ``a/__init__``),
+    * deferred imports inside functions, which are only reached during
+      authorization, construction, prediction, scientific verification or refusal.
+
+    A module that the closure needs but cannot resolve inside the reviewed packages is
+    a refusal, not a silent omission: an omission would resurface as an unexplained
+    import failure inside the restricted account.
+    """
     repo_root = Path(repo_root)
     included: dict[str, bytes] = {}
-    seen: set[str] = set()
-    pending = ["term1_ai_worker.a2_seam_worker", "term1_ai_worker.a2_seam_trust",
-               "term1_ai_worker.a2_seam_native_runner"]
+    pending: list[str] = ["term1_ai_worker.a2_seam_worker",
+                          "term1_ai_worker.a2_seam_trust",
+                          "term1_ai_worker.a2_seam_native_runner"]
+    visited: set[str] = set()
     while pending:
-        module = pending.pop()
-        if module in seen or not module:
+        dotted = pending.pop()
+        if not dotted or dotted in visited:
             continue
-        seen.add(module)
-        parts = module.split(".")
-        source = None
-        for cut in range(len(parts), 0, -1):
-            head = Path(*parts[:cut])
-            candidate = repo_root / head.with_suffix(".py")
-            if candidate.is_file():
-                source, tail = candidate, parts[cut:]
-                break
-            candidate = repo_root / head / "__init__.py"
-            if candidate.is_file():
-                source, tail = candidate, parts[cut:]
-                break
-        if source is None:
-            continue                       # a third-party, stdlib or missing module
-        # every ANCESTOR package must be staged too, or ``import a.b`` cannot work --
-        # and each one must be PARSED, because importing a submodule executes the
-        # ancestors' __init__, whose own imports then have to be staged as well
-        for depth in range(1, len(parts) - len(tail)):
-            package = Path(*parts[:depth]) / "__init__.py"
-            path = repo_root / package
-            if path.is_file():
-                included[f"{Path(*parts[:depth]).as_posix()}/__init__.py"] = \
-                    path.read_bytes()
-                pending.append(".".join(parts[:depth]))
-        data = source.read_bytes()
-        if source.name == "__init__.py":
-            name = f"{Path(*parts[:len(parts) - len(tail)]).as_posix()}/__init__.py"
+        resolved = _module_source(repo_root, dotted)
+        if resolved is None:
+            # unresolvable and not ours: stdlib/third-party (never staged), or a local
+            # reference that does not exist in this checkout (a real defect)
+            visited.add(dotted)
+            if dotted.split(".")[0] in _NAMESPACE_PREFIXES:
+                raise NativeRunnerRefusal("candidate_source_module_absent", dotted)
+            continue
+        path, parts = resolved
+        name = ".".join(parts)
+        if name in visited:
+            continue
+        visited.add(name)
+        # every ancestor package must be importable: importing ``a.b`` executes
+        # ``a/__init__``, whose own imports then have to be staged as well
+        pending.extend(".".join(parts[:depth]) for depth in range(1, len(parts)))
+        data = path.read_bytes()
+        if path.name == "__init__.py":
+            staged = f"{Path(*parts).as_posix()}/__init__.py"
         else:
-            name = Path(*parts[:len(parts) - len(tail)]).with_suffix(".py").as_posix()
+            staged = Path(*parts).with_suffix(".py").as_posix()
         if len(included) + 1 > CANDIDATE_SOURCE_MAX_FILES:
             raise NativeRunnerRefusal("candidate_source_too_large", "files")
-        included[name] = data
-        tree = ast.parse(data.decode("utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
-                if node.module and node.level == 0:
-                    pending.append(node.module)
-                elif node.level:
-                    base = ".".join(parts[:len(parts) - len(tail) - node.level + 1])
-                    pending.append((base + "." + (node.module or "")).strip("."))
-            elif isinstance(node, ast.Import):
-                pending.extend(alias.name for alias in node.names)
+        included[staged] = data
+        pending.extend(sorted(_local_module_references(path, parts, repo_root)))
+    leaked = sorted(name for name in included
+                    if name.split("/")[0] in _TEST_TREE_PREFIXES)
+    if leaked:
+        # refused, never packed: worker code must not depend on the test tree
+        raise NativeRunnerRefusal("candidate_source_test_dependency", leaked[0])
     for relative in CANDIDATE_DATA_PATHS:
         path = repo_root / relative
         if not path.is_file():
@@ -547,6 +685,12 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
         # exception class name is not diagnosable from the custodian's side.
         report = {"status": "ERROR", "code": type(error).__name__,
                   "detail": _bounded_error_detail(error)}
+        missing = _missing_module_name(error)
+        if missing is not None:
+            # V6: the ONE case that must be diagnostic. A staged import closure that is
+            # incomplete is a packaging defect, not a mystery, so the missing dotted
+            # module name is carried out (identifier-bounded, never a path).
+            report.update({"code": "missing_module", "module": missing})
     Path(report_path).write_text(json.dumps(report, sort_keys=True),
                                  encoding="utf-8")
     # Fail-closed exit codes: the report is written on every path, and the process
@@ -721,7 +865,8 @@ def _require_a2_containment(*, containment: Any, returncode: int,
     if returncode != 0:
         raise NativeRunnerRefusal(
             "a2_worker_failed",
-            _refusal_code_from_bytes(report_bytes, returncode))
+            _refusal_code_from_bytes(report_bytes, returncode),
+            diagnostics={"worker_detail": _refusal_detail_from_bytes(report_bytes)})
 
 
 def _require_strict_report(report: Any) -> dict:
@@ -750,6 +895,31 @@ def _refusal_code_from_bytes(raw: bytes | None, returncode: int) -> str:
     if type(doc) is dict and type(doc.get("code")) is str:
         return f"{doc.get('status')}:{doc['code']}"
     return f"exit_{returncode}"
+
+
+def _refusal_detail_from_bytes(raw: bytes | None) -> str | None:
+    """The bounded diagnostic the worker left, for the operator's log.
+
+    V6: only the fields the worker itself classified are preserved -- the missing
+    module name (validated again here, never trusted) and the short scrubbed detail.
+    Never a traceback, never a path, never a byte of the artifact.
+    """
+    try:
+        if not raw:
+            return None
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return None
+    if type(doc) is not dict:
+        return None
+    parts: list[str] = []
+    module = doc.get("module")
+    if type(module) is str and _MODULE_NAME_RE.fullmatch(module) is not None:
+        parts.append(f"module={module}")
+    detail = doc.get("detail")
+    if type(detail) is str:
+        parts.append(_scrub_error_text(detail, 300))
+    return "; ".join(part for part in parts if part) or None
 
 
 def read_a2_report(*, raw: bytes | None = None,
@@ -1346,8 +1516,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(result, sort_keys=True, default=str))
         return 0
     except NativeRunnerRefusal as refusal:
-        print(json.dumps({"status": "REFUSED", "code": refusal.code,
-                          "detail": refusal.detail}))
+        payload = {"status": "REFUSED", "code": refusal.code,
+                   "detail": refusal.detail}
+        if refusal.diagnostics.get("worker_detail"):
+            payload["worker_detail"] = refusal.diagnostics["worker_detail"]
+        print(json.dumps(payload))
         return 3
     finally:
         ctypes.memset(buffer, 0, ctypes.sizeof(buffer))
