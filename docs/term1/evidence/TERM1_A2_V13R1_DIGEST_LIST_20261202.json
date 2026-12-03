@@ -4,10 +4,6 @@
   "content_commit": "103a555ba2020b8e8895d97cd207136390332bcd",
   "content_tree": "858b16de47fcf3f9a317904a86ccb842f4fd5c7e",
   "files": {
-    "docs/term1/TERM1_A2_V13_R1_EXECUTABLE_HANDOFF_20261202.md": {
-      "bytes": 25652,
-      "sha256": "a3881891456b71d27ad6c658a1e7d9608a9e962484576a8d1cd0eb032d2046c1"
-    },
     "docs/term1/evidence/TERM1_A2_V13R1_CAMPAIGN_NATIVE_SIMULATED_20261202.json": {
       "bytes": 2949,
       "sha256": "1135f2f1dd8b58d180565f784729a391e38fafd5159205ad1350b48c756313ba"
@@ -18,6 +14,6 @@
     }
   },
   "generated_utc": "2026-12-02",
-  "note": "this manifest is not a member of its own file list; content_commit is the commit whose files the digests above describe",
+  "note": "binds the two machine-readable evidence artifacts of this turn; the narrative packet TERM1_A2_V13_R1_EXECUTABLE_HANDOFF_20261202.md is identified by the publishing commit and tree, not by a digest here, because documentation-only edits are not evidence",
   "schema_version": "term1.a2.digest-manifest/v1"
 }

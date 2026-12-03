@@ -447,7 +447,10 @@ New:
 - `docs/term1/evidence/TERM1_A2_V13R1_CAMPAIGN_PORTABLE_20261202.json`
 - `docs/term1/evidence/TERM1_A2_V13R1_CAMPAIGN_NATIVE_SIMULATED_20261202.json` (the
   contract-test transcript, explicitly labelled simulated)
-- `docs/term1/evidence/TERM1_A2_V13R1_DIGEST_LIST_20261202.json`
+- `docs/term1/evidence/TERM1_A2_V13R1_DIGEST_LIST_20261202.json` — binds the two
+  machine-readable evidence artifacts to the commit that produced them; this narrative
+  packet is identified by the publishing commit/tree instead, because documentation-only
+  edits are not evidence
 - `docs/term1/TERM1_A2_V13_R1_EXECUTABLE_HANDOFF_20261202.md` (this file)
 
 Modified:
