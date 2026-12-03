@@ -1776,6 +1776,78 @@ def apply_sddl_to_handle(handle: Any, sddl: str) -> None:
             kernel32.LocalFree(sd_ptr)
 
 
+# --------------------------------------------------------------------------- #
+# Stage filename policy -- ONE contract, two explicitly scoped contexts
+#
+# The accepted flat artifact policy stays exactly as it was. A reviewed Python SOURCE
+# PACKAGE, however, legitimately contains `__init__.py` and other underscore-leading
+# module names; the writer's basename gate and the nested inventory's segment rule had
+# disagreed about those, so the authoritative native run refused a real package.
+# --------------------------------------------------------------------------- #
+
+# the accepted artifact basename contract, unchanged: a single segment, an alphanumeric
+# leading character, 2..128 characters of [A-Za-z0-9._-]
+_ACCEPTED_STAGE_BASENAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}"
+)
+
+# The bounded source-package extension: ONE definition, shared verbatim with the nested
+# source-tree inventory rule in `windows_protected_staging`, so the contract that ACCEPTS
+# an inventory entry and the contract that WRITES it can never disagree again. It is the
+# accepted artifact character class plus a leading underscore (Python package markers),
+# with the inventory's existing 1..64 length bound.
+STAGE_SOURCE_PACKAGE_SEGMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}"
+)
+_SOURCE_PACKAGE_BASENAME_RE: Final[re.Pattern[str]] = STAGE_SOURCE_PACKAGE_SEGMENT_RE
+
+_WINDOWS_RESERVED_BASENAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?$", re.IGNORECASE
+)
+
+
+def is_accepted_stage_basename(name: str, *, source_package: bool = False) -> bool:
+    """The authoritative single-segment filename contract for a staged file.
+
+    ``source_package=False`` is the ACCEPTED artifact policy, unchanged. With
+    ``source_package=True`` the basename may additionally lead with an underscore
+    (``__init__.py``, ``_private.py``), which is the bounded extension authorized only
+    for the explicitly authorized nested source-package staging context. Every other
+    requirement is identical in both contexts: a non-empty single component, no
+    trailing dot or space, the length bound, and no Windows reserved device name.
+    """
+    if type(name) is not str or not name:
+        return False
+    if name in (".", "..") or "/" in name or "\\" in name or ":" in name:
+        return False
+    if name.endswith((".", " ")):
+        return False
+    if not is_valid_artifact_basename(name):
+        # the accepted artifact policy is the starting point in BOTH contexts
+        pattern = (_SOURCE_PACKAGE_BASENAME_RE if source_package
+                   else _ACCEPTED_STAGE_BASENAME_RE)
+        if pattern.fullmatch(name) is None:
+            return False
+    if _WINDOWS_RESERVED_BASENAME_RE.match(name):
+        return False
+    # NOTE: with ``source_package=True`` the pattern above IS the nested inventory's
+    # segment rule, so nothing this function accepts can be rejected by the inventory,
+    # and nothing outside that rule can be accepted here. No second bound to drift.
+    return True
+
+
+def stage_filename_refusals(names: Sequence[str], *, source_package: bool = False) -> list[str]:
+    """Every basename that would be refused, in input order (diagnostics only).
+
+    Used to check the whole inventory against the real writer policy BEFORE staging
+    begins, so a refusal names the offending relative path instead of surfacing as an
+    unclassified writer error mid-population.
+    """
+    return [name for name in names
+            if not is_accepted_stage_basename(str(name).rsplit("/", 1)[-1],
+                                              source_package=source_package)]
+
+
 def write_exclusive_protected_file(
     path: Path,
     content: bytes,
@@ -1787,15 +1859,62 @@ def write_exclusive_protected_file(
     """Create a fresh file with exclusive lock + ``creation_sddl``, write & flush
     ``content``, seal handle DACL to ``sealed_sddl``, and return its MFT identity.
     """
+    return _write_exclusive_protected_file(
+        path,
+        content,
+        creation_sddl=creation_sddl,
+        sealed_sddl=sealed_sddl,
+        expected_volume_serial=expected_volume_serial,
+        accept_source_package_filename=False,
+    )
+
+
+def write_exclusive_source_package_file(
+    path: Path,
+    content: bytes,
+    *,
+    creation_sddl: str,
+    sealed_sddl: str,
+    expected_volume_serial: int,
+) -> HandleFileIdentity:
+    """Write a file inside a reviewed, packaged SOURCE TREE (nested staging context).
+
+    Identical in every control to :func:`write_exclusive_protected_file` -- explicit
+    creation ACL, exclusive ``CREATE_NEW`` with zero sharing, volume/reparse/link
+    verification, flush, handle-bound seal, and post-write identity check. The ONLY
+    difference is that the basename gate is the bounded source-package one, which also
+    admits a leading-underscore Python package marker such as ``__init__.py``.
+    """
+    return _write_exclusive_protected_file(
+        path,
+        content,
+        creation_sddl=creation_sddl,
+        sealed_sddl=sealed_sddl,
+        expected_volume_serial=expected_volume_serial,
+        accept_source_package_filename=True,
+    )
+
+
+def _write_exclusive_protected_file(
+    path: Path,
+    content: bytes,
+    *,
+    creation_sddl: str,
+    sealed_sddl: str,
+    expected_volume_serial: int,
+    accept_source_package_filename: bool,
+) -> HandleFileIdentity:
     if type(content) is not bytes:
         raise ProtectedStagingError("invalid_file_buffer", "Content must be immutable bytes.")
     api = _win32()
     wintypes = api["wintypes"]
     kernel32 = api["kernel32"]
     target = Path(path)
-    if not is_valid_artifact_basename(target.name) and not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}", target.name
-    ):
+    # ONE filename contract gate: the accepted artifact policy, plus -- only for the
+    # explicitly authorized nested source-package context -- the bounded source-package
+    # basename policy. The classified refusal code is unchanged for every case the
+    # accepted writer already refused.
+    if not is_accepted_stage_basename(target.name, source_package=accept_source_package_filename):
         raise ProtectedStagingError("unsafe_stage_filename", "Invalid stage filename.")
 
     sd_ptr, _ = _sddl_to_sd_ptr(creation_sddl)

@@ -856,3 +856,149 @@ Governance unchanged: `HISTORICAL_ADMISSION=CLOSED`, `HISTORICAL_PROVENANCE=UNRE
 `HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`,
 `A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
 `SERVING_ELIGIBILITY=RESEARCH_ONLY`.
+
+---
+
+# Addendum V — native V5 observed filename contract failure
+
+The owner-local native run qualified the restricted runtime
+(`RESTRICTED_WORKER_RUNTIME=PASS`, `WORKER_TOKEN_POLICY=PASS`,
+`WORKER_READ_EXECUTE=PASS`, `V4_RUNTIME_MANIFEST_MATCH=7163`,
+`CHECKOUT_VERIFICATION=PASS`; Python 3.12.9, numpy 1.26.4, scipy 1.15.3,
+scikit_learn 1.6.1, joblib 1.4.2, threadpoolctl 3.6.0, cryptography 50.0.2, standalone
+runtime `E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe`) and then reached protected
+nested source staging, where it stopped at:
+
+```
+a2_seam_native_runner.py:975  execute_protected_stage_session
+windows_protected_staging.py:1226  _stage_nested_tree
+windows_protected_staging.py:661   write_exclusive_protected_file
+windows_stage_security.py:1799     ProtectedStagingError: unsafe_stage_filename
+RUNNER_EXIT_CODE=1  FABRICATED_NATIVE_VERIFICATION=NOT_PASSED  REAL_A2=NOT_RUN
+```
+
+Evidence and workspace are preserved (`…\TERM1-A2-FABRICATED-V5-5efcb84091a9`,
+`E:\CAI-A2-Fabricated-V5-5efcb84091a9`). Nothing was rebuilt, installed, re-ACLed or
+re-accounted.
+
+## Confirmed cause (source level, not inferred from the traceback)
+
+`_validate_tree_relative_path` admitted a leading underscore, so `__init__.py` was a legal
+packed-source segment, while the writer's basename gate required an alphanumeric lead
+unless the basename was an accepted artifact name. The inventory contract and the
+file-writing contract disagreed. **The traceback does not identify which entry was refused
+first, and no such claim is made here.**
+
+## Complete affected inventory
+
+`pack_candidate_source` on the exact reviewed checkout yields **75 files in 11
+directories**; 8 entries are refused by the accepted flat policy and **all 8 are
+`__init__.py` package markers**:
+
+| relative entry | flat policy | source-package policy |
+|---|---|---|
+| `ai/__init__.py` | refused | admitted |
+| `backend/app/__init__.py` | refused | admitted |
+| `backend/app/term1_c2/__init__.py` | refused | admitted |
+| `research/audit/__init__.py` | refused | admitted |
+| `research/experiments/__init__.py` | refused | admitted |
+| `research/intake/__init__.py` | refused | admitted |
+| `research/uci412/__init__.py` | refused | admitted |
+| `term1_ai_worker/__init__.py` | refused | admitted |
+
+Total: 75 entries, 2 277 377 bytes, 11 directories, sorted-relative-path digest
+`f0f8a991cd5c3141ede282104417a4addca6d1db439b6113bff7663a477e2b17`; flat-policy
+refusals **8**, source-package refusals **0**. Two entries are legitimately empty
+(`backend/app/term1_c2/__init__.py`, `term1_ai_worker/__init__.py`). The accepted flat
+fixtures (`synthetic_manifest.json`, `synthetic_notes.md`, `synthetic_payload.bin`), the
+probe script, and both `worker_io` artifacts are unchanged and pass both policies.
+
+## Minimal correction — one filename contract, two scoped contexts
+
+* **One definition.** `STAGE_SOURCE_PACKAGE_SEGMENT_RE` in `windows_stage_security` is now
+  the *same object* the nested inventory uses (`_TREE_SEGMENT_RE` in
+  `windows_protected_staging`), so the rule that ACCEPTS an inventory entry and the rule
+  that WRITES it cannot drift apart again.
+* **One authority.** `is_accepted_stage_basename(name, source_package=False)` is the single
+  filename gate. `source_package=False` is the accepted artifact policy, unchanged: a
+  single component, an alphanumeric lead, 2..128 characters of `[A-Za-z0-9._-]`, no
+  trailing dot or space, no Windows reserved device name.
+  `source_package=True` additionally admits a leading underscore, bounded by the nested
+  inventory's own 1..64 segment rule — nothing wider.
+* **One writer, one extra caller.** `write_exclusive_source_package_file` and the accepted
+  `write_exclusive_protected_file` are thin wrappers over the same
+  `_write_exclusive_protected_file`; they differ only in the basename flag. Explicit
+  creation ACL, exclusive `CREATE_NEW` with zero sharing, volume/reparse/link verification,
+  `FlushFileBuffers`, handle-bound seal, and the post-write identity/size/link check are all
+  inside the shared implementation, so the nested path cannot skip any of them. Only
+  `_stage_nested_tree` calls the source-package wrapper; the accepted flat session still
+  calls `write_exclusive_protected_file` and nothing else.
+* **Check before staging.** `_require_nested_fixture_map` now runs the whole inventory
+  through `stage_filename_refusals(..., source_package=True)` before a single directory is
+  created. A refusal is `unsafe_source_package_filename` with sanitized diagnostics
+  (`refused_relative_filenames`, relative-only, capped at 16, plus `refused_count`) — no
+  absolute path, no drive letter, no account name.
+
+No containment, reparse-point, volume, ACL, exclusive-creation, hardlink, identity or
+byte-verification control was relaxed; the `unsafe_stage_filename` code and message for the
+accepted flat path are byte-identical.
+
+**Adjacent writer preconditions inspected:** file count 75 ≤ `MAX_STAGED_TREE_FILES` (256);
+total 2 277 377 ≤ `MAX_STAGED_TREE_BYTES` (32 MiB); longest relative entry 62 ≤ 512;
+longest basename 30 ≤ 64; no trailing dot/space, no reserved device name, no colon, no
+backslash, no dotfile; all keys unique; every directory segment valid; empty content only
+in `*/__init__.py`; the creation SDDL is the accepted custodian-only file DACL and the seal
+SDDL the accepted sealed-file DACL, both valid for the accepted validators. **No further
+deterministic mismatch was found** in the writer path for the actual packed inventory.
+
+## Focused results
+
+| lane | result |
+|---|---|
+| `test_term1_a2_native_runner_interface.py` (`-W error`) | **71 passed** (was 66) |
+| accepted staging suite (`-W error`) | **146 passed, 5 skipped** |
+| connected + single-path + admission + accepted staging (`-W error`) | **314 passed, 5 skipped** |
+
+Five tests added, all against the **real** policy functions and the real packed inventory
+(no double that accepts any basename):
+
+1. every actual packed filename passes the writer policy (and the 8 markers that the flat
+   policy refuses are exactly the `__init__.py` set);
+2. `__init__.py` is admitted only through the nested source-package writer, and that writer
+   differs from the accepted one in the gate alone;
+3. empty package markers still work, unsafe components and Windows reserved names are
+   refused in **both** contexts, and the 64-segment bound holds in both policies;
+4. the accepted flat artifact policy is unchanged, and only the nested block uses the new
+   writer;
+5. a refused inventory names the exact relative filename, before any directory is created,
+   with sanitized diagnostics.
+
+Mutations (targeted, 6) all caught: source-package gate collapsed to the flat gate (4 failed);
+nested tree reverted to the flat writer (1); pre-flight audit removed (2); reserved device
+names admitted (2); inventory segment rule diverging again (3); source-package bound widened
+to the old 127 (1). pyflakes: only the seven pre-existing findings.
+
+## Next owner-local run
+
+Reuse the already qualified V4 standalone runtime
+(`E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe`) and a **fresh** fabricated
+workspace:
+
+```
+"E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" -m term1_ai_worker.a2_seam_native_runner ^
+  --workspace E:\CAI-A2-Fabricated-V6-<nonce> --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --python E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe
+```
+
+No environment rebuild, package installation, account change or ACL change is required.
+Exit `0` = fabricated run completed; `2` = `windows_required`; `3` = bounded refusal
+(`unsafe_source_package_filename` now carries the offending relative filenames). The V5
+evidence and workspace stay untouched.
+
+No genuine artifact access, no real A2 execution, no authority provisioning, no model or
+dataset change, no backend/database change, no A3/B activation, no merge. Governance
+unchanged: `HISTORICAL_ADMISSION=CLOSED`, `HISTORICAL_PROVENANCE=UNRESOLVED`,
+`MARKER_PROVENANCE=UNRESOLVED`, `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`,
+`HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`,
+`A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
+`SERVING_ELIGIBILITY=RESEARCH_ONLY`.

@@ -2688,6 +2688,18 @@ class _TreeStageBoundary:
         self.sddl_by_path[str(target)] = sealed_sddl
         return self.identity(target, False)
 
+    def write_exclusive_source_package_file(self, path, content, *, creation_sddl,
+                                            sealed_sddl, expected_volume_serial):
+        # the REAL writer policy gates the basename; only the OS boundary is doubled
+        from term1_ai_worker.windows_stage_security import is_accepted_stage_basename
+        if not is_accepted_stage_basename(Path(path).name, source_package=True):
+            from term1_ai_worker.windows_stage_security import ProtectedStagingError
+            raise ProtectedStagingError(
+                "unsafe_stage_filename", "Invalid stage filename.")
+        return self.write_exclusive_protected_file(
+            path, content, creation_sddl=creation_sddl, sealed_sddl=sealed_sddl,
+            expected_volume_serial=expected_volume_serial)
+
     def open_pinned_readonly_handle(self, path, *, is_directory,
                                     expected_volume_serial, allow_write_dac=False):
         from term1_ai_worker.windows_stage_security import ProtectedStagingError
@@ -2733,6 +2745,7 @@ class _TreeStageBoundary:
     def install(self, monkeypatch, staging):
         for name in ("create_fresh_protected_directory",
                      "write_exclusive_protected_file",
+                     "write_exclusive_source_package_file",
                      "open_pinned_readonly_handle",
                      "close_win32_handle",
                      "inspect_handle_security_descriptor",
@@ -3310,3 +3323,192 @@ def test_f01_a_failed_tree_stage_still_fails_closed_on_cleanup():
     assert "if not cleanup_ok or not run_root_removed:" in session
     # and the volume serial is threaded into the post-worker verification call
     assert "vol_serial=vol_serial," in session
+
+
+# --------------------------------------------------------------------------- #
+# V5 -- the observed filename contract failure, and its minimal correction
+#
+# The first real native run stopped in `_stage_nested_tree` with
+# `unsafe_stage_filename`: the nested INVENTORY rule accepted a leading underscore
+# (``__init__.py``) while the accepted WRITER basename gate did not, so the nested
+# package contract and the actual file-writing contract disagreed. These tests use the
+# real `is_accepted_stage_basename` / `write_exclusive_*` policy -- no double that
+# silently accepts any basename -- and the real packed candidate inventory.
+# --------------------------------------------------------------------------- #
+
+def _packed_candidate_inventory():
+    import pathlib
+
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+    return runner_mod.pack_candidate_source(pathlib.Path(REPO_ROOT))
+
+
+def test_v5_every_packed_candidate_filename_passes_the_writer_policy():
+    """V5: the ACTUAL reviewed inventory is writable before staging begins."""
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    packed = _packed_candidate_inventory()
+    assert packed, "the packer produced no entries"
+    names = sorted(packed)
+
+    # the defect that actually stopped the native run: the accepted artifact policy
+    # rejects the package markers, and the packed inventory contains them
+    artifact_refusals = [n for n in names
+                         if not security.is_accepted_stage_basename(n.split("/")[-1])]
+    assert artifact_refusals, "the V5 defect cannot reproduce: no entry is refused"
+    assert all(n.split("/")[-1] == "__init__.py" for n in artifact_refusals)
+
+    # with the bounded source-package context, the WHOLE inventory is writable
+    assert security.stage_filename_refusals(names, source_package=True) == []
+    for name in names:
+        base = name.split("/")[-1]
+        assert security.is_accepted_stage_basename(base, source_package=True), name
+        # the inventory's own segment rule and the writer's policy are the SAME rule
+        assert staging._TREE_SEGMENT_RE.fullmatch(base) is not None, name
+
+    # and the accepted nested inventory validation accepts the real package, with the
+    # empty markers the packer legitimately emits
+    directories = staging._require_nested_fixture_map(packed)
+    assert len(directories) == len({"/".join(n.split("/")[:i])
+                                    for n in names for i in range(1, n.count("/") + 1)})
+    assert any(packed[n] == b"" for n in names), "expected at least one empty marker"
+    assert all(n.endswith("/__init__.py") for n in names if packed[n] == b"")
+    # the packer's own bounds are inside the staging bounds
+    assert len(names) <= staging.MAX_STAGED_TREE_FILES
+    assert sum(len(v) for v in packed.values()) <= staging.MAX_STAGED_TREE_BYTES
+
+
+def test_v5_the_package_marker_is_admitted_only_in_the_nested_context(tmp_path,
+                                                                     monkeypatch):
+    """V5: `__init__.py` is admitted for the source tree ONLY, through the real writer."""
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    boundary, staged, tree_root, _pinned = _tree_stage_harness(
+        monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
+    # the real harness wrote every entry, including the empty package markers
+    assert staged["file_count"] == len(TREE_FIXTURES)
+    assert (tree_root / "pkg" / "__init__.py").is_file()
+    assert (tree_root / "pkg" / "__init__.py").read_bytes() == b""
+    assert sorted(staged["files"]) == sorted(TREE_FIXTURES)
+    assert staged["files"]["pkg/__init__.py"]["size_bytes"] == 0
+
+    # the SAME basename is still refused in the accepted flat context: the real gate
+    # rejects it, which is what the native V5 run observed
+    assert security.is_accepted_stage_basename("__init__.py") is False
+    assert security.is_accepted_stage_basename("__init__.py", source_package=True) is True
+    # and the accepted flat writer is still the gate the flat path uses
+    assert "write_exclusive_protected_file(" in inspect.getsource(
+        staging.execute_protected_stage_session)
+    # the source-package writer differs from the accepted one in the GATE ONLY: both
+    # delegate to the same implementation with the same controls
+    flat_src = inspect.getsource(security.write_exclusive_protected_file)
+    pkg_src = inspect.getsource(security.write_exclusive_source_package_file)
+    assert "accept_source_package_filename=False" in flat_src
+    assert "accept_source_package_filename=True" in pkg_src
+    shared = inspect.getsource(security._write_exclusive_protected_file)
+    # every mandatory control is in the shared implementation the nested path uses
+    for control in ("CREATE_NEW", "unsafe_created_file_identity",
+                    "apply_sddl_to_handle(handle, sealed_sddl)",
+                    "stage_file_post_write_mismatch", "unsafe_stage_filename"):
+        assert control in shared, control
+
+
+def test_v5_unsafe_and_reserved_basenames_are_refused_in_both_contexts():
+    """V5: the bounded policy adds exactly one capability -- a leading underscore."""
+    from term1_ai_worker import windows_stage_security as security
+
+    policy = security.is_accepted_stage_basename
+    # admitted by the bounded source-package context only
+    for name in ("__init__.py", "_private.py", "_x", "a.py", "pkg2/mod.py".split("/")[-1]):
+        assert policy(name, source_package=True) is True, name
+    for name in ("__init__.py", "_private.py", "_x"):
+        assert policy(name) is False, name
+    # never admitted, in EITHER context
+    for name in ("", ".", "..", ".hidden", "a.", "a ", "a/b", "a\\b", "C:evil",
+                 "con", "CON", "Con.txt", "nul.json", "aux.py", "prn", "com1",
+                 "lpt9.dat", "a\x00b", " ", "..."):
+        assert policy(name) is False, name
+        assert policy(name, source_package=True) is False, name
+    # the bounded context is bounded by the SAME length/character rule as the nested
+    # inventory: one definition, so an accepted entry is always writable and nothing
+    # longer than an accepted segment is ever accepted by the writer
+    from term1_ai_worker import windows_stage_security as security
+    from term1_ai_worker import windows_protected_staging as staging
+    for length in (63, 64):                       # the accepted segment bound
+        name = "a" * length
+        assert security.is_accepted_stage_basename(name, source_package=True) is True
+        assert staging._TREE_SEGMENT_RE.fullmatch(name) is not None
+    for length in (65, 66, 128):                  # outside it, in BOTH policies
+        name = "a" * length
+        assert security.is_accepted_stage_basename(name, source_package=True) is False
+        assert staging._TREE_SEGMENT_RE.fullmatch(name) is None
+    # the writer bounds and the inventory bounds are literally the same compiled rule
+    assert security._SOURCE_PACKAGE_BASENAME_RE is staging._TREE_SEGMENT_RE
+
+    # the inventory rule agrees on path components
+    for bad in ({"pkg/../x.py": b"x"}, {"pkg/.hidden": b"x"}, {"pkg/a\\b.py": b"x"},
+                {"pkg/con": b"x"}):
+        with pytest.raises(staging.ProtectedStagingError):
+            staging._require_nested_fixture_map(bad)
+    # a reserved device name is refused by the FULL check, not only by the regex
+    assert security._SOURCE_PACKAGE_BASENAME_RE.fullmatch("con") is not None
+    assert policy("con", source_package=True) is False
+
+
+def test_v5_the_flat_artifact_policy_is_unchanged():
+    """V5: the accepted flat staging contract did not move."""
+    from ai.filesystem_security import is_valid_artifact_basename
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    # the accepted artifact predicates still say exactly what they said
+    assert is_valid_artifact_basename("stage0.bin") is True
+    assert is_valid_artifact_basename("__init__.py") is False
+    assert "_" not in security._ACCEPTED_STAGE_BASENAME_RE.pattern.split("[")[1][0]
+    # every accepted flat fixture is still accepted, unchanged
+    for name in staging.VERTICAL_SYNTHETIC_FIXTURES:
+        assert security.is_accepted_stage_basename(name) is True, name
+        assert security.is_accepted_stage_basename(name, source_package=True) is True
+    # and the flat writer is still the one the accepted session calls
+    session = inspect.getsource(staging.execute_protected_stage_session)
+    assert "write_exclusive_protected_file(" in session
+    assert "write_exclusive_source_package_file(" not in session
+    # the source-package writer is reachable only from the nested tree block
+    nested = inspect.getsource(staging._stage_nested_tree)
+    assert "write_exclusive_source_package_file(" in nested
+
+
+def test_v5_a_refused_inventory_names_the_offending_relative_filenames(tmp_path,
+                                                                     monkeypatch):
+    """V5: a filename refusal is diagnostic, sanitized, and happens BEFORE staging."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    boundary = _TreeStageBoundary()
+    boundary.install(monkeypatch, staging)
+    tree_root = tmp_path / "trusted_stage_parent" / "stage" / "worker_stage"
+    tree_root.parent.mkdir(parents=True)
+    poisoned = {"pkg/__init__.py": b"", "pkg/ok.py": b"x", "pkg/con.py": b"x"}
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._stage_nested_tree(
+            tree_root=tree_root,
+            fixture_files=poisoned,
+            custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+            sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+            custodian_only_file_sddl=build_custodian_only_sddl(
+                TREE_CUSTODIAN_SID, inherit_children=False),
+            sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
+            vol_serial=boundary.volume_serial,
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
+            worker_primary_token_handle=4242, pinned_handles=[])
+    assert excinfo.value.code == "unsafe_source_package_filename"
+    refused = excinfo.value.diagnostics["refused_relative_filenames"]
+    assert refused == ["pkg/con.py"], refused          # relative, exact, no path prefix
+    assert excinfo.value.diagnostics["refused_count"] == 1
+    # nothing was created: the whole inventory is checked before staging begins
+    assert boundary.created == []
+    assert not tree_root.exists()
+    serialized = json.dumps(excinfo.value.diagnostics)
+    assert str(tmp_path) not in serialized
+    assert "\\\\" not in serialized

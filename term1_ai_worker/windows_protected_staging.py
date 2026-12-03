@@ -92,8 +92,11 @@ from .windows_stage_security import (
     run_process_with_logon,
     safe_remove_disposable_tree,
     split_windows_account_spec,
+    STAGE_SOURCE_PACKAGE_SEGMENT_RE,
+    stage_filename_refusals,
     verify_ntfs_volume_and_ancestors,
     write_exclusive_protected_file,
+    write_exclusive_source_package_file,
 )
 from .windows_stage_worker_probe import (
     ALLOWED_DIAGNOSTIC_STOP_STAGES,
@@ -513,7 +516,10 @@ MAX_STAGED_TREE_BYTES: Final[int] = 32 * 1024 * 1024
 
 #: A segment may start with a letter, a digit or an UNDERSCORE (packages need
 #: ``__init__.py``) but never with a dot, so dotfiles and ``.``/``..`` cannot appear.
-_TREE_SEGMENT_RE: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+#: V5: this IS the accepted source-package filename contract, not a second copy of it --
+#: the same compiled rule the writer's basename gate uses, so an inventory the nested
+#: path ACCEPTS can always be WRITTEN.
+_TREE_SEGMENT_RE: Final = STAGE_SOURCE_PACKAGE_SEGMENT_RE
 
 
 def _validate_tree_relative_path(name: str, *, is_directory: bool) -> None:
@@ -584,6 +590,17 @@ def _require_nested_fixture_map(fixture_files: Mapping[str, bytes]) -> list[str]
     if total > MAX_STAGED_TREE_BYTES:
         raise ProtectedStagingError(
             "staged_tree_too_large", "Packaged source tree exceeds the byte bound."
+        )
+    # V5: the WHOLE inventory is checked against the writer's REAL basename policy
+    # BEFORE protected staging begins, and the refusal names the relative filenames
+    # (sanitized: relative only, never an absolute path) that would be rejected.
+    refused = stage_filename_refusals(sorted(fixture_files), source_package=True)
+    if refused:
+        raise ProtectedStagingError(
+            "unsafe_source_package_filename",
+            "Packaged source filenames are not writable under the source-package policy.",
+            diagnostics={"refused_relative_filenames": refused[:16],
+                         "refused_count": len(refused)},
         )
     return sorted(directories)
 
@@ -658,7 +675,9 @@ def _stage_nested_tree(
     for name in sorted(fixture_files):
         expected_bytes = fixture_files[name]
         fpath = _contained_tree_path(tree_root, name)
-        written_ident = write_exclusive_protected_file(
+        # the nested source tree uses the SAME writer with the bounded source-package
+        # basename gate; every other control is byte-identical
+        written_ident = write_exclusive_source_package_file(
             fpath,
             expected_bytes,
             creation_sddl=custodian_only_file_sddl,
