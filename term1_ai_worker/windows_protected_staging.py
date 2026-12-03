@@ -493,6 +493,344 @@ def _zero_wchar_buffer(buf: ctypes.Array[ctypes.c_wchar] | None) -> None:
         ctypes.memset(buf, 0, ctypes.sizeof(buf))
 
 
+
+# --------------------------------------------------------------------------- #
+# Nested (packaged-source) staging extension -- T01
+# --------------------------------------------------------------------------- #
+#: The accepted stage inventory is FLAT: ``stage_dir`` must contain exactly the
+#: fixture basenames. A caller that must stage a PACKAGE (a source tree) cannot use
+#: that contract, and must not be allowed to weaken it. So the tree goes into ONE
+#: flat, safely-named fixture directory, and everything inside it is staged by the
+#: same custodian-only-write / sealed-read / pinned-handle lifecycle the flat files
+#: get. The default path above is unchanged and still requires flat names.
+WORKER_STAGE_SUBDIR_NAME: Final[str] = "worker_stage"
+
+#: Bound on the packaged tree: same order as CANDIDATE_SOURCE_MAX_FILES/BYTES in the
+#: runner. Refused before a single byte is written, so a caller cannot turn the
+#: staging path into an arbitrary tree copy.
+MAX_STAGED_TREE_FILES: Final[int] = 256
+MAX_STAGED_TREE_BYTES: Final[int] = 32 * 1024 * 1024
+
+#: A segment may start with a letter, a digit or an UNDERSCORE (packages need
+#: ``__init__.py``) but never with a dot, so dotfiles and ``.``/``..`` cannot appear.
+_TREE_SEGMENT_RE: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+
+
+def _validate_tree_relative_path(name: str, *, is_directory: bool) -> None:
+    """Every tree entry must be a plain, contained, relative path.
+
+    No absolute paths, no ``..``, no drive/UNC prefixes, no empty segment, no
+    separator inside a segment, and no reparse-capable naming tricks. The entry must
+    also be a regular file or directory, never a link.
+    """
+    if type(name) is not str or not name or len(name) > 512:
+        raise ProtectedStagingError(
+            "invalid_tree_entry", "Packaged source entry name is missing or too long."
+        )
+    if "\\" in name or ":" in name or name.startswith("/"):
+        raise ProtectedStagingError(
+            "invalid_tree_entry", "Packaged source entry must use relative '/' paths."
+        )
+    segments = name.split("/")
+    if is_directory:
+        pass    # a directory entry is addressed by its own segments only
+    if any(segment in ("", ".", "..") for segment in segments):
+        raise ProtectedStagingError(
+            "invalid_tree_entry", "Packaged source entry contains an empty, '.' or '..' segment."
+        )
+    for segment in segments:
+        if _TREE_SEGMENT_RE.fullmatch(segment) is None:
+            raise ProtectedStagingError(
+                "invalid_tree_entry", "Packaged source entry segment is not a safe name."
+            )
+
+
+def _contained_tree_path(root: Path, relative: str) -> Path:
+    """Resolve ``relative`` under ``root`` and prove it cannot escape ``root``."""
+    candidate = root / relative
+    resolved_root = root.resolve()
+    resolved = candidate.resolve(strict=False)
+    if resolved != resolved_root and resolved_root not in resolved.parents:
+        raise ProtectedStagingError(
+            "tree_path_escapes_stage", "Packaged source entry resolves outside the stage."
+        )
+    return candidate
+
+
+def _require_nested_fixture_map(fixture_files: Mapping[str, bytes]) -> list[str]:
+    """Validate a nested source map and return its DIRECTORY set."""
+    if len(fixture_files) > MAX_STAGED_TREE_FILES:
+        raise ProtectedStagingError(
+            "staged_tree_too_large", "Packaged source tree exceeds the file bound."
+        )
+    total = 0
+    directories: set[str] = set()
+    for name, data in fixture_files.items():
+        if type(name) is not str or type(data) is not bytes:
+            raise ProtectedStagingError(
+                "invalid_tree_entry", "Packaged source entries must be bytes."
+            )
+        # an empty ``__init__.py`` is a legitimate package marker; every other entry
+        # must carry content, so an empty file cannot be used to pad the inventory
+        if not data and not name.endswith("/__init__.py"):
+            raise ProtectedStagingError(
+                "invalid_tree_entry", "Packaged source entry is empty."
+            )
+        _validate_tree_relative_path(name, is_directory=False)
+        total += len(data)
+        segments = name.split("/")[:-1]
+        for index in range(1, len(segments) + 1):
+            directories.add("/".join(segments[:index]))
+    if total > MAX_STAGED_TREE_BYTES:
+        raise ProtectedStagingError(
+            "staged_tree_too_large", "Packaged source tree exceeds the byte bound."
+        )
+    return sorted(directories)
+
+
+def _stage_nested_tree(
+    *,
+    tree_root: Path,
+    fixture_files: Mapping[str, bytes],
+    custodian_only_dir_sddl: str,
+    sealed_dir_sddl: str,
+    custodian_only_file_sddl: str,
+    sealed_file_sddl: str,
+    vol_serial: int,
+    custodian_sid: str,
+    worker_sid: str,
+    worker_primary_token_handle: Any,
+    pinned_handles: list[Any],
+) -> dict[str, Any]:
+    """Create, populate and seal a packaged source tree under ``tree_root``.
+
+    Mirrors ``execute_protected_stage_session``'s flat-file lifecycle exactly, one
+    level down:
+      * every directory is created custodian-only, then sealed to
+        list/traverse/read for the worker (never write/create/delete);
+      * every file is written exclusively custodian-only, read back, pinned, checked
+        for identity, single link, size, bytes and DACL, sealed, and its worker
+        effective access proven read-only;
+      * a COMPLETE recursive inventory is compared against the declared map, both
+        before and after the worker runs.
+    Any deviation is a refusal, never a warning.
+    """
+    directories = _require_nested_fixture_map(fixture_files)
+    created_directories: list[str] = []
+    for relative in directories:
+        directory = _contained_tree_path(tree_root, relative)
+        create_fresh_protected_directory(directory, custodian_only_dir_sddl)
+        created_directories.append(relative)
+    if set(os.listdir(tree_root)) != {entry.split("/")[0] for entry in directories}:
+        raise ProtectedStagingError(
+            "staged_tree_inventory_mismatch",
+            "Packaged source top-level inventory does not match the declared map.",
+        )
+
+    staged: dict[str, dict[str, Any]] = {}
+    for name in sorted(fixture_files):
+        expected_bytes = fixture_files[name]
+        fpath = _contained_tree_path(tree_root, name)
+        written_ident = write_exclusive_protected_file(
+            fpath,
+            expected_bytes,
+            creation_sddl=custodian_only_file_sddl,
+            sealed_sddl=sealed_file_sddl,
+            expected_volume_serial=vol_serial,
+        )
+        handle, pinned_ident = open_pinned_readonly_handle(
+            fpath, is_directory=False, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(handle)
+        if (
+            pinned_ident.file_id_tuple != written_ident.file_id_tuple
+            or pinned_ident.link_count != 1
+            or pinned_ident.size_bytes != len(expected_bytes)
+            or pinned_ident.is_reparse_point
+        ):
+            raise ProtectedStagingError(
+                "staged_tree_file_pin_identity_mismatch",
+                "Pinned packaged-source handle identity differs from the written file.",
+            )
+        read_back = read_all_bytes_from_pinned_handle(handle)
+        if not hmac.compare_digest(read_back, expected_bytes):
+            raise ProtectedStagingError(
+                "staged_tree_readback_mismatch",
+                "Pinned packaged-source bytes did not match the declared bytes.",
+            )
+        file_sd = inspect_handle_security_descriptor(handle)
+        file_policy = evaluate_stage_handle_dacl_policy(
+            file_sd,
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=False,
+            allow_worker_read=True,
+        )
+        if not file_policy.ok:
+            raise ProtectedStagingError(
+                file_policy.code or "staged_tree_file_dacl_invalid", file_policy.detail
+            )
+        access = check_effective_access_with_token(
+            file_sd.self_relative_sd, worker_primary_token_handle, is_directory=False
+        )
+        if not access.ok:
+            raise ProtectedStagingError(
+                "staged_tree_file_access_check_failed", access.detail
+            )
+        staged[name] = {
+            "size_bytes": len(read_back),
+            "sha256": hashlib.sha256(read_back).hexdigest(),
+            "file_id_tuple": list(pinned_ident.file_id_tuple),
+        }
+
+    # seal every directory from the DEEPEST up, so a directory is never writable by
+    # anything but the custodian once its contents are final
+    sealed_directories: list[str] = []
+    for relative in sorted(created_directories, key=lambda item: -item.count("/")):
+        directory = _contained_tree_path(tree_root, relative)
+        seal_handle = open_pinned_readonly_handle(
+            directory,
+            is_directory=True,
+            expected_volume_serial=vol_serial,
+            allow_write_dac=True,
+        )
+        try:
+            apply_sddl_to_handle(seal_handle, sealed_dir_sddl)
+        finally:
+            close_win32_handle(seal_handle)
+        pinned_directory, _ident = open_pinned_readonly_handle(
+            directory, is_directory=True, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(pinned_directory)
+        directory_sd = inspect_handle_security_descriptor(pinned_directory)
+        directory_policy = evaluate_stage_handle_dacl_policy(
+            directory_sd,
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=True,
+            allow_worker_read=True,
+        )
+        if not directory_policy.ok:
+            raise ProtectedStagingError(
+                directory_policy.code or "staged_tree_dir_dacl_invalid",
+                directory_policy.detail,
+            )
+        directory_access = check_effective_access_with_token(
+            directory_sd.self_relative_sd, worker_primary_token_handle,
+            is_directory=True,
+        )
+        if not directory_access.ok:
+            raise ProtectedStagingError(
+                "staged_tree_dir_access_check_failed", directory_access.detail
+            )
+        sealed_directories.append(relative)
+
+    return {
+        "directories": sealed_directories,
+        "files": staged,
+        "file_count": len(staged),
+        "total_bytes": sum(entry["size_bytes"] for entry in staged.values()),
+        "inventory_sha256": hashlib.sha256(
+            json.dumps({"directories": sorted(directories), "files": staged},
+                       sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "root": tree_root,
+    }
+
+
+def _verify_nested_tree_after_worker(
+    *,
+    staged_tree: Mapping[str, Any],
+    fixture_files: Mapping[str, bytes],
+    custodian_sid: str,
+    worker_sid: str,
+) -> dict[str, Any]:
+    """Recursive post-worker verification of the packaged source tree.
+
+    Complete inventory (files AND directories), then every file's identity, link
+    count, size, bytes and DACL again -- the same guarantees the flat inventory gets.
+    """
+    tree_root: Path = staged_tree["root"]
+    directories = _require_nested_fixture_map(fixture_files)
+    found_files: list[str] = []
+    found_directories: list[str] = []
+    for entry in sorted(tree_root.rglob("*")):
+        relative = entry.relative_to(tree_root).as_posix()
+        if is_reparse_or_symlink(entry):
+            raise ProtectedStagingError(
+                "staged_tree_reparse_after_worker",
+                "Packaged source tree contains a link or reparse point after the worker ran.",
+            )
+        if entry.is_dir():
+            found_directories.append(relative)
+        elif entry.is_file():
+            found_files.append(relative)
+        else:
+            raise ProtectedStagingError(
+                "staged_tree_inventory_mismatch",
+                "Packaged source tree contains a non-file, non-directory entry.",
+            )
+    if sorted(found_files) != sorted(fixture_files):
+        raise ProtectedStagingError(
+            "staged_tree_inventory_changed",
+            "Packaged source file inventory changed after worker execution.",
+        )
+    if sorted(found_directories) != sorted(directories):
+        raise ProtectedStagingError(
+            "staged_tree_inventory_changed",
+            "Packaged source directory inventory changed after worker execution.",
+        )
+    verified: dict[str, str] = {}
+    for name in sorted(fixture_files):
+        fpath = _contained_tree_path(tree_root, name)
+        handle, ident = open_pinned_readonly_handle(
+            fpath, is_directory=False, expected_volume_serial=None
+        )
+        try:
+            if (
+                ident.link_count != 1
+                or ident.is_reparse_point
+                or ident.size_bytes != len(fixture_files[name])
+                or ident.file_id_tuple
+                != tuple(staged_tree["files"][name]["file_id_tuple"])
+            ):
+                raise ProtectedStagingError(
+                    "staged_tree_file_identity_or_link_changed",
+                    "Packaged source file identity or link count changed after the worker ran.",
+                )
+            post_sd = inspect_handle_security_descriptor(handle)
+            if not evaluate_stage_handle_dacl_policy(
+                post_sd,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=False,
+                allow_worker_read=True,
+            ).ok:
+                raise ProtectedStagingError(
+                    "staged_tree_file_sd_changed",
+                    "Packaged source file security descriptor changed after the worker ran.",
+                )
+            after_bytes = read_all_bytes_from_pinned_handle(handle)
+            if not hmac.compare_digest(after_bytes, fixture_files[name]):
+                raise ProtectedStagingError(
+                    "staged_tree_bytes_modified",
+                    "Packaged source file bytes changed after the worker ran.",
+                )
+            verified[name] = hashlib.sha256(after_bytes).hexdigest()
+        finally:
+            close_win32_handle(handle)
+    return {
+        "inventory_unchanged": True,
+        "recursive_inventory_verified": True,
+        "file_count_verified": len(found_files),
+        "directory_count_verified": len(found_directories),
+        "hardlink_counts_all_one": True,
+        "no_reparse_points": True,
+        "bytes_unchanged_sha256_verified": True,
+        "files": verified,
+    }
+
+
 def execute_protected_stage_session(
     *,
     workspace_parent: Path,
@@ -511,6 +849,7 @@ def execute_protected_stage_session(
     untrusted_report_validator: (
         "Callable[[bytes, dict[str, Any]], dict[str, Any]] | None"
     ) = None,
+    nested_stage_fixtures: Mapping[str, bytes] | None = None,
 ) -> dict[str, Any]:
     """Execute one complete custodian -> cross-process worker -> post-verify -> cleanup session.
 
@@ -523,6 +862,15 @@ def execute_protected_stage_session(
     accepted protected-file path, the handles are still pinned, the custody and
     containment checks below still run, and cleanup still runs. The validator is
     custodian-side code, so it may not be the thing that widens worker access.
+
+    ``nested_stage_fixtures`` is a BOUNDED extension point (T01). When it is
+    ``None`` -- the default, and the only path the accepted A1.1-R2 verification
+    takes -- nothing below changes: ``fixture_files`` must be a flat map and the
+    stage inventory is exactly its basenames. When a caller supplies a packaged
+    source tree, the tree is staged INSIDE the same stage directory, under one
+    flat, safely-named directory (``worker_stage``), and every directory and file in
+    it is created, sealed, pinned and verified by the same lifecycle, recursively.
+    The flat fixtures keep their flat contract either way.
     """
     require_windows_nt()
     if (
@@ -533,6 +881,18 @@ def execute_protected_stage_session(
         raise ProtectedStagingError("invalid_fixture_map", "Fixture files must be non-empty dict[str, bytes].")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,127}", stage_dir_name):
         raise ProtectedStagingError("invalid_stage_dir_name", "Unsafe stage directory basename.")
+    if nested_stage_fixtures is not None:
+        if type(nested_stage_fixtures) is not dict or not nested_stage_fixtures:
+            raise ProtectedStagingError(
+                "invalid_nested_fixture_map",
+                "Packaged source fixtures must be a non-empty dict[str, bytes].",
+            )
+        if WORKER_STAGE_SUBDIR_NAME in fixture_files:
+            raise ProtectedStagingError(
+                "invalid_fixture_map",
+                "A flat fixture may not shadow the packaged source directory.",
+            )
+        _require_nested_fixture_map(nested_stage_fixtures)
     if not isinstance(workflow_id, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", workflow_id) is None:
         raise ProtectedStagingError("invalid_workflow_id", "Workflow identifier is not allowlisted.")
     if diagnostic_stop_after is not None and diagnostic_stop_after not in ALLOWED_DIAGNOSTIC_STOP_STAGES:
@@ -700,6 +1060,26 @@ def execute_protected_stage_session(
                 "sha256": hashlib.sha256(read_back).hexdigest(),
             }
 
+        staged_tree: dict[str, Any] | None = None
+        tree_post: dict[str, Any] | None = None
+        if nested_stage_fixtures is not None:
+            staged_tree = _stage_nested_tree(
+                tree_root=stage_dir / WORKER_STAGE_SUBDIR_NAME,
+                fixture_files=nested_stage_fixtures,
+                custodian_only_dir_sddl=custodian_only_noninh_dir_sddl,
+                sealed_dir_sddl=sealed_dir_sddl,
+                custodian_only_file_sddl=custodian_only_file_sddl,
+                sealed_file_sddl=sealed_file_sddl,
+                vol_serial=vol_serial,
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                worker_primary_token_handle=worker_primary_token_handle,
+                pinned_handles=pinned_handles,
+            )
+        expected_stage_inventory = set(fixture_files) | (
+            {WORKER_STAGE_SUBDIR_NAME} if staged_tree is not None else set()
+        )
+
         # 3. Pin run_root, stage_parent, and stage_dir; seal stage_dir on open handle!
         h_run_root, run_root_ident = open_pinned_readonly_handle(
             run_root, is_directory=True, expected_volume_serial=vol_serial
@@ -718,7 +1098,7 @@ def execute_protected_stage_session(
             allow_write_dac=True,
         )
         try:
-            if set(os.listdir(stage_dir)) != set(fixture_files):
+            if set(os.listdir(stage_dir)) != expected_stage_inventory:
                 raise ProtectedStagingError(
                     "stage_inventory_mismatch_before_seal",
                     "Stage directory inventory mismatch prior to sealing.",
@@ -986,7 +1366,7 @@ def execute_protected_stage_session(
                 )
 
             # 6. Post-worker Custodian verification on all pinned handles!
-            if set(os.listdir(stage_dir)) != set(fixture_files):
+            if set(os.listdir(stage_dir)) != expected_stage_inventory:
                 raise ProtectedStagingError(
                     "post_worker_inventory_changed",
                     "Stage directory inventory changed after worker execution.",
@@ -1056,6 +1436,15 @@ def execute_protected_stage_session(
                         f"Pinned handle bytes changed after worker run for {fname}.",
                     )
                 post_worker_staged_bytes[fname] = after_bytes
+
+            tree_post = None
+            if staged_tree is not None:
+                tree_post = _verify_nested_tree_after_worker(
+                    staged_tree=staged_tree,
+                    fixture_files=nested_stage_fixtures,
+                    custodian_sid=custodian_sid,
+                    worker_sid=worker_sid,
+                )
 
             if post_worker_stage_hook is not None:
                 post_worker_stage_hook(dict(post_worker_staged_bytes))
@@ -1201,6 +1590,48 @@ def execute_protected_stage_session(
                 "expected_file_mask_hex": f"0x{WORKER_ALLOWED_FILE_MASK:08x}",
             },
             "staged_file_count": len(fixture_files),
+            # T01: only measurements that were actually made are reported
+            "staged_tree": (
+                None if staged_tree is None else {
+                    "root": str(staged_tree["root"]),
+                    "file_count": staged_tree["file_count"],
+                    "directory_count": len(staged_tree["directories"]),
+                    "total_bytes": staged_tree["total_bytes"],
+                    "inventory_sha256": staged_tree["inventory_sha256"],
+                    "recursive_inventory_verified": True,
+                    "directories_sealed": list(staged_tree["directories"]),
+                }
+            ),
+            # T02: the ACCEPTED execution-result contract, plus the report bytes the
+            # session itself read from the protected worker_io directory. The caller
+            # must not have to read, or write to, an unprotected path.
+            "worker_execution": {
+                "exit_code": exec_res.exit_code,
+                "worker_pid": exec_res.worker_pid,
+                "worker_creation_filetime": exec_res.worker_creation_filetime,
+                "created_suspended": exec_res.created_suspended,
+                "job_bound": exec_res.job_bound,
+                "job_bound_before_resume": exec_res.job_bound_before_resume,
+                "descendants_terminated_verified": (
+                    exec_res.descendants_terminated_verified
+                ),
+                "active_job_processes_remaining": (
+                    exec_res.active_job_processes_remaining
+                ),
+                "report_present": exec_res.report_present,
+            },
+            "report_transport": {
+                "source": "protected_worker_io",
+                "report_file_name": report_file_path.name,
+                "report_present": exec_res.report_present,
+                "report_bytes_len": len(exec_res.raw_report_bytes),
+                "report_bytes_sha256": hashlib.sha256(
+                    exec_res.raw_report_bytes
+                ).hexdigest(),
+            },
+            # the raw untrusted bytes travel to the caller exactly as the accepted
+            # probe path already hands them to its validator -- never re-written
+            "caller_program_report_raw": exec_res.raw_report_bytes,
             "caller_program_report": _bounded_diagnostics(validated_probe),
             "post_worker_custodian_verification": {
                 "inventory_unchanged": True,
@@ -1208,6 +1639,15 @@ def execute_protected_stage_session(
                 "hardlink_counts_all_one": True,
                 "bytes_unchanged_sha256_verified": True,
                 "security_descriptors_unchanged": True,
+                **({} if tree_post is None else {
+                    "staged_tree_recursive_inventory_verified": (
+                        tree_post["recursive_inventory_verified"]
+                    ),
+                    "staged_tree_hardlink_counts_all_one": (
+                        tree_post["hardlink_counts_all_one"]
+                    ),
+                    "staged_tree_no_reparse_points": tree_post["no_reparse_points"],
+                }),
             },
             "resource_and_cleanup": {
                 "pinned_handles_opened": pinned_handles_opened,

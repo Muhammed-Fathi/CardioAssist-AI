@@ -37,7 +37,6 @@ from __future__ import annotations
 
 import hashlib
 import multiprocessing as mp
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
@@ -189,6 +188,27 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
             raise ConnectedRefusal(REFUSAL_ALREADY_CONSUMED, refusal.code) from None
         raise ConnectedRefusal(worker.REFUSAL_AUTH_STALE, refusal.code) from None
 
+    # T03: the CUSTODIAN authenticates the receipt MAC and proves the reservation is
+    # live in the durable state BEFORE the worker is constructed. The worker's keyless
+    # check is structural only; this is the cryptographic one, and the binding below
+    # is what lets the worker re-check that the spec carries THIS reservation.
+    try:
+        verified = state.verify_reservation_proof(
+            reservation_proof, authorization_id=authorization_id,
+            high_water_seq=high_water_seq, authority_key=state.authority_key())
+        if verified.get("receipt_authenticated") is not True:
+            raise ConnectedRefusal(worker.REFUSAL_AUTH_INVALID,
+                                   "reservation_not_authenticated")
+        state.assert_live(authorization_id=authorization_id)
+        if authorization_id not in state.reserved():
+            raise ConnectedRefusal(worker.REFUSAL_AUTH_INVALID,
+                                   "reservation_not_live")
+    except trust.TrustRefusal as refusal:
+        raise ConnectedRefusal(worker.REFUSAL_AUTH_INVALID, refusal.code) from None
+    reservation_binding = state.reservation_binding(
+        proof=reservation_proof, authorization_id=authorization_id,
+        high_water_seq=high_water_seq)
+
     scratch = _scratch_root(anchors)
     scratch.mkdir(parents=True, exist_ok=True)
     brief = worker.WorkerBrief(
@@ -208,6 +228,7 @@ def run_connected(*, bundle_dir: Path, trusted_root: Path, pinned: Any,
         consumed_authorization_ids=consumed,
         scientific=scientific,
         reservation_proof=reservation_proof,
+        reservation_binding=reservation_binding,
     )
 
     # 5-8: isolated worker, measured runtime, one load, full science.

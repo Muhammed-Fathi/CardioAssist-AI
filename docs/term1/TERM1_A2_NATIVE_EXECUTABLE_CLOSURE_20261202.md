@@ -416,3 +416,185 @@ genuine authority and no bundle read are required for the fabricated leg.
   (`candidate_source_data_absent`) rather than silently run incomplete.
 * No A2 execution, no genuine authority provisioning, no genuine evidence, no
   historical admission reopening, no merge, no A3/B.
+
+---
+
+# Addendum II — T01–T03 native staging contract repair
+
+**Status: CANDIDATE for Central Engineering review. NOT operational.**
+Governance constants unchanged: `HISTORICAL_ADMISSION=CLOSED`,
+`HISTORICAL_PROVENANCE=UNRESOLVED`, `MARKER_PROVENANCE=UNRESOLVED`,
+`HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`, `HISTORICAL_REPRODUCIBILITY=UNPROVEN`,
+`LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`, `A3=B=NOT_AUTHORIZED`,
+`CLINICAL_USE_AUTHORIZED=False`, `SERVING_ELIGIBILITY=RESEARCH_ONLY`.
+
+B01–B04 are **retained unchanged in intent**. T01–T03 remove the three remaining
+integration mismatches between what the runner produces and what the accepted staging
+lifecycle actually accepts. No redesign, no parallel isolation layer, no weakening of
+an accepted check.
+
+## T01 — nested packaged source versus the accepted flat inventory
+
+The accepted contract is flat: it writes `stage_dir / fname` and compares
+`set(os.listdir(stage_dir))` against `set(fixture_files)` — before the seal, and again
+after the worker runs. A nested source map can never satisfy that, and the flat check
+must not be widened.
+
+Resolved by a **bounded extension**, not by relaxing the default:
+
+* the flat map stays exactly as before — the runner passes only the reproducibly-named
+  spec (`{a2_worker_spec.json: bytes}`), and `invalid_fixture_map` still refuses `{}`;
+* the packaged source goes into **one** flat, safely-named fixture directory
+  (`worker_stage/`) and is staged by the same lifecycle one level down:
+  custodian-only creation → exclusive write → read-back → pin → identity / single-link /
+  size / DACL / worker-effective-access check → seal on an open handle → pinned
+  read-only re-open under a continuous share lock;
+* every entry is validated before a byte is written: relative only, no `..`, no
+  absolute or drive/UNC prefix, no empty segment, no dotfile-leading segment (a segment
+  may start with `_`, because packages need `__init__.py`), each segment bounded;
+  `_contained_tree_path` proves the resolved path cannot escape the tree
+  (`tree_path_escapes_stage`);
+* the tree is bounded (`MAX_STAGED_TREE_FILES = 256`,
+  `MAX_STAGED_TREE_BYTES = 32 MiB`) and refused up front if it exceeds either;
+* the inventory expectation becomes `set(fixture_files) | {worker_stage}` **only** when
+  a tree is staged, so the flat path's expectation is byte-for-byte what it was;
+* after the worker, `_verify_nested_tree_after_worker` re-walks the tree: complete file
+  AND directory inventory, no link or reparse point, per-file identity, link count,
+  size, bytes and DACL. Every deviation is a refusal
+  (`staged_tree_inventory_changed`, `staged_tree_reparse_after_worker`,
+  `staged_tree_file_identity_or_link_changed`, `staged_tree_bytes_modified`).
+  Cleanup remains the accepted `safe_remove_disposable_tree` on the whole `run_root`.
+
+An empty `__init__.py` is accepted as a package marker; any other empty file is
+refused, so an empty file cannot be used to pad the inventory.
+
+## T02 — the actual worker report transport
+
+Two defects, both real:
+
+1. the A2 launcher wrote its report to a plain workspace path, and
+2. the launcher's runner returned a private namespace, discarding the report bytes,
+   while the accepted session consumes `WorkerExecutionResult` — including
+   `raw_report_bytes` and `report_present`.
+
+Now: the launcher derives the report location from the tree the session itself built —
+`<run_root>/worker_io/a2_worker_report.json`, inside the accepted `worker_io` directory
+and its DACL. `_contained_runner` **returns the accepted `WorkerExecutionResult`**,
+populated from `run_process_with_logon` plus the accepted bounded reader
+(`_read_untrusted_report_bytes_bounded`) over that protected path. It refuses to run at
+all if `worker_io`/`worker_io/scratch` are absent (`protected_worker_io_absent`) or if
+the report path is not inside `worker_io` (`report_not_in_protected_worker_io`) —
+it never creates a directory of its own. Failures are explained from the captured
+bytes (`_refusal_code_from_bytes`), so no path outside the protected tree is read.
+
+The A2 process still supplies its **own** report and its **own** `containment_self`;
+the custodian never synthesizes either. The session's `caller_staged_program` return now
+also carries `worker_execution` (the accepted result's fields), `report_transport`
+(source, name, presence, length, digest) and `staged_tree` — each reported only when it
+was actually measured.
+
+## T03 — reservation evidence qualification
+
+The worker holds no authority key, so its receipt check **cannot** authenticate the
+MAC. It is now labelled for what it is everywhere: a structural, state-bound consistency
+check (`reservation_receipt_structural_only: true`,
+`reservation_receipt_mac_authenticated_here: false`). The worker's `controls` no longer
+contains any "authenticated" control — it could neither honestly pass nor meaningfully
+fail one — and an assertion records that its keyless view reports
+`receipt_authenticated is False`.
+
+The custodian now does the cryptographic work, **before any process is launched**:
+
+* `verify_reservation_proof(..., authority_key=<custodian key>)` → the MAC is
+  authenticated (`reservation_not_authenticated` otherwise);
+* `assert_live(...)` plus a membership check in `reserved()` →
+  the reservation is durably live (`reservation_not_live` otherwise);
+* `ConsumptionState.reservation_binding(...)` — **one shared builder**, used by both the
+  native runner and the connected lane — commits to the exact validated reservation by
+  `(authorization_id, high_water_seq, receipt_key_id, state_version, sha256(receipt mac),
+  sha256(canonical receipt material))`.
+
+That binding travels **inside the protected spec**. The worker re-derives every field
+from the receipt it actually received and refuses any substitution, re-key or replay
+(`reservation_binding_missing`, `reservation_binding_mismatch`). The connected lane
+(`a2_seam_connected.py`) now performs the same authentication and live-reservation proof
+before it spawns its worker, so the two production paths cannot drift.
+
+Genuine execution and issuance remain closed; the receipt key never leaves the 0600
+state file.
+
+## Focused results
+
+| lane | result |
+|---|---|
+| `test_term1_a2_native_runner_interface.py` | **56 passed** |
+| `test_term1_a2_seam_connected.py` | **65 passed** |
+| accepted staging suite | **146 passed, 5 skipped** (unchanged) |
+| all five A2/staging lanes, `-W error` | **370 passed, 5 skipped** |
+
+20/20 T01–T03 mutations were re-introduced and caught: source not staged nested; empty
+`__init__.py` refused; post-worker file inventory skipped; post-worker directory
+inventory skipped; tree bytes not re-verified; reparse point accepted; report written
+outside `worker_io`; private namespace instead of `WorkerExecutionResult`; any report
+path accepted; custodian MAC not authenticated (native **and** connected); live
+reservation not proven (native **and** connected); binding not carried; binding MAC
+commitment ignored; absent binding accepted; plus the B01–B04 set re-checked.
+
+Two defects were found by these tests and fixed rather than papered over: an added
+worker control that asserted MAC authentication (impossible for the worker, and it
+blocked every valid run), and an empty `__init__.py` being refused by the staging layer
+while the packer legitimately emits two.
+
+## Fabricated Windows operator command
+
+The pinned environment is unchanged; no new flag is introduced by T01–T03.
+
+```
+py -3.12 -m term1_ai_worker.a2_seam_native_runner ^
+  --workspace D:\cai_ws --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --python C:\Python3129\python.exe
+```
+
+What it does, in order: verifies both identities and the pinned interpreter; captures
+the fabricated bundle under handle pinning; reserves the grant, then **authenticates the
+receipt MAC and proves the reservation live**; stages the spec as a flat fixture and the
+reviewed candidate as a nested tree; runs the accepted probe; runs the A2 leg through
+`run_process_with_logon` writing only into `worker_io`; requires A2's own containment and
+report; verifies continuity; measures cleanup; completes or burns the reservation; issues
+and then verifies the fabricated envelope.
+
+Expected on success: one sanitized JSON document on stdout, exit `0`, with `runtime`,
+`science`, `authorization` (`receipt_authenticated: true`,
+`committed_after_success: true`), `containment` (`enforced: true`, `a2` clauses) and
+`envelope_verification == {"verified": true, "issuable_as_genuine": false,
+"refused_for_genuine_use": "evidence_not_issuable_as_genuine"}`. Fail-closed: exit `2`
+with `windows_required` on a non-Windows host (nothing executed); exit `3` with a bounded
+`code` for any refusal (`protected_worker_io_absent`,
+`report_not_in_protected_worker_io`, `reservation_not_authenticated`,
+`reservation_not_live`, `staged_tree_*`, `a2_containment_*`, `cleanup_unverified`,
+`envelope_unverified`). Required access: an elevated custodian logon, the worker
+password at the prompt, and NTFS write access under `--workspace`. No producer key,
+evidence key, genuine authority or bundle read is required for the fabricated leg.
+
+## Windows-only observations versus implementation defects
+
+Remaining **observations that only a Windows host can settle** (not defects known to
+exist — no code path is missing for them):
+
+* W-1…W-4 native legs are unexecuted; this host is 3.11.2, not the pinned 3.12.9, so it
+  is `OFF_PIN_TECHNICAL_ONLY` and no pinned-runtime result is claimed.
+* The real `run_process_with_logon` containment, the `worker_io` DACL, and the NTFS
+  handle-bound SD/seal/AccessCheck behaviour of nested directories can only be exercised
+  on Windows. Their POSIX-side logic (inventory, containment checks, refusals) is covered
+  here; the Win32 calls themselves are not.
+* The accepted `_build_worker_launcher` working-directory behaviour inside the nested
+  tree is unverified on this host. Its failure mode is bounded and honest
+  (`candidate_source_unimportable` / `candidate_source_outside_stage`), never success.
+
+**No unresolved implementation defect is being reported as an unexecuted Windows test.**
+The three that Central raised (T01 flat/nested inventory, T02 report transport and return
+type, T03 receipt authentication and binding) are closed in code and covered by focused
+tests that fail if the fix is removed.
+
+No A2 execution, no genuine authority or evidence, no historical admission reopening, no
+model/dataset/science change, no backend/database/C3/Streamlit change, no merge, no A3/B.

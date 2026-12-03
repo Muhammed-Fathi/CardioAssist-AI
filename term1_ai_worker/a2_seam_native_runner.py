@@ -42,7 +42,6 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 RUNNER_ID = "A2-SEAM-NATIVE-FABRICATED-RUNNER-V2"
@@ -57,6 +56,8 @@ A2_SPEC_FILENAME = "a2_worker_spec.json"
 #: inline program could not import the reviewed candidate under ``-I``.
 A2_REPORT_FILENAME = "a2_worker_report.json"
 A2_STAGE_DIR_NAME = "a2_seam_fabricated_native"
+WORKER_IO_DIR_NAME = "worker_io"
+WORKER_STAGE_SUBDIR_NAME = "worker_stage"
 A2_SOURCE_DIR = "candidate_source"
 A2_ENTRY_NAME = "a2_seam_native_runner.py"
 A2_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_ENTRY_NAME}"
@@ -222,6 +223,7 @@ def serialize_spec(spec: Mapping) -> bytes:
             "scratch_root": spec["trust_anchors"]["scratch_root"],
         },
         "reservation_proof": json.loads(json.dumps(spec["reservation_proof"])),
+        "reservation_binding": json.loads(json.dumps(spec["reservation_binding"])),
         "now_utc": spec["now_utc"],
         "high_water": spec["high_water"],
         "expected_commit": spec["expected_commit"],
@@ -250,6 +252,7 @@ def deserialize_spec(raw: bytes) -> dict:
         raise NativeRunnerRefusal("spec_malformed")
     expected_keys = {"schema_version", "captured", "bundle_dir_name", "lane",
                      "custody", "grant", "trust_anchors", "reservation_proof",
+                     "reservation_binding",
                      "now_utc", "high_water", "expected_commit", "expected_tree",
                      "expected_deployment_id", "scientific",
                      "candidate_source_sha256", "candidate_source_sha256s"}
@@ -524,6 +527,7 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
             lane=brief_doc["lane"], custody=brief_doc["custody"],
             grant=brief_doc["grant"], trust_anchors=brief_doc["trust_anchors"],
             reservation_proof=brief_doc["reservation_proof"],
+            reservation_binding=brief_doc["reservation_binding"],
             now_utc=brief_doc["now_utc"], high_water=brief_doc["high_water"],
             expected_commit=brief_doc["expected_commit"],
             expected_tree=brief_doc["expected_tree"],
@@ -573,7 +577,10 @@ def _a2_report_validator(raw_report: bytes, context: Mapping[str, Any]) -> dict:
     """
     report = read_a2_report(raw=raw_report)
     detail = {"worker_pid": report.get("worker_pid"),
-              "token_verification": report.get("token_verification") or {},
+              "report_transport": {"source": "protected_worker_io",
+                                   "bytes_len": len(raw_report),
+                                   "bytes_sha256": hashlib.sha256(
+                                       raw_report).hexdigest()},
               "identity_source": report.get("identity_source")}
     launched_pid = context.get("worker_pid")
     if report.get("worker_pid") is None:
@@ -633,14 +640,21 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
         if not hmac.compare_digest(a2_spec.read_bytes(), spec_bytes):
             raise NativeRunnerRefusal("a2_spec_bytes_mismatch")
         observed.update({"a2_spec_staged": True})
-        a2_report = report_path
-        # B02: the isolated interpreter must import the EXACT REVIEWED CANDIDATE. It
-        # cannot be this checkout -- ``-I`` puts neither the script directory nor
-        # PYTHONPATH on the import path -- so it runs the staged copy that the
-        # accepted protected-file path wrote. ``-P`` keeps the entry's own directory
-        # off the path so nothing staged can shadow a stdlib or third-party module.
+        # T02: the A2 report is written into the ACCEPTED protected worker_io
+        # directory -- the same directory, and the same DACL, the accepted probe's
+        # report uses. Nothing is written to an ordinary workspace path.
+        worker_io = run_root / WORKER_IO_DIR_NAME
+        if not worker_io.is_dir():
+            raise NativeRunnerRefusal("protected_worker_io_absent", str(worker_io))
+        a2_report = worker_io / report_path.name
+        # B02/T01: the isolated interpreter must import the EXACT REVIEWED CANDIDATE.
+        # It cannot be this checkout -- ``-I`` puts neither the script directory nor
+        # PYTHONPATH on the import path -- so it runs the staged copy the accepted
+        # protected-file path wrote, inside the staged packaged-source tree.
+        # ``-P`` keeps the entry's own directory off the path so nothing staged can
+        # shadow a stdlib or third-party module.
         a2_entry = (run_root / "trusted_stage_parent" / stage_dir_name
-                    / A2_ENTRY_RELATIVE_PATH)
+                    / WORKER_STAGE_SUBDIR_NAME / A2_ENTRY_RELATIVE_PATH)
         if not a2_entry.is_file():
             raise NativeRunnerRefusal("candidate_source_not_staged", A2_ENTRY_NAME)
         completed = runner(
@@ -648,17 +662,19 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
              "--worker", "--spec-file", str(a2_spec),
              "--report-file", str(a2_report)],
             capture_output=True, text=True)
-        containment = getattr(completed, "containment", None)
+        # T02: the launcher's runner returns the accepted WorkerExecutionResult.
+        containment = completed
         observed.update({"probe_ok": True,
-                         "exit_code": completed.returncode,
+                         "exit_code": completed.exit_code,
                          "containment": _containment_evidence(containment),
-                         "report_present": getattr(completed, "report_present",
-                                                   None)})
+                         "report_present": completed.report_present,
+                         "report_bytes_len": len(completed.raw_report_bytes),
+                         "report_bytes_sha256": hashlib.sha256(
+                             completed.raw_report_bytes).hexdigest()})
         _require_a2_containment(containment=containment,
-                                returncode=completed.returncode,
-                                report_present=getattr(completed,
-                                                       "report_present", None),
-                                report_path=a2_report)
+                                returncode=completed.exit_code,
+                                report_present=completed.report_present,
+                                report_bytes=completed.raw_report_bytes)
         # The A2 worker IS this staging session's worker: hand the session the A2
         # containment result so it validates the A2 report against the A2 process.
         return containment
@@ -671,14 +687,19 @@ def _containment_evidence(containment: Any) -> dict:
     """Only the booleans the accepted containment actually reports."""
     if containment is None:
         return {}
-    keys = ("created_suspended", "job_bound", "job_bound_before_resume",
-            "job_kill_on_close_configured", "descendants_terminated_verified",
-            "active_job_processes_remaining")
-    return {key: getattr(containment, key, None) for key in keys}
+    evidence = {key: getattr(containment, key, None)
+                for key in CONTAINMENT_EVIDENCE_KEYS + CONTAINMENT_OPTIONAL_KEYS}
+    # the accepted contract folds kill-on-close into ``job_bound``; record that
+    # explicitly instead of silently reporting a clause nobody measured
+    evidence["job_kill_on_close_folded_into_job_bound"] = (
+        getattr(containment, "job_kill_on_close_configured", None) is None
+        and getattr(containment, "job_bound", None) is True)
+    return evidence
 
 
 def _require_a2_containment(*, containment: Any, returncode: int,
-                            report_present: Any, report_path: Path) -> None:
+                            report_present: Any,
+                            report_bytes: bytes | None = None) -> None:
     """B02: the A2 process must prove its OWN containment before anything else.
 
     Every clause is an observation of the process this launcher actually created:
@@ -698,8 +719,9 @@ def _require_a2_containment(*, containment: Any, returncode: int,
     if report_present is not True:
         raise NativeRunnerRefusal("a2_report_absent")
     if returncode != 0:
-        raise NativeRunnerRefusal("a2_worker_failed",
-                                  _refusal_code(report_path, returncode))
+        raise NativeRunnerRefusal(
+            "a2_worker_failed",
+            _refusal_code_from_bytes(report_bytes, returncode))
 
 
 def _require_strict_report(report: Any) -> dict:
@@ -713,11 +735,17 @@ def _require_strict_report(report: Any) -> dict:
     return report
 
 
-def _refusal_code(report_path: Path, returncode: int) -> str:
-    """Best-effort refusal code for the operator's log; never used as a verdict."""
+def _refusal_code_from_bytes(raw: bytes | None, returncode: int) -> str:
+    """Best-effort refusal code for the operator's log; never used as a verdict.
+
+    T02: read from the bytes the protected session already captured, so the custodian
+    never has to reach into a path to explain a failure.
+    """
     try:
-        doc = json.loads(Path(report_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
+        if not raw:
+            return f"exit_{returncode}"
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
         return f"exit_{returncode}"
     if type(doc) is dict and type(doc.get("code")) is str:
         return f"{doc.get('status')}:{doc['code']}"
@@ -860,9 +888,23 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
             commit=identity["commit"], tree=identity["tree"], state_dir=state_dir)
         grant = _sign_fabricated_grant(snapshot=snapshot, authorities=authorities,
                                        anchors=anchors)
-        proof = trust.ConsumptionState(state_dir).reserve(
+        consumption = trust.ConsumptionState(state_dir)
+        proof = consumption.reserve(
             authorization_id=grant["authorization_id"],
             high_water_seq=grant["high_water_seq"])
+        # T03: the CUSTODIAN -- the only holder of the authority key -- authenticates
+        # the receipt MAC and proves the reservation is live in the durable state,
+        # before any process is launched. The worker's keyless check below is a
+        # structural consistency check and is NOT called authentication anywhere.
+        reservation = consumption.verify_reservation_proof(
+            proof, authorization_id=grant["authorization_id"],
+            high_water_seq=grant["high_water_seq"],
+            authority_key=consumption.authority_key())
+        if reservation.get("receipt_authenticated") is not True:
+            raise NativeRunnerRefusal("reservation_not_authenticated")
+        consumption.assert_live(authorization_id=grant["authorization_id"])
+        if grant["authorization_id"] not in consumption.reserved():
+            raise NativeRunnerRefusal("reservation_not_live")
 
         spec = {
             "captured": {n: snapshot.buffer(n) for n in snapshot.inventory()},
@@ -871,6 +913,12 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
             "trust_anchors": anchors.worker_anchors(
                 scratch_root=state_dir / "worker_scratch"),
             "reservation_proof": proof,
+            # T03: the reservation the custodian just authenticated and proved live,
+            # bound into the protected spec by digest so the worker verifies against
+            # the same material the custodian validated -- not a caller's copy.
+            "reservation_binding": consumption.reservation_binding(
+                proof=proof, authorization_id=grant["authorization_id"],
+                high_water_seq=grant["high_water_seq"]),
             "now_utc": trust.trusted_now(), "high_water": 0,
             "expected_commit": anchors.commit, "expected_tree": anchors.tree,
             "expected_deployment_id": anchors.deployment_id,
@@ -896,19 +944,22 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
         if deserialize_spec(spec_bytes)["captured"] != spec["captured"]:
             raise NativeRunnerRefusal("spec_roundtrip_failed")
 
-        # B01: the A2 spec is NOT written beside the probe after staging. It becomes
-        # a staged FIXTURE: written, sealed, ACL-checked, identity-pinned and
-        # byte-verified by the accepted protected-file lifecycle, as part of the
-        # non-empty fixture map the accepted session requires.
-        fixture_map = {A2_SPEC_FILENAME: spec_bytes, **candidate_package}
+        # B01/T01: the A2 spec is a flat staged FIXTURE -- written, sealed, ACL-checked,
+        # identity-pinned and byte-verified by the accepted flat lifecycle, as part of
+        # the non-empty fixture map the accepted session requires. The packaged SOURCE
+        # cannot be a flat map (the accepted contract compares os.listdir(stage_dir)
+        # against the fixture names), so it travels through the bounded nested-staging
+        # extension: one flat, safely-named directory, every entry staged by the same
+        # lifecycle, verified recursively. The flat contract is unchanged.
+        fixture_map = {A2_SPEC_FILENAME: spec_bytes}
         state = trust.ConsumptionState(state_dir)
         authorization_id = grant["authorization_id"]
         high_water_seq = grant["high_water_seq"]
-        # The report leaves the restricted account only through the session's bounded
-        # read, so its location is irrelevant to the security argument; it is only a
-        # path the child writes to.
-        report_path = Path(workspace_parent) / A2_REPORT_FILENAME
-        report_path.parent.mkdir(parents=True, exist_ok=True)
+        # T02: the report leaves the restricted account only through the session's
+        # bounded read of the protected worker_io directory. The runner supplies the
+        # FILENAME; the accepted session supplies the directory, its DACL, and the
+        # bounded read. No unprotected report path is created or used.
+        report_path = Path(A2_REPORT_FILENAME)
         launcher = build_a2_launcher(
             accepted_launcher=_accepted_launcher(
                 pair=pair, password_buffer=password_buffer),
@@ -930,7 +981,8 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
                 worker_primary_token_handle=tokens.worker_handle,
                 worker_python_exe=tokens.worker_python,
                 workflow_id="a2_seam_fabricated_native",
-                untrusted_report_validator=_a2_report_validator)
+                untrusted_report_validator=_a2_report_validator,
+                nested_stage_fixtures=dict(candidate_package))
             executed = True
         finally:
             # B03: ONE completion point. Success commits; any failure BURNS the
@@ -1065,23 +1117,38 @@ def _require_fabricated_manifest(manifest: Mapping) -> None:
 
 
 CONTAINMENT_KEYS = ("probe_ok", "exit_code", "report_present")
+#: The containment clauses proven by the ACCEPTED ``WorkerExecutionResult``, which is
+#: what ``run_process_with_logon`` is reduced to by the accepted staging launcher.
+#: Note ``job_bound``: the accepted contract defines it as
+#: ``job_bound_before_resume and job_kill_on_close_configured``, so kill-on-close is
+#: a conjunct of this clause and is not a separate field of that type.
 CONTAINMENT_EVIDENCE_KEYS = ("created_suspended", "job_bound",
                              "job_bound_before_resume",
-                             "job_kill_on_close_configured",
                              "descendants_terminated_verified",
                              "active_job_processes_remaining")
+
+#: Reported only when a caller hands over the RAW containment object (which does
+#: expose it). Never required from the accepted type, and never invented.
+CONTAINMENT_OPTIONAL_KEYS = ("job_kill_on_close_configured",)
 
 
 def _containment_summary(observed: Mapping) -> dict:
     """B02: the A2 leg's OWN containment, as reported by the accepted launcher."""
     summary = {key: observed.get(key) for key in CONTAINMENT_KEYS}
-    summary["a2"] = {key: (observed.get("containment") or {}).get(key)
-                     for key in CONTAINMENT_EVIDENCE_KEYS}
+    observed_clauses = observed.get("containment") or {}
+    summary["kill_on_close_folded_into_job_bound"] = bool(
+        observed_clauses.get("job_kill_on_close_folded_into_job_bound"))
+    summary["a2"] = {key: observed_clauses.get(key)
+                     for key in CONTAINMENT_EVIDENCE_KEYS
+                     + CONTAINMENT_OPTIONAL_KEYS}
+    # the accepted contract folds kill-on-close into ``job_bound``; only require the
+    # separate clause when the raw containment object actually exposed it
+    separate_kill_on_close = summary["a2"].get("job_kill_on_close_configured")
     summary["enforced"] = (
         summary["a2"]["created_suspended"] is True
         and summary["a2"]["job_bound"] is True
         and summary["a2"]["job_bound_before_resume"] is True
-        and summary["a2"]["job_kill_on_close_configured"] is True
+        and separate_kill_on_close in (None, True)
         and summary["a2"]["descendants_terminated_verified"] is True
         and summary["a2"]["active_job_processes_remaining"] == 0
         and summary["exit_code"] == 0
@@ -1145,26 +1212,53 @@ def _contained_runner(*, pair: AccountPair, password_buffer: Any) -> Any:
     same clean environment and the same bounded timeout as the accepted probe. It
     is deliberately NOT a plain ``subprocess.run``: an uncontained child would
     execute outside the Job Object that the accepted staging relies on.
+
+    T02: the return value is the ACCEPTED ``WorkerExecutionResult`` -- the contract
+    the protected session consumes -- carrying the report bytes read by the accepted
+    bounded reader from the protected ``worker_io`` report path. The scratch and
+    report directories are the ones the accepted session already created; this
+    launcher never creates a directory of its own.
     """
 
     def _run(argv: Sequence[str], **_: Any) -> Any:
         from term1_ai_worker.windows_protected_staging import (
-            _build_clean_worker_env, _read_untrusted_report_bytes_bounded)
+            WorkerExecutionResult, _build_clean_worker_env,
+            _read_untrusted_report_bytes_bounded)
         from term1_ai_worker.windows_stage_security import run_process_with_logon
         domain, username = _split_account(pair.worker_account)
-        python_exe, arguments = Path(argv[0]), list(argv[1:])
+        python_exe, arguments = Path(argv[0]), list(str(item) for item in argv[1:])
         report_file = Path(arguments[arguments.index("--report-file") + 1])
         scratch = report_file.parent / "scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
+        # the accepted session creates worker_io and worker_io/scratch under the
+        # worker-IO DACL. If either is missing we are not in that lifecycle, and
+        # creating it here would put worker-writable state outside the accepted ACL.
+        if not report_file.parent.is_dir() or not scratch.is_dir():
+            raise NativeRunnerRefusal("protected_worker_io_absent",
+                                      str(report_file.parent))
+        if report_file.parent.name != WORKER_IO_DIR_NAME:
+            raise NativeRunnerRefusal("report_not_in_protected_worker_io",
+                                      report_file.parent.name)
         containment = run_process_with_logon(
             domain=domain, username=username, password_buf=password_buffer,
             executable=python_exe, arguments=arguments,
             working_directory=scratch,
             clean_env=_build_clean_worker_env(scratch),
             timeout_seconds=A2_TIMEOUT_SECONDS)
-        present, _raw = _read_untrusted_report_bytes_bounded(report_file)
-        return SimpleNamespace(returncode=containment.exit_code,
-                               report_present=present, containment=containment)
+        present, raw = _read_untrusted_report_bytes_bounded(report_file)
+        return WorkerExecutionResult(
+            exit_code=containment.exit_code,
+            worker_pid=containment.worker_pid,
+            worker_creation_filetime=containment.worker_creation_filetime,
+            created_suspended=containment.created_suspended,
+            job_bound=(containment.job_bound_before_resume
+                       and containment.job_kill_on_close_configured),
+            job_bound_before_resume=containment.job_bound_before_resume,
+            descendants_terminated_verified=(
+                containment.descendants_terminated_verified),
+            active_job_processes_remaining=(
+                containment.active_job_processes_remaining),
+            raw_report_bytes=raw,
+            report_present=present)
 
     return _run
 

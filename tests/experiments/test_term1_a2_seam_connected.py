@@ -219,6 +219,14 @@ CLEAN_OK = {"files_written": 0, "leftover": [], "processes_left": 0,
             "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT"}
 
 
+def _binding(anchors, proof):
+    """T03: the custodian-authenticated reservation commitment for direct briefs."""
+    state = trust.ConsumptionState(anchors.state_dir)
+    return state.reservation_binding(
+        proof=proof, authorization_id=proof["reservation"]["authorization_id"],
+        high_water_seq=proof["reservation"]["high_water_seq"])
+
+
 def _run(*, twin, pinned, anchors, grant, context=None, **overrides):
     """Run the connected path.
 
@@ -983,6 +991,50 @@ def test_stale_grant_is_refused(twin, pinned, anchors, authorities):
     assert excinfo.value.detail == trust.REFUSAL_STATE_REGRESSED
 
 
+def test_t03_the_connected_custodian_authenticates_before_the_worker_exists(
+        twin, pinned, anchors, authorities, monkeypatch):
+    """T03: the connected lane must too -- MAC authenticated, reservation proven live.
+
+    Both refusals happen BEFORE ``_spawn_worker``, so a forged receipt or a
+    reservation that is not live can never reach an unprivileged child.
+    """
+    spawned = []
+
+    def must_not_spawn(brief, *, timeout):
+        spawned.append(brief)
+        raise AssertionError("the worker must not be spawned for an unauthenticated grant")
+
+    monkeypatch.setattr(connected, "_spawn_worker", must_not_spawn)
+
+    original_verify = trust.ConsumptionState.verify_reservation_proof
+
+    # 1. a receipt whose MAC does not authenticate is refused before launch
+    def forged_verify(proof, **kwargs):
+        result = original_verify(proof, **kwargs)
+        return {**result, "receipt_authenticated": False}
+
+    monkeypatch.setattr(trust.ConsumptionState, "verify_reservation_proof",
+                        staticmethod(forged_verify))
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
+        _run(twin=twin, pinned=pinned, anchors=anchors,
+             grant=_grant(twin, pinned, authorities, now_seq=41))
+    assert excinfo.value.detail == "reservation_not_authenticated"
+    assert spawned == []
+
+    monkeypatch.setattr(trust.ConsumptionState, "verify_reservation_proof",
+                        staticmethod(original_verify))
+
+    # 2. a reservation that is not live in the durable state is refused before launch
+    monkeypatch.setattr(trust.ConsumptionState, "reserved",
+                        lambda self: ())
+    with pytest.raises(connected.ConnectedRefusal) as excinfo:
+        _run(twin=twin, pinned=pinned, anchors=anchors,
+             grant=_grant(twin, pinned, authorities, now_seq=42,
+                          authorization_id="7c3a5e1d-2b4f-4a6c-8d0e-1f2a3b4c5d6e"))
+    assert excinfo.value.detail == "reservation_not_live"
+    assert spawned == []
+
+
 # --------------------------------------------------------------------------- #
 # 8. identity, pin and sibling substitution
 # --------------------------------------------------------------------------- #
@@ -1039,7 +1091,8 @@ def test_worker_rederives_identity_and_ignores_parent_claims(twin, pinned, ancho
         grant=grant, trust_anchors=anchors.worker_anchors(
             scratch_root=anchors.state_dir / "scratch"),
         now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
-        expected_deployment_id=DEPLOYMENT, reservation_proof=proof))
+        expected_deployment_id=DEPLOYMENT, reservation_proof=proof,
+        reservation_binding=_binding(anchors, proof)))
     expected, siblings = _identity(twin, pinned)
     for key in worker.BOUND_IDENTITY_KEYS:
         assert report["identity"][key] == expected[key]
@@ -1074,7 +1127,8 @@ def test_scientific_false_is_refused_inside_the_worker(twin, pinned, anchors,
                 scratch_root=anchors.state_dir / "scratch"),
             now_utc=NOW, high_water=0, expected_commit=COMMIT, expected_tree=TREE,
             expected_deployment_id=DEPLOYMENT, scientific=False,
-            reservation_proof=proof))
+            reservation_proof=proof,
+            reservation_binding=_binding(anchors, proof)))
     assert excinfo.value.code == worker.REFUSAL_SCIENCE_INCOMPLETE
 
 
@@ -1273,6 +1327,11 @@ def test_native_runner_worker_spec_carries_no_producer_key(twin, pinned, anchors
                 authorities["execution_public"].public_bytes_raw(),
             "scratch_root": str(tmp_path / "scratch")},
         "reservation_proof": {"authorization_id": "x" * 64},
+        "reservation_binding": {
+            "authorization_id": "x" * 64, "high_water_seq": 1,
+            "receipt_mac_sha256": "b" * 64, "receipt_key_id": "c" * 16,
+            "reservation_sha256": "d" * 64, "custodian_verified_mac": True,
+            "custodian_verified_live": True, "state_version": "1"},
         "now_utc": NOW, "high_water": 0,
         "expected_commit": COMMIT, "expected_tree": TREE,
         "expected_deployment_id": DEPLOYMENT, "scientific": True,

@@ -489,6 +489,30 @@ class ConsumptionState:
                 "authorization_id": authorization_id,
                 "high_water_seq": high_water_seq}
 
+    def reservation_binding(self, *, proof: Mapping,
+                            authorization_id: str,
+                            high_water_seq: int) -> dict:
+        """T03: the commitment to a reservation the CUSTODIAN has authenticated.
+
+        Called only after :meth:`verify_reservation_proof` with this state's authority
+        key returned ``receipt_authenticated``. The result is plain data that travels
+        in the protected spec: it names the receipt by MAC digest and binds the exact
+        durable-state material, so a worker can re-derive and compare every field
+        without ever holding the authority.
+        """
+        return {
+            "authorization_id": authorization_id,
+            "high_water_seq": high_water_seq,
+            "receipt_mac_sha256": hashlib.sha256(
+                str(proof["mac"]).encode("ascii")).hexdigest(),
+            "receipt_key_id": proof["receipt_key_id"],
+            "reservation_sha256": hashlib.sha256(
+                _canonical(proof["reservation"])).hexdigest(),
+            "custodian_verified_mac": True,
+            "custodian_verified_live": True,
+            "state_version": proof["reservation"]["state_version"],
+        }
+
     def assert_not_revoked(self, *, authorization_id: str) -> None:
         """Re-read the revocation list from disk, immediately before acting (B03).
 

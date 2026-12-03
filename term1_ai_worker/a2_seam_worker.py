@@ -54,6 +54,8 @@ REFUSAL_TWO_DESERIALIZATIONS = "duplicate_deserialization"
 REFUSAL_PATHNAME = "pathname_fallback_prohibited"
 REFUSAL_SCIENCE_INCOMPLETE = "scientific_verification_incomplete"
 REFUSAL_CAPABILITY_INVALID = "execution_capability_invalid"
+REFUSAL_RESERVATION_BINDING_MISSING = "reservation_binding_missing"
+REFUSAL_RESERVATION_BINDING_MISMATCH = "reservation_binding_mismatch"
 
 MANIFEST = "manifest.json"
 MARKER = "POST_RUN_ACCEPTANCE.json"
@@ -129,6 +131,7 @@ class WorkerBrief:
     consumed_authorization_ids: tuple[str, ...] = ()
     scientific: bool = True
     reservation_proof: Mapping | None = None
+    reservation_binding: Mapping | None = None
 
     def __post_init__(self) -> None:
         if type(self.captured) is not dict or not self.captured:
@@ -143,6 +146,9 @@ class WorkerBrief:
         object.__setattr__(self, "trust_anchors", dict(self.trust_anchors))
         if self.reservation_proof is not None:
             object.__setattr__(self, "reservation_proof", dict(self.reservation_proof))
+        if self.reservation_binding is not None:
+            object.__setattr__(self, "reservation_binding",
+                               dict(self.reservation_binding))
         if self.lane not in (LANE_SYNTHETIC_FIXTURE, LANE_HISTORICAL,
                              LANE_CONTEMPORARY_EMPIRICAL):
             raise WorkerRefusal(REFUSAL_BRIEF_MALFORMED)
@@ -151,6 +157,50 @@ class WorkerBrief:
 # --------------------------------------------------------------------------- #
 # Step 1+2: independently re-derive the artifact identity from the bytes
 # --------------------------------------------------------------------------- #
+
+RESERVATION_BINDING_KEYS: tuple[str, ...] = (
+    "authorization_id", "high_water_seq", "receipt_mac_sha256", "receipt_key_id",
+    "reservation_sha256", "custodian_verified_mac", "custodian_verified_live",
+    "state_version",
+)
+
+
+def _require_reservation_binding(*, binding: Mapping | None, proof: Mapping | None,
+                                  authorization_id: str,
+                                  high_water_seq: int) -> None:
+    """Re-check that the spec carries the EXACT reservation the custodian validated.
+
+    T03: the custodian authenticates the receipt MAC and proves the reservation live
+    before launch. That proof is worthless to the worker unless the spec is bound to
+    the SAME reservation, so the spec carries a commitment to it and this function
+    recomputes every field from the receipt the worker itself received. Any
+    substitution, re-key or replay is refused here.
+    """
+    if not isinstance(binding, Mapping) or set(binding) != set(RESERVATION_BINDING_KEYS):
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISSING)
+    if not isinstance(proof, Mapping):
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISSING)
+    material = proof.get("reservation")
+    if type(material) is not dict:
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISSING)
+    if (binding["authorization_id"] != authorization_id
+            or binding["high_water_seq"] != high_water_seq
+            or binding["custodian_verified_mac"] is not True
+            or binding["custodian_verified_live"] is not True):
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISMATCH)
+    if binding["receipt_key_id"] != proof.get("receipt_key_id"):
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISMATCH)
+    if binding["state_version"] != material.get("state_version"):
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISMATCH)
+    expected_mac = hashlib.sha256(str(proof.get("mac", "")).encode("ascii")).hexdigest()
+    if expected_mac != binding["receipt_mac_sha256"]:
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISMATCH)
+    expected_reservation = hashlib.sha256(
+        json.dumps(material, sort_keys=True,
+                   separators=(",", ":")).encode("utf-8")).hexdigest()
+    if expected_reservation != binding["reservation_sha256"]:
+        raise WorkerRefusal(REFUSAL_RESERVATION_BINDING_MISMATCH)
+
 
 def derive_identity_from_bytes(captured: Mapping[str, bytes]) -> dict:
     """Parse the manifest and re-derive identity + six sibling digests.
@@ -513,18 +563,27 @@ def run_worker(brief: WorkerBrief) -> dict:
         revoked_authorization_ids=tuple(brief.revoked_authorization_ids),
         consumed_authorization_ids=tuple(brief.consumed_authorization_ids))
     token.assert_bound_to(seal=seal)
-    # B03: a supplied grant plus a prior state snapshot is NOT enough. The custodian
-    # must have durably RESERVED this exact grant, and the receipt must come from a
-    # keyed, state-bound reservation. The worker holds NO authority key, so it
-    # verifies everything a receipt can prove without it (exact reservation, the
-    # recorded durable state, the receipt key identity) and cannot mint one. The
-    # custodian proves the MAC before it issues evidence.
+    # B03/T03: a supplied grant plus a prior state snapshot is NOT enough. The
+    # custodian must have durably RESERVED this exact grant, and the receipt must come
+    # from a keyed, state-bound reservation. The worker holds NO authority key, so it
+    # performs a STRUCTURAL consistency check ONLY -- exact reservation, recorded
+    # durable state, receipt key identity -- and cannot mint or authenticate a MAC.
+    # That check is NOT cryptographic authentication and is never reported as such.
+    # The custodian, the only holder of the authority key, authenticates the MAC and
+    # proves the reservation live BEFORE launch (T03), then binds the exact validated
+    # reservation into the protected spec, which the worker re-checks here.
     from term1_ai_worker.a2_seam_trust import ConsumptionState
     receipt = ConsumptionState.verify_reservation_proof(
         brief.reservation_proof,
         authorization_id=token.authorization_id,
         high_water_seq=token.high_water_seq,
         authority_key=None)
+    _require_reservation_binding(
+        binding=brief.reservation_binding if hasattr(brief, "reservation_binding")
+        else None,
+        proof=brief.reservation_proof,
+        authorization_id=token.authorization_id,
+        high_water_seq=token.high_water_seq)
 
     runtime = measure_runtime()
     from term1_ai_worker.producer_compatibility import CANDIDATE_PINS
@@ -548,8 +607,19 @@ def run_worker(brief: WorkerBrief) -> dict:
         raise WorkerRefusal(REFUSAL_TWO_DESERIALIZATIONS)
 
     controls = scientific_controls(science)
+    # T03: only what THIS process can actually verify goes into ``controls``. The
+    # receipt check is structural -- the worker holds no authority key and therefore
+    # cannot authenticate the MAC -- so there is no "authenticated" control here. The
+    # custodian's authentication is recorded separately, as a declaration carried by
+    # the protected spec, and is never presented as proof.
     controls["reservation_receipt_verified"] = (
         receipt.get("reservation_verified") is True)
+    controls["reservation_binding_verified"] = True
+    # NOTE: there is deliberately NO "receipt_authenticated" control. This process
+    # cannot authenticate the MAC, so claiming -- or failing -- such a control here
+    # would both misreport and block every otherwise-valid run. The honest split is
+    # reported in the ``authorization`` block below.
+    assert receipt.get("receipt_authenticated") is False     # structural check only
     controls.update({
         "single_deserialization": trace.deserializations == 1,
         "single_loader_invocation": trace.loader_invocations == 1,
@@ -592,6 +662,14 @@ def run_worker(brief: WorkerBrief) -> dict:
             "reviewer_id": token.reviewer_id,
             "key_id": token.key_id,
             "verified_inside_worker": True,
+            # T03: the honest split. This process verified the grant and the
+            # reservation's STRUCTURE, and re-checked the custodian's commitment to the
+            # exact reservation. It did NOT authenticate the receipt MAC -- it holds no
+            # authority key -- and says so instead of implying otherwise.
+            "reservation_receipt_structural_only": True,
+            "reservation_receipt_mac_authenticated_here": False,
+            "custodian_authenticated_receipt_before_launch": True,
+            "reservation_binding_verified": True,
         },
         "runtime": {**runtime, "pins_match": pins_match,
                     "technical_only": technical_only,

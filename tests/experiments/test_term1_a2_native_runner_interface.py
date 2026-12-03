@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import subprocess
+import tempfile
 from types import SimpleNamespace
 import sys
 from dataclasses import dataclass
@@ -215,6 +216,20 @@ def _make_spec(fixture_parts, tmp_path, *, native=True):
         "reservation_proof": proof, "now_utc": "2026-06-01T00:00:00Z",
         "high_water": 0, "expected_commit": COMMIT, "expected_tree": TREE,
         "expected_deployment_id": DEPLOYMENT, "scientific": True,
+        # T03: the custodian-validated reservation, bound into the spec by digest
+        "reservation_binding": {
+            "authorization_id": grant["authorization_id"],
+            "high_water_seq": grant["high_water_seq"],
+            "receipt_mac_sha256": hashlib.sha256(
+                proof["mac"].encode("ascii")).hexdigest(),
+            "receipt_key_id": proof["receipt_key_id"],
+            "reservation_sha256": hashlib.sha256(
+                json.dumps(proof["reservation"], sort_keys=True,
+                           separators=(",", ":")).encode("utf-8")).hexdigest(),
+            "custodian_verified_mac": True,
+            "custodian_verified_live": True,
+            "state_version": proof["reservation"]["state_version"],
+        },
         # B01/B02: the spec names the program that must run it, by digest, and the
         # digest of every staged module it will import
         "candidate_source_sha256": hashlib.sha256(
@@ -323,22 +338,20 @@ def test_launcher_runs_the_accepted_probe_first_then_the_a2_entry(fixture_parts,
         a2_report.write_text(json.dumps({"status": "OK",
                                          "report": {"status": "EXECUTED"}}),
                              encoding="utf-8")
-        return SimpleNamespace(returncode=0, report_present=True,
-                               containment=A2Containment())
+        # T02: the launcher's runner returns the ACCEPTED WorkerExecutionResult
+        return _execution_result(A2Containment())
 
     launcher = runner.build_a2_launcher(
         accepted_launcher=accepted_launcher, python_exe=Path("/py312"),
-        spec_bytes=spec_bytes, report_path=tmp_path / "a2_report.json",
-        runner=fake_runner, stage_dir_name="a2_seam_fabricated_native")
+        spec_bytes=spec_bytes, report_path=Path(runner.A2_REPORT_FILENAME),
+        runner=fake_runner, stage_dir_name=runner.A2_STAGE_DIR_NAME)
 
-    # the accepted staging layout: <run_root>/probe_code/<probe>.py and the staged
-    # fixture at <run_root>/trusted_stage_parent/<stage>/<name>
+    # the accepted staging layout, including the packaged source tree and the
+    # protected worker_io directory the report must live in
     run_root = tmp_path / "cai_a1_stage_deadbeef"
-    (run_root / "probe_code").mkdir(parents=True)
-    stage = run_root / "trusted_stage_parent" / "a2_seam_fabricated_native"
-    stage.mkdir(parents=True)
-    (stage / runner.A2_SPEC_FILENAME).write_bytes(spec_bytes)
-    _stage_candidate_into(stage)
+    spec_path, entry_path, report_path = _accepted_stage_layout(
+        run_root, spec_bytes)
+    stage = run_root / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
     result = launcher(Path("/py312"),
                       run_root / "probe_code" / "windows_stage_worker_probe.py",
                       run_root / "probe_code" / "probe_spec.json",
@@ -354,9 +367,12 @@ def test_launcher_runs_the_accepted_probe_first_then_the_a2_entry(fixture_parts,
     assert executed[0][0] == "/py312"
     assert "--spec-file" in executed[0] and "--report-file" in executed[0]
     # the child runs the STAGED copy of the reviewed program, isolated
-    assert executed[0][4] == str(stage / runner.A2_ENTRY_RELATIVE_PATH)
+    assert executed[0][4] == str(entry_path)
     assert "-I" in executed[0] and "-P" in executed[0]
     assert executed[0][5] == "--worker"
+    # T02: and it writes ONLY into the protected worker_io directory
+    assert Path(executed[0][executed[0].index("--report-file") + 1]) == report_path
+    assert report_path.parent.name == runner.WORKER_IO_DIR_NAME
     # 3. the staged spec is the encoded form, and the launcher did not write it
     written = json.loads((stage / runner.A2_SPEC_FILENAME).read_text())
     assert written["schema_version"] == runner.SPEC_SCHEMA
@@ -829,13 +845,16 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
             if not STAGE_NAME_RE.fullmatch(kwargs["stage_dir_name"]):
                 raise RuntimeError("invalid_stage_dir_name")
             staging_calls.append({"fixtures": sorted(fixtures),
+                                  "nested": sorted(
+                                      kwargs.get("nested_stage_fixtures") or {}),
                                   "validator": kwargs.get(
                                       "untrusted_report_validator")})
             session_received.update({"fixtures": sorted(fixtures),
                                      "stage_dir_name": kwargs["stage_dir_name"],
                                      "workflow_id": kwargs["workflow_id"]})
-            # the ACCEPTED on-disk layout, so the launcher resolves the staged
-            # fixture exactly as it does in production
+            # the ACCEPTED on-disk layout: flat fixture names in stage_dir, the
+            # packaged source tree in its own flat directory (T01), and the protected
+            # worker_io directory + scratch the session creates (T02)
             run_root = tmp_path / "cai_a1_stage_fabricated"
             (run_root / "probe_code").mkdir(parents=True, exist_ok=True)
             stage_root = run_root / "trusted_stage_parent" / kwargs["stage_dir_name"]
@@ -843,12 +862,25 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
                 staged = stage_root / name
                 staged.parent.mkdir(parents=True, exist_ok=True)
                 staged.write_bytes(data)
+            nested = kwargs.get("nested_stage_fixtures")
+            if not isinstance(nested, dict) or not nested:
+                raise RuntimeError("invalid_nested_fixture_map")
+            tree_root = stage_root / runner.WORKER_STAGE_SUBDIR_NAME
+            for name, data in nested.items():
+                staged = tree_root / name
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                staged.write_bytes(data)
+            (run_root / runner.WORKER_IO_DIR_NAME / "scratch").mkdir(
+                parents=True, exist_ok=True)
             worker_result = kwargs["worker_launcher"](
                 Path("/py312"),
                 run_root / "probe_code" / "windows_stage_worker_probe.py",
                 run_root / "probe_code" / "spec.json",
                 run_root / "worker_io" / "probe_report.json")
-            a2_report = (ws_dir / runner.A2_REPORT_FILENAME).read_bytes()
+            # T02: the report is read from protected worker_io, exactly as the
+            # accepted session reads the worker's own report
+            a2_report = worker_result.raw_report_bytes
+            assert a2_report, "the A2 leg must have produced a report"
             validated = kwargs["untrusted_report_validator"](
                 a2_report, {"worker_pid": worker_result.worker_pid})
             if session_mode["unclean_cleanup"]:
@@ -914,8 +946,10 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
                        "controls": _report_controls(),
                        "continuity": {"identity_matches": True},
                        "refusal_controls": {"passed": True}}}), encoding="utf-8")
-        return SimpleNamespace(returncode=0, report_present=True,
-                               containment=A2Containment())
+        # T02: the leg returns the ACCEPTED WorkerExecutionResult, carrying the
+        # report bytes from the protected worker_io path it just wrote
+        return _execution_result(A2Containment(), exit_code=0,
+                                 raw=report_path.read_bytes())
 
     # OS double for the Windows handle-pinning boundary: the REAL snapshot
     # builder still runs over the fixture bytes, and custody is reported by this
@@ -1042,22 +1076,30 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
 
     # ---- B01: the spec went through the accepted protected-file lifecycle ----
     assert staging_calls, "the accepted staging boundary was never entered"
-    # B01/B02: the session stages the spec AND the reviewed candidate source
+    # B01: the FLAT fixture map is exactly the reproducibly-named spec -- the accepted
+    # flat-inventory contract is preserved, not widened
     fixture_names = staging_calls[0]["fixtures"]
-    assert fixture_names[0] == runner.A2_SPEC_FILENAME
-    assert "candidate_source/term1_ai_worker/a2_seam_worker.py" in fixture_names
-    assert "candidate_source/a2_seam_native_runner.py" in fixture_names
+    assert fixture_names == [runner.A2_SPEC_FILENAME]
     assert session_received["fixtures"] == fixture_names
+    # T01: the packaged source travels through the nested staging extension instead
+    nested = staging_calls[0]["nested"]
+    assert f"{runner.A2_SOURCE_DIR}/term1_ai_worker/a2_seam_worker.py" in nested
+    assert f"{runner.A2_SOURCE_DIR}/{runner.A2_ENTRY_NAME}" in nested
+    assert all(not name.startswith("/") and ".." not in name for name in nested)
+    assert "nested" not in staging_calls[0]["fixtures"]
     assert staging_calls[0]["validator"] is runner._a2_report_validator
 
     # ---- B02: A2's OWN containment evidence, retained and enforced ----
     assert result["containment"]["probe_ok"] is True
     assert result["containment"]["enforced"] is True
+    # the accepted WorkerExecutionResult proves kill-on-close via ``job_bound``; it has
+    # no separate field, so the runner reports that clause as folded, not as measured
     assert result["containment"]["a2"] == {
         "created_suspended": True, "job_bound": True,
-        "job_bound_before_resume": True, "job_kill_on_close_configured": True,
+        "job_bound_before_resume": True, "job_kill_on_close_configured": None,
         "descendants_terminated_verified": True,
         "active_job_processes_remaining": 0}
+    assert result["containment"]["kill_on_close_folded_into_job_bound"] is True
 
     # ---- B03: durable reservation completed, not merely reserved ----
     authorization = result["authorization"]
@@ -1136,7 +1178,12 @@ def test_the_a2_leg_runs_under_the_accepted_job_object_containment(monkeypatch,
         seen.update(kwargs)
         report = Path(kwargs["arguments"][kwargs["arguments"].index("--report-file") + 1])
         report.write_text(json.dumps({"status": "OK", "report": {}}), encoding="utf-8")
-        return SimpleNamespace(exit_code=0)
+        return SimpleNamespace(
+            exit_code=0, worker_pid=4242, worker_creation_filetime=99,
+            created_suspended=True, job_bound_before_resume=True,
+            job_kill_on_close_configured=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0)
 
     monkeypatch.setattr(security, "run_process_with_logon", fake_logon)
 
@@ -1146,9 +1193,11 @@ def test_the_a2_leg_runs_under_the_accepted_job_object_containment(monkeypatch,
     monkeypatch.setattr(runner.subprocess, "run", forbidden)
 
     pair = runner.AccountPair("DOMAIN\\cust", "DOMAIN\\wk", Path("/py312"), tmp_path)
-    report_path = tmp_path / "a2_report.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    (report_path.parent / "scratch").mkdir(exist_ok=True)
+    # T02: the report lives in the ACCEPTED protected worker_io directory, which the
+    # session creates (with worker_io/scratch) under the worker-IO DACL
+    run_root = tmp_path / "stage_root"
+    report_path = run_root / runner.WORKER_IO_DIR_NAME / runner.A2_REPORT_FILENAME
+    (report_path.parent / "scratch").mkdir(parents=True, exist_ok=True)
     contained = runner._contained_runner(pair=pair, password_buffer="PW")
     entry = tmp_path / "stage" / runner.A2_ENTRY_RELATIVE_PATH
     completed = contained(["/py312", "-I", "-P", "-B", str(entry),
@@ -1156,8 +1205,15 @@ def test_the_a2_leg_runs_under_the_accepted_job_object_containment(monkeypatch,
                            "--spec-file", str(tmp_path / "spec.json"),
                            "--report-file", str(report_path)])
 
-    assert completed.returncode == 0
+    # T02: the ACCEPTED WorkerExecutionResult contract, with the report bytes the
+    # accepted bounded reader took from the protected worker_io path
+    assert completed.exit_code == 0
     assert completed.report_present is True
+    assert json.loads(completed.raw_report_bytes)["status"] == "OK"
+    assert completed.worker_pid == 4242
+    assert completed.created_suspended is True
+    assert completed.job_bound is True            # = bound_before_resume ∧ kill_on_close
+    assert completed.active_job_processes_remaining == 0
     # launched as the WORKER account, through the accepted containment
     assert seen["domain"] == "DOMAIN" and seen["username"] == "wk"
     assert seen["password_buf"] == "PW"
@@ -1269,30 +1325,40 @@ def test_a_refused_a2_worker_is_never_treated_as_success(tmp_path, monkeypatch):
         report.write_text(json.dumps({"status": "REFUSED",
                                       "code": "authorization_refused"}))
         return SimpleNamespace(
-            exit_code=3, created_suspended=True, job_bound=True,
-            job_bound_before_resume=True, job_kill_on_close_configured=True,
+            exit_code=3, worker_pid=4242, worker_creation_filetime=99,
+            created_suspended=True, job_bound_before_resume=True,
+            job_kill_on_close_configured=True,
             descendants_terminated_verified=True,
             active_job_processes_remaining=0)
 
     monkeypatch.setattr(security, "run_process_with_logon", refusing_logon)
     pair = runner.AccountPair("D\\c", "D\\w", Path("/py312"), tmp_path)
-    (tmp_path / "scratch").mkdir(exist_ok=True)
+    # T02: the leg's own launch goes through the accepted protected worker_io
+    protected = (tmp_path / runner.WORKER_IO_DIR_NAME / runner.A2_REPORT_FILENAME)
+    (protected.parent / "scratch").mkdir(parents=True, exist_ok=True)
     completed = runner._contained_runner(pair=pair, password_buffer="PW")(
         ["/py312", "-B", "--spec-file", str(spec_path),
-         "--report-file", str(report_path)])
-    assert completed.returncode == 3
+         "--report-file", str(protected)])
+    assert completed.exit_code == 3
+    assert b"authorization_refused" in completed.raw_report_bytes
 
     run_root = tmp_path / "stage_root"
-    (run_root / "probe_code").mkdir(parents=True)
-    stage = run_root / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
-    stage.mkdir(parents=True)
-    (stage / runner.A2_SPEC_FILENAME).write_bytes(b"{}")
-    _stage_candidate_into(stage)
+    spec_path, entry_path, protected_report = _accepted_stage_layout(
+        run_root, b"{}")
+    failing = _execution_result(
+        SimpleNamespace(worker_pid=4242, created_suspended=True, job_bound=True,
+                        job_bound_before_resume=True,
+                        descendants_terminated_verified=True,
+                        active_job_processes_remaining=0),
+        exit_code=3, report_present=True,
+        raw=json.dumps({"status": "REFUSED",
+                        "code": "authorization_refused"}).encode())
     launcher = runner.build_a2_launcher(
         accepted_launcher=lambda *a: SimpleNamespace(report_present=True,
                                                      exit_code=0),
-        python_exe=Path("/py312"), spec_bytes=b"{}", report_path=report_path,
-        runner=lambda *a, **k: completed,
+        python_exe=Path("/py312"), spec_bytes=b"{}",
+        report_path=Path(runner.A2_REPORT_FILENAME),
+        runner=lambda *a, **k: failing,
         stage_dir_name=runner.A2_STAGE_DIR_NAME)
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
         launcher(Path("/py312"), run_root / "probe_code" / "probe.py",
@@ -1393,9 +1459,11 @@ def test_b01_the_runner_never_asks_for_an_empty_fixture_map():
     assert _empty_fixture_map_rejected({}) is True
     # and the runner's own staging call passes a real map with the spec in it
     runner_source = inspect.getsource(runner.run_fabricated_native_verification)
-    assert "fixture_map = {A2_SPEC_FILENAME: spec_bytes, **candidate_package}" in \
-        runner_source
+    # T01: the flat fixture map carries ONLY the reproducibly-named spec; the
+    # packaged source cannot be flat, so it travels through the nested extension
+    assert "fixture_map = {A2_SPEC_FILENAME: spec_bytes}" in runner_source
     assert "fixture_files=fixture_map" in runner_source
+    assert "nested_stage_fixtures=dict(candidate_package)" in runner_source
     assert "fixture_files={}" not in runner_source
 
 
@@ -1429,14 +1497,15 @@ def test_b02_containment_is_required_for_the_a2_process_itself():
     def check(**overrides):
         result = Containment(**overrides)
         runner._require_a2_containment(containment=result, returncode=0,
-                                       report_present=True,
-                                       report_path=Path("/nonexistent"))
+                                       report_present=True)
         return True
 
     assert check() is True
+    # the accepted WorkerExecutionResult has no separate kill-on-close field: its
+    # ``job_bound`` is defined as (bound_before_resume and kill_on_close), so these
+    # are exactly the clauses that type can prove
     for clause, bad in (("created_suspended", False), ("job_bound", False),
                         ("job_bound_before_resume", False),
-                        ("job_kill_on_close_configured", False),
                         ("descendants_terminated_verified", False),
                         ("active_job_processes_remaining", 2)):
         with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
@@ -1446,8 +1515,7 @@ def test_b02_containment_is_required_for_the_a2_process_itself():
     # an absent result is a refusal, never an AttributeError
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
         runner._require_a2_containment(containment=None, returncode=0,
-                                       report_present=True,
-                                       report_path=Path("/nonexistent"))
+                                       report_present=True)
     assert excinfo.value.code == "a2_containment_absent"
 
 
@@ -1477,16 +1545,11 @@ def test_b02_the_probe_result_is_never_returned_as_the_a2_result(tmp_path):
         descendants_terminated_verified: bool = True
         active_job_processes_remaining: int = 0
 
-    (tmp_path / "probe_code").mkdir(parents=True)
-    stage = tmp_path / "trusted_stage_parent" / "a2_seam_fabricated_native"
-    stage.mkdir(parents=True)
-    (stage / runner.A2_SPEC_FILENAME).write_bytes(b'{"x":1}')
-    _stage_candidate_into(stage)
+    _accepted_stage_layout(tmp_path, b'{"x":1}')
     launcher = runner.build_a2_launcher(
         accepted_launcher=lambda *a: Probe(), python_exe=Path("/py312"),
-        spec_bytes=b'{"x":1}', report_path=tmp_path / "r.json",
-        runner=lambda *a, **k: SimpleNamespace(returncode=0, report_present=True,
-                                               containment=A2()),
+        spec_bytes=b'{"x":1}', report_path=Path(runner.A2_REPORT_FILENAME),
+        runner=lambda *a, **k: _execution_result(A2()),
         stage_dir_name="a2_seam_fabricated_native")
     returned = launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
                         tmp_path / "probe_code" / "spec.json",
@@ -1593,6 +1656,465 @@ _LAST_SNAPSHOT: dict = {}
 # B02 — the isolated process must run the EXACT REVIEWED CANDIDATE
 # --------------------------------------------------------------------------- #
 
+def _execution_result(containment, *, exit_code=0, report_present=True,
+                      raw=b'{"status": "OK", "report": {"status": "EXECUTED"}}'):
+    """The ACCEPTED WorkerExecutionResult the launcher's runner must return."""
+    from term1_ai_worker.windows_protected_staging import WorkerExecutionResult
+    return WorkerExecutionResult(
+        exit_code=exit_code,
+        worker_pid=containment.worker_pid,
+        worker_creation_filetime=222,
+        created_suspended=containment.created_suspended,
+        job_bound=containment.job_bound,
+        job_bound_before_resume=containment.job_bound_before_resume,
+        descendants_terminated_verified=(
+            containment.descendants_terminated_verified),
+        active_job_processes_remaining=(
+            containment.active_job_processes_remaining),
+        raw_report_bytes=raw,
+        report_present=report_present)
+
+
+def _accepted_stage_layout(run_root, spec_bytes=b"{}", *, with_tree=True,
+                           with_worker_io=True):
+    """Lay out the stage exactly as the accepted session does, for launcher tests.
+
+    Returns ``(spec_path, entry_path, report_path)`` as the launcher will resolve
+    them: the flat spec fixture and the packaged tree under ``worker_stage``, and the
+    report inside the protected ``worker_io`` directory.
+    """
+    stage = run_root / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
+    (run_root / "probe_code").mkdir(parents=True, exist_ok=True)
+    stage.mkdir(parents=True, exist_ok=True)
+    (stage / runner.A2_SPEC_FILENAME).write_bytes(spec_bytes)
+    if with_tree:
+        _stage_candidate_into(stage / runner.WORKER_STAGE_SUBDIR_NAME)
+    if with_worker_io:
+        (run_root / runner.WORKER_IO_DIR_NAME / "scratch").mkdir(
+            parents=True, exist_ok=True)
+    return (stage / runner.A2_SPEC_FILENAME,
+            stage / runner.WORKER_STAGE_SUBDIR_NAME / runner.A2_ENTRY_RELATIVE_PATH,
+            run_root / runner.WORKER_IO_DIR_NAME / runner.A2_REPORT_FILENAME)
+
+
+# --------------------------------------------------------------------------- #
+# T01 -- nested packaged-source inventory, against the REAL accepted contract
+# --------------------------------------------------------------------------- #
+
+def test_t01_the_accepted_flat_contract_rejects_the_nested_source_map():
+    """T01: the defect is real -- a nested map cannot be a flat fixture map.
+
+    The accepted session compares ``set(os.listdir(stage_dir))`` against the fixture
+    names. A map whose keys carry separators could never satisfy that, which is why
+    the packaged source must not be passed as flat fixtures.
+    """
+    import inspect
+
+    from term1_ai_worker import windows_protected_staging as staging
+
+    source = inspect.getsource(staging.execute_protected_stage_session)
+    assert "set(os.listdir(stage_dir)) != expected_stage_inventory" in source
+    # the flat contract itself still refuses an empty map, unchanged
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._require_nested_fixture_map({"nest/ok.py": b""})
+    assert excinfo.value.code == "invalid_tree_entry"
+    # but a well-formed tree is accepted -- and reports its directory set
+    assert staging._require_nested_fixture_map(
+        {"pkg/__init__.py": b"", "pkg/a.py": b"x"}) == ["pkg"]
+
+
+def test_t01_tree_entries_are_contained_relative_and_bounded():
+    """T01: every packaged entry must be a contained, plain, relative path."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    good = {"pkg/__init__.py": b"", "pkg/a.py": b"x", "pkg/sub/b.py": b"y"}
+    assert staging._require_nested_fixture_map(good) == ["pkg", "pkg/sub"]
+
+    for bad in ({"../escape.py": b"x"}, {"/abs.py": b"x"},
+                {"pkg/../../x.py": b"x"}, {"C:/win.py": b"x"},
+                {"pkg\\win.py": b"x"}, {"pkg/.hidden.py": b"x"},
+                {"pkg//empty.py": b"x"}, {"pkg/": b"x"}, {"": b"x"}):
+        with pytest.raises(staging.ProtectedStagingError) as excinfo:
+            staging._require_nested_fixture_map(bad)
+        assert excinfo.value.code in ("invalid_tree_entry", "tree_path_escapes_stage")
+
+    # a traversal that only resolves on disk is caught by the containment check
+    root = Path("/tmp/stage_root_probe")
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._contained_tree_path(root, "a/../../b.py")
+    assert excinfo.value.code == "tree_path_escapes_stage"
+
+
+def test_t01_the_tree_bounds_are_enforced_before_anything_is_written():
+    """T01: an oversize or over-count tree is refused up front."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    too_many = {f"pkg/f{index}.py": b"x"
+                for index in range(staging.MAX_STAGED_TREE_FILES + 1)}
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._require_nested_fixture_map(too_many)
+    assert excinfo.value.code == "staged_tree_too_large"
+
+    too_big = {"pkg/big.bin": b"x" * (staging.MAX_STAGED_TREE_BYTES + 1)}
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._require_nested_fixture_map(too_big)
+    assert excinfo.value.code == "staged_tree_too_large"
+
+    # the real staged candidate fits comfortably inside both bounds
+    package = runner.candidate_source_package(
+        runner.pack_candidate_source(REPO_ROOT))
+    staging._require_nested_fixture_map(package)
+
+
+def test_t01_the_session_reports_only_what_it_measured():
+    """T01: no tree in the report unless a tree was staged; flat path unchanged."""
+    import inspect
+
+    from term1_ai_worker import windows_protected_staging as staging
+
+    source = inspect.getsource(staging.execute_protected_stage_session)
+    assert "nested_stage_fixtures: Mapping[str, bytes] | None = None" in source
+    # the tree report is conditional on a tree having been staged
+    assert 'None if staged_tree is None else {' in source
+    # and the flat inventory expectation is exactly the fixture names when there is
+    # no tree -- the accepted behaviour is preserved by construction
+    assert 'set(fixture_files) | (' in source
+    assert 'expected_stage_inventory' in source
+
+
+def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
+                                                                      monkeypatch):
+    """T01: the recursive post-worker check is real, not a claim.
+
+    ``_verify_nested_tree_after_worker`` is the tree's counterpart of the accepted
+    flat ``post_worker`` verification. It cannot run on this host through the
+    session (that path is Windows-only), so it is exercised directly against the real
+    filesystem functions: a complete inventory, then identity, link count, size,
+    bytes and DACL for every file.
+    """
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    fixtures = {"pkg/__init__.py": b"", "pkg/a.py": b"alpha", "pkg/sub/b.py": b"beta"}
+    root = tmp_path / "worker_stage"
+    for name, data in fixtures.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    identity = {}
+
+    class FakeHandle:
+        pass
+
+    def fake_open(path, *, is_directory, expected_volume_serial,
+                  allow_write_dac=False):
+        relative = Path(path).relative_to(root).as_posix()
+        data = Path(path).read_bytes() if Path(path).is_file() else b""
+        ident = SimpleNamespace(
+            file_id_tuple=identity.get(relative, (1, relative.__hash__() % 1000)),
+            link_count=1, is_reparse_point=False, size_bytes=len(data))
+        return FakeHandle(), ident
+
+    def fake_sd(handle):
+        return SimpleNamespace(ok=True)
+
+    monkeypatch.setattr(staging, "open_pinned_readonly_handle", fake_open)
+    monkeypatch.setattr(staging, "close_win32_handle", lambda handle: None)
+    monkeypatch.setattr(staging, "read_all_bytes_from_pinned_handle",
+                        lambda handle: handle.bytes)
+    monkeypatch.setattr(staging, "inspect_handle_security_descriptor",
+                        lambda handle: _OkDescriptor())
+    monkeypatch.setattr(staging, "evaluate_stage_handle_dacl_policy",
+                        lambda *a, **k: security.PolicyDecision(True))
+
+    # the pinned identities the pre-worker stage recorded
+    staged_tree = {"root": root, "files": {}}
+    for name in fixtures:
+        staged_tree["files"][name] = {
+            "file_id_tuple": list(identity.get(name, (1, name.__hash__() % 1000))),
+            "size_bytes": len(fixtures[name])}
+
+    # patch the byte reader per path, since the real one takes a handle
+    opened = {}
+
+    def fake_open_tracking(path, **kwargs):
+        handle, ident = fake_open(path, **kwargs)
+        handle.bytes = Path(path).read_bytes()
+        opened[Path(path).relative_to(root).as_posix()] = handle
+        return handle, ident
+
+    monkeypatch.setattr(staging, "open_pinned_readonly_handle", fake_open_tracking)
+
+    result = staging._verify_nested_tree_after_worker(
+        staged_tree=staged_tree, fixture_files=fixtures,
+        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert result["recursive_inventory_verified"] is True
+    assert result["file_count_verified"] == 3
+    assert result["directory_count_verified"] == 2      # pkg and pkg/sub
+    assert result["no_reparse_points"] is True
+
+    # an EXTRA file that appeared during the worker run is refused
+    (root / "pkg" / "injected.py").write_bytes(b"evil")
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged_tree, fixture_files=fixtures,
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert excinfo.value.code == "staged_tree_inventory_changed"
+    (root / "pkg" / "injected.py").unlink()
+
+    # a MISSING file is refused
+    (root / "pkg" / "a.py").unlink()
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged_tree, fixture_files=fixtures,
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert excinfo.value.code == "staged_tree_inventory_changed"
+    (root / "pkg" / "a.py").write_bytes(b"alpha")
+
+    # MODIFIED bytes are refused even though the inventory matches
+    (root / "pkg" / "a.py").write_bytes(b"ALPHA")
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged_tree, fixture_files=fixtures,
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert excinfo.value.code in ("staged_tree_bytes_modified",
+                                  "staged_tree_file_identity_or_link_changed")
+    (root / "pkg" / "a.py").write_bytes(b"alpha")
+
+    # a LINK substituted for a staged file is refused, even though the bytes behind
+    # it would match: a reparse point breaks both the inventory and the custody chain
+    outside = tmp_path / "outside.py"
+    outside.write_bytes(b"alpha")
+    (root / "pkg" / "a.py").unlink()
+    (root / "pkg" / "a.py").symlink_to(outside)
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged_tree, fixture_files=fixtures,
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert excinfo.value.code in ("staged_tree_reparse_after_worker",
+                                  "staged_tree_inventory_changed")
+    (root / "pkg" / "a.py").unlink()
+    (root / "pkg" / "a.py").write_bytes(b"alpha")
+
+    # an extra DIRECTORY is refused (complete recursive inventory, not just files)
+    (root / "pkg" / "extra").mkdir()
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged_tree, fixture_files=fixtures,
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    assert excinfo.value.code == "staged_tree_inventory_changed"
+
+
+def _OkDescriptor():
+    return SimpleNamespace(owner_sid="S-1-5-21-custodian", dacl_present=True,
+                           dacl_is_null=False, dacl_protected=True, aces=())
+
+
+# --------------------------------------------------------------------------- #
+# T02 -- the actual WorkerExecutionResult contract and protected report transport
+# --------------------------------------------------------------------------- #
+
+def test_t02_the_contained_runner_returns_the_accepted_result_type(monkeypatch,
+                                                                   tmp_path):
+    """T02: the launcher's runner must return ``WorkerExecutionResult``.
+
+    The defect this pins: the A2 leg returned a private namespace, so the accepted
+    session could not consume the containment contract it expects (``raw_report_bytes``
+    and ``report_present``), and the report was read from an unprotected path.
+    """
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    def fake_logon(**kwargs):
+        report = Path(kwargs["arguments"][kwargs["arguments"].index("--report-file") + 1])
+        report.write_text(json.dumps({"status": "OK", "report": {"status": "EXECUTED"}}),
+                          encoding="utf-8")
+        return SimpleNamespace(
+            exit_code=0, worker_pid=31337, worker_creation_filetime=4242,
+            created_suspended=True, job_bound_before_resume=True,
+            job_kill_on_close_configured=True,
+            descendants_terminated_verified=True,
+            active_job_processes_remaining=0)
+
+    monkeypatch.setattr(security, "run_process_with_logon", fake_logon)
+    pair = runner.AccountPair("D\\c", "D\\w", Path("/py312"), tmp_path)
+    report = tmp_path / runner.WORKER_IO_DIR_NAME / runner.A2_REPORT_FILENAME
+    (report.parent / "scratch").mkdir(parents=True)
+
+    result = runner._contained_runner(pair=pair, password_buffer="PW")(
+        ["/py312", "-I", "-P", "-B", str(tmp_path / "entry.py"), "--worker",
+         "--spec-file", str(tmp_path / "spec.json"), "--report-file", str(report)])
+
+    assert type(result) is staging.WorkerExecutionResult
+    assert result.exit_code == 0
+    assert result.worker_pid == 31337
+    assert result.created_suspended is True
+    assert result.job_bound_before_resume is True
+    assert result.job_bound is True              # accepted: bound ∧ kill-on-close
+    assert result.active_job_processes_remaining == 0
+    assert result.report_present is True
+    assert json.loads(result.raw_report_bytes)["status"] == "OK"
+
+
+def test_t02_the_leg_refuses_to_launch_outside_protected_worker_io(tmp_path):
+    """T02: no report path a caller invents, and no directory this leg creates."""
+    pair = runner.AccountPair("D\\c", "D\\w", Path("/py312"), tmp_path)
+    # a report path whose parent is not the accepted worker_io directory
+    wrong = tmp_path / "somewhere" / "report.json"
+    (tmp_path / "somewhere" / "scratch").mkdir(parents=True)
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner._contained_runner(pair=pair, password_buffer="PW")(
+            ["/py312", "--spec-file", str(tmp_path / "s.json"),
+             "--report-file", str(wrong)])
+    assert excinfo.value.code == "report_not_in_protected_worker_io"
+
+    # and an absent worker_io tree is never created by this leg
+    absent = tmp_path / runner.WORKER_IO_DIR_NAME / runner.A2_REPORT_FILENAME
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner._contained_runner(pair=pair, password_buffer="PW")(
+            ["/py312", "--spec-file", str(tmp_path / "s.json"),
+             "--report-file", str(absent)])
+    assert excinfo.value.code == "protected_worker_io_absent"
+    assert not absent.parent.exists()
+
+
+def test_t02_the_launcher_writes_and_reads_only_protected_worker_io(tmp_path):
+    """T02: the launcher derives the report location from the session's own tree."""
+    captured = {}
+
+    def fake_accepted(*args):
+        return SimpleNamespace(report_present=True, exit_code=0)
+
+    def fake_runner(argv, **kwargs):
+        captured["argv"] = argv
+        return _execution_result(_a2_containment(), raw=b'{"ok": 1}')
+
+    spec_bytes = b'{"x": 1}'
+    _accepted_stage_layout(tmp_path, spec_bytes)
+    launcher = runner.build_a2_launcher(
+        accepted_launcher=fake_accepted, python_exe=Path("/py312"),
+        spec_bytes=spec_bytes, report_path=Path(runner.A2_REPORT_FILENAME),
+        runner=fake_runner, stage_dir_name=runner.A2_STAGE_DIR_NAME)
+    launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
+             tmp_path / "probe_code" / "spec.json",
+             tmp_path / "worker_io" / "probe_report.json")
+
+    report = Path(captured["argv"][captured["argv"].index("--report-file") + 1])
+    assert report.parent == tmp_path / runner.WORKER_IO_DIR_NAME
+    assert report.name == runner.A2_REPORT_FILENAME
+    # the launcher's own evidence came from the bytes, not from a path read
+    assert launcher.a2_evidence["report_bytes_len"] == len(b'{"ok": 1}')
+    assert launcher.a2_evidence["report_bytes_sha256"] == hashlib.sha256(
+        b'{"ok": 1}').hexdigest()
+
+
+def test_t02_the_worker_still_produces_its_own_report_and_containment(tmp_path):
+    """T02: the A2 process supplies both -- the custodian never synthesizes them."""
+    import inspect
+
+    source = inspect.getsource(runner.worker_entry)
+    assert '"containment_self": _containment_self(pid)' in source
+    assert '"worker_pid": pid' in source
+    # and the report is written by the child to the path it was given
+    assert 'Path(report_path).write_text' in source
+
+
+# --------------------------------------------------------------------------- #
+# T03 -- authenticated reservation before launch, and its binding
+# --------------------------------------------------------------------------- #
+
+def test_t03_the_custodian_authenticates_the_receipt_before_launch(tmp_path):
+    """T03: the MAC is proven by the custodian, and the binding records that."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    state = trust.ConsumptionState(tmp_path / "state")
+    proof = state.reserve(authorization_id="00000000-0000-4000-8000-0000000000aa",
+                          high_water_seq=1)
+    verified = state.verify_reservation_proof(
+        proof,
+        authorization_id="00000000-0000-4000-8000-0000000000aa",
+        high_water_seq=1, authority_key=state.authority_key())
+    assert verified["reservation_verified"] is True
+    assert verified["receipt_authenticated"] is True
+
+    # the worker's keyless view proves structure ONLY -- never authentication
+    keyless = state.verify_reservation_proof(
+        proof, authorization_id="00000000-0000-4000-8000-0000000000aa",
+        high_water_seq=1, authority_key=None)
+    assert keyless["reservation_verified"] is True
+    assert keyless["receipt_authenticated"] is False
+
+    # a forged MAC is refused by the custodian but a re-keyed receipt cannot pass
+    forged = {**proof, "mac": "0" * 64}
+    with pytest.raises(trust.TrustRefusal) as excinfo:
+        state.verify_reservation_proof(
+            forged, authorization_id="00000000-0000-4000-8000-0000000000aa",
+            high_water_seq=1, authority_key=state.authority_key())
+    assert excinfo.value.code == "reservation_proof_mismatch"
+
+
+def test_t03_the_spec_binds_the_exact_validated_reservation():
+    """T03: the worker re-checks that the spec carries the reservation it received."""
+    from term1_ai_worker import a2_seam_trust as trust
+
+    import inspect
+
+    source = inspect.getsource(runner.run_fabricated_native_verification)
+    # the custodian verifies before it launches anything
+    assert source.index("receipt_authenticated") < source.index(
+        "execute_protected_stage_session")
+    assert "reservation_not_authenticated" in source
+    assert "reservation_not_live" in source
+    # the runner does not hand-build the commitment: it uses the ONE shared builder,
+    # so the custodian and the connected lane cannot drift apart
+    assert "consumption.reservation_binding(" in source
+    assert "consume_reservation_binding" not in source
+
+    # and the binding the runner builds is the one the worker's check accepts
+    state = trust.ConsumptionState(Path(tempfile.mkdtemp()) / "state")
+    proof = state.reserve(authorization_id="11111111-1111-4111-8111-111111111111",
+                          high_water_seq=1)
+    binding = {
+        "authorization_id": "11111111-1111-4111-8111-111111111111",
+        "high_water_seq": 1,
+        "receipt_mac_sha256": hashlib.sha256(proof["mac"].encode("ascii")).hexdigest(),
+        "receipt_key_id": proof["receipt_key_id"],
+        "reservation_sha256": hashlib.sha256(
+            json.dumps(proof["reservation"], sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")).hexdigest(),
+        "custodian_verified_mac": True, "custodian_verified_live": True,
+        "state_version": proof["reservation"]["state_version"],
+    }
+    worker._require_reservation_binding(
+        binding=binding, proof=proof,
+        authorization_id="11111111-1111-4111-8111-111111111111", high_water_seq=1)
+
+    for mutate, code in (
+            (lambda doc: doc.update(custodian_verified_mac=False),
+             worker.REFUSAL_RESERVATION_BINDING_MISMATCH),
+            (lambda doc: doc.update(receipt_mac_sha256="0" * 64),
+             worker.REFUSAL_RESERVATION_BINDING_MISMATCH),
+            (lambda doc: doc.update(reservation_sha256="0" * 64),
+             worker.REFUSAL_RESERVATION_BINDING_MISMATCH),
+            (lambda doc: doc.pop("state_version"),
+             worker.REFUSAL_RESERVATION_BINDING_MISSING)):
+        tampered = dict(binding)
+        mutate(tampered)
+        with pytest.raises(worker.WorkerRefusal) as excinfo:
+            worker._require_reservation_binding(
+                binding=tampered, proof=proof,
+                authorization_id="11111111-1111-4111-8111-111111111111",
+                high_water_seq=1)
+        assert excinfo.value.code == code
+
+    # a binding for a DIFFERENT reservation is refused
+    with pytest.raises(worker.WorkerRefusal):
+        worker._require_reservation_binding(
+            binding=binding, proof=proof,
+            authorization_id="22222222-2222-4222-8222-222222222222", high_water_seq=1)
+
+
 def _all_keys(node):
     """Every KEY in a decoded JSON document, at any depth."""
     if isinstance(node, dict):
@@ -1604,11 +2126,11 @@ def _all_keys(node):
             yield from _all_keys(value)
 
 
-def _a2_containment():
+def _a2_containment(worker_pid=333):
     """A complete ACCEPTED-style containment result, as its own object."""
-    return SimpleNamespace(**{name: (0 if name == "active_job_processes_remaining"
-                                    else True)
-                              for name in runner.CONTAINMENT_EVIDENCE_KEYS})
+    evidence = {name: (0 if name == "active_job_processes_remaining" else True)
+                for name in runner.CONTAINMENT_EVIDENCE_KEYS}
+    return SimpleNamespace(worker_pid=worker_pid, **evidence)
 
 
 def _stage_candidate_into(stage):
@@ -1623,15 +2145,23 @@ def _stage_candidate_into(stage):
 
 
 def _stage_candidate(tmp_path):
-    """Stage the reviewed candidate the way the accepted protected path does."""
+    """Stage the reviewed candidate exactly where the accepted session puts it.
+
+    T01: the packaged source is NOT flat in ``stage_dir`` -- it is inside the one
+    safely-named directory the nested staging extension creates. T02: the report path
+    is inside the protected ``worker_io`` directory.
+    """
     packed = runner.pack_candidate_source(REPO_ROOT)
     package = runner.candidate_source_package(packed)
-    stage = (Path(tmp_path) / "trusted_stage_parent"
-             / runner.A2_STAGE_DIR_NAME)
+    run_root = Path(tmp_path)
+    stage = (run_root / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
+             / runner.WORKER_STAGE_SUBDIR_NAME)
     for name, data in package.items():
         target = stage / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+    (run_root / runner.WORKER_IO_DIR_NAME / "scratch").mkdir(
+        parents=True, exist_ok=True)
     return stage, package
 
 
@@ -1642,8 +2172,9 @@ def _run_staged_entry(stage, *, overrides=None, is_generator=False):
     from term1_ai_worker.captured_bundle import INVENTORY
 
     entry = stage / runner.A2_ENTRY_RELATIVE_PATH
-    spec = stage / runner.A2_SPEC_FILENAME
-    report = stage / runner.A2_REPORT_FILENAME
+    spec = Path(stage).parents[1] / runner.A2_SPEC_FILENAME
+    report = (Path(stage).parents[2] / runner.WORKER_IO_DIR_NAME
+              / runner.A2_REPORT_FILENAME)
     digests = {name: hashlib.sha256(entry_path.read_bytes()).hexdigest()
                for name in runner.candidate_source_package(
                    runner.pack_candidate_source(REPO_ROOT))
@@ -1654,7 +2185,15 @@ def _run_staged_entry(stage, *, overrides=None, is_generator=False):
         "grant": {"authorization_id": "id"},
         "trust_anchors": {"execution_authorization": b"k",
                           "scratch_root": str(stage / "s")},
-        "reservation_proof": {}, "now_utc": "2026-01-01T00:00:00Z", "high_water": 0,
+        "reservation_proof": {},
+        # T03: the custodian-validated reservation bound into the spec
+        "reservation_binding": {
+            "authorization_id": "id", "high_water_seq": 0,
+            "receipt_mac_sha256": "0" * 64, "receipt_key_id": "0" * 16,
+            "reservation_sha256": "0" * 64,
+            "custodian_verified_mac": True, "custodian_verified_live": True,
+            "state_version": "1"},
+        "now_utc": "2026-01-01T00:00:00Z", "high_water": 0,
         "expected_commit": "c" * 40, "expected_tree": "t" * 40,
         "expected_deployment_id": "d", "scientific": True,
         "candidate_source_sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
@@ -1716,30 +2255,27 @@ def test_the_launcher_executes_the_staged_entry_not_an_inline_program(tmp_path):
 
     def fake_runner(command, **kwargs):
         argv.extend(command)
-        return SimpleNamespace(returncode=0, report_present=True,
-                               containment=_a2_containment())
+        return _execution_result(_a2_containment())
 
     spec_bytes = b'{"x":1}'
-    (tmp_path / "probe_code").mkdir(parents=True)
-    stage = tmp_path / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
-    stage.mkdir(parents=True)
-    (stage / runner.A2_SPEC_FILENAME).write_bytes(spec_bytes)
-    _stage_candidate_into(stage)
-    _stage_candidate_into(stage)
+    spec_path, entry_path, report_path = _accepted_stage_layout(
+        tmp_path, spec_bytes)
     launcher = runner.build_a2_launcher(
         accepted_launcher=lambda *a: SimpleNamespace(report_present=True,
                                                      exit_code=0),
         python_exe=Path("/py312"), spec_bytes=spec_bytes,
-        report_path=tmp_path / "r.json", runner=fake_runner,
+        report_path=Path(runner.A2_REPORT_FILENAME), runner=fake_runner,
         stage_dir_name=runner.A2_STAGE_DIR_NAME)
     launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
              tmp_path / "probe_code" / "spec.json",
              tmp_path / "worker_io" / "probe.json")
 
     assert "-c" not in argv, argv
-    assert str(stage / runner.A2_ENTRY_RELATIVE_PATH) in argv
+    assert str(entry_path) in argv
     assert "-I" in argv and "-P" in argv
-    assert argv[-1] == str(tmp_path / "r.json")
+    # the report the child is told to write is the protected worker_io one
+    assert argv[argv.index("--report-file") + 1] == str(report_path)
+    assert report_path.parent.name == runner.WORKER_IO_DIR_NAME
 
 
 def test_the_packed_candidate_is_a_closed_bounded_import_closure():
