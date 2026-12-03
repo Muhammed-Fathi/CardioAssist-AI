@@ -8,13 +8,16 @@
 
 ---
 
-**Published:** `04527acb33a1dc05160a9dce699eb63a336578b3` (tree
-`39fc534ee4f232acffe91e75d230a818bf2234b5`, parent
-`103a555ba2020b8e8895d97cd207136390332bcd`). Content commit `103a555…`
-(tree `858b16de47fcf3f9a317904a86ccb842f4fd5c7e`), parent `8fe4434c…`; `04527ac…`
-adds only the three manifest lines that bind the digests below to that content commit.
-Local branch, `origin/arena/b7a7d9ec-cardioassist-ai` and the digest of every deliverable
-below were re-read from the remote after the push.
+**Content commit:** `103a555ba2020b8e8895d97cd207136390332bcd` (tree
+`858b16de47fcf3f9a317904a86ccb842f4fd5c7e`, parent
+`8fe4434c2ef0811a3017b36343e4918c4f34b781`) — all 15 changed files are here, and the
+deliverable digests below describe this commit.
+
+The commits after the content commit are metadata only — the digest manifest and this
+packet's own identity lines — and no deliverable's bytes changed in them. The published
+branch tip is `git rev-parse HEAD` on `arena/b7a7d9ec-cardioassist-ai`, verified equal to
+`origin/arena/b7a7d9ec-cardioassist-ai` after the push; naming a hash here would only make
+this packet's own digest stale, and the digests below were re-read from the remote.
 
 ## 0. Central's disposition, and what this packet answers
 
