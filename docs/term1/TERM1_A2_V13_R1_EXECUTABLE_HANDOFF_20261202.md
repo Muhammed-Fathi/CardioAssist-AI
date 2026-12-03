@@ -293,8 +293,12 @@ $ python -m term1_ai_worker.empirical_campaign --probe-only --worker-account CAI
 { "checks": { "account_pair_present": true, "native_session_available": false,
               "password_buffer_present": false, "platform_windows": false, ... },
   "missing": ["native_session_available", "password_buffer_present", "platform_windows", ...],
+  "missing_by_stage": { "credential": ["password_buffer_present"],
+                        "runtime": ["runtime_pins_match"],
+                        "structural": ["native_session_available", "platform_windows", ...] },
   "mode": "native", "mutations": "none", "probe": "read_only",
-  "prerequisites_satisfied": false }
+  "credential_requested": false, "structurally_ready": false,
+  "ready_except_credential": false, "prerequisites_satisfied": false }
 exit=1     # correct: this host is Linux, so it cannot answer the native question
 ```
 
@@ -325,10 +329,19 @@ cd $env:CAI_CANDIDATE_ROOT
     --report "E:\CAI-A2-Native-Work\probe.json"
 ```
 
-Expect `prerequisites_satisfied: true` and `mutations: "none"`. The probe writes its
-report only into a directory that already exists; if the parent is missing it says so and
-creates nothing. If `missing` is non-empty,
-fix exactly those items; nothing has been created and no authorization has been spent.
+Expect `mutations: "none"` and **`ready_except_credential: true`** with
+`structurally_ready: true` — and `prerequisites_satisfied: false`, because this probe
+never asks for a credential and `password_buffer_present` is the one remaining item of the
+*execution* question. (V13-R1's text said `prerequisites_satisfied: true` here, which the
+implementation could never produce: a credential nobody was asked for is not a structural
+prerequisite. V13-R2 separates the verdicts into `structural` / `runtime` / `credential`
+stages and this expectation is corrected to match the code.)
+
+The probe writes its report only into a directory that already exists; if the parent is
+missing it says so (`report.reason: parent_directory_absent`) and creates nothing. If
+`stages.structural` or `stages.runtime` is non-empty, fix exactly those items; nothing has
+been created and no authorization has been spent. Exit code: `0` when the read-only
+question is fully answered (structure and runtime qualify), `1` otherwise.
 
 ### 4.2 The native campaign
 

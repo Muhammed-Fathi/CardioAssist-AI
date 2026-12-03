@@ -1,0 +1,21 @@
+{
+  "base_commit": "88d755fdb5fd11ccfabfca46ec1e4d49c1e0c4ba",
+  "base_tree": "b3b331c08d5e804e20384fcb801d31875516246f",
+  "content_commit": "b1c327fa809ca86e7a72c2223dc5fbe7703006aa",
+  "content_tree": "f158e09de7deb7176e5bf14df0ed9cfd7590f4c2",
+  "files": {
+    "docs/term1/evidence/TERM1_A2_V13R2_CAMPAIGN_PORTABLE_20261202.json": {
+      "bytes": 13737,
+      "sha256": "8bf6cd921bc48b6fb0e88b7711944869e62fa07362ccb5ac0bbdbc8bf6b60eb4",
+      "subject": "the published implementation, executed"
+    },
+    "docs/term1/evidence/TERM1_A2_V13R2_CONNECTED_CLI_SIMULATED_20261202.json": {
+      "bytes": 4862,
+      "sha256": "39b74debd7f436fe2645b20672b606d6918253a3234fa5bc1951d53bf32b20e3",
+      "subject": "the published implementation, executed"
+    }
+  },
+  "generated_utc": "2026-12-02",
+  "note": "Binds the two V13-R2 machine-readable evidence artifacts to the content commit that produced them. The narrative handoff packet is documentation only and is identified by the publishing commit/tree, not here.",
+  "schema_version": "term1.a2.v13r2.digest-list/v1"
+}

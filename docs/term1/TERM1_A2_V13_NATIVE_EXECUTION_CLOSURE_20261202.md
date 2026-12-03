@@ -453,9 +453,15 @@ produce; nothing in it has been run.
 # 0. the owner's standalone runtime, unchanged
 E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe --version   # expect 3.12.9
 
-# 1. prerequisites only -- non-mutating, safe to run at any time
-E:\...\python.exe -c "from term1_ai_worker import empirical_campaign as c; \
-                      import json; print(json.dumps(c.native_prerequisites(), indent=2))"
+# 1. prerequisites only -- non-mutating, safe to run at any time, asks for no
+#    credential. V13-R2: run it through the campaign's own --probe-only entry (the
+#    staged verdicts below are only emitted there), NOT through native_prerequisites().
+cd <the Session 40 candidate worktree>
+& "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" -m term1_ai_worker.empirical_campaign --probe-only --worker-account "CAI-A2-Worker\cai-a2-worker" --worker-python "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" --workspace "E:\CAI-A2-Native-Work"
+# expect: mutations "none", structurally_ready true, ready_except_credential true,
+#         stages.credential ["password_buffer_present"], prerequisites_satisfied false,
+#         exit 0. A non-empty stages.structural or stages.runtime is the only
+#         "not ready" answer; the credential is requested by the campaign, not here.
 
 # 2. the native campaign, AFTER the boundary, the anchor commitment and the
 #    restricted worker account exist (owner-authorised provisioning, Phase 1 of §8)
