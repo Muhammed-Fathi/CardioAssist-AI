@@ -573,6 +573,10 @@ class EmpiricalTrustBoundary:
     owner_id: str
     reviewer_id: str
     target_identity: Mapping[str, str]
+    #: F03: the digest of the INDEPENDENTLY established anchor commitment. Present only
+    #: for an operational boundary. It is what the worker re-derives from the public
+    #: keys it receives, so keys in a spec are worthless without it.
+    anchor_commitment_sha256: str | None = None
 
     def role_digests(self) -> dict[str, str]:
         digests = {
@@ -610,6 +614,10 @@ class EmpiricalTrustBoundary:
             "test_only": self.test_only,
             "target_identity": dict(self.target_identity),
             "scratch_root": str(scratch_root),
+            # F03: the anchor COMMITMENT crosses the boundary, so the worker can prove
+            # the keys it received are the independently established ones. It is a
+            # digest: it carries no capability and cannot be used to forge anything.
+            "anchor_commitment_sha256": self.anchor_commitment_sha256,
         }
 
 
@@ -617,7 +625,8 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
                        evidence_issuance_public: Any, review_public: Any,
                        deployment_id: str, commit: str, tree: str, state_dir: Path,
                        owner_id: str, reviewer_id: str, test_only: bool,
-                       target_identity: Mapping[str, str] | None = None
+                       target_identity: Mapping[str, str] | None = None,
+                       anchor_commitment_sha256: str | None = None
                        ) -> EmpiricalTrustBoundary:
     """Validate and freeze a boundary. Role separation is enforced here, not asserted.
 
@@ -648,6 +657,20 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
         raise EmpiricalCandidateRefusal(REFUSAL_MALFORMED, "boundary") from None
     if owner_id == reviewer_id:
         raise EmpiricalCandidateRefusal(REFUSAL_POLICY_CONFLICT, "reviewer_is_owner")
+    if anchor_commitment_sha256 is not None:
+        # F03: the commitment is only meaningful for operational authority, and a
+        # test-only boundary carrying one would be a fabricated claim of independence.
+        if test_only:
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                            "commitment_on_test_boundary")
+        if not (isinstance(anchor_commitment_sha256, str)
+                and HEX.fullmatch(anchor_commitment_sha256)):
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, "commitment")
+    if not test_only and anchor_commitment_sha256 is None:
+        # an operational boundary WITHOUT an independent commitment is exactly the
+        # caller-created trust F03 prohibits: refuse it at construction.
+        raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                        "operational_boundary_without_commitment")
     if test_only:
         target = dict(target_identity) if target_identity is not None else {}
         if target == dict(ORIGINAL_ARTIFACT):
@@ -666,7 +689,7 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
         review_public=review_public, deployment_id=deployment_id,
         commit=commit, tree=tree, state_dir=Path(state_dir),
         test_only=test_only, owner_id=owner_id, reviewer_id=reviewer_id,
-        target_identity=target)
+        target_identity=target, anchor_commitment_sha256=anchor_commitment_sha256)
     boundary.role_digests()             # separation is enforced, not documented
     return boundary
 

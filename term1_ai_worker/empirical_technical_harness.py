@@ -185,7 +185,12 @@ def _positive_path(root: Path) -> tuple[list[HarnessOutcome], dict[str, Any]]:
          and science["clinical_use_authorized"] is False),
         ("authorization_consumed_once",
          result.authorization_id in state.consumed()),
-        ("review_verified_independently", summary["review_verified"] is True),
+        # V11 F05: the review is a SEPARATE phase, so the harness performs it here,
+        # with the fabricated reviewer key, over the completed intermediate record --
+        # and then verifies it independently. ``summary["review_verified"]`` is False
+        # by design because the EXECUTION phase no longer signs a review.
+        ("review_verified_independently",
+         _review_phase_verifies(route=route, result=result)),
         ("independent_verification_passed",
          result.verification.get("verified") is True),
     ]
@@ -506,13 +511,78 @@ def _evidence_with_off_pin_runtime(*, root: Path, route: Any) -> Any:
         provenance=provenance, custody=runner.CUSTODY_SIMULATED)
 
 
+def _review_phase_verifies(*, route: Any, result: Any) -> bool:
+    """Phase 2, executed as its OWN phase, in the FABRICATED domain (F05).
+
+    Two distinct facts, and the harness must not blur them:
+
+    * the review **mechanism** verifies here -- the fabricated reviewer signs the exact
+      intermediate record phase 1 emitted, and the signature verifies against the
+      provisioned review anchor. That is what this control proves;
+    * the **genuine-graded** review phase refuses this record, because a run on this
+      host is ``OFF_PIN_TECHNICAL_ONLY``. That refusal is a separate, explicit control
+      (:func:`_genuine_review_refused`), not a silent downgrade.
+    """
+    import hashlib
+
+    from term1_ai_worker import a2_seam_evidence as evidence
+    from term1_ai_worker import empirical_runner as runner
+
+    record = result.evidence
+    if record is None:
+        return False
+    review = runner.sign_review(
+        reviewer_key=route.keys["review"], reviewer_id=route.boundary.reviewer_id,
+        owner_id=route.boundary.owner_id, commit=route.boundary.commit,
+        tree=route.boundary.tree, deployment_id=route.boundary.deployment_id,
+        identity=result.worker_report["identity"],
+        sibling_sha256s=result.worker_report["sibling_sha256s"],
+        marker_sha256=result.worker_report["identity"]["marker_sha256"],
+        custody=runner.CUSTODY_SIMULATED,
+        record_digest=hashlib.sha256(
+            evidence.ea.canonical_json(record)).hexdigest(),
+        reviewed_at_utc=route.now_utc)
+    verified = evidence.verify_review_record(
+        review=review,
+        provenance=evidence.AuthorityProvenance.fabricated(
+            host_is_native_windows=True,
+            review_anchor=route.boundary.review_public),
+        context=evidence.IssuanceContext(
+            commit=route.boundary.commit, tree=route.boundary.tree,
+            deployment_id=route.boundary.deployment_id,
+            completed_at_utc=route.now_utc,
+            provenance=evidence.AuthorityProvenance.fabricated()),
+        worker_report={"identity": result.worker_report["identity"],
+                       "sibling_sha256s": result.worker_report["sibling_sha256s"]},
+        custody=runner.CUSTODY_SIMULATED)
+    return verified.get("resolved") is True
+
+
+def _genuine_review_refused(*, route: Any, result: Any) -> bool:
+    """A technical-only record is refused by the GENUINE review phase (F05)."""
+    from term1_ai_worker import empirical_runner as runner
+
+    if result.evidence is None:
+        return False
+    try:
+        runner.review_completed_run(
+            route=route, record=result.evidence,
+            reviewer_key=route.keys["review"], reviewed_at_utc=route.now_utc)
+    except runner.EmpiricalRunRefusal as refusal:
+        return refusal.code == runner.NOT_ISSUED_TECHNICAL_ONLY
+    return False
+
+
 def _force_genuine(*, route: Any, runtime: Mapping[str, str]) -> Any:
     """Attempt a genuine qualification with a request that cannot be honored."""
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_runner as runner
     provenance = candidate.operational_boundary()       # refuses: no authority
-    return runner.issue_genuine_evidence(route=route, runtime=runtime,
-                                        provenance=provenance)
+    _ = provenance
+    return runner.issue_genuine_evidence(
+        completed={}, review=None, issuance_key=b"h" * 32,
+        authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+        now_utc=runtime.get("now_utc", "2026-12-02T00:00:00Z"), route=route)
 
 
 # --------------------------------------------------------------------------- #
@@ -522,6 +592,7 @@ def _force_genuine(*, route: Any, runtime: Mapping[str, str]) -> Any:
 def _isolation_controls(root: Path) -> list[HarnessOutcome]:
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_runner as runner
+    from term1_ai_worker import empirical_verification as verification
 
     outcomes: list[HarnessOutcome] = []
 
@@ -540,9 +611,26 @@ def _isolation_controls(root: Path) -> list[HarnessOutcome]:
                 candidate.REFUSAL_MALFORMED, candidate.REFUSAL_CAPTURE_UNAUTHENTICATED,
                 candidate.REFUSAL_POLICY_NOT_RATIFIED)))
 
+    def _technical_record_is_refused_by_the_genuine_review():
+        review_root = root / "isolation-review"
+        review_route = verification.build_fabricated_route(review_root)
+        run = runner.run_empirical_verification(
+            route=review_route, state=_state(review_root),
+            custody=runner.custody_class(),
+            scratch_root=review_root / "scratch")
+        if not _genuine_review_refused(route=review_route, result=run):
+            raise _Refusal("genuine_review_accepted_technical_record")
+
+    outcomes.append(_expect(
+        "technical_record_refused_by_genuine_review_phase", "ISOLATION",
+        _technical_record_is_refused_by_the_genuine_review))
+
     outcomes.append(_expect(
         "genuine_evidence_issuance_refused", "ISOLATION",
-        lambda: runner.issue_genuine_evidence(route=None, runtime={}),
+        lambda: runner.issue_genuine_evidence(
+            completed={}, review=None, issuance_key=b"h" * 32,
+            authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+            now_utc="2026-12-02T00:00:00Z"),
         expect_code="genuine_authority_not_provisioned"))
 
     outcomes.append(_expect(
@@ -586,7 +674,12 @@ def _fabricated_evidence_can_never_be_genuine(root: Path) -> HarnessOutcome:
     fabricated_is_not_genuine = domain == "term1.a2.fabricated-test-evidence/v1"
     refused = False
     try:
-        runner.issue_genuine_evidence(route=route, runtime=run.summary())
+        runner.issue_genuine_evidence(
+            completed={"intermediate_record": run.evidence,
+                       "native_observations": {}, "cleanup": run.cleanup},
+            review=None, issuance_key=b"h" * 32,
+            authorization_id=run.authorization_id, now_utc=route.now_utc,
+            route=route)
     except Exception:                               # noqa: BLE001
         refused = True
     return HarnessOutcome(

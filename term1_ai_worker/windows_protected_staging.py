@@ -1899,6 +1899,15 @@ def execute_protected_stage_session(
                     exec_res.descendants_terminated_verified
                 ),
                 "active_job_processes_remaining": exec_res.active_job_processes_remaining,
+                # F04: whether kill-on-close was CONFIGURED on the job, as observed at
+                # configuration time -- a configuration fact, distinct from the
+                # termination outcome recorded just above.
+                "job_kill_on_close_configured": (
+                    getattr(exec_res, "job_kill_on_close_configured", None)
+                ),
+                "total_job_processes_observed": (
+                    getattr(exec_res, "total_job_processes_observed", None)
+                ),
                 "run_root_removed_verified": run_root_removed,
                 "cleanup_ok": cleanup_ok,
             },

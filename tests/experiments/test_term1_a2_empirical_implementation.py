@@ -265,8 +265,30 @@ def test_f02_an_operational_boundary_is_hard_wired_to_the_original_artifact():
         deployment_id=route.boundary.deployment_id, commit=route.boundary.commit,
         tree=route.boundary.tree, state_dir=route.boundary.state_dir,
         owner_id=route.boundary.owner_id, reviewer_id=route.boundary.reviewer_id,
-        test_only=False, target_identity=route.identity)
+        test_only=False, target_identity=route.identity,
+        # V11 F03: an operational boundary now requires an INDEPENDENTLY established
+        # anchor commitment. Without one the construction itself refuses (see
+        # test_term1_a2_empirical_native_integration.py), so the only way to build one
+        # here is to present a commitment -- which is what an owner's loader does.
+        anchor_commitment_sha256="f" * 64)
     assert dict(boundary.target_identity) == dict(candidate.ORIGINAL_ARTIFACT)
+
+
+def test_f02_an_operational_boundary_without_a_commitment_is_refused():
+    """V11 F03: caller-supplied public material alone is not operational trust."""
+    route = _route()
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.provision_boundary(
+            producer_hmac_key=route.boundary.producer_hmac_key,
+            execution_authorization_public=(
+                route.boundary.execution_authorization_public),
+            evidence_issuance_public=route.boundary.evidence_issuance_public,
+            review_public=route.boundary.review_public,
+            deployment_id=route.boundary.deployment_id, commit=route.boundary.commit,
+            tree=route.boundary.tree, state_dir=route.boundary.state_dir,
+            owner_id=route.boundary.owner_id, reviewer_id=route.boundary.reviewer_id,
+            test_only=False, target_identity=route.identity)
+    assert excinfo.value.code == candidate.REFUSAL_ANCHOR_UNTRUSTED
 
 
 def test_f02_the_worker_rebuilds_the_boundary_from_public_material_only():
@@ -536,19 +558,33 @@ def test_f04_evidence_is_built_from_observations_and_is_fabricated_domain():
     assert result.evidence_domain == "term1.a2.fabricated-test-evidence/v1"
 
 
-def test_f04_the_review_is_over_the_completed_record_and_verifies():
+def test_f04_the_review_is_a_separate_phase_and_is_not_claimed_here():
+    """V11 F05: the execution phase signs no review, so it claims none.
+
+    ``review_verified`` used to be True because the runner signed the review itself
+    with a key it held. That is precisely the coupling F05 removed: the review is
+    phase 2, performed by the reviewer. The execution phase now reports honestly that
+    it did not perform it.
+    """
     _, _, _, result = _positive_root()
-    assert result.review_verified is True
+    assert result.review_verified is False
+    assert result.verification["review_performed"] is False
+    assert result.verification["review_phase"] == \
+        "SEPARATE_PHASE_2_NOT_EXECUTED_HERE"
+    # what phase 1 CAN verify about itself it does verify
+    assert result.verification["verified_here"] is True
+    assert result.verification["checks"]["single_deserialization"] is True
+    # and the intermediate record -- the thing a reviewer signs -- was produced
+    assert result.verification["intermediate_record_built"] is True
     assert result.verification["verified"] is True
     assert result.verification["failures"] == []
-    digest = result.verification["intermediate_record_digest"]
-    assert len(digest) == 64
     checks = result.verification["checks"]
-    for name in ("authorization_consumed", "review_binds_completed_record",
-                 "review_signature_verified", "single_deserialization",
-                 "artifact_origin_preserved", "provenance_not_relabelled",
-                 "marker_provenance_unresolved"):
+    for name in ("authorization_consumed", "single_deserialization",
+                 "cleanup_measured"):
         assert checks[name] is True, name
+    # the review-specific checks are no longer claimed HERE -- they moved to phase 2
+    for name in ("review_binds_completed_record", "review_signature_verified"):
+        assert name not in checks
 
 
 def test_f04_replay_of_the_same_authorization_is_refused():
@@ -644,9 +680,18 @@ def test_d6_authenticated_match_requires_an_actual_match():
 # --------------------------------------------------------------------------- #
 
 def test_isolation_genuine_issuance_is_closed():
-    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
-        runner.issue_genuine_evidence(route=None, runtime={})
-    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+    """V11 F05: the mechanism is complete; the OPERATIONAL GATE still refuses.
+
+    The refusal is now raised by the gate rather than by a stub, which is the
+    difference between "not implemented" and "implemented and not authorized".
+    """
+    with pytest.raises((runner.EmpiricalRunRefusal,
+                        candidate.EmpiricalCandidateRefusal)) as excinfo:
+        runner.issue_genuine_evidence(
+            completed={}, review=None, issuance_key=b"k" * 32,
+            authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+            now_utc="2026-12-02T00:00:00Z")
+    assert "genuine_authority_not_provisioned" in excinfo.value.code
 
 
 def test_isolation_the_production_entry_refuses_the_original_identity():

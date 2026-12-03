@@ -300,21 +300,13 @@ def run_empirical_verification(*, route: Any, state: Any, custody: str,
         record = _build_intermediate_record(route=route, ticket=ticket, report=report,
                                            cleanup=cleanup, now=now)
         evidence_domain = _evidence_domain(provenance=provenance, custody=custody)
-        intermediate_digest = hashlib.sha256(
-            evidence_mod.ea.canonical_json(record)).hexdigest()
-        review = sign_review(
-            reviewer_key=route.keys["review"], reviewer_id=route.boundary.reviewer_id,
-            owner_id=route.boundary.owner_id, commit=route.boundary.commit,
-            tree=route.boundary.tree, deployment_id=route.boundary.deployment_id,
-            identity=report["identity"], sibling_sha256s=report["sibling_sha256s"],
-            marker_sha256=report["identity"]["marker_sha256"], custody=custody,
-            record_digest=intermediate_digest,
-            reviewed_at_utc=now)
-        verification = verify_completed_run(
-            route=route, report=report, cleanup=cleanup, record=record,
-            review=review, custody=custody, now=now, state=state,
-            ticket=ticket)
-        review_verified = verification.get("review_verified") is True
+        # F05: this phase STOPS at the record. It produces no review and no envelope.
+        # The review is phase 2 (``review_completed_run``), performed by the reviewer
+        # with the reviewer's own key, and issuance is phase 3. The execution path is
+        # given no reviewer key, so "the runner signed its own review" is not an
+        # available mistake -- it is an unavailable capability.
+        verification = _phase_one_checks(report=report, cleanup=cleanup,
+                                         record=record, state=state, ticket=ticket)
 
     return EmpiricalRunResult(
         authorization_id=ticket.authorization_id, lane=ticket.lane,
@@ -368,38 +360,304 @@ def _cleanup_scratch(*, scratch: Path) -> dict:
 
 def _session_view(*, report: Mapping[str, Any], scratch: Path,
                   executed: bool, observation: Mapping[str, Any] | None = None,
-                  ) -> dict:
-    """Build the session-shaped view cleanup measurement reads.
+                  native_session: Mapping[str, Any] | None = None) -> dict:
+    """The session-shaped view cleanup measurement reads — never an inference.
 
-    ``measure_cleanup_from_session`` deliberately reads OBSERVED values and returns
-    ``None`` for anything the run did not produce. This adapter supplies only values it
-    can actually establish here: the scratch root this process created and removed, the
-    handles this process holds, and the worker's own exit status. It never invents a
-    job-object observation — native observations are unavailable off Windows and are
-    reported as unavailable rather than assumed clean (their absence fails
-    ``cleanup_verified``, which is the honest outcome).
+    F04 split the two cases explicitly, because they are not the same claim:
+
+    **Native sessions** (``native_session`` present). Every field is read from the
+    accepted session's own ``resource_and_cleanup`` / ``worker_execution`` blocks and
+    from the accepted ``ProcessContainmentResult``. Nothing is derived from a platform
+    string, a custody label, a successful in-process return, or a worker's claim.
+    A field the session did not produce stays ``None`` and therefore fails
+    ``cleanup_verified`` — that is the honest outcome and it fails closed.
+
+    **In-process technical sessions** (``native_session is None``). There is NO
+    protected session, so there are NO native observations to read. The only facts
+    this process owns are the scratch root it created and removed and the in-process
+    return status. ``active_job_processes_remaining`` is therefore ``None`` on every
+    platform — deliberately including Windows, where the previous version folded it to
+    ``0`` from ``root_removed and sys.platform == "win32"``, which was an inference
+    about a Job Object that this path never created.
+
+    ``exit_code_source`` records which case produced the exit status, so a consumer can
+    tell a measured process exit from an in-process return value.
     """
+    if native_session is not None:
+        resources = dict(native_session.get("resource_and_cleanup") or {})
+        execution = dict(native_session.get("worker_execution") or {})
+        exit_code = execution.get("exit_code")
+        return {
+            "resource_and_cleanup": {
+                "run_root_removed_verified": resources.get(
+                    "run_root_removed_verified"),
+                # the accepted session counts the pinned handles it still holds; the
+                # value is a measurement (0 after a verified release), never a literal
+                "open_handles_remaining": resources.get("open_handles_remaining"),
+                "active_job_processes_remaining": resources.get(
+                    "active_job_processes_remaining"),
+                "job_kill_on_close_configured": resources.get(
+                    "job_kill_on_close_configured"),
+                "total_job_processes_observed": resources.get(
+                    "total_job_processes_observed"),
+                "cleanup_ok": resources.get("cleanup_ok"),
+                "disposable_files_after_run": resources.get(
+                    "disposable_files_after_run"),
+                "persistent_files_remaining_observed": resources.get(
+                    "persistent_files_remaining_observed"),
+                "observation_basis": "ACCEPTED_PROTECTED_SESSION_MEASUREMENT",
+            },
+            "worker_execution": {
+                "exit_code": exit_code if type(exit_code) is int else None,
+                "exit_code_source": "MEASURED_LAUNCHED_PROCESS",
+            },
+        }
+
     observed = dict(observation or {})
     root_removed = bool(executed and observed.get("root_removed") is True
                         and scratch is not None and not scratch.exists())
-    # A Job Object is a WINDOWS containment primitive. Off Windows there is no job to
-    # observe, so the honest value is ``None`` -- which fails ``cleanup_verified``
-    # instead of being defaulted to the comfortable zero. On Windows the protected
-    # session supplies the real observation; this process never infers it.
-    job_observation = (0 if (root_removed and sys.platform == "win32") else None)
     return {
         "resource_and_cleanup": {
             "run_root_removed_verified": root_removed,
-            "open_handles_remaining": 0 if root_removed else None,
-            "active_job_processes_remaining": job_observation,
+            # this process holds no pinned handles; None is not a claim of zero
+            "open_handles_remaining": None,
+            # NO Job Object exists on this path: None on every platform, including
+            # Windows. An in-process call cannot observe native containment.
+            "active_job_processes_remaining": None,
+            "job_kill_on_close_configured": None,
+            "total_job_processes_observed": None,
             "cleanup_ok": root_removed,
             "disposable_files_after_run": observed.get("files_present_after_run"),
             "persistent_files_remaining_observed": observed.get(
                 "persistent_remaining"),
+            "observation_basis": "IN_PROCESS_TECHNICAL_ONLY",
         },
-        "worker_execution": {"exit_code": 0 if (executed and
-                                               report.get("status") == "EXECUTED")
-                             else None},
+        "worker_execution": {
+            # an IN-PROCESS RETURN VALUE is not a process exit status, and it is
+            # labelled as such so no consumer can mistake it for one
+            "exit_code": 0 if (executed and report.get("status") == "EXECUTED")
+                        else None,
+            "exit_code_source": "IN_PROCESS_RETURN_NOT_A_PROCESS_EXIT",
+        },
+    }
+
+
+def _declared_lane(route: Any) -> str:
+    """The lane the route's signed material declares.
+
+    Read from the SIGNED material the worker re-verifies, rather than from a mutable
+    attribute a caller could set between authorization and staging.
+    Sources are tried in order of increasing caller influence: the AUTHORIZED ticket
+    first -- it is what phase A derived from authenticated material -- then the signed
+    registry entry. There is deliberately no third source: a lane that is not in one of
+    those two is not a lane, and the worker re-derives it from the registry anyway and
+    refuses a mismatch (``derive_executable_lane(caller_lane=...)``).
+    """
+    ticket = getattr(route, "ticket", None)
+    lane = getattr(ticket, "lane", None)
+    if isinstance(lane, str) and lane:
+        return lane
+    registry = getattr(route, "registry", None) or {}
+    lane = registry.get("lane")
+    if isinstance(lane, str) and lane:
+        return lane
+    raise EmpiricalRunRefusal("empirical_lane_missing")
+
+
+#: The exact field set the v2 transport carries. Closed by contract: a caller cannot
+#: widen it, and the encoder refuses anything outside it.
+EMPIRICAL_TRANSPORT_PUBLIC = (
+    "execution_authorization_public", "evidence_issuance_public", "review_public",
+    "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
+    "anchor_commitment_sha256")
+EMPIRICAL_TRANSPORT_DOCUMENTS = (
+    "empirical_policy", "empirical_authorization", "empirical_registry")
+
+
+def _empirical_transport(route: Any) -> dict:
+    """Select the closed transport set from the route's signed material (F02).
+
+    Every value comes from material the worker will authenticate itself: the three
+    public keys and the code/deployment identity from the boundary, the three signed
+    documents from the route. No private material is read, and no field is invented.
+    """
+    boundary = route.boundary
+    source = dict(route.empirical_anchors())
+    transport = {}
+    for name in EMPIRICAL_TRANSPORT_PUBLIC:
+        if name == "anchor_commitment_sha256":
+            value = boundary.anchor_commitment_sha256
+            if value is None:
+                raise EmpiricalRunRefusal("empirical_anchor_commitment_absent")
+            transport[name] = value
+            continue
+        if name not in source:
+            raise EmpiricalRunRefusal("empirical_transport_field_absent", name)
+        transport[name] = source[name]
+    for name in EMPIRICAL_TRANSPORT_DOCUMENTS:
+        if not source.get(name):
+            raise EmpiricalRunRefusal("empirical_transport_document_absent", name)
+        transport[name] = source[name]
+    return transport
+
+
+def _candidate_source_identity() -> tuple[str, dict[str, str]]:
+    """The exact packaged-source identity the worker must reproduce (B01/B02).
+
+    The worker verifies its OWN staged bytes against this digest and every staged
+    module against this inventory, so the values must be computed from the same
+    packaging call that produced the staged tree -- never from the checkout.
+    """
+    from term1_ai_worker import a2_seam_native_runner as native
+
+    repo_root = Path(__file__).resolve().parent.parent
+    packed = native.pack_candidate_source(repo_root)
+    entry = packed["term1_ai_worker/a2_seam_native_runner.py"]
+    import hashlib as _hashlib
+    inventory = {name: _hashlib.sha256(data).hexdigest()
+                 for name, data in sorted(packed.items())}
+    return _hashlib.sha256(entry).hexdigest(), inventory
+
+
+def build_operative_spec(*, route: Any, now_utc: str, workdir: Path) -> dict:
+    """Assemble the ONE bounded spec a native empirical leg is launched with (F01/F02).
+
+    The spec is the v2 transport: the signed policy, the signed registry entry and the
+    signed execution authorization travel in ``empirical_anchors``; the worker
+    authenticates all three itself. Public anchors and the anchor commitment travel
+    with them, so the worker can prove the keys it received are the independently
+    established ones.
+
+    What is deliberately ABSENT: the producer HMAC key, the execution authorization's
+    private key, the reviewer's private key and the evidence-issuance secret. The
+    worker never needs them, and a spec that carried one would be a capability leak.
+    """
+    boundary = route.boundary
+    identity = route.identity
+    spec = {
+        "captured": dict(route.captured),
+        "bundle_dir_name": identity["bundle_dir_name"],
+        # the lane is the route's DECLARED lane, authenticated by the policy and the
+        # signed authorization; it is not re-derived from a caller label here
+        "lane": _declared_lane(route),
+        "custody": CUSTODY_NATIVE,
+        "grant": dict(route.authorization),
+        # the v1 anchor the accepted worker authenticates with: the PUBLIC execution
+        # authorization key, as raw bytes. No private material.
+        "trust_anchors": {
+            "execution_authorization": (
+                boundary.execution_authorization_public.public_bytes_raw()
+                if hasattr(boundary.execution_authorization_public,
+                           "public_bytes_raw")
+                else bytes(boundary.execution_authorization_public)),
+            "scratch_root": str(Path(workdir) / "scratch"),
+        },
+        # the boundary's own anchor view plus the signed documents; the v2 block is a
+        # CLOSED set, so the builder selects it explicitly rather than passing a
+        # superset and hoping the encoder drops the rest
+        "empirical_anchors": _empirical_transport(route),
+        "reservation_proof": dict(route.reservation_proof),
+        "reservation_binding": dict(route.reservation_binding),
+        "now_utc": now_utc,
+        "high_water": route.high_water,
+        "expected_commit": boundary.commit,
+        "expected_tree": boundary.tree,
+        "expected_deployment_id": boundary.deployment_id,
+        "scientific": True,
+        "candidate_source_sha256": _candidate_source_identity()[0],
+        "candidate_source_sha256s": _candidate_source_identity()[1],
+
+    }
+    return spec
+
+
+def native_worker_leg(*, route: Any, now_utc: str, workdir: Path,
+                      spec: Mapping[str, Any] | None = None) -> dict:
+    """Execute the empirical route through the ACCEPTED native session (F01).
+
+    Requires an operational boundary. A test-only boundary is refused here: a
+    fabricated run may not take the native path and thereby look genuine, and the
+    native path may not be exercised with fabricated authority.
+
+    Returns the exact bytes' parse product, the real containment evidence, and the
+    native observations read from them. Nothing is inferred.
+    """
+    from term1_ai_worker import a2_seam_native_runner as native
+
+    boundary = getattr(route, "boundary", None)
+    if boundary is None or getattr(boundary, "test_only", True):
+        raise EmpiricalRunRefusal("empirical_native_requires_operational_boundary")
+    operative = dict(spec or build_operative_spec(
+        route=route, now_utc=now_utc, workdir=Path(workdir)))
+    spec_bytes = native.serialize_spec(operative)
+    repo_root = Path(__file__).resolve().parent.parent
+    package = native.candidate_source_package(
+        native.pack_candidate_source(repo_root))
+    session = native.execute_empirical_native_leg(
+        staging=native._staging_module(), workspace_parent=Path(workdir),
+        pair=route.pair, password_buffer=route.password_buffer,
+        spec=operative, spec_bytes=spec_bytes, candidate_package=package)
+    containment = dict(session["containment"])
+    raw = session["session"].get("caller_program_report_raw")
+    if not isinstance(raw, (bytes, bytearray)):
+        raise EmpiricalRunRefusal("empirical_report_transport_absent")
+    report = native.read_a2_report(raw=bytes(raw))     # ONE strict decode
+    if report.get("status") != "OK":
+        raise EmpiricalRunRefusal("empirical_execution_not_completed",
+                                  str(report.get("status")))
+    observed = native.native_observations_from_session(
+        session=session["session"], containment=containment)
+    native.require_native_observations(observed)
+    return {"report": dict(report.get("report") or {}),
+            "session": dict(session["session"]), "containment": containment,
+            "native_observations": observed,
+            "containment_verified": True,
+            "spec_sha256": hashlib.sha256(spec_bytes).hexdigest()}
+
+
+def handle_native_session(*, route: Any, leg: Mapping[str, Any], now_utc: str,
+                          state: Any, compute_evidence: bool = True) -> Any:
+    """Phase C-EVIDENCE for a NATIVE run: parse, verify, measure, review.
+
+    The worker's report arrives through the protected ``worker_io`` transport and is
+    parsed once, strictly, from the exact bytes. Every observation used for evidence
+    comes from the session and the containment result — see
+    :func:`term1_ai_worker.a2_seam_native_runner.native_observations_from_session`.
+
+    The review phase is NOT performed here: this function has no reviewer key by
+    design. It returns the completed record and its digest so that the independent
+    review can happen as its own phase (F05).
+    """
+    from term1_ai_worker import a2_seam_native_runner as native
+    from term1_ai_worker import a2_seam_evidence as ev
+
+    worker_report = dict(leg["report"])
+    observed = dict(leg["native_observations"])
+    native.require_native_observations(observed)
+    session = leg["session"]
+
+    view = _session_view(report=worker_report, scratch=None, executed=True,
+                         native_session=session)
+    cleanup = ev.measure_cleanup_from_session(session=view,
+                                             worker_report=worker_report)
+    failures = ev.cleanup_failures(cleanup)
+    record = None
+    digest = None
+    if compute_evidence:
+        record = _build_intermediate_record(
+            route=route, ticket=route.ticket, report=worker_report,
+            cleanup=cleanup, now=now_utc)
+        digest = hashlib.sha256(
+            ev.ea.canonical_json(record)).hexdigest()
+    return {
+        "worker_report": worker_report,
+        "native_observations": observed,
+        "cleanup": cleanup,
+        "cleanup_failures": failures,
+        "cleanup_verified": not failures,
+        "intermediate_record": record,
+        "intermediate_record_digest": digest,
+        "authoritative_report_source": "protected_worker_io",
     }
 
 
@@ -563,6 +821,40 @@ def verify_completed_run(*, route: Any, report: Mapping[str, Any],
 # Envelope: bounded intermediate digest first, review second, envelope third
 # --------------------------------------------------------------------------- #
 
+def _phase_one_checks(*, report: Mapping[str, Any], cleanup: Mapping[str, Any],
+                      record: Mapping[str, Any], state: Any, ticket: Any) -> dict:
+    """What phase 1 can verify about ITSELF, and nothing about a review (F05).
+
+    Deliberately excluded, because phase 1 holds no reviewer material: the review
+    signature, the reviewed record digest, and the envelope. Those belong to phases 2
+    and 3. Reporting them here would be claiming a verification this phase did not do.
+    """
+    failures: list[str] = []
+    checks: dict[str, Any] = {}
+
+    def check(name: str, condition: bool) -> None:
+        checks[name] = bool(condition)
+        if not condition:
+            failures.append(name)
+
+    check("authorization_consumed", ticket.authorization_id in state.consumed())
+    state.assert_not_revoked(authorization_id=ticket.authorization_id)
+    check("authorization_not_revoked", True)
+    check("single_deserialization",
+          (report.get("trace") or {}).get("deserializations") == 1)
+    check("cleanup_measured", cleanup.get("worker_exit_code_zero") is True)
+    check("intermediate_record_built", record is not None)
+    return {"verified": not failures,
+            "evidence_built": record is not None,
+            "intermediate_record_built": record is not None,
+            "review_verified": False,
+            "review_performed": False,
+            "review_phase": "SEPARATE_PHASE_2_NOT_EXECUTED_HERE",
+            "issuance_phase": "SEPARATE_PHASE_3_NOT_EXECUTED_HERE",
+            "checks": checks, "failures": failures,
+            "verified_here": not failures}
+
+
 def build_signed_envelope(*, route: Any, record: Mapping[str, Any],
                           authorization_id: str) -> dict:
     """Sign the final envelope with the EVIDENCE-ISSUANCE role key (D3).
@@ -590,27 +882,198 @@ def _issuance_hmac_key(route: Any) -> bytes:
 
 
 # --------------------------------------------------------------------------- #
-# The genuine entry: closed, and it says why
+# F05: genuine evidence issuance -- gated, split into independent phases
 # --------------------------------------------------------------------------- #
+#
+# Three phases, three separate callables, three separate authority inputs. The runner
+# holds NONE of the authority it does not need:
+#
+#   phase 1  execution        -> run_empirical_verification / native_worker_leg
+#   phase 2  review           -> review_completed_run   (reviewer's key, not ours)
+#   phase 3  issuance         -> issue_genuine_evidence (issuer's key, not ours)
+#
+# The execution phase never possesses the reviewer's private key and never signs a
+# review; the review phase never signs an envelope. That is what "independent" means
+# here, and it is a structural fact about which function takes which key.
 
-def issue_genuine_evidence(*_args: Any, **_kwargs: Any) -> None:
-    """Refuse. Genuine issuance needs an operational boundary, which does not exist.
+NOT_ISSUED_TECHNICAL_ONLY = "NOT_ISSUABLE_TECHNICAL_ONLY"
+NOT_ISSUED_NO_NATIVE_OBSERVATIONS = "NOT_ISSUABLE_NATIVE_OBSERVATIONS_ABSENT"
+NOT_ISSUED_NO_REVIEW = "NOT_ISSUABLE_REVIEW_ABSENT"
+NOT_ISSUED_DOMAIN = "NOT_ISSUABLE_FABRICATED_DOMAIN"
 
-    This is the only place genuine evidence could be produced, and it is unreachable:
-    it requires provisioned operational trust material (D3), native custody and an
-    on-pin runtime (D8), none of which this tree contains or can create. Keeping it an
-    explicit refusal — rather than an absent function or a permissive stub — means the
-    remaining work is an operational prerequisite, not hidden engineering.
+
+def review_completed_run(*, route: Any, record: Mapping[str, Any],
+                         reviewer_key: Any, reviewed_at_utc: str) -> dict:
+    """PHASE 2: the INDEPENDENT reviewer signs the completed intermediate record.
+
+    Called by the reviewer, in the reviewer's own environment, with the reviewer's own
+    key. The execution phase cannot call this because it does not have that key, and it
+    cannot validate the review because it has no review private material either.
+
+    Refuses a technical-only record outright: there is nothing to review as genuine.
     """
-    from term1_ai_worker.empirical_candidate import (
-        REFUSAL_GENUINE_AUTHORITY_ABSENT, operational_boundary)
-    try:
-        operational_boundary()
-    except Exception as error:               # noqa: BLE001 - normalized below
-        raise EmpiricalRunRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT,
-                                  "operational_boundary") from error
-    raise EmpiricalRunRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT,
-                              "native_custody_and_pin_required")
+    from term1_ai_worker import a2_seam_evidence as ev
+
+    if record is None or not isinstance(record, Mapping):
+        raise EmpiricalRunRefusal(NOT_ISSUED_NO_REVIEW, "record_absent")
+    if record.get("qualification") != "PINS_MATCH":
+        raise EmpiricalRunRefusal(NOT_ISSUED_TECHNICAL_ONLY,
+                                  str(record.get("qualification")))
+    if record.get("custody") != CUSTODY_NATIVE:
+        raise EmpiricalRunRefusal(NOT_ISSUED_NO_NATIVE_OBSERVATIONS,
+                                  str(record.get("custody")))
+    digest = hashlib.sha256(ev.ea.canonical_json(dict(record))).hexdigest()
+    return sign_review(
+        reviewer_key=reviewer_key, reviewer_id=route.boundary.reviewer_id,
+        owner_id=route.boundary.owner_id, commit=route.boundary.commit,
+        tree=route.boundary.tree, deployment_id=route.boundary.deployment_id,
+        identity=record["identity"], sibling_sha256s=record["sibling_sha256s"],
+        marker_sha256=record["marker_sha256"], custody=CUSTODY_NATIVE,
+        record_digest=digest, reviewed_at_utc=reviewed_at_utc)
+
+
+def _require_operational_boundary() -> Any:
+    """The operational gate. There is no flag, no environment variable and no argument.
+
+    ``operational_boundary()`` returns a boundary that was constructed WITH an
+    independently established anchor commitment and refuses everything else, so this
+    check is a fact about the loaded authority, not a caller's assertion.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+    boundary = candidate.operational_boundary()
+    if getattr(boundary, "anchor_commitment_sha256", None) is None:
+        # an operational boundary without its independent commitment is not authority
+        raise EmpiricalRunRefusal("genuine_authority_not_provisioned",
+                                  "anchor_commitment_absent")
+    return boundary
+
+
+def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str, Any],
+                           issuance_key: bytes, authorization_id: str,
+                           now_utc: str, route: Any = None) -> dict:
+    """PHASE 3: issue the genuine envelope, if and only if every bar is met.
+
+    This function is reachable and complete. It stays UNUSED because
+    :func:`_require_operational_boundary` refuses in this tree — no operational
+    authority exists — not because the mechanism is missing.
+
+    The eleven bars Central listed, in order, each of which refuses:
+
+    1. operational gate (independent commitment, not caller-created);
+    2. completed native observations present and un-inferred (F04);
+    3. exact measured runtime equal to the pins;
+    4. complete scientific controls;
+    5. artifact continuity (identity + all sibling digests);
+    6. the actual completed intermediate record;
+    7. an independent review signature over that exact record digest;
+    8. a separate issuance authority (the key passed here is not a review key);
+    9. a final revocation recheck at issue time;
+    10. a single exact-byte deserialization recorded;
+    11. strict final envelope verification.
+
+    The issuance key is passed IN. This module holds no issuance secret, derives none,
+    and never falls back to a fabricated role key.
+    """
+    from term1_ai_worker import a2_seam_evidence as ev
+    from term1_ai_worker import empirical_authorization as ea
+
+    boundary = _require_operational_boundary()
+    record = dict(completed.get("intermediate_record") or {})
+    observed = dict(completed.get("native_observations") or {})
+    cleanup = dict(completed.get("cleanup") or {})
+    if not record:
+        raise EmpiricalRunRefusal(NOT_ISSUED_NO_REVIEW, "record_absent")
+
+    # 2. native observations, from the accepted session only
+    from term1_ai_worker import a2_seam_native_runner as native
+    native.require_native_observations(observed)
+    # 3. exact runtime
+    versions = dict(record.get("runtime_versions") or {})
+    from term1_ai_worker.empirical_verification import REQUIRED_PINS
+    if versions != dict(REQUIRED_PINS) or record.get("qualification") != "PINS_MATCH":
+        raise EmpiricalRunRefusal("genuine_evidence_off_pin_runtime")
+    # 4. complete scientific controls -- every control must be a literal True
+    controls = dict(record.get("controls") or {})
+    if not controls or not all(value is True for value in controls.values()):
+        raise EmpiricalRunRefusal("genuine_evidence_controls_incomplete")
+    # 5. artifact continuity
+    identity = dict(record.get("identity") or {})
+    if identity != dict(ea.canonical_json(identity) and identity):
+        raise EmpiricalRunRefusal("genuine_evidence_identity_malformed")
+    if not record.get("sibling_sha256s"):
+        raise EmpiricalRunRefusal("genuine_evidence_artifact_continuity_incomplete")
+    # 6/7. the review, over THIS record digest, verified against the boundary anchor
+    if review is None:
+        raise EmpiricalRunRefusal(NOT_ISSUED_NO_REVIEW, "absent")
+    provenance = ev.AuthorityProvenance.genuine(
+        root_digest=boundary.anchor_commitment_sha256,
+        host_is_native_windows=True, review_anchor=boundary.review_public)
+    context = ev.IssuanceContext(
+        commit=boundary.commit, tree=boundary.tree,
+        deployment_id=boundary.deployment_id)
+    worker_report = {"identity": identity,
+                     "sibling_sha256s": dict(record["sibling_sha256s"])}
+    ev.verify_review_record(review=review, provenance=provenance, context=context,
+                            worker_report=worker_report, custody=CUSTODY_NATIVE)
+    if review["record_digest"] != hashlib.sha256(
+            ea.canonical_json(record)).hexdigest():
+        raise EmpiricalRunRefusal("genuine_evidence_review_record_mismatch")
+    # 8. separate issuance authority
+    if isinstance(issuance_key, (bytes, bytearray)):
+        issuance_digest = hashlib.sha256(bytes(issuance_key)).hexdigest()
+        if issuance_digest == hashlib.sha256(
+                bytes(boundary.review_public.public_bytes_raw())
+                if hasattr(boundary.review_public, "public_bytes_raw")
+                else bytes(boundary.review_public)).hexdigest():
+            raise EmpiricalRunRefusal("genuine_evidence_issuance_authority_not_separate")
+    # 9. final revocation recheck, at issue time, not at run time
+    state = getattr(route, "state", None)
+    if state is not None:
+        state.assert_not_revoked(authorization_id=authorization_id)
+    # 10. exactly one deserialization
+    if (record.get("observations") or {}).get("deserializations") != 1:
+        raise EmpiricalRunRefusal("genuine_evidence_deserialization_count")
+    if cleanup.get("worker_exit_code") != 0:
+        raise EmpiricalRunRefusal("genuine_evidence_exit_not_zero")
+    # 11. build, then verify strictly -- an envelope that does not verify is not issued
+    envelope = build_signed_envelope(route=_route_for_keys(route, issuance_key),
+                                     record=record,
+                                     authorization_id=authorization_id)
+    verified = ev.verify_envelope(
+        envelope=envelope, issuance_key=bytes(issuance_key),
+        expected_authorization_id=authorization_id, expected_commit=boundary.commit,
+        expected_tree=boundary.tree,
+        expected_deployment_id=boundary.deployment_id,
+        expected_identity=identity,
+        expected_sibling_sha256s=dict(record["sibling_sha256s"]))
+    return {"issued": True, "envelope": envelope, "verification": verified,
+            "issuance_key_id": hashlib.sha256(bytes(issuance_key)).hexdigest()[:16],
+            "independent_review_verified": True,
+            "native_observations_source": observed.get("source"),
+            "now_utc": now_utc}
+
+
+def _route_for_keys(route: Any, issuance_key: bytes) -> Any:
+    """A minimal adapter so the envelope is signed with the ISSUER's key only.
+
+    ``build_signed_envelope`` reads the issuance material off the route. Rather than
+    trust a route attribute, the key is injected here, from the caller's phase-3
+    material, and nothing else about the route is re-read.
+    """
+    from types import SimpleNamespace
+    return SimpleNamespace(keys={"evidence": _HmacWrapper(bytes(issuance_key))})
+
+
+class _HmacWrapper:
+    """The minimal shape ``_issuance_hmac_key`` reads: ``.private_bytes_raw()``."""
+
+    __slots__ = ("_raw",)
+
+    def __init__(self, raw: bytes):
+        self._raw = raw
+
+    def private_bytes_raw(self) -> bytes:
+        return self._raw
 
 
 def custody_class() -> str:

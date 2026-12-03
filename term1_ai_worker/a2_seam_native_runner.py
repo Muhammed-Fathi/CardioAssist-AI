@@ -63,8 +63,30 @@ WORKER_STAGE_SUBDIR_NAME = "worker_stage"
 A2_SOURCE_DIR = "candidate_source"
 A2_ENTRY_NAME = "a2_seam_native_runner.py"
 A2_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_ENTRY_NAME}"
+#: v1 is the accepted fabricated transport contract, byte for byte. v2 adds the
+#: empirical document set and is used ONLY for the contemporary empirical lane, so the
+#: accepted synthetic contract is neither widened nor reinterpreted.
 SPEC_SCHEMA = "term1.a2.native-worker-spec/v1"
+SPEC_SCHEMA_EMPIRICAL = "term1.a2.native-worker-spec/v2"
 SPEC_MAX_BYTES = 192 * 1024 * 1024
+
+#: The empirical trust anchors that may cross into the worker. PUBLIC material and
+#: signed documents only: no producer HMAC key, no execution private key, no reviewer
+#: private key, no evidence-issuance secret. Enforced by :func:`_empirical_anchors`
+#: on the way out AND on the way in, so a hand-built spec cannot smuggle a secret.
+EMPIRICAL_ANCHOR_PUBLIC_FIELDS = (
+    "execution_authorization_public", "evidence_issuance_public", "review_public",
+    "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
+    # F03: the digest of the INDEPENDENTLY established anchor commitment. Public by
+    # construction -- it carries no capability -- and REQUIRED, so a spec can never
+    # make the worker trust bare public keys.
+    "anchor_commitment_sha256")
+EMPIRICAL_ANCHOR_DOCUMENT_FIELDS = (
+    "empirical_policy", "empirical_authorization", "empirical_registry")
+#: Field names that would make a spec a key-transport rather than a document transport.
+EMPIRICAL_ANCHOR_SECRET_MARKERS = (
+    "private", "secret", "hmac_key", "signing_key", "producer_hmac", "password",
+    "key_bytes")
 PINNED_PYTHON = "3.12.9"
 PINNED_RUNTIME = {"python": "3.12.9", "numpy": "1.26.4", "scipy": "1.15.3",
                   "scikit_learn": "1.6.1", "joblib": "1.4.2",
@@ -209,15 +231,76 @@ def _unb64(text: str) -> bytes:
     return base64.b64decode(text.encode("ascii"), validate=True)
 
 
-def serialize_spec(spec: Mapping) -> bytes:
-    """Serialize the worker spec with EVERY byte value encoded (N02).
+def _empirical_anchors(anchors: Mapping) -> dict:
+    """The empirical transport block, validated as PUBLIC + DOCUMENT only (F02).
 
-    The previous revision left raw ``bytes`` in ``execution_authorization`` and
-    never encoded the public key, so ``json.dumps`` could not complete. Every byte
-    field is base64-encoded here and the result is size-bounded and strict.
+    Three separate obligations, checked on both the encode and the decode side:
+
+    * every required public field is present and is plain JSON data;
+    * every required signed document is present and is plain JSON data;
+    * NOTHING secret crosses: no private key, no producer HMAC key, no issuance
+      secret. A field name that looks like a secret is refused outright rather than
+      silently dropped, because a silent drop would hide the defect.
     """
+    if not isinstance(anchors, Mapping):
+        raise NativeRunnerRefusal("spec_empirical_anchors_malformed")
+    # secret fields FIRST: the diagnosis must name the capability leak, not the
+    # bookkeeping consequence of it
+    for name in anchors:
+        lowered = str(name).lower()
+        for marker in EMPIRICAL_ANCHOR_SECRET_MARKERS:
+            if marker in lowered:
+                raise NativeRunnerRefusal("spec_empirical_secret_field", name)
+    expected = set(EMPIRICAL_ANCHOR_PUBLIC_FIELDS) | set(
+        EMPIRICAL_ANCHOR_DOCUMENT_FIELDS)
+    missing = [name for name in (*EMPIRICAL_ANCHOR_PUBLIC_FIELDS,
+                                 *EMPIRICAL_ANCHOR_DOCUMENT_FIELDS)
+               if name not in anchors]
+    if missing:
+        raise NativeRunnerRefusal("spec_empirical_fields_missing",
+                                  ",".join(sorted(missing)))
+    if set(anchors) != expected:
+        # CLOSED set: an unexpected field is refused, never carried. A permissive
+        # block would let a future field arrive without a contract decision.
+        raise NativeRunnerRefusal("spec_empirical_anchors_not_closed",
+                                  ",".join(sorted(set(anchors) - expected)))
+    block: dict = {}
+    for name in EMPIRICAL_ANCHOR_PUBLIC_FIELDS:
+        value = anchors[name]
+        if isinstance(value, (bytes, bytearray)):
+            block[name] = _b64(bytes(value))
+            continue
+        if not isinstance(value, (str, bool, int)):
+            raise NativeRunnerRefusal("spec_empirical_field_type", name)
+        block[name] = value
+    commitment = block.get("anchor_commitment_sha256")
+    if not isinstance(commitment, str) or not _SHA256_RE.fullmatch(commitment):
+        raise NativeRunnerRefusal("spec_empirical_commitment_malformed")
+    for name in EMPIRICAL_ANCHOR_DOCUMENT_FIELDS:
+        document = anchors[name]
+        if not isinstance(document, Mapping):
+            raise NativeRunnerRefusal("spec_empirical_document_malformed", name)
+        try:
+            block[name] = json.loads(json.dumps(document, sort_keys=True,
+                                                allow_nan=False))
+        except (TypeError, ValueError):
+            # a document carrying a non-JSON value is not a transportable document
+            raise NativeRunnerRefusal("spec_empirical_document_malformed",
+                                      name) from None
+    return block
+
+
+def serialize_spec(spec: Mapping) -> bytes:
+    """Serialize the worker spec with EVERY byte value encoded (N02/F02).
+
+    The accepted v1 payload is produced EXACTLY as before when the spec carries no
+    empirical block, so the accepted fabricated contract is unchanged. A spec that
+    carries ``empirical_anchors`` is emitted as v2 with one additional closed block;
+    nothing else in the document moves.
+    """
+    empirical = spec.get("empirical_anchors")
     payload = {
-        "schema_version": SPEC_SCHEMA,
+        "schema_version": (SPEC_SCHEMA if empirical is None else SPEC_SCHEMA_EMPIRICAL),
         "captured": {name: _b64(data) for name, data in spec["captured"].items()},
         "bundle_dir_name": spec["bundle_dir_name"],
         "lane": spec["lane"],
@@ -239,6 +322,8 @@ def serialize_spec(spec: Mapping) -> bytes:
         "candidate_source_sha256": spec["candidate_source_sha256"],
         "candidate_source_sha256s": dict(spec["candidate_source_sha256s"]),
     }
+    if empirical is not None:
+        payload["empirical_anchors"] = _empirical_anchors(empirical)
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
                          allow_nan=False).encode("utf-8")
     if len(encoded) > SPEC_MAX_BYTES:
@@ -254,16 +339,27 @@ def deserialize_spec(raw: bytes) -> dict:
         doc = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeError):
         raise NativeRunnerRefusal("spec_malformed") from None
-    if type(doc) is not dict or doc.get("schema_version") != SPEC_SCHEMA:
+    if type(doc) is not dict:
         raise NativeRunnerRefusal("spec_malformed")
+    schema = doc.get("schema_version")
+    if schema not in (SPEC_SCHEMA, SPEC_SCHEMA_EMPIRICAL):
+        raise NativeRunnerRefusal("spec_schema_unknown")
     expected_keys = {"schema_version", "captured", "bundle_dir_name", "lane",
                      "custody", "grant", "trust_anchors", "reservation_proof",
                      "reservation_binding",
                      "now_utc", "high_water", "expected_commit", "expected_tree",
                      "expected_deployment_id", "scientific",
                      "candidate_source_sha256", "candidate_source_sha256s"}
+    # v1 and v2 differ by exactly one closed block, and the schema name must agree
+    # with whether that block is present: a v1 document carrying empirical fields, or
+    # a v2 document missing them, is malformed rather than "close enough".
+    if schema == SPEC_SCHEMA_EMPIRICAL:
+        expected_keys = expected_keys | {"empirical_anchors"}
     if set(doc) != expected_keys:
-        raise NativeRunnerRefusal("spec_malformed")
+        # the schema and the payload must agree; the diagnosis names which side broke
+        raise NativeRunnerRefusal(
+            "spec_schema_payload_mismatch",
+            "empirical_anchors" if schema == SPEC_SCHEMA_EMPIRICAL else "v1")
     try:
         captured = {name: _unb64(value) for name, value in doc["captured"].items()}
         anchors = {"execution_authorization": _unb64(
@@ -273,7 +369,58 @@ def deserialize_spec(raw: bytes) -> dict:
         raise NativeRunnerRefusal("spec_malformed") from None
     if any(type(v) is not bytes for v in captured.values()):
         raise NativeRunnerRefusal("spec_malformed")
-    return {**doc, "captured": captured, "trust_anchors": anchors}
+    restored = {**doc, "captured": captured, "trust_anchors": anchors}
+    if schema == SPEC_SCHEMA_EMPIRICAL:
+        # F02: the empirical documents and public fields are restored EXACTLY, and the
+        # same secret-field refusal is applied on the way in as on the way out, so a
+        # hand-crafted spec cannot introduce key material the encoder would reject.
+        empirical = doc["empirical_anchors"]
+        if not isinstance(empirical, dict):
+            raise NativeRunnerRefusal("spec_malformed")
+        expected_empirical = set(EMPIRICAL_ANCHOR_PUBLIC_FIELDS) | set(
+            EMPIRICAL_ANCHOR_DOCUMENT_FIELDS)
+        if set(empirical) != expected_empirical:
+            raise NativeRunnerRefusal("spec_empirical_fields_missing",
+                                      ",".join(sorted(set(empirical)
+                                                      ^ expected_empirical)))
+        restored["empirical_anchors"] = _empirical_anchors_decode(empirical)
+    return restored
+
+
+def _empirical_anchors_decode(block: Mapping) -> dict:
+    """Inverse of :func:`_empirical_anchors`, with the same refusals."""
+    for name in block:
+        lowered = str(name).lower()
+        for marker in EMPIRICAL_ANCHOR_SECRET_MARKERS:
+            if marker in lowered:
+                raise NativeRunnerRefusal("spec_empirical_secret_field", name)
+    decoded: dict = {}
+    for name in EMPIRICAL_ANCHOR_PUBLIC_FIELDS:
+        value = block[name]
+        if type(value) is str:
+            # the three public keys travel base64-encoded; the identifiers do not,
+            # and are told apart by whether the field is one of the key fields
+            if name.endswith("_public"):
+                try:
+                    decoded[name] = _unb64(value)
+                except (ValueError, TypeError):
+                    raise NativeRunnerRefusal("spec_empirical_key_malformed",
+                                              name) from None
+                if len(decoded[name]) != 32:
+                    raise NativeRunnerRefusal("spec_empirical_key_malformed", name)
+                continue
+            decoded[name] = value
+            continue
+        if type(value) in (bool, int):
+            decoded[name] = value
+            continue
+        raise NativeRunnerRefusal("spec_empirical_field_type", name)
+    for name in EMPIRICAL_ANCHOR_DOCUMENT_FIELDS:
+        document = block[name]
+        if not isinstance(document, dict):
+            raise NativeRunnerRefusal("spec_empirical_document_malformed", name)
+        decoded[name] = document
+    return decoded
 
 
 # --------------------------------------------------------------------------- #
@@ -287,6 +434,7 @@ def _bounded_error_detail(error: BaseException, limit: int = 600) -> str:
 
 #: A dotted module name that is safe to echo back to the custodian: identifier
 #: characters and dots only, bounded, and never a path.
+_SHA256_RE: Final = re.compile(r"[0-9a-f]{64}\Z")
 _MODULE_NAME_RE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,119}$")
 
 #: ``cannot import name 'X' from 'Y' [optional (path)]`` -- ANCHORED, so an arbitrary
@@ -660,11 +808,16 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
         # imported ONLY after the staged tree is on sys.path and authenticated
         from term1_ai_worker import a2_seam_worker as worker
         _require_bounded_inventory(brief_doc["captured"])
+        # F02: the empirical documents and public anchors, restored EXACTLY by the
+        # spec decoder, are merged into the worker's anchors. The worker still
+        # verifies every signature itself -- this only transports the documents.
+        anchors = dict(brief_doc["trust_anchors"])
+        anchors.update(brief_doc.get("empirical_anchors") or {})
         brief = worker.WorkerBrief(
             captured=brief_doc["captured"],
             bundle_dir_name=brief_doc["bundle_dir_name"],
             lane=brief_doc["lane"], custody=brief_doc["custody"],
-            grant=brief_doc["grant"], trust_anchors=brief_doc["trust_anchors"],
+            grant=brief_doc["grant"], trust_anchors=anchors,
             reservation_proof=brief_doc["reservation_proof"],
             reservation_binding=brief_doc["reservation_binding"],
             now_utc=brief_doc["now_utc"], high_water=brief_doc["high_water"],
@@ -672,6 +825,17 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
             expected_tree=brief_doc["expected_tree"],
             expected_deployment_id=brief_doc["expected_deployment_id"],
             scientific=brief_doc["scientific"])
+        if brief_doc.get("empirical_anchors") is not None:
+            # F02/F03: the transported anchor commitment must AGREE with the spec's
+            # own code/deployment identity. Two disagreeing statements of the same
+            # fact are a refusal, never a precedence rule.
+            empirical = brief_doc["empirical_anchors"]
+            for spec_field, anchor_field in (
+                    ("expected_commit", "commit"), ("expected_tree", "tree"),
+                    ("expected_deployment_id", "deployment_id")):
+                if brief_doc[spec_field] != empirical[anchor_field]:
+                    raise NativeRunnerRefusal(
+                        "spec_empirical_identity_conflict", spec_field)
         worker_result = worker.run_worker(brief)
         report = {"status": "OK",
                   "report": {**worker_result, "worker_pid": pid,
@@ -826,6 +990,205 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
 
     _launcher.a2_evidence = observed          # type: ignore[attr-defined]
     return _launcher
+
+
+# --------------------------------------------------------------------------- #
+# F01/F04: the EMPIRICAL leg through the ACCEPTED native session
+# --------------------------------------------------------------------------- #
+
+def build_empirical_launcher(*, accepted_launcher: Any, python_exe: Path,
+                            spec_bytes: bytes, report_path: Path,
+                            runner: Any = None,
+                            stage_dir_name: str = A2_STAGE_DIR_NAME) -> Any:
+    """The accepted launcher, marked as an EMPIRICAL leg. No second staging path.
+
+    The session lifecycle, the staging directory, the DACL, the pinned handles, the
+    Job Object, the protected ``worker_io`` report transport and the cleanup are all
+    the accepted ones. What this wrapper adds is bookkeeping only: it records that the
+    leg it launched was the empirical one, so the consumer can require the empirical
+    classification without guessing from the lane.
+
+    It delegates to :func:`build_a2_launcher`, so there is exactly one implementation.
+    """
+    inner = build_a2_launcher(accepted_launcher=accepted_launcher,
+                              python_exe=python_exe, spec_bytes=spec_bytes,
+                              report_path=report_path, runner=runner,
+                              stage_dir_name=stage_dir_name)
+
+    def _launcher(py_exe: Path, probe_script: Path, spec_file: Path,
+                  probe_report: Path):
+        # the accepted launcher runs the probe and then the A2 leg; nothing here
+        # alters what it does or what it observes
+        return inner(py_exe, probe_script, spec_file, probe_report)
+
+    return _launcher
+
+
+def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
+                                 pair: Any, password_buffer: Any,
+                                 spec: Mapping, spec_bytes: bytes,
+                                 candidate_package: Mapping[str, bytes],
+                                 stage_dir_name: str = A2_STAGE_DIR_NAME,
+                                 report_filename: str = A2_REPORT_FILENAME,
+                                 workflow_id: str = "a2_seam_empirical_native"
+                                 ) -> dict:
+    """Run ONE empirical worker leg inside the accepted protected session (F01).
+
+    This is the only way an empirical verification may execute for real. It shares
+    every mechanism with the accepted fabricated native leg::
+
+        launcher  -> build_empirical_launcher -> build_a2_launcher -> accepted launcher
+        session   -> staging.execute_protected_stage_session  (unchanged)
+        program   -> worker_entry (unchanged), executing worker.run_worker (unchanged)
+
+    The empirical documents travel inside the v2 spec, and the worker authenticates
+    them itself. Nothing here is a second Windows staging implementation.
+    """
+    tokens = verify_identities(pair, password_buffer)
+    try:
+        launcher = build_empirical_launcher(
+            accepted_launcher=_accepted_launcher(pair=pair,
+                                                 password_buffer=password_buffer),
+            python_exe=tokens.worker_python, spec_bytes=spec_bytes,
+            report_path=Path(report_filename),
+            runner=_contained_runner(pair=pair, password_buffer=password_buffer),
+            stage_dir_name=stage_dir_name)
+        session = staging.execute_protected_stage_session(
+            workspace_parent=Path(workspace_parent),
+            stage_dir_name=stage_dir_name,
+            fixture_files={A2_SPEC_FILENAME: spec_bytes},
+            worker_launcher=launcher, custodian_token=tokens.custodian,
+            worker_token_snapshot=tokens.worker,
+            worker_primary_token_handle=tokens.worker_handle,
+            worker_python_exe=tokens.worker_python, workflow_id=workflow_id,
+            untrusted_report_validator=_a2_report_validator,
+            nested_stage_fixtures=dict(candidate_package))
+        containment = dict(launcher.a2_evidence)
+        _require_a2_containment(
+            containment=_containment_object(containment),
+            returncode=containment.get("exit_code"),
+            report_present=containment.get("report_present"),
+            report_bytes=session.get("caller_program_report_raw"))
+        return {"session": session, "containment": containment,
+                "tokens_report": tokens.report(), "launcher": launcher}
+    finally:
+        release_tokens(tokens)
+
+
+def _staging_module() -> Any:
+    """The accepted staging module, imported lazily.
+
+    It imports Windows-only facilities at module scope, so it must not be imported at
+    load time on a host that cannot run the route -- a refusal must come from an
+    explicit check, not from an ImportError during a dry run.
+    """
+    from term1_ai_worker import windows_protected_staging as staging
+    return staging
+
+
+def _containment_object(published: Mapping) -> Any:
+    """Rebuild the accepted containment result from its transported fields.
+
+    The launcher publishes plain fields; the consumer re-applies the ACCEPTED
+    ``_require_a2_containment`` rule to exactly those fields, so the enforcement is
+    the same code that guards the fabricated leg.
+    """
+    from types import SimpleNamespace
+    return SimpleNamespace(**{name: published.get(name)
+                              for name in (*CONTAINMENT_EVIDENCE_KEYS,
+                                           *CONTAINMENT_OPTIONAL_KEYS)})
+
+
+def native_observations_from_session(*, session: Mapping,
+                                     containment: Mapping) -> dict:
+    """F04: the native observations, taken ONLY from real native results.
+
+    Every value here comes from the accepted session or from the accepted
+    ``ProcessContainmentResult``. Nothing is derived from a platform string, a custody
+    label, a worker's self-report of success, or a ``status == EXECUTED``.
+    """
+    resources = dict(session.get("resource_and_cleanup") or {})
+    worker_exec = dict(session.get("worker_execution") or {})
+    exit_code = worker_exec.get("exit_code")
+    # The session publishes the same facts the containment result carries. Two
+    # disagreeing observations of one fact are a CONFLICT, not a precedence rule:
+    # the later source must never silently win.
+    conflict = []
+
+    def _observed(field: str) -> Any:
+        """One fact, observed twice. Both copies must agree; absence stays absent.
+
+        The session's ``resource_and_cleanup`` block is the measurement taken during
+        the staged lifecycle, and the containment result is the process-level result
+        it was built from. Reading either alone would let a consumer accept a value
+        that the other contradicts, so a disagreement is a refusal.
+        """
+        here = resources.get(field)
+        there = containment.get(field)
+        if here is not None and there is not None and here != there:
+            conflict.append(field)
+        return here if here is not None else there
+    return {
+        "source": "accepted_native_session",
+        # process identity
+        "worker_pid": containment.get("worker_pid"),
+        "worker_creation_filetime": containment.get("worker_creation_filetime"),
+        # the actual integer exit code of the launched process
+        "exit_code": exit_code,
+        "exit_code_is_int": type(exit_code) is int,
+        # containment, observed at create/resume/close
+        "created_suspended": containment.get("created_suspended"),
+        "job_bound_before_resume": containment.get("job_bound_before_resume"),
+        "job_kill_on_close_configured": _observed("job_kill_on_close_configured"),
+        "job_kill_on_close_folded_into_job_bound": containment.get(
+            "job_kill_on_close_folded_into_job_bound"),
+        "descendants_terminated_verified": containment.get(
+            "descendants_terminated_verified"),
+        "total_job_processes_observed": containment.get(
+            "total_job_processes_observed"),
+        "active_job_processes_remaining": _observed(
+            "active_job_processes_remaining"),
+        # handles and disposal, from the session's own measurements
+        "open_handles_remaining": resources.get("open_handles_remaining"),
+        "run_root_removed_verified": resources.get("run_root_removed_verified"),
+        "cleanup_ok": resources.get("cleanup_ok"),
+        # the report arrived through the protected worker_io transport
+        "report_transport_source": "protected_worker_io",
+        "report_bytes_present": type(
+            session.get("caller_program_report_raw")) is bytes,
+        "observation_conflicts": conflict,
+    }
+
+
+def require_native_observations(observed: Mapping[str, Any]) -> None:
+    """F04: refuse any genuine-eligible path whose native observations are absent.
+
+    This is the rule F04 asks for. It is NOT satisfied by a platform string, a
+    caller-supplied custody label, a folded field, or an inferred value: each clause
+    below is an observation the accepted session either made or did not make.
+    """
+    if not isinstance(observed, Mapping):
+        raise NativeRunnerRefusal("native_observations_absent")
+    required_true = ("created_suspended", "job_bound_before_resume",
+                     "descendants_terminated_verified",
+                     "run_root_removed_verified",
+                     "report_bytes_present")
+    missing = [name for name in required_true if observed.get(name) is not True]
+    if observed.get("exit_code_is_int") is not True or observed.get("exit_code") != 0:
+        missing.append("exit_code")
+    if observed.get("active_job_processes_remaining") != 0:
+        missing.append("active_job_processes_remaining")
+    if observed.get("open_handles_remaining") != 0:
+        missing.append("open_handles_remaining")
+    if not isinstance(observed.get("worker_pid"), int) or observed.get("worker_pid") <= 0:
+        missing.append("worker_pid")
+    if observed.get("observation_conflicts"):
+        raise NativeRunnerRefusal(
+            "native_observation_conflict",
+            ",".join(sorted(observed["observation_conflicts"])))
+    if missing:
+        raise NativeRunnerRefusal("native_observation_unverified",
+                                  ",".join(sorted(missing)))
 
 
 def _containment_evidence(containment: Any) -> dict:

@@ -1,14 +1,36 @@
-# Term-1 A2 — V10 Empirical Route Implementation and Owner-Local Runbook
+# Term-1 A2 — V11 Native Empirical Integration and Owner-Local Runbook
 
 **Date:** 2026-12-02
 **Branch:** `arena/b7a7d9ec-cardioassist-ai`
-**Base:** `8897855ac7b8d5b27053498b6d2bb948f3c93d43` (V9, tree `60fa27eb…`)
-**Supersedes the preparation-only status of:** `TERM1_A2_EMPIRICAL_CANDIDATE_READINESS_20261203.md`
+**Base:** `abdda14705d36ce648d1bdca2f6a39cca5376bc4` (V10, tree `1cc00604…`)
+**Supersedes:** §8 of the V10 packet, whose key-provisioning instruction was wrong (F06)
 
 This packet reports an **executable implementation** and its **executed technical
 verification**. It does not report a genuine run, a native Windows observation, a
 provisioned authority, or issued genuine evidence. Those remain absent, and the
 sections below say exactly where they stop and why.
+
+## 0. V11 — what Central asked for, and what changed
+
+Central's V10 disposition was `V10_TECHNICAL_IMPLEMENTATION=ACCEPTED_BOUNDED` with
+`NATIVE_EMPIRICAL_INTEGRATION=INCOMPLETE`, and — the operative sentence — **Central
+does not accept that every remaining blocker is operational rather than engineering.**
+Six engineering findings were named. All six are now closed in code; none was closed
+by documentation.
+
+| Finding | Was | Now |
+| --- | --- | --- |
+| **F01** actual isolated execution | `run_worker_leg` called `worker.run_worker(brief)` **in-process**; no staging, logon, Job Object or protected report transport | The empirical leg runs through the **accepted** `execute_protected_stage_session` via `build_empirical_launcher → build_a2_launcher → the accepted launcher`. There is **no second staging implementation**. The in-process path is retained but mechanically labelled `IN_PROCESS_TECHNICAL_ONLY` and cannot produce a genuine-eligible observation set. |
+| **F02** spec transport | only `execution_authorization` + `scratch_root` crossed | **v2 spec** (`term1.a2.native-worker-spec/v2`) carries the signed policy, signed registry entry, signed execution authorization, the three public anchors **and** the anchor commitment. `v1` is byte-identical (17 keys) when no empirical block is present. Secrets — producer HMAC key, private authorization key, reviewer key, issuance secret — are **refused by name** on both encode and decode. |
+| **F03** operational trust | `provision_boundary(test_only=False)` took caller-supplied material; a runbook line set a module global | New `term1_ai_worker/empirical_authority.py`: protected anchor **store** + a separate **commitment** file, native access-policy verification, exact target identity, verified owner/reviewer roles, and a worker-side check that re-derives the commitment. An operational boundary **cannot be constructed** without a commitment, and the worker trusts the commitment rather than the keys in the spec. |
+| **F04** native observations | `processes_left=0` was derived from `root_removed and sys.platform == "win32"`; exit code from in-process success | Observations come from the accepted session's `resource_and_cleanup` / `worker_execution` and the accepted `ProcessContainmentResult`; `native_observations_from_session` + `require_native_observations` refuse on any missing value, non-integer exit code, non-zero job count/handles, or a fact the session and containment disagree about. The inferred zeros are **gone**, on every platform. |
+| **F05** genuine issuance | unconditional refusing stub; runner signed its own review | Real `review_completed_run` (reviewer's key) and `issue_genuine_evidence` (issuer's key) are **separate phases** with separate authority; the execution phase holds no reviewer key and produces no envelope. Issuance is complete behind the operational gate and refuses before it. `register_verified_operational_root` accepts only a loader-verified `OperationalAuthority`, never a bare digest. |
+| **F06** runbook | "generate four Ed25519 key pairs" | Corrected: the producer HMAC key **already exists and must not be regenerated**; four roles ≠ four identical algorithms; the per-role algorithm and custody are tabulated, and the owner is never told to patch a global. |
+
+**What is still absent, and is genuinely operational:** no operational key material
+exists in this tree, `OPERATIONAL_BOUNDARY` is `None`, and the anchor loader refuses
+off Windows by construction. `REAL_A2=NOT_RUN`, `GENUINE_AUTHORITY_PROVISIONING=NOT_AUTHORIZED`,
+`GENUINE_EVIDENCE_ISSUANCE=NOT_AUTHORIZED`.
 
 ---
 
@@ -45,7 +67,7 @@ still refuses the owner's artifact** because no operational authority exists.
 
 ---
 
-## 3. F01–F04 closure evidence
+## 3. V10 F01–F04 closure evidence (retained; V11 additions in §0 and §4.0)
 
 ### F01 — policy validation (was `all(RATIFIED_POLICY.values())`)
 
@@ -101,7 +123,37 @@ empirical lane and the synthetic lane share one execution path and one token typ
 
 ---
 
-## 4. Executed technical verification
+## 4. Executed technical verification (V11 re-run)
+
+**Harness:** `CARDIOASSIST_A2_ENGINEERING_HARNESS=1 <runtime> -m term1_ai_worker.empirical_technical_harness --report PATH`
+→ **46/46 controls pass, exit 0**, `OFF_PIN_TECHNICAL_ONLY`, `claim=TECHNICAL_ONLY_FABRICATED`.
+The 45 V10 controls are retained and the F05 phase-separation control is added
+(`technical_record_refused_by_genuine_review_phase`). `cleanup_verified=false` with
+`processes_left`/`buffers_released` unobserved is preserved: the harness still refuses
+to claim a native containment observation on a host that cannot make one.
+
+**Tests:** `tests/experiments/test_term1_a2_empirical_native_integration.py` — 43 new
+tests, all passing. Full `tests/experiments/` run: **1932 passed, 20 skipped**, with
+8 failures and 10 collection errors that reproduce **identically at the base commit
+with the V11 changes stashed** (off-pin numpy/scipy on the host and a missing `alembic`
+package) — not caused by this work.
+
+### 4.0 Two defects the V11 tests found in the V11 code
+
+Recorded because they are the reason the tests exist, and because both would have
+produced a confident, wrong PASS on the owner's machine:
+
+1. **The anchor commitment could never match.** The loader hashed the store as it reads
+   it (base64 text); the worker hashed the keys as it receives them (raw bytes). An
+   honest commitment would have been refused as a forgery on first real use. Fixed by
+   one canonical form (`canonical_store` / `_normalise_key`) used by both sides.
+2. **A relaxed fact preference.** `native_observations_from_session` read the job
+   process count and kill-on-close flag from the containment result only, so a session
+   block that said `1` while containment said `0` was silently ignored. Now one fact
+   observed in two places must **agree**; a disagreement refuses
+   `native_observation_conflict`, and silence from *both* sources refuses too.
+
+
 
 Command:
 
@@ -178,8 +230,10 @@ evidence domain is the fabricated one with `technical_only: True`.
 
 | Suite | Result |
 | --- | --- |
-| `test_term1_a2_empirical_implementation.py` (new, V10) | **40 passed** |
+| `test_term1_a2_empirical_native_integration.py` (new, V11: F01–F06) | **43 passed** |
+| `test_term1_a2_empirical_implementation.py` (V10; 3 tests updated for V11 phase separation and the commitment requirement) | **41 passed** |
 | `test_term1_a2_empirical_candidate.py` (V9, updated to the implemented API) | **12 passed** |
+| full `tests/experiments/` (excl. the `alembic`-dependent module) | **1932 passed, 20 skipped, 8 failed, 10 errors — all pre-existing at base** |
 | `test_term1_a2_seam_single_path.py`, `test_term1_a2_seam_connected.py`, `test_term1_a2_native_runner_interface.py`, `test_term1_conditional_historical.py` | **287 passed** |
 | `test_term1_windows_protected_staging.py`, `test_term1_empirical_compatibility.py`, `test_term1_a2_admission_candidate.py` | **195 passed, 5 skipped** |
 | `test_ai_diagnostic_scope.py`, `test_ai_diagnostic_inference.py`, `test_ai_diagnostic_activation_feasibility.py`, `test_ai_cli.py` | **200 passed** |
@@ -212,6 +266,13 @@ redesign and any movement of scientific code into the worker.
 
 ## 7. Exact operational blockers (closed, by design)
 
+> **V11 note.** F01–F06 were engineering gaps and are closed in code above. What
+> remains below is the operational set — and the runbook in §8/§8A is now the only
+> route to it. Note that the loader **refuses off Windows by construction**
+> (`operational_authority_requires_native_host`), so genuine authority cannot be
+> established in Arena even accidentally.
+
+
 1. **No genuine execution-authorization key.** `OPERATIONAL_BOUNDARY is None`;
    `provision_genuine_authority` refuses.
 2. **No genuine evidence-issuance key.**
@@ -223,7 +284,7 @@ redesign and any movement of scientific code into the worker.
 6. **No signed eligibility registry entry** for the original artifact.
 7. **Reference disposition undetermined** by the owner (`NOT_AVAILABLE` vs
    `AUTHENTICATED_MATCH`).
-8. **No native Windows session executed** for this route.
+16. **No native Windows session executed** for this route.
 
 Every one of these is an **owner-local provisioning step**, not missing engineering.
 
@@ -244,54 +305,92 @@ stays on the owner's machine.
 3. Confirm the artifact directory, its manifest digest and its six sibling digests are
    the ones recorded in §"Original artifact identity" below.
 
-### Phase 1 — offline authority provisioning (four separate roles)
+### Phase 1 — offline authority provisioning (four separate roles, four algorithms)
 
-4. Generate **four independent** Ed25519 key pairs, in four separately protected
-   locations, with four separate custody arrangements:
-   * producer HMAC key (the bundle producer's, already existing — do **not** regenerate);
-   * execution-authorization key;
-   * evidence-issuance key;
-   * independent-review key.
-   The route refuses if any two share material, so generate them separately on purpose.
+> **Corrected in V11 (F06).** V10 said "generate four Ed25519 key pairs". That was
+> wrong twice over. There are four **trust roles**, but they are not four identical
+> keys, and one of them is not a key you generate at all.
+
+4. Establish the four role keys. Roles are separate because a shared key couples two
+   failure domains; the **algorithms differ**, and each is chosen for what the role has
+   to do:
+
+   | Role | Material | Algorithm | Why that algorithm | Action |
+   |---|---|---|---|---|
+   | **Producer** | bundle-producer authentication key | HMAC-SHA256 | the accepted producer already signs the bundle manifest with it; it is an authentication key, not an identity key | **already exists — do NOT regenerate, do NOT replace** |
+   | **Execution authorization** | private/public | Ed25519 | signs a small, offline, single-use authorization record; needs a deterministic, compact signature | generate offline, key in owner custody |
+   | **Evidence issuance** | private/public | Ed25519 | signs the final envelope; separate from the execution role so an execution compromise cannot issue | generate offline, key in **issuance** custody (not the owner's login session) |
+   | **Independent review** | private/public | Ed25519 | signs the review record over a completed run; must be custodied by the **reviewer**, on a different machine | generated by the reviewer, never by the owner |
+
+   The route refuses if any two roles share key material (`role_digests()`), and the
+   producer key is deliberately **not** one of the three Ed25519 keys: it is the
+   already-existing HMAC key and it never changes. Nothing in this phase requires you
+   to invent a fourth key to match a slogan.
+
 5. Register the three **public** halves (execution authorization, evidence issuance,
-   review) in the protected owner-local public-anchor store. The private halves never
-   leave their custody locations.
-6. Provision the operational boundary with real material
-   (`empirical_candidate.provision_boundary(..., test_only=False)`), and only then set
-   `OPERATIONAL_BOUNDARY`. This is the single act that makes the production entry
-   reachable, and it must be done by the owner, offline, after review.
-7. Prepare the protected consumption-state directory and the revocation list, and give
-   the reviewer their own independent procedure document.
+   review) in the protected owner-local **anchor store**
+   (`operational_anchor_store.json`) under the operational authority root. The private
+   halves never leave their custody locations. The three public keys are the *material*;
+   they are not, by themselves, authority (step 6).
+
+6. **Establish the independent anchor commitment** — this is the step V10 lacked.
+   Compute `sha256(canonical(anchor_store))` and write it, together with the exact
+   target artifact identity, the owner identity and the reviewer identity, into a
+   **separate** protected file `operational_anchor_commitment.json` with
+   `domain = "OPERATIONAL"`. The commitment is the independent statement; the keys are
+   not. From this point the loader verifies both files against each other, and a store
+   that does not hash to the commitment is refused whatever its keys look like.
+
+7. **Load and verify** with `empirical_authority.load_operational_authority(root=...)`.
+   That call performs, in order: native access-policy verification of both files (only
+   the custodian SID may hold access), the operational-domain check, the commitment
+   digest comparison, the exact target-identity comparison, owner/reviewer separation
+   and the three-role key-separation check. **It returns the verified authority.**
+   There is no flag to set and no module global to assign: the production entry asks
+   `operational_boundary()` and refuses until a loader-verified boundary exists. If you
+   find yourself editing source or assigning `OPERATIONAL_BOUNDARY`, stop — that is not
+   provisioning, and it establishes nothing.
+
+16. Build the boundary from the verified authority with
+   `empirical_authority.load_boundary_with_producer_key(...)`. The only value you pass
+   from your own custody is the existing producer HMAC key; everything that decides
+   *permission* comes from the verified store.
+
+15. Prepare the protected consumption-state directory and the revocation list, and give
+   the reviewer their own independent procedure document. State the threat model as
+   this tree states it: the commitment is **anti-substitution, not anti-compromise**,
+   there is no remote freshness feed, and a full system restore can resurrect a
+   consumed authorization.
 
 ### Phase 2 — policy and eligibility determination
 
-8. Decide the reference disposition (D6). If a reference digest is available and
+16. Decide the reference disposition (D6). If a reference digest is available and
    authenticated, use `AUTHENTICATED_MATCH` with that digest; otherwise use
    `NOT_AVAILABLE` **with a null digest**. Do not fabricate a reference to satisfy a
    schema.
-9. Write the policy document with explicit UTC `not_before_utc` / `expires_at_utc` no
+15. Write the policy document with explicit UTC `not_before_utc` / `expires_at_utc` no
    more than 24 hours apart, `owner_id != reviewer_id`, the review anchor digest in
    `review_anchor_sha256`, and `deployment_id` of the session. Sign it with the
    **review** role key.
-10. Have the independent reviewer sign the eligibility registry entry for exactly this
+16. Have the independent reviewer sign the eligibility registry entry for exactly this
     artifact identity, bundle name, manifest digest, source digest, panel contract
     digest, policy digest and code/deployment identity. Sign it with the **review**
     role key.
 
 ### Phase 3 — pre-execution authorization
 
-11. Sign the execution authorization with the **execution-authorization** key. It must
+15. Sign the execution authorization with the **execution-authorization** key. It must
     carry: artifact identity, marker digest, all six sibling digests, commit, tree,
     deployment, owner and reviewer identities, high-water sequence, policy digest,
     empirical route and lane, and the required runtime pins.
-12. Verify the signed grant against the boundary **before** reserving
+16. Verify the signed grant against the boundary **before** reserving
     (`verify_execution_authorization`). A refusal here is the moment to stop.
-13. Confirm the high-water sequence is greater than the recorded state, and that the
+15. Confirm the high-water sequence is greater than the recorded state, and that the
     authorization id is neither consumed, reserved nor revoked.
 
 ### Phase 4 — the single original-artifact verification
 
-14. Run the custodian entry (`authorize_empirical_execution`) with the operational
+16. Run the custodian entry (`authorize_empirical_execution`) with the operational
     boundary, native custody labelled `NATIVE_HANDLE_PINNED`, and the measured runtime.
     It must return a ticket; anything else means stop.
 15. Reserve durably **before** staging any byte. Staging, logging and the worker launch
@@ -344,6 +443,40 @@ historical producer versions, not historical admission — all of which remain
 
 ---
 
+## 8A. Owner-local native verification — the exact N1–N14 procedure
+
+**Not run. Not runnable here.** Every step below requires the owner's Windows host, the
+qualified runtime, and operational material that does not exist in this tree. This
+section is a procedure, and its presence is not evidence that any of it happened.
+
+Run each step in its own PowerShell session on the owner's machine. Steps N1–N4 are
+read-only. **Stop at the first refusal and record the code**; a refusal is a result.
+
+| # | Step | Command / call | Expected |
+| --- | --- | --- | --- |
+| **N1** | Prerequisites, read-only | `& E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe -c "import platform,numpy,scipy,sklearn,joblib,threadpoolctl;print(platform.python_version(),numpy.__version__,scipy.__version__,sklearn.__version__,joblib.__version__,threadpoolctl.__version__)"` | exactly `3.12.9 1.26.4 1.15.3 1.6.1 1.4.2 3.6.0` |
+| **N2** | Code identity, read-only | `git rev-parse HEAD; git write-tree` | the reviewed commit and tree; record both, they go into the policy and the anchor commitment |
+| **N3** | Artifact identity, read-only | `python -m term1_ai_worker.empirical_candidate --print-original-identity` (or the equivalent read of `original_artifact_identity()`) | bundle `cai_real_cleveland_d047_20261027T070610Z_deffa577`, manifest `089f931b…5d4a`, source `a74b7efa…27c8`, contract `c18ad4cd…57b8`, six sibling digests |
+| **N4** | Confirm no accidental authority, read-only | `python -c "from term1_ai_worker import empirical_candidate as c; print(c.genuine_authorities_absent())"` | `{'operational_boundary': True}` — nothing was provisioned by installation |
+| **N5** | Offline key establishment, **authorized act** | §8 Phase 1 steps 4–5: execution-authorization, evidence-issuance and (by the reviewer) review keys; producer HMAC key **read, never regenerated** | four distinct role digests; the producer key unchanged from the accepted bundle |
+| **N6** | Anchor store + independent commitment, **authorized act** | §8 Phase 1 steps 6–7: write `operational_anchor_store.json` and `operational_anchor_commitment.json` under the operational root, then `load_operational_authority(root=...)` | the loader returns a verified `OperationalAuthority`; a mismatched store/commitment pair refuses `operational_anchor_commitment_mismatch` |
+| **N7** | Boundary construction | `load_boundary_with_producer_key(authority=..., producer_hmac_key=<existing>, state_dir=...)` | a boundary with `test_only=False`, `anchor_commitment_sha256` set, and four separated role digests |
+| **N8** | Consumption state and revocation | create the protected state directory; load the revocation list | `reserve`/`complete`/`revoke` work; a second `reserve` of the same authorization refuses `empirical_authorization_already_consumed` |
+| **N9** | Signed policy | `sign_policy` with the review role over the N1/N2/N3 facts, `reference_status` per D6 | `policy_digest()` recorded; `NOT_AVAILABLE` carries a null digest |
+| **N10** | Signed registry entry | `sign_registry_entry` with the review role | verifies against `boundary.review_public`; a foreign-signed entry refuses `empirical_registry_untrusted` |
+| **N11** | Signed execution authorization | `sign_execution_authorization` with the execution role, binding all eleven parts | `verify_execution_authorization` accepts; any changed field refuses with its own code |
+| **N12** | Native controls pre-flight | `native_worker_leg` **dry stage only** is not offered — instead run the custodial pre-flight the accepted V8 harness provides, then confirm `job_kill_on_close_configured`, `created_suspended`, `job_bound_bound_before_resume` are observable | all three observed `True` **before** the origin artifact is touched |
+| **N13** | The single original-artifact execution | `build_operative_spec` → `native_worker_leg` → `handle_native_session` | one deserialization, the accepted battery, `native_observations` complete, `require_native_observations` passes |
+| **N14** | Independent review, then issuance, then verification | the **reviewer** runs `review_completed_run` with their key on their machine; the **issuer** runs `issue_genuine_evidence` with the issuance key; an auditor runs `evidence.verify_envelope` | review verifies against the anchor; envelope verifies strictly; the audit result is recorded with its `record_sha256` |
+
+**Prohibitions that this procedure does not relax:** do not edit source to enable
+authority; do not assign `OPERATIONAL_BOUNDARY`; do not set an environment variable to
+mean "operational"; do not regenerate the producer key; do not run the reviewer's step
+on the owner's machine. If any of those is needed, the answer is that provisioning is
+incomplete, not that the code needs patching.
+
+---
+
 ## 9. Original artifact identity (preserved verbatim)
 
 | Field | Value |
@@ -360,7 +493,7 @@ historical producer versions, not historical admission — all of which remain
 
 ---
 
-## 10. Frozen state at the end of V10
+## 10. Frozen state at the end of V11
 
 ```
 HISTORICAL_ADMISSION=CLOSED
@@ -382,3 +515,21 @@ MERGE=HOLD
 `REAL_A2=NOT_RUN`: the owner's artifact was not accessed, staged, deserialized or
 verified. Every execution in this packet is fabricated and labelled
 `TECHNICAL_ONLY_FABRICATED` / `OFF_PIN_TECHNICAL_ONLY`.
+
+## 11. V11 status, stated in four separate claims
+
+These are four different statements and Central should read them separately. Only the
+first two are claims about this work; the last two are pending, and no amount of
+engineering here changes them.
+
+| Claim | Status | Basis |
+| --- | --- | --- |
+| **Engineering complete (F01–F06)** | **YES** | Every finding is closed by code with a named refusal and a test: accepted-session execution, v2 transport, commitment-based operational trust, real native observations, split issuance phases, corrected runbook. |
+| **Technical verification complete** | **YES, and bounded** | 46/46 harness controls; 43 new V11 tests; 1932 passing across the suite. The quality is `OFF_PIN_TECHNICAL_ONLY` on a simulated-custody host. |
+| **Native verification** | **PENDING** | N1–N14 in §8A have not run. No Windows native observation exists for this route. `REAL_A2=NOT_RUN`. |
+| **Operational authorization** | **PENDING** | No operational key material exists; `OPERATIONAL_BOUNDARY` is `None`; the anchor loader refuses off Windows. |
+
+**No recommendation to provision.** Provisioning should not begin while a deterministic
+engineering gap is open. As of this packet none is known to me — which is the statement
+Central should test, not accept. What remains is: (a) the N1–N14 native procedure, and
+(b) the owner's authorized provisioning, in that order.

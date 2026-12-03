@@ -103,17 +103,75 @@ GENUINE_DOMAIN = "term1.a2.empirical-evidence/v1"
 AUTHORITY_ROOT_FABRICATED = "FABRICATED_TEST_ROOT"
 AUTHORITY_ROOT_GENUINE = "GENUINE_OPERATIONAL_ROOT"
 
-#: Registered genuine authority roots. Empty by construction: the genuine
-#: operational root does not exist in this candidate, so no caller, flag or
-#: environment setting can create one. Provisioning it is a separate, ratified step.
+#: Registered genuine authority roots.
+#:
+#: Still empty by construction — but no longer because the *mechanism* is missing.
+#: A root becomes registered only by presenting an :class:`OperationalAuthority`
+#: that ``empirical_authority.load_operational_authority`` produced, i.e. one whose
+#: anchor store matched an independently established commitment under native
+#: access-policy checks. That loader refuses off Windows and refuses a caller-supplied
+#: commitment, so nothing in this tree can register a root — and on the owner's host
+#: it happens only when the protected files really exist and really match.
+#:
+#: What is NOT available: ``register_genuine_root`` taking a bare digest. A digest is
+#: a string; accepting one would be exactly the caller-created authority F03 removed.
 _GENUINE_ROOTS: frozenset[str] = frozenset()
+
+#: Roots registered through :func:`register_verified_operational_root` -- i.e. from an
+#: object whose anchor commitment was re-derived from its own anchor store. This is a
+#: STRICTLY NARROWER registry than ``_GENUINE_ROOTS``, and genuine issuance requires
+#: THIS one. The distinction is deliberate: ``_GENUINE_ROOTS`` is a plain module global
+#: that a process can monkeypatch, so membership in it is a statement a caller can make
+#: about itself. Membership here can only be created by presenting verified operational
+#: material, and a monkeypatched global is not material.
+_VERIFIED_ROOTS: frozenset[str] = frozenset()
+
+
+def register_verified_operational_root(authority: Any) -> str:
+    """Register a genuine root from a VERIFIED operational authority (F03/F05).
+
+    The argument is an object produced by the operational loader, and its commitment
+    digest is re-derived here from its anchor store rather than read off a field, so a
+    hand-built object with a matching attribute is not enough.
+
+    Refuses:
+    * anything that is not an ``OperationalAuthority`` (so a namespace or a dict with a
+      ``anchor_commitment_sha256`` attribute cannot register trust);
+    * a boundary/session whose commitment does not equal the store it carries.
+
+    Returns the registered digest. In this tree it is unreachable because no
+    operational authority can be loaded; the code exists so the genuine path is
+    complete behind its gate rather than missing.
+    """
+    global _GENUINE_ROOTS
+    from term1_ai_worker import empirical_authority as authority_module
+
+    if not isinstance(authority, authority_module.OperationalAuthority):
+        raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+    recomputed = authority_module.commitment_digest(authority.anchor_store)
+    if recomputed != authority.anchor_commitment_sha256:
+        raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+    global _VERIFIED_ROOTS
+    _GENUINE_ROOTS = _GENUINE_ROOTS | {recomputed}
+    _VERIFIED_ROOTS = _VERIFIED_ROOTS | {recomputed}
+    return recomputed
+
+
+def is_registered_genuine_root(root_digest: str) -> bool:
+    """Whether a root digest was registered from VERIFIED operational material.
+
+    Deliberately does NOT consult ``_GENUINE_ROOTS``: that set is patchable, and a
+    patched set must not be able to authorize genuine issuance.
+    """
+    return root_digest in _VERIFIED_ROOTS
 
 
 def register_genuine_root(root_digest: str) -> None:  # pragma: no cover - deliberate
-    """Refuse. Kept as an explicit, failing symbol rather than a missing one.
+    """Refuse a BARE DIGEST. Kept as an explicit failing symbol, not a missing one.
 
-    Genuine authority provisioning is out of scope for this assignment; making the
-    attempt fail loudly is safer than leaving callers to invent a flag.
+    A digest is a string a caller can type. Registering one would reinstate exactly the
+    caller-created authority F03 removed, so this refuses unconditionally and the
+    verified route is :func:`register_verified_operational_root`.
     """
     raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
 
@@ -153,6 +211,7 @@ class AuthorityProvenance:
     host_is_native_windows: bool
     review_anchor: Any = None
     _seal: Any = None
+    _root_digest: str = ""
 
     def __post_init__(self) -> None:
         # §3: the seal is a per-process SENTINEL, not a published string. A string
@@ -172,7 +231,10 @@ class AuthorityProvenance:
             authority_root=AUTHORITY_ROOT_FABRICATED,
             host_is_native_windows=host_is_native_windows,
             review_anchor=review_anchor,
-            _seal=_mint_seal(AUTHORITY_ROOT_FABRICATED))
+            _seal=_mint_seal(AUTHORITY_ROOT_FABRICATED),
+            # a fabricated provenance has NO digest: the fabricated root name is
+            # returned, and it can never be a registered root
+            _root_digest=AUTHORITY_ROOT_FABRICATED)
 
     @staticmethod
     def genuine(*, root_digest: str, host_is_native_windows: bool,
@@ -183,7 +245,19 @@ class AuthorityProvenance:
             authority_root=AUTHORITY_ROOT_GENUINE,
             host_is_native_windows=bool(host_is_native_windows),
             review_anchor=review_anchor,
-            _seal=_mint_seal(AUTHORITY_ROOT_GENUINE))  # pragma: no cover
+            _seal=_mint_seal(AUTHORITY_ROOT_GENUINE),
+            _root_digest=root_digest)  # pragma: no cover
+
+    @property
+    def authority_root_digest(self) -> str:
+        """The root digest this provenance was minted for.
+
+        For a fabricated provenance there is no digest (it is not a registration), so
+        the fabricated root NAME is returned -- which is never in the registry, so the
+        envelope path refuses it as genuine. For a genuine provenance it is the
+        verified commitment digest.
+        """
+        return self._root_digest
 
     @property
     def test_only(self) -> bool:
@@ -520,10 +594,15 @@ def issue_envelope(*, worker_report: Mapping, cleanup: Mapping,
     record, classification = build_evidence_record(
         worker_report=worker_report, cleanup=cleanup, context=context,
         provenance=provenance, custody=custody, signed_review=signed_review)
-    if domain == GENUINE_DOMAIN:      # pragma: no cover - unreachable today
-        # Genuine issuance needs a registered operational root, which does not
-        # exist in this candidate. Not a flag: a registry entry.
-        raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
+    if domain == GENUINE_DOMAIN:
+        # F05: a genuine envelope is built only for a ROOT that was registered from
+        # verified operational material (see register_verified_operational_root).
+        # ``classify`` already requires a genuine provenance, and a genuine provenance
+        # exists only for a registered root -- so this is the second, independent check
+        # of the same fact rather than a restatement of it. In this tree no root is
+        # registered, so the genuine domain remains unreachable.
+        if not is_registered_genuine_root(provenance.authority_root_digest):
+            raise EvidenceRefusal(REFUSAL_GENUINE_ISSUANCE_CLOSED)
 
     payload = {
         "domain": domain,
