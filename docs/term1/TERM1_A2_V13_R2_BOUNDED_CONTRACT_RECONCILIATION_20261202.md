@@ -325,7 +325,9 @@ the accepted V13-R1 run (`7d4f325d…`) — the R2 corrections changed no campai
 
 ## 10. Preservation
 
-Unchanged, verified by the campaign and by `git diff --stat` (11 files, all listed below):
+Unchanged, verified by the campaign and by `git diff --name-only 88d755f..<head>`
+(15 paths: the 6 production modules, 3 test files, 2 corrected documents, the packet
+and 3 evidence artifacts — all enumerated in §12):
 
 * Arena 1, Arena 2, `main`, the accepted V8 infrastructure, the original model bytes, the
   dataset, the five-feature order, the calibration, and the SHAP/LIME policies — **no file
