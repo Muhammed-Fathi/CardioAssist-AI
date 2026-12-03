@@ -37,6 +37,7 @@ import ctypes
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import subprocess
@@ -869,6 +870,83 @@ def _require_a2_containment(*, containment: Any, returncode: int,
             diagnostics={"worker_detail": _refusal_detail_from_bytes(report_bytes)})
 
 
+A2_CALLER_REPORT_CONTRACT = {
+    "authoritative_field": "caller_program_report_raw",
+    "diagnostic_field": "caller_program_report",
+}
+
+
+def read_worker_report_from_session(*, session: Mapping) -> tuple[dict, dict]:
+    """V7-F01: consume the EXACT protected report bytes, never the diagnostic summary.
+
+    The accepted protected-staging session hands the caller two different things:
+
+    * ``caller_program_report_raw`` -- the authoritative evidence: exactly the bytes
+      the worker wrote into the access-controlled ``worker_io`` directory;
+    * ``caller_program_report`` -- a bounded, allowlisted DIGEST of those bytes for
+      operator diagnostics, which is lossy by construction (identifier-only keys, no
+      floats, truncated collections) and can never be evidence.
+
+    The earlier reader took the parsed document out of the diagnostic digest, which
+    silently dropped the six sibling FILENAMES (``model.joblib``, ``preprocessing.json``
+    ... contain a dot) and every scientific float, and the run then failed continuity
+    against a report that was never actually lost. Here the raw bytes are bound to the
+    session's own transport commitment and to the launched process, parsed by the real
+    strict parser, and NOTHING from the diagnostic digest is used as evidence.
+
+    Returns ``(worker_report, transport)``.
+    """
+    raw = session.get(A2_CALLER_REPORT_CONTRACT["authoritative_field"])
+    if type(raw) is not bytes:
+        raise NativeRunnerRefusal("a2_report_transport_absent",
+                                  A2_CALLER_REPORT_CONTRACT["authoritative_field"])
+    contract = session.get("caller_program_report_contract")
+    if type(contract) is not dict:
+        raise NativeRunnerRefusal("a2_report_contract_absent")
+    if contract.get("authoritative_field") != A2_CALLER_REPORT_CONTRACT[
+            "authoritative_field"]:
+        raise NativeRunnerRefusal("a2_report_contract_mismatch")
+    if contract.get("diagnostic_is_lossy") is not True:
+        # the producer must SAY the diagnostic copy is lossy; a session that claims
+        # otherwise would be inviting exactly the substitution this function prevents
+        raise NativeRunnerRefusal("a2_report_contract_mismatch")
+    declared = contract.get("transport")
+    if type(declared) is not dict:
+        raise NativeRunnerRefusal("a2_report_transport_absent", "transport")
+    # the bytes the session says it captured must be the bytes handed over
+    if declared.get("report_bytes_len") != len(raw):
+        raise NativeRunnerRefusal("a2_report_transport_mismatch", "report_bytes_len")
+    digest = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(str(declared.get("report_bytes_sha256") or ""), digest):
+        raise NativeRunnerRefusal("a2_report_transport_mismatch",
+                                  "report_bytes_sha256")
+    # ... and the report must be the one THIS process wrote
+    execution = session.get("worker_execution") or {}
+    launched_pid = execution.get("worker_pid")
+    if type(launched_pid) is not int or declared.get("worker_pid") != launched_pid:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "worker_pid")
+    if execution.get("report_present") is not True:
+        raise NativeRunnerRefusal("a2_report_absent")
+    worker_report = read_a2_report(raw=raw)
+    worker_report = _require_strict_report(worker_report)
+    if worker_report.get("worker_pid") != launched_pid:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "report_pid")
+    if (worker_report.get("containment_self") or {}).get(
+            "reporting_process_id") != launched_pid:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch",
+                                  "reporting_process_id")
+    return worker_report, {
+        "source": "protected_worker_io",
+        "bytes_len": len(raw),
+        "bytes_sha256": digest,
+        "declared_bytes_sha256": declared.get("report_bytes_sha256"),
+        "transport_bound": True,
+        "worker_pid": launched_pid,
+        "diagnostic_copy_used": False,
+        "diagnostic_copy_lossy": True,
+    }
+
+
 def _require_strict_report(report: Any) -> dict:
     """Re-assert the strict report contract on an already-parsed A2 report."""
     if type(report) is not dict or report.get("status") != "EXECUTED":
@@ -953,6 +1031,158 @@ def read_a2_report(*, raw: bytes | None = None,
     return report
 
 
+def _require_controls_consistent(worker_report: Mapping) -> dict:
+    """V7 §6: the report's own control claims must agree with its measurements.
+
+    ``build_evidence_record`` folds the worker's ``controls`` mapping into the evidence
+    record, so a report whose summary says ``discrepancy_within_tolerance: true`` while
+    its ``science`` block has no finite in-tolerance measurement would be issued as if
+    the measurement had happened. The worker's own production functions are re-run
+    here over the transported science/authorization/runtime/refusal blocks and any
+    disagreement -- in either direction -- is refused. This is not a second pipeline:
+    it is the same ``scientific_controls`` the worker ran, applied by the consumer to
+    the bytes it received.
+    """
+    from term1_ai_worker import a2_seam_worker as worker
+
+    claimed = dict(worker_report.get("controls") or {})
+    science = worker_report.get("science") or {}
+    derived = worker.scientific_controls(science)
+    authorization = worker_report.get("authorization") or {}
+    runtime = worker_report.get("runtime") or {}
+    derived["authorization_verified_inside_worker"] = (
+        authorization.get("verified_inside_worker") is True)
+    derived["runtime_measured_inside_worker"] = (
+        runtime.get("measured_inside_worker") is True)
+    derived["scientific_requested"] = True
+    derived["single_deserialization"] = (
+        (worker_report.get("trace") or {}).get("deserializations") == 1)
+    derived["single_loader_invocation"] = (
+        (worker_report.get("trace") or {}).get("loader_invocations") == 1)
+    derived["no_pathname_fallback"] = (
+        (worker_report.get("trace") or {}).get(
+            "unbound_descriptor_path_absent") is True)
+    derived["refusal_controls_passed"] = (
+        (worker_report.get("refusal_controls") or {}).get("passed") is True)
+    # a MEASURED float in tolerance is the only thing that can satisfy the discrepancy
+    # control; an int, a bool, a string, NaN or an absent value cannot
+    measurement = science.get("max_abs_discrepancy")
+    derived["discrepancy_within_tolerance"] = (
+        type(measurement) is float and math.isfinite(measurement)
+        and measurement <= 1e-9)
+    disagreements = sorted(
+        name for name, value in derived.items()
+        if name in claimed and claimed.get(name) is not value)
+    if disagreements:
+        raise NativeRunnerRefusal("a2_report_controls_inconsistent",
+                                  ",".join(disagreements))
+    return derived
+
+
+def consume_worker_session(*, session: Mapping, snapshot: Any, identity: Mapping,
+                          anchors: Any, custody: str, authorization_id: str,
+                          revocation_guard: Any = None) -> dict:
+    """V7: the COMPLETE post-worker consumer path, in production, in one place.
+
+    This is the only implementation of "the worker ran; now turn its output into
+    verified fabricated evidence". The native runner calls it, and so does the
+    mandatory end-to-end verification -- so a defect in this path cannot be hidden by
+    a test double that re-implements it.
+
+    Order is deliberate and each step re-checks the previous one:
+
+    1. the report arrives as the EXACT protected bytes, bound to the transport
+       commitment and to the launched process (:func:`read_worker_report_from_session`);
+    2. complete capture continuity over all six siblings and the bound identity;
+    3. cleanup, measured from the session's own recorded observations;
+    4. revocation, immediately before issuance;
+    5. record construction and envelope signing;
+    6. independent envelope verification, with the fabricated classification being the
+       only acceptable outcome -- anything else is fatal;
+    7. the sanitized operator result.
+
+    Every refusal is a :class:`NativeRunnerRefusal` carrying its own bounded code.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+    from term1_ai_worker import a2_seam_trust as trust
+
+    worker_report, report_transport = read_worker_report_from_session(session=session)
+    scientific = _require_controls_consistent(worker_report)
+    continuity = verify_capture_continuity(snapshot=snapshot,
+                                           worker_report=worker_report)
+    cleanup = evidence.measure_cleanup_from_session(session=session,
+                                                   worker_report=worker_report)
+    if not evidence.cleanup_verified(cleanup):
+        raise NativeRunnerRefusal("cleanup_unverified",
+                                  ",".join(evidence.cleanup_failures(cleanup)))
+    # revocation is re-checked immediately before issuance: the grant is committed by
+    # now, so only revocation can still forbid it
+    if revocation_guard is not None:
+        revocation_guard()
+    provenance = evidence.AuthorityProvenance.fabricated(host_is_native_windows=True)
+    envelope = evidence.issue_envelope(
+        worker_report=worker_report, cleanup=cleanup,
+        context=evidence.IssuanceContext(
+            commit=identity["commit"], tree=identity["tree"],
+            deployment_id=anchors.deployment_id,
+            completed_at_utc=trust.trusted_now(), provenance=provenance),
+        provenance=provenance, custody=custody,
+        issuance_key=anchors.evidence_issuance_key,
+        authorization_id=authorization_id)
+    # VERIFY the fabricated envelope before reporting success. The accepted verifier
+    # checks the HMAC over the whole payload (classification included), the signed
+    # domain, the record digest and every bound identity -- and then refuses a
+    # fabricated envelope FOR GENUINE USE. That refusal is the correct classification,
+    # so it is the expected outcome; any OTHER refusal means the envelope cannot be
+    # trusted and is fatal. A genuine classification here is impossible, and fatal.
+    try:
+        evidence.verify_envelope(
+            envelope=envelope, issuance_key=anchors.evidence_issuance_key,
+            expected_authorization_id=authorization_id,
+            expected_commit=identity["commit"], expected_tree=identity["tree"],
+            expected_deployment_id=anchors.deployment_id,
+            expected_identity=snapshot.identity,
+            expected_sibling_sha256s=snapshot.sibling_sha256s)
+    except evidence.EvidenceRefusal as refusal:
+        if refusal.code != evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE:
+            raise NativeRunnerRefusal("envelope_unverified", refusal.code) from None
+        envelope_verification = {"verified": True, "issuable_as_genuine": False,
+                                 "refused_for_genuine_use": refusal.code}
+    else:                                        # pragma: no cover - impossible today
+        raise NativeRunnerRefusal("envelope_classified_genuine")
+    return {"worker_report": worker_report, "report_transport": report_transport,
+            "scientific_controls": scientific,
+            "continuity": continuity, "cleanup": cleanup, "envelope": envelope,
+            "envelope_verification": envelope_verification,
+            "operator_result": _operator_result(
+                worker_report=worker_report, cleanup=cleanup,
+                continuity=continuity, envelope=envelope,
+                envelope_verification=envelope_verification,
+                transport=report_transport, custody=custody)}
+
+
+def _operator_result(*, worker_report: Mapping, cleanup: Mapping,
+                     continuity: Mapping, envelope: Mapping,
+                     envelope_verification: Mapping, transport: Mapping,
+                     custody: str) -> dict:
+    """The final sanitized operator result: measurements, never bytes or paths."""
+    return {"status": "FABRICATED_NATIVE_VERIFIED",
+            "custody": custody,
+            "custody_native": custody == "NATIVE_HANDLE_PINNED",
+            "report_transport": dict(transport),
+            "continuity": dict(continuity),
+            "cleanup": _cleanup_summary(cleanup),
+            "science": _science_summary(worker_report),
+            "envelope_verification": dict(envelope_verification),
+            "evidence_domain": envelope["domain"],
+            "evidence_issuable_as_genuine": False,
+            "evidence_classification": {
+                key: envelope["payload"][key]
+                for key in ("domain", "evidence_class", "issuable_as_genuine",
+                            "derived_from")},
+            "historical_gate": HISTORICAL_GATE}
+
+
 # --------------------------------------------------------------------------- #
 # N04: custody and continuity from the ACTUAL capture
 # --------------------------------------------------------------------------- #
@@ -1013,7 +1243,6 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
     """W-1…W-4 in one pass. Fabricated artefacts and test-only authorities only."""
     _require_windows()
     from term1_ai_worker import a2_seam as seam
-    from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import a2_seam_trust as trust
     from term1_ai_worker import synthetic_ipc_harness as harness
 
@@ -1160,64 +1389,26 @@ def run_fabricated_native_verification(*, workspace_parent: Path, pair: AccountP
             state.complete(authorization_id=authorization_id,
                            high_water_seq=high_water_seq, executed=executed)
 
-        # The A2 report crossed the boundary inside this mapping: it was parsed and
-        # bound strictly inside the session's validator above. It is re-validated
-        # here so nothing downstream consumes it unchecked.
-        worker_report = _require_strict_report(
-            session["caller_program_report"].get("a2_report"))
-        continuity = verify_capture_continuity(snapshot=snapshot,
-                                               worker_report=worker_report)
-        # B04: cleanup is OBSERVED from the accepted session, not asserted here.
-        cleanup = evidence.measure_cleanup_from_session(
-            session=session, worker_report=worker_report)
-        if not evidence.cleanup_verified(cleanup):
-            raise NativeRunnerRefusal("cleanup_unverified",
-                                      ",".join(evidence.cleanup_failures(cleanup)))
-        # B03: revocation is re-checked immediately before issuance as well. The
-        # grant is committed by now, so only revocation can still forbid issuance.
-        state.assert_not_revoked(authorization_id=authorization_id)
-        provenance = evidence.AuthorityProvenance.fabricated(
-            host_is_native_windows=True)
-        envelope = evidence.issue_envelope(
-            worker_report=worker_report, cleanup=cleanup,
-            context=evidence.IssuanceContext(
-                commit=identity["commit"], tree=identity["tree"],
-                deployment_id=anchors.deployment_id,
-                completed_at_utc=trust.trusted_now(),
-                provenance=provenance),
-            provenance=provenance,
-            custody=snapshot.custody,
-            issuance_key=anchors.evidence_issuance_key,
-            authorization_id=authorization_id)
-        # B04: verify the fabricated envelope before reporting anything as success.
-        # B04: VERIFY the fabricated envelope before reporting success. The accepted
-        # verifier checks the HMAC over the whole payload (classification included),
-        # the signed domain, the record digest and every bound identity -- and then
-        # refuses a fabricated envelope FOR GENUINE USE. That refusal is the correct
-        # classification, so it is the expected outcome here; any OTHER refusal means
-        # the envelope is not trustworthy and is fatal.
-        try:
-            evidence.verify_envelope(
-                envelope=envelope, issuance_key=anchors.evidence_issuance_key,
-                expected_authorization_id=authorization_id,
-                expected_commit=identity["commit"], expected_tree=identity["tree"],
-                expected_deployment_id=anchors.deployment_id,
-                expected_identity=snapshot.identity,
-                expected_sibling_sha256s=snapshot.sibling_sha256s)
-        except evidence.EvidenceRefusal as refusal:
-            if refusal.code != evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE:
-                raise NativeRunnerRefusal("envelope_unverified",
-                                          refusal.code) from None
-            envelope_verification = {
-                "verified": True,
-                "issuable_as_genuine": False,
-                "refused_for_genuine_use": refusal.code}
-        else:                                    # pragma: no cover - impossible today
-            raise NativeRunnerRefusal("envelope_classified_genuine")
+        # V7: everything after the worker returns goes through ONE production function,
+        # so this native path and the mandatory end-to-end verification in the test
+        # suite exercise the SAME code -- there is no second evidence pipeline. The
+        # only thing this path adds is its own revocation guard, re-read from disk.
+        post = consume_worker_session(
+            session=session, snapshot=snapshot, identity=identity,
+            anchors=anchors, custody=snapshot.custody,
+            authorization_id=authorization_id,
+            revocation_guard=lambda: state.assert_not_revoked(
+                authorization_id=authorization_id))
+        worker_report = post["worker_report"]
+        continuity = post["continuity"]
+        cleanup = post["cleanup"]
+        envelope = post["envelope"]
+        envelope_verification = post["envelope_verification"]
 
         containment = dict(launcher.a2_evidence)
 
         result.update({"session": _sanitize(session), "continuity": continuity,
+                       "report_transport": post["report_transport"],
                        "custody": snapshot.custody,
                        "authorization": {
                            "authorization_id": authorization_id,
@@ -1328,8 +1519,10 @@ def _containment_summary(observed: Mapping) -> dict:
 
 def _cleanup_summary(cleanup: Mapping) -> dict:
     """B04: only observed values, plus the failures if there were any."""
+    from term1_ai_worker.a2_seam_evidence import CLEANUP_KEYS
     return {"verified": not _cleanup_failures(cleanup),
             "failures": list(_cleanup_failures(cleanup)),
+            "values": {key: cleanup.get(key) for key in CLEANUP_KEYS},
             "observations": dict(cleanup.get("observations") or {}),
             "observed_from": list(cleanup.get("observed_from") or [])}
 

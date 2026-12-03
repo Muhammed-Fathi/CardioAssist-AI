@@ -1144,6 +1144,172 @@ four reachable `backend/app/term1_c2` modules are now staged and authenticate. A
 owner-local run on the pinned runtime is the remaining step, and it is the owner's.
 
 
+## Addendum VII — V7: the report that was never lost, and the exit code nobody wrote
+
+### What the owner's V7 run actually hit
+
+V7 got past the import closure and reached the custodian's post-execution continuity
+verification:
+
+```
+{"status":"REFUSED","code":"capture_continuity_failed",
+ "detail":"sibling_sha256s,sibling_names"}
+RUNNER_EXIT_CODE=3
+```
+
+Both defects behind that refusal are deterministic producer/consumer schema mismatches,
+and both were confirmed independently by Central from the published source.
+
+### V7-F01 — the report crossed the boundary twice, and the consumer used the wrong copy
+
+`windows_protected_staging` publishes two different things:
+
+| field | what it is |
+| --- | --- |
+| `caller_program_report_raw` | the exact bytes the worker wrote into the protected `worker_io` directory |
+| `caller_program_report` | `_bounded_diagnostics(validated_probe)` — an allowlisted DIGEST for operator logs |
+
+The runner read `.get("a2_report")` out of the **diagnostic digest**. That sanitizer is
+bounded and deliberately lossy for its original purpose: mapping keys must match
+`[a-z0-9_]{1,48}` — so `model.joblib` and `preprocessing.json` cannot survive — floats are
+dropped, and collections truncate at 32 entries. Six sibling filenames and every
+scientific measurement were gone *before* continuity was evaluated. The capture was
+never wrong; the consumer read a summary instead of the evidence.
+
+The correction keeps the two roles strictly apart:
+
+* the sanitizer is **unchanged** — not weakened, not widened, not repurposed. It stays
+  lossy by design, and the producer now says so in
+  `CALLER_PROGRAM_DIAGNOSTIC_ONLY = "diagnostic_publication_lossy"` and
+  `CALLER_PROGRAM_REPORT_CONTRACT`;
+* the session additionally publishes `caller_program_report_contract`, naming the
+  authoritative field and carrying the **transport commitment** (length, sha256,
+  `worker_pid`, `exit_code`) for the exact bytes;
+* `read_worker_report_from_session` consumes the raw bytes, binds them to that
+  commitment and to the launched process, and parses them with the real strict parser
+  (`read_a2_report` → `_require_strict_report`). It refuses
+  `a2_report_transport_absent`, `a2_report_transport_mismatch`,
+  `a2_report_contract_mismatch` and `a2_report_process_binding_mismatch`; nothing it
+  consumes comes from the diagnostic copy.
+
+`verify_capture_continuity` was **not** weakened, and no missing worker digest is
+reconstructed from the custodian snapshot.
+
+### V7-F02 — the cleanup measurement searched two fields the success path never writes
+
+`measure_cleanup_from_session` looked for the exit status in
+`worker_report["runtime"]["exit_code_zero"]` and
+`session["resource_and_cleanup"]["worker_exit_code_zero"]`. The successful native session
+writes neither: the measured status lives at `session["worker_execution"]["exit_code"]`,
+built from the accepted `run_process_with_logon` result, and is now also mirrored in
+`worker_exit_status`. Correcting F01 alone would therefore have produced a deterministic
+`cleanup_unverified` next.
+
+The source is stated once (`SESSION_EXIT_STATUS_FIELDS`) and read by
+`_measured_exit_code`, which requires an **actual integer** from the measured result:
+`bool`, `float`, `str` and `None` are rejected, and two published mirrors that disagree
+are a defect (`source = "conflict"`), not an observation. There is no synthetic PASS
+default anywhere — `_cleanup_ok` no longer supplies one either.
+
+The disposable/persistent distinction is now explicit, because conflating it is what made
+a clean run look dirty:
+
+* `files_written` — disposable files the run wrote into its own scratch/`worker_io`,
+  supposed to be gone after cleanup; clean value `0` **after** the root was verified
+  removed;
+* `persistent_files_remaining` — files that survive cleanup; measured from the root being
+  gone, never inferred from worker status.
+
+`worker status == EXECUTED` still contributes nothing on its own.
+
+### §4 — mandatory complete post-worker integration verification
+
+The post-worker path is now **one production function**, `consume_worker_session`:
+transport → control consistency → continuity → cleanup → revocation → record → signing →
+independent verification → sanitized operator result. The native runner calls it; the
+verification calls the same function. There is no second pipeline.
+
+`_require_controls_consistent` is new and closes a real hole found while writing the
+negative controls: `build_evidence_record` folds the worker's **self-declared** `controls`
+mapping into the record, so a report claiming `discrepancy_within_tolerance: true` while
+its `science` block held no finite in-tolerance float would have been issued as if the
+measurement existed. The consumer now re-runs the worker's own `scientific_controls` over
+the transported blocks and refuses any disagreement
+(`a2_report_controls_inconsistent`); a measured float in tolerance is the only thing that
+can satisfy that control.
+
+The verification starts from a **real isolated fabricated worker execution** (`python -I
+-P -B`, cwd outside the repository, staged closure, no mock of the worker, the science,
+the deserialization or the imports) and then drives its actual report bytes through the
+whole path. Only Windows-only OS observations are doubled (handle pinning custody, ACLs,
+Job Object), and their schema is taken from `windows_protected_staging` itself —
+`_v7_session_from_transport` builds the block from the producer's own field names and the
+producer's own sanitizer, not from fields invented to satisfy the consumer.
+
+```
+transport bound: True                     sha256 8432503280e211bc…
+continuity: verified, siblings 6, custody SIMULATED_CAPTURE_BYTES, custody_native False
+siblings transported: calibration.json, evaluation_summary.json, model.joblib,
+                      preprocessing.json, protocol.md, shap_background.json
+exit source: worker_execution.exit_code   | cleanup verified: True
+science: 4 fixtures (2 verified, 2 abstained), 32 coalitions,
+         max_abs_discrepancy 1.1102230246251565e-16 (float), LIME CERTIFIED
+envelope: verified True, issuable_as_genuine False,
+          refused_for_genuine_use evidence_not_issuable_as_genuine
+evidence class FABRICATED_TEST | historical gate CLOSED
+```
+
+Because this host is off-pin, **issuance itself must still refuse** with
+`evidence_runtime_not_pinned`, and the test asserts exactly that. The full path is then
+also exercised with the single thing the pinned Windows host would change — the measured
+runtime block — and the test asserts that the science, the six sibling digests, the
+identity and the controls are byte-identical to what the real worker computed.
+
+### §5 — negative controls, all refused
+
+| control | refusal |
+| --- | --- |
+| one sibling absent | `capture_continuity_failed` / `sibling_sha256s,sibling_names` |
+| one sibling digest changed | `capture_continuity_failed` / `sibling_sha256s` |
+| report bytes changed (and commitment unchanged) | `a2_report_transport_mismatch` / `report_bytes_len` |
+| transport digest changed | `a2_report_transport_mismatch` / `report_bytes_sha256` |
+| diagnostic copy offered as evidence | `a2_report_transport_absent` |
+| session claims its diagnostic copy is not lossy | `a2_report_contract_mismatch` |
+| transport committed to another pid | `a2_report_process_binding_mismatch` / `worker_pid` |
+| report or self-report names another pid | `…/ report_pid`, `…/ reporting_process_id` |
+| discrepancy missing / outside tolerance / int / NaN | `a2_report_controls_inconsistent`, then `…:discrepancy_within_tolerance` |
+| exit code missing, nonzero, `True`, `"0"`, `0.0`, mirrored disagreement | `cleanup_unverified` / `worker_exit_code_zero` |
+| cleanup block absent | `cleanup_unverified` |
+| disposable root survived | `cleanup_unverified` / `files_written,persistent_files_remaining` |
+| job process alive / handles open | `cleanup_unverified` / `processes_left`, `buffers_released` |
+| relabelled fabricated envelope | `evidence_envelope_tampered` |
+| flipped signature domain | `evidence_envelope_tampered` |
+| honest fabricated envelope presented for genuine use | `evidence_not_issuable_as_genuine` |
+| wrong issuance key | `evidence_issuance_key_invalid` |
+| genuine provenance requested | `genuine_issuance_authority_not_provisioned` |
+
+The diagnostic sanitizer is asserted to stay bounded and lossy: dotted keys dropped,
+floats dropped, SIDs removed, long/non-allowlisted strings dropped, 32-entry truncation
+intact — and the producer's declaration of its own lossiness is part of the test.
+
+### Focused tests
+
+`tests/experiments/test_term1_a2_native_runner_interface.py`: **85 passed** (`-W error`),
+ten of them new for V7. Affected lanes re-run together: **356 passed, 5 skipped**. The
+three session doubles that previously asserted the *broken* schema were corrected to the
+shape the real producer writes; they had been encoding the defect.
+
+### Remaining native-only limitations
+
+Unchanged and by design, all fail closed off Windows: real `run_process_with_logon`
+containment, NTFS nested-directory and root DACL sealing with `AccessCheck`, the worker
+launcher's nested-tree working directory, the Windows-only runtime manifest, and the
+handle-pinning capture custody class. The evidence path is verified end to end here, but
+native custody (`NATIVE_HANDLE_PINNED`) and a pinned runtime can only be observed on the
+owner's qualified host — which is also the only place the fabricated envelope could ever
+be issued. `A2` remains `NOT_RUN`; nothing here provisions authority.
+
+
 ## Next owner-local run
 
 Reuse the already qualified V4 standalone runtime
@@ -1152,14 +1318,16 @@ workspace:
 
 ```
 "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" -m term1_ai_worker.a2_seam_native_runner ^
-  --workspace E:\CAI-A2-Fabricated-V6-<nonce> --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --workspace E:\CAI-A2-Fabricated-V8-<nonce> --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
   --python E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe
 ```
 
 No environment rebuild, package installation, account change or ACL change is required.
-Exit `0` = fabricated run completed; `2` = `windows_required`; `3` = bounded refusal
-(`unsafe_source_package_filename` now carries the offending relative filenames). The V5
-evidence and workspace stay untouched.
+Exit `0` = fabricated run completed; `2` = `windows_required`; `3` = bounded refusal.
+V6/V7 refusals now carry an operator diagnostic: `capture_continuity_failed` names the
+exact continuity clause(s), `a2_worker_failed` carries `worker_detail`, and a cleanup
+refusal names the failed observation(s). Use a **fresh** fabricated workspace; the V5/V6/V7
+evidence and workspaces stay untouched.
 
 No genuine artifact access, no real A2 execution, no authority provisioning, no model or
 dataset change, no backend/database change, no A3/B activation, no merge. Governance

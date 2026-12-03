@@ -279,6 +279,22 @@ def _bounded_diagnostics(diag: Mapping[str, Any]) -> dict[str, Any]:
     return {}
 
 
+#: Why ``caller_program_report`` can never be evidence (V7-F01). The accepted
+#: diagnostic sanitizer is bounded and allowlisted for its ORIGINAL purpose -- making
+#: an operator log safe to print -- and it is deliberately lossy: it drops mapping keys
+#: outside ``[a-z0-9_]{1,48}`` (so ``model.joblib`` and ``preprocessing.json`` cannot
+#: survive), drops every float, and truncates mappings and lists at 32 entries. It is
+#: NOT weakened to carry evidence, and it was never the evidence transport. The exact
+#: bytes travel in ``caller_program_report_raw``; see ``CALLER_PROGRAM_REPORT_CONTRACT``.
+CALLER_PROGRAM_DIAGNOSTIC_ONLY: Final[str] = "diagnostic_publication_lossy"
+
+CALLER_PROGRAM_REPORT_CONTRACT: Final[dict[str, str]] = {
+    "authoritative_field": "caller_program_report_raw",
+    "diagnostic_field": "caller_program_report",
+    "diagnostic_purpose": CALLER_PROGRAM_DIAGNOSTIC_ONLY,
+}
+
+
 def _stage_for_error_code(code: Any) -> str:
     """Map a refusal code to a fixed allowlisted diagnostic stage label."""
     if not isinstance(code, str) or not _DIAGNOSTIC_CODE_RE.match(code):
@@ -1816,10 +1832,47 @@ def execute_protected_stage_session(
                     exec_res.raw_report_bytes
                 ).hexdigest(),
             },
-            # the raw untrusted bytes travel to the caller exactly as the accepted
-            # probe path already hands them to its validator -- never re-written
+            # V7-F01: TWO SEPARATE things travel to the caller, and they must never
+            # be confused again.
+            #
+            # * ``caller_program_report_raw`` is the AUTHORITATIVE internal evidence:
+            #   the exact bytes the caller's program wrote into the protected worker_io
+            #   directory, unchanged and unre-written. This is what a caller must parse
+            #   with its own strict report parser -- it is the only lossless transport,
+            #   and it is bound to the run by the commitment below.
+            # * ``caller_program_report`` is DIAGNOSTIC PUBLICATION: the validator's
+            #   bounded, allowlisted summary, for logs and operator messages. It is
+            #   structurally LOSSY BY DESIGN (lowercase identifier keys only, no
+            #   floats, no dotted filenames, truncated collections) and must never be
+            #   used as evidence. See ``CALLER_PROGRAM_DIAGNOSTIC_ONLY``.
             "caller_program_report_raw": exec_res.raw_report_bytes,
             "caller_program_report": _bounded_diagnostics(validated_probe),
+            "caller_program_report_contract": {
+                "authoritative_field": "caller_program_report_raw",
+                "diagnostic_field": "caller_program_report",
+                "diagnostic_is_lossy": True,
+                # the SAME commitment the caller re-derives from the bytes it parses
+                "transport": {
+                    "source": "protected_worker_io",
+                    "report_file_name": report_file_path.name,
+                    "report_present": exec_res.report_present,
+                    "report_bytes_len": len(exec_res.raw_report_bytes),
+                    "report_bytes_sha256": hashlib.sha256(
+                        exec_res.raw_report_bytes).hexdigest(),
+                    "worker_pid": exec_res.worker_pid,
+                    "exit_code": exec_res.exit_code,
+                },
+            },
+            # V7-F02: the ACTUAL measured exit status of the launched worker, as an
+            # integer the cleanup measurement can bind to. It is never a boolean
+            # derived from the report, and it is never defaulted.
+            "worker_exit_status": {
+                "measured": type(exec_res.exit_code) is int,
+                "exit_code": (exec_res.exit_code
+                              if type(exec_res.exit_code) is int else None),
+                "source": "run_process_with_logon",
+                "worker_pid": exec_res.worker_pid,
+            },
             "post_worker_custodian_verification": {
                 "inventory_unchanged": True,
                 "file_indices_unchanged": True,

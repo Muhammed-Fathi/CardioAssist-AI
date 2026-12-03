@@ -31,6 +31,7 @@ from term1_ai_worker import a2_seam_native_runner as runner
 from term1_ai_worker import a2_seam_trust as trust
 from term1_ai_worker import a2_seam_worker as worker
 from term1_ai_worker import synthetic_ipc_harness as harness
+from term1_ai_worker import windows_protected_staging
 from term1_ai_worker.windows_stage_security import (
     FILE_LIST_DIRECTORY,
     FILE_READ_ATTRIBUTES,
@@ -897,9 +898,17 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
             assert a2_report, "the A2 leg must have produced a report"
             validated = kwargs["untrusted_report_validator"](
                 a2_report, {"worker_pid": worker_result.worker_pid})
+            # V7-F01: the transported block, in EXACTLY the schema the real session
+            # publishes -- exact bytes plus the transport commitment, and the lossy
+            # diagnostic summary alongside it (which nothing may treat as evidence)
+            transported = _session_report_transport(a2_report, worker_result)
             if session_mode["unclean_cleanup"]:
                 return {"status": "PASS",
-                        "caller_program_report": validated,
+                        **transported,
+                        "worker_execution": {
+                            "exit_code": worker_result.exit_code,
+                            "worker_pid": worker_result.worker_pid,
+                            "report_present": True},
                         "resource_and_cleanup": {
                             "open_handles_remaining": 0,
                             "run_root_removed_verified": False,
@@ -909,7 +918,15 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
                 "status": "PASS",
                 "report_kind": "caller_staged_program",
                 "staged_file_count": len(fixtures),
-                "caller_program_report": validated,
+                **transported,
+                # V7-F02: the measured exit status where the real producer puts it
+                "worker_execution": {
+                    "exit_code": worker_result.exit_code,
+                    "worker_pid": worker_result.worker_pid,
+                    "report_present": True},
+                "worker_exit_status": {
+                    "measured": True, "exit_code": worker_result.exit_code,
+                    "source": "run_process_with_logon"},
                 "resource_and_cleanup": {
                     "pinned_handles_opened": 9,
                     "open_handles_remaining": 0,
@@ -956,10 +973,26 @@ def test_full_orchestration_contract_with_os_test_doubles(fixture_parts, tmp_pat
                                    "exit_code_zero": True},
                        "science": {"fixture_count": 4,
                                    "verified_fixture_count": 2,
-                                   "abstained_fixture_count": 2},
+                                   "abstained_fixture_count": 2,
+                                   "other_fixture_count": 0,
+                                   "all_coalitions_evaluated": 32,
+                                   "repeatable": True, "additivity_passed": True,
+                                   "score_calibration_passed": True,
+                                   "shap_sum_check_passed": True,
+                                   "lime_status": "CERTIFIED",
+                                   "lime_withheld": False,
+                                   "serving_eligibility": "RESEARCH_ONLY",
+                                   "clinical_use_authorized": False,
+                                   "approved_for_serving": False,
+                                   "calibrated_research_score": 0.618095484324217,
+                                   "max_abs_discrepancy": 1.1102230246251565e-16},
                        "controls": _report_controls(),
                        "continuity": {"identity_matches": True},
-                       "refusal_controls": {"passed": True}}}), encoding="utf-8")
+                       "refusal_controls": {"passed": True,
+                                            "measured_in_worker": True},
+                       "trace": {"deserializations": 1, "loader_invocations": 1,
+                                   "predictions": 1, "scientific_runs": 1,
+                                   "unbound_descriptor_path_absent": True}}}), encoding="utf-8")
         # T02: the leg returns the ACCEPTED WorkerExecutionResult, carrying the
         # report bytes from the protected worker_io path it just wrote
         return _execution_result(A2Containment(), exit_code=0,
@@ -1630,36 +1663,57 @@ def test_b03_the_receipt_is_keyed_and_cannot_be_forged_or_moved(tmp_path):
     assert oct(state.state_path.stat().st_mode & 0o777) == "0o600"
 
 
+def _native_session_cleanup_block(**overrides):
+    """The block the REAL successful native session produces (V7-F02).
+
+    The exit status lives on ``worker_execution.exit_code`` -- written from the
+    measured ``run_process_with_logon`` result -- and NOT in ``resource_and_cleanup``,
+    which carries no exit status at all on the success path.
+    """
+    block = {"resource_and_cleanup": {
+        "pinned_handles_opened": 9,
+        "open_handles_remaining": 0,
+        "worker_created_suspended": True,
+        "worker_job_bound": True,
+        "worker_job_bound_before_resume": True,
+        "worker_descendants_cleaned_verified": True,
+        "active_job_processes_remaining": 0,
+        "run_root_removed_verified": True,
+        "cleanup_ok": True},
+        "worker_execution": {"exit_code": 0, "worker_pid": 4242,
+                             "report_present": True}}
+    block.update(overrides)
+    return block
+
+
 def test_b04_cleanup_is_observed_and_unobserved_cleanup_fails():
-    """B04: every cleanup value is an observation; a missing one is a failure."""
+    """B04/V7-F02: every cleanup value is an observation; a missing one fails."""
     from term1_ai_worker import a2_seam_evidence as evidence
 
     observed = evidence.measure_cleanup_from_session(
-        session={"resource_and_cleanup": {
-            "open_handles_remaining": 0, "run_root_removed_verified": True,
-            "active_job_processes_remaining": 0, "cleanup_ok": True,
-            "worker_exit_code_zero": True}},
-        worker_report={"status": "EXECUTED", "runtime": {"exit_code_zero": True}})
+        session=_native_session_cleanup_block(),
+        worker_report={"status": "EXECUTED"})
     assert evidence.cleanup_verified(observed) is True
+    assert observed["worker_exit_code"] == 0
+    assert observed["observations"]["worker_exit_code_source"] == \
+        "worker_execution.exit_code"
+    # the disposable-vs-persistent distinction is explicit, not conflated
+    assert observed["files_written"] == 0
+    assert observed["persistent_files_remaining"] == 0
 
     for missing in ("run_root_removed_verified", "open_handles_remaining",
                     "cleanup_ok"):
+        block = _native_session_cleanup_block()
+        del block["resource_and_cleanup"][missing]
         partial = evidence.measure_cleanup_from_session(
-            session={"resource_and_cleanup": {
-                k: v for k, v in
-                {"open_handles_remaining": 0, "run_root_removed_verified": True,
-                 "active_job_processes_remaining": 0, "cleanup_ok": True,
-                 "worker_exit_code_zero": True}.items() if k != missing}},
-            worker_report={"status": "EXECUTED",
-                           "runtime": {"exit_code_zero": True}})
+            session=block, worker_report={"status": "EXECUTED"})
         assert evidence.cleanup_verified(partial) is False, missing
 
     # a surviving job process is never a clean cleanup
+    block = _native_session_cleanup_block()
+    block["resource_and_cleanup"]["active_job_processes_remaining"] = 3
     leftover = evidence.measure_cleanup_from_session(
-        session={"resource_and_cleanup": {
-            "open_handles_remaining": 0, "run_root_removed_verified": True,
-            "active_job_processes_remaining": 3, "cleanup_ok": True}},
-        worker_report={"status": "EXECUTED", "runtime": {"exit_code_zero": True}})
+        session=block, worker_report={"status": "EXECUTED"})
     assert "processes_left" in evidence.cleanup_failures(leftover)
 
 
@@ -1669,6 +1723,37 @@ _LAST_SNAPSHOT: dict = {}
 # --------------------------------------------------------------------------- #
 # B02 — the isolated process must run the EXACT REVIEWED CANDIDATE
 # --------------------------------------------------------------------------- #
+
+def _session_report_transport(raw, worker_result):
+    """The transported report block, in the REAL session's schema (V7-F01).
+
+    Derived from ``windows_protected_staging`` itself -- the field names, the
+    diagnostic/lossy split and the commitment contents all come from the accepted
+    producer, never from fields invented here to satisfy the consumer.
+    """
+    diagnostic = windows_protected_staging._bounded_diagnostics(
+        {"worker_pid": worker_result.worker_pid,
+         "report_transport": {"source": "protected_worker_io"},
+         "identity_source": "report"})
+    return {
+        "caller_program_report_raw": raw,
+        "caller_program_report": diagnostic,
+        "caller_program_report_contract": {
+            "authoritative_field": "caller_program_report_raw",
+            "diagnostic_field": "caller_program_report",
+            "diagnostic_is_lossy": True,
+            "transport": {
+                "source": "protected_worker_io",
+                "report_file_name": "probe_report.json",
+                "report_present": True,
+                "report_bytes_len": len(raw),
+                "report_bytes_sha256": hashlib.sha256(raw).hexdigest(),
+                "worker_pid": worker_result.worker_pid,
+                "exit_code": worker_result.exit_code,
+            },
+        },
+    }
+
 
 def _execution_result(containment, *, exit_code=0, report_present=True,
                       raw=b'{"status": "OK", "report": {"status": "EXECUTED"}}'):
@@ -2476,11 +2561,12 @@ def test_b04_the_envelope_is_verified_before_success_is_reported(
     assert excinfo.value.detail == "envelope_malformed"
 
 
-def _valid_session(**kwargs):
-    """A session that reports clean, complete containment and cleanup.
+def _worker_report_document(**overrides):
+    """A worker report DOCUMENT in the real transport shape (V7-F01).
 
-    The worker report is complete enough to reach ISSUANCE, so a test that blocks
-    issuance is proving the block, not tripping over a missing field.
+    This is a child-process double, not evidence: it is serialized to bytes and
+    transported exactly as the real worker's report is, so the consumer is exercised
+    against the same shape. The runner still folds in its own measured facts.
     """
     report = {
         "status": "EXECUTED", "worker_pid": 4242,
@@ -2489,19 +2575,52 @@ def _valid_session(**kwargs):
         "sibling_sha256s": dict(_LAST_SNAPSHOT.get("sibling_sha256s") or {}),
         "authorization": {"verified_inside_worker": True, "authorization_id": "x"},
         "runtime": {**runner.PINNED_RUNTIME, "pins_match": True,
-                    "technical_only": False, "measured_inside_worker": True,
-                    "exit_code_zero": True},
+                    "technical_only": False, "measured_inside_worker": True},
+        # the COMPLETE science block a real worker emits: every field the production
+        # ``scientific_controls`` re-derivation reads, so the double is the real shape
         "science": {"fixture_count": 4, "verified_fixture_count": 2,
-                    "abstained_fixture_count": 2},
+                    "abstained_fixture_count": 2, "other_fixture_count": 0,
+                    "all_coalitions_evaluated": 32, "repeatable": True,
+                    "additivity_passed": True,
+                    "score_calibration_passed": True,
+                    "shap_sum_check_passed": True, "lime_status": "CERTIFIED",
+                    "lime_withheld": False,
+                    "serving_eligibility": "RESEARCH_ONLY",
+                    "clinical_use_authorized": False, "approved_for_serving": False,
+                    "calibrated_research_score": 0.618095484324217,
+                    "max_abs_discrepancy": 1.1102230246251565e-16},
         "controls": _report_controls(),
         "continuity": {"identity_matches": True},
-        "refusal_controls": {"passed": True}}
-    return {"status": "PASS", "caller_program_report": {"a2_report": report},
-            "resource_and_cleanup": {"open_handles_remaining": 0,
-                                     "run_root_removed_verified": True,
-                                     "active_job_processes_remaining": 0,
-                                     "cleanup_ok": True,
-                                     "worker_exit_code_zero": True}}
+        "refusal_controls": {"passed": True, "measured_in_worker": True},
+        "trace": {"deserializations": 1, "loader_invocations": 1,
+                  "predictions": 1, "scientific_runs": 1,
+                  "unbound_descriptor_path_absent": True}}
+    report.update(overrides)
+    return {"status": "OK", "report": report,
+            "containment_self": report["containment_self"]}
+
+
+def _valid_session(**kwargs):
+    """A session that reports clean, complete containment and cleanup.
+
+    The worker report crosses the boundary the SAME way it really does: as exact
+    protected bytes plus the producer's transport commitment. The diagnostic summary
+    is present but is deliberately useless, so a consumer that reads it cannot pass.
+    """
+    raw = json.dumps(_worker_report_document()).encode("utf-8")
+    result = SimpleNamespace(worker_pid=4242, exit_code=0)
+    return {"status": "PASS", **_session_report_transport(raw, result),
+            "worker_execution": {"exit_code": 0, "worker_pid": 4242,
+                                 "report_present": True},
+            "worker_exit_status": {"measured": True, "exit_code": 0,
+                                   "source": "run_process_with_logon"},
+            "resource_and_cleanup": {
+                "pinned_handles_opened": 9, "open_handles_remaining": 0,
+                "worker_created_suspended": True, "worker_job_bound": True,
+                "worker_job_bound_before_resume": True,
+                "worker_descendants_cleaned_verified": True,
+                "active_job_processes_remaining": 0,
+                "run_root_removed_verified": True, "cleanup_ok": True}}
 
 
 def test_b04_an_unverified_containment_report_never_issues_an_envelope(
@@ -2528,16 +2647,17 @@ def test_b04_an_unverified_containment_report_never_issues_an_envelope(
     # and a session that returns but reports unclean cleanup is refused by the
     # runner itself, before issuance
     def unclean_session(**kwargs):
-        return {"status": "PASS", "caller_program_report": {},
-                "resource_and_cleanup": {
-                    "open_handles_remaining": 0, "run_root_removed_verified": False,
-                    "active_job_processes_remaining": 0, "cleanup_ok": True}}
+        clean = _valid_session(**kwargs)
+        clean["resource_and_cleanup"]["run_root_removed_verified"] = False
+        return clean
 
     with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
         _drive_runner(monkeypatch, tmp_path / "second",
                       staging_session=unclean_session, fixture_parts=None,
                       state_dir=tmp_path / "second" / "state")
-    assert excinfo.value.code in ("cleanup_unverified", "a2_report_malformed")
+    # the report and its transport are valid; the ONLY defect is the observation
+    assert excinfo.value.code == "cleanup_unverified"
+    assert "files_written" in excinfo.value.detail
     assert issued == []
 
 
@@ -3541,6 +3661,8 @@ def _v6_fabricated_spec(work):
     from term1_ai_worker import synthetic_ipc_harness as harness
 
     fixture = harness.build_synthetic_accepted_package(work / "fixture")
+    _V7_FIXTURE_SIGNING_KEY[0] = fixture.signing_key
+    _V7_FIXTURE_BUNDLE_DIR[0] = fixture.bundle_dir
     captured = harness.capture_artifact_inventory(fixture.bundle_dir)
     manifest = json.loads(captured["manifest.json"])
     pinned = trust.PinnedArtifactIdentity(
@@ -3856,3 +3978,638 @@ def test_v6_missing_module_diagnostics_are_identifier_bounded():
     assert "<path>" in runner_mod._scrub_error_text(
         "Error at /home/user/secret/file.py")
     assert len(runner_mod._scrub_error_text("x" * 5000)) == 600
+
+
+# --------------------------------------------------------------------------- #
+# V7 -- native report transport and the COMPLETE post-worker consumer path
+#
+# V7 reached the restricted worker and was then refused with
+# ``capture_continuity_failed`` / ``sibling_sha256s,sibling_names``. The cause was not
+# the capture: the consumer read the worker's report out of the session's DIAGNOSTIC
+# digest, which is allowlisted and lossy by design -- it cannot carry a mapping key
+# containing a dot (``model.joblib``) or any float. Six sibling names and every
+# scientific measurement were gone before continuity was ever evaluated. The exit-code
+# source had the same shape of defect: the cleanup measurement searched two fields the
+# successful session never writes.
+#
+# These tests run the REAL isolated fabricated worker (V6) and then drive its output
+# through the REAL production consumer path end to end. Windows-only OS observations
+# are the only things doubled, and their schema is taken from the producer.
+#
+# OFF_PIN_TECHNICAL_ONLY: this host is not the pinned runtime, so issuance still
+# refuses -- which is itself one of the required controls.
+# --------------------------------------------------------------------------- #
+
+V7_CONTAINER_KINDS = ("ai", "backend", "research", "term1_ai_worker")
+
+
+def _v7_session_from_transport(raw, *, worker_pid, exit_code=0, drop=(),
+                               rehash=None):
+    """The session block the REAL Windows producer publishes, from real bytes.
+
+    Every field name and every commitment below is taken from
+    ``windows_protected_staging``'s accepted caller-program branch; this is a
+    TRANSPORT double for the Windows-only observations only (ACLs, handle pinning,
+    Job Object), not a second schema.
+    """
+    transport = {
+        "source": "protected_worker_io",
+        "report_file_name": "a2_worker_report.json",
+        "report_present": True,
+        "report_bytes_len": len(raw),
+        "report_bytes_sha256": hashlib.sha256(raw).hexdigest(),
+        "worker_pid": worker_pid,
+        "exit_code": exit_code,
+    }
+    if rehash is not None:
+        transport["report_bytes_sha256"] = rehash
+    execution = {"exit_code": exit_code, "worker_pid": worker_pid,
+                 "worker_creation_filetime": 1234, "created_suspended": True,
+                 "job_bound": True, "job_bound_before_resume": True,
+                 "descendants_terminated_verified": True,
+                 "active_job_processes_remaining": 0, "report_present": True}
+    for name in drop:
+        transport.pop(name, None)
+        execution.pop(name, None)
+    return {
+        "status": "PASS", "workflow": "a2_seam_fabricated_native",
+        "report_kind": "caller_staged_program",
+        "worker_execution": execution,
+        "worker_exit_status": {"measured": True, "exit_code": exit_code,
+                               "source": "run_process_with_logon",
+                               "worker_pid": worker_pid},
+        "report_transport": transport,
+        "caller_program_report_raw": raw,
+        # the diagnostic copy, computed by the PRODUCER's own sanitizer from a document
+        # shaped like the real validator's return value. It is genuinely lossy: the
+        # sibling names and floats do not survive, which is the point.
+        "caller_program_report": windows_protected_staging._bounded_diagnostics({
+            "worker_pid": worker_pid, "identity_source": "report",
+            "a2_report": json.loads(raw.decode("utf-8")).get("report", {})}),
+        "caller_program_report_contract": {
+            "authoritative_field": "caller_program_report_raw",
+            "diagnostic_field": "caller_program_report",
+            "diagnostic_is_lossy": True,
+            "transport": transport},
+        "post_worker_custodian_verification": {
+            "inventory_unchanged": True, "bytes_unchanged_sha256_verified": True},
+        "resource_and_cleanup": {
+            "pinned_handles_opened": 9, "open_handles_remaining": 0,
+            "worker_created_suspended": True, "worker_job_bound": True,
+            "worker_job_bound_before_resume": True,
+            "worker_descendants_cleaned_verified": True,
+            "active_job_processes_remaining": 0,
+            "run_root_removed_verified": True, "cleanup_ok": True},
+    }
+
+
+#: The real fabricated fixture uses a per-run signing key, so the test reads it from
+#: the fixture builder rather than inventing one. Populated by ``_v6_fabricated_spec``.
+_V7_FIXTURE_SIGNING_KEY: list = [None]
+_V7_FIXTURE_BUNDLE_DIR: list = [None]
+
+
+def _v7_issued_once(work, *, session_mutator=None, snapshot_mutator=None):
+    """Run the real worker, then the real consumer, and return everything."""
+    work.mkdir(parents=True, exist_ok=True)
+    spec, package = _v6_fabricated_spec(work)
+    completed, raw, _cwd = _v6_run_isolated(work, package, spec)
+    assert raw is not None, completed.stderr
+    assert completed.returncode == 0, raw.decode()[:400]
+    report = json.loads(raw.decode("utf-8"))
+    assert report["status"] == "OK", report
+    worker_pid = report["report"]["worker_pid"]
+
+    # the REAL snapshot, built from the exact bytes the worker was handed; only the OS
+    # handle-pinning custody observation is substituted (this host has no Windows)
+    fixture = work / "fixture"
+    snapshot = seam.build_trusted_snapshot(
+        captured={n: spec["captured"][n] for n in seam.ACCEPTED_INVENTORY},
+        bundle_dir=Path(_V7_FIXTURE_BUNDLE_DIR[0]),
+        trusted_root=fixture / "trusted_root",
+        signing_key=_V7_FIXTURE_SIGNING_KEY[0],
+        custody=seam.CUSTODY_SIMULATED)
+    if snapshot_mutator is not None:
+        snapshot = snapshot_mutator(snapshot)
+    authorities = runner._test_authorities()
+    anchors = trust.build_trust_anchors(
+        producer_hmac_key=_V7_FIXTURE_SIGNING_KEY[0],
+        execution_authorization_public_key=authorities["execution_public"],
+        evidence_issuance_key=authorities["evidence_key"],
+        review_anchor=authorities["review_public"].public_bytes_raw(),
+        deployment_id=spec["expected_deployment_id"],
+        commit=spec["expected_commit"], tree=spec["expected_tree"],
+        state_dir=work / "evidence_state")
+    session = _v7_session_from_transport(raw, worker_pid=worker_pid)
+    if session_mutator is not None:
+        session_mutator(session, raw, worker_pid)
+    identity = {"commit": spec["expected_commit"], "tree": spec["expected_tree"]}
+    return {"spec": spec, "raw": raw, "report": report, "session": session,
+            "snapshot": snapshot, "anchors": anchors, "identity": identity,
+            "authorities": authorities, "work": work,
+            "authorization_id": spec["grant"]["authorization_id"]}
+
+
+def test_v7_the_real_worker_report_survives_the_transport_unchanged(tmp_path):
+    """V7-F01: the six sibling names and the floats arrive INTACT."""
+    run = _v7_issued_once(tmp_path / "transport")
+    session, raw, snapshot = run["session"], run["raw"], run["snapshot"]
+
+    # the diagnostic copy really is lossy -- this is the defect, reproduced
+    diagnostic = session["caller_program_report"]
+    diagnostic_text = json.dumps(diagnostic)
+    for sibling in ("model.joblib", "preprocessing.json"):
+        assert sibling not in diagnostic_text, (
+            "the diagnostic sanitizer must stay lossy: it may not become the "
+            "evidence transport")
+    assert "max_abs_discrepancy" in diagnostic_text  # the KEY survives ...
+    assert "0.618" not in diagnostic_text            # ... the float does not
+
+    worker_report, transport = runner.read_worker_report_from_session(
+        session=session)
+    # all six names, all six digests, unchanged from the worker's own bytes
+    from term1_ai_worker.captured_bundle import SIBLINGS
+    assert len(worker_report["sibling_sha256s"]) == 6
+    assert set(worker_report["sibling_sha256s"]) == set(SIBLINGS)
+    assert worker_report["sibling_sha256s"] == json.loads(
+        raw.decode("utf-8"))["report"]["sibling_sha256s"]
+    assert dict(worker_report["sibling_sha256s"]) == dict(snapshot.sibling_sha256s)
+    # scientific measurements survive as numbers, not as strings or holes
+    science = worker_report["science"]
+    assert isinstance(science["calibrated_research_score"], float)
+    assert isinstance(science["max_abs_discrepancy"], float)
+    assert science["max_abs_discrepancy"] < 1e-9
+    assert science["all_coalitions_evaluated"] == 32
+    assert worker_report["controls"]["single_deserialization"] is True
+    # and the transport is bound to the bytes and to the launched process
+    assert transport["bytes_sha256"] == hashlib.sha256(raw).hexdigest()
+    assert transport["transport_bound"] is True
+    assert transport["worker_pid"] == worker_report["worker_pid"]
+    assert transport["diagnostic_copy_used"] is False
+
+
+def test_v7_the_complete_post_worker_path_runs_end_to_end(tmp_path):
+    """V7 §4: real bytes -> transport -> continuity -> cleanup -> envelope -> result."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    run = _v7_issued_once(tmp_path / "e2e")
+    # ISSUANCE is gated on the PINNED runtime, and this host is honestly off-pin. That
+    # is a required control, not a test artifact: the fabricated bar is not lowered
+    # because the transport was fixed, and the refusal must name the runtime.
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        runner.consume_worker_session(
+            session=run["session"], snapshot=run["snapshot"],
+            identity=run["identity"], anchors=run["anchors"],
+            custody=run["snapshot"].custody,
+            authorization_id=run["authorization_id"])
+    assert excinfo.value.code == evidence.REFUSAL_RUNTIME_NOT_NATIVE
+    runtime = json.loads(run["raw"].decode("utf-8"))["report"]["runtime"]
+    assert runtime["pins_match"] is False
+    assert runtime["technical_only"] is True
+    assert runtime["qualification"] == "OFF_PIN_TECHNICAL_ONLY"
+
+    # ... so the SAME production path is exercised with the ONLY thing the Windows
+    # pinned host would change -- the measured runtime identity -- and everything else,
+    # including the real bytes and the real report, is unchanged.
+    document = json.loads(run["raw"].decode("utf-8"))
+    document["report"]["runtime"] = {
+        **runner.PINNED_RUNTIME, "pins_match": True, "technical_only": False,
+        "qualification": "PINS_MATCH", "measured_inside_worker": True}
+    pinned_raw = json.dumps(document).encode("utf-8")
+    pinned_session = _v7_session_from_transport(pinned_raw,
+                                                worker_pid=document["report"]["worker_pid"])
+    post = runner.consume_worker_session(
+        session=pinned_session, snapshot=run["snapshot"],
+        identity=run["identity"], anchors=run["anchors"],
+        custody=run["snapshot"].custody,
+        authorization_id=run["authorization_id"])
+
+    # 1-3: transport, exact process binding, complete continuity
+    assert post["report_transport"]["transport_bound"] is True
+    continuity = post["continuity"]
+    assert continuity["continuity_verified"] is True
+    assert continuity["siblings"] == 6
+    assert continuity["custody"] == "SIMULATED_CAPTURE_BYTES"
+    assert continuity["custody_native"] is False
+    # 4: cleanup interpreted from the schema the session actually produces
+    cleanup = post["cleanup"]
+    assert evidence.cleanup_verified(cleanup) is True
+    assert cleanup["worker_exit_code"] == 0
+    assert cleanup["observations"]["worker_exit_code_source"] == \
+        "worker_execution.exit_code"
+    assert cleanup["files_written"] == 0
+    assert cleanup["persistent_files_remaining"] == 0
+    assert cleanup["processes_left"] == 0
+    assert cleanup["buffers_released"] is True
+    assert cleanup["database_basis"] == "STRUCTURAL_NO_DATABASE_IMPORT"
+    # 7-10: the fabricated envelope is signed, then verified, then refused as genuine
+    verification = post["envelope_verification"]
+    assert verification["verified"] is True
+    assert verification["issuable_as_genuine"] is False
+    assert verification["refused_for_genuine_use"] == \
+        evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE
+    envelope = post["envelope"]
+    assert envelope["domain"] == evidence.FABRICATED_DOMAIN
+    assert envelope["payload"]["evidence_class"] == evidence.EVIDENCE_CLASS_FABRICATED
+    assert envelope["payload"]["issuable_as_genuine"] is False
+    assert envelope["payload"]["record"]["verdict"] == "PASS"
+    # the record carries the complete sibling set and the measured identity
+    assert len(envelope["payload"]["record"]["sibling_sha256s"]) == 6
+    for key in ("bundle_dir_name", "manifest_sha256", "panel_contract_sha256"):
+        assert envelope["payload"]["record"][key]
+    # 11: the operator result is sanitized -- no bytes, no paths
+    operator = post["operator_result"]
+    text = json.dumps(operator)
+    assert str(tmp_path) not in text
+    assert "\\\\" not in text
+    assert operator["status"] == "FABRICATED_NATIVE_VERIFIED"
+    assert operator["evidence_issuable_as_genuine"] is False
+    assert operator["historical_gate"] == "CLOSED"
+
+    # the pin substitution touched the runtime block ONLY: the science, the six
+    # sibling digests and the identity are the ones the real worker computed
+    real_report = json.loads(run["raw"].decode("utf-8"))["report"]
+    assert post["worker_report"]["sibling_sha256s"] == real_report["sibling_sha256s"]
+    assert post["worker_report"]["identity"] == real_report["identity"]
+    assert post["worker_report"]["science"] == real_report["science"]
+    assert post["worker_report"]["controls"] == real_report["controls"]
+
+
+def test_v7_a_sibling_that_is_absent_or_changed_breaks_continuity(tmp_path):
+    """V7 §5: the six-sibling comparison is real, in both directions."""
+    run = _v7_issued_once(tmp_path / "siblings")
+    base = run["session"]
+
+    # (a) ONE sibling name is missing from the transported report
+    document = json.loads(run["raw"].decode("utf-8"))
+    del document["report"]["sibling_sha256s"]["model.joblib"]
+    short = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(short, worker_pid=document["report"]["worker_pid"])
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.consume_worker_session(
+            session=session, snapshot=run["snapshot"], identity=run["identity"],
+            anchors=run["anchors"], custody=run["snapshot"].custody,
+            authorization_id=run["authorization_id"])
+    assert excinfo.value.code == "capture_continuity_failed"
+    assert "sibling_sha256s" in excinfo.value.detail
+    assert "sibling_names" in excinfo.value.detail
+
+    # (b) one sibling DIGEST changes: same names, different bytes
+    report = runner.read_worker_report_from_session(session=base)[0]
+    tampered = json.loads(json.dumps(report))
+    tampered["sibling_sha256s"]["model.joblib"] = "0" * 64
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.verify_capture_continuity(snapshot=run["snapshot"],
+                                         worker_report=tampered)
+    assert excinfo.value.code == "capture_continuity_failed"
+    assert "sibling_sha256s" in excinfo.value.detail
+
+
+def test_v7_changed_bytes_or_transport_digest_are_refused(tmp_path):
+    """V7 §5: the report bytes and the transport commitment must agree."""
+    run = _v7_issued_once(tmp_path / "transport_tamper")
+
+    # the session's committed digest does not match the bytes it hands over
+    bad = _v7_session_from_transport(
+        run["raw"], worker_pid=run["report"]["report"]["worker_pid"],
+        rehash="f" * 64)
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=bad)
+    assert excinfo.value.code == "a2_report_transport_mismatch"
+    assert excinfo.value.detail == "report_bytes_sha256"
+
+    # a byte appended after the commitment: length AND digest disagree
+    stretched = run["raw"] + b" "
+    session = _v7_session_from_transport(
+        run["raw"], worker_pid=run["report"]["report"]["worker_pid"])
+    session["caller_program_report_raw"] = stretched
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=session)
+    assert excinfo.value.code == "a2_report_transport_mismatch"
+    assert excinfo.value.detail == "report_bytes_len"
+
+    # the diagnostic copy alone is NOT transportable evidence
+    diagnostic_only = {key: value for key, value in session.items()
+                       if key != "caller_program_report_raw"}
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=diagnostic_only)
+    assert excinfo.value.code == "a2_report_transport_absent"
+
+    # a session that claims its diagnostic copy is authoritative is refused
+    lying = dict(session)
+    lying["caller_program_report_contract"] = {
+        **session["caller_program_report_contract"], "diagnostic_is_lossy": False}
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=lying)
+    assert excinfo.value.code == "a2_report_contract_mismatch"
+
+
+def test_v7_inconsistent_process_binding_is_refused(tmp_path):
+    """V7 §5: the report must be the one THIS process wrote."""
+    run = _v7_issued_once(tmp_path / "pid")
+    worker_pid = run["report"]["report"]["worker_pid"]
+
+    # the transport was committed for a different process
+    session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid + 1)
+    session["worker_execution"]["worker_pid"] = worker_pid
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=session)
+    assert excinfo.value.code == "a2_report_process_binding_mismatch"
+    assert excinfo.value.detail == "worker_pid"
+
+    # the report's own PID is not the launched PID
+    document = json.loads(run["raw"].decode("utf-8"))
+    document["report"]["worker_pid"] = worker_pid + 7
+    document["report"]["containment_self"]["reporting_process_id"] = worker_pid + 7
+    drifted = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(drifted, worker_pid=worker_pid)
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=session)
+    assert excinfo.value.code == "a2_report_process_binding_mismatch"
+    assert excinfo.value.detail == "report_pid"
+
+    # the self-report names a different reporting process
+    document = json.loads(run["raw"].decode("utf-8"))
+    document["report"]["containment_self"]["reporting_process_id"] = worker_pid + 9
+    drifted = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(drifted, worker_pid=worker_pid)
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        runner.read_worker_report_from_session(session=session)
+    assert excinfo.value.detail == "reporting_process_id"
+
+
+def test_v7_a_missing_nonfinite_or_out_of_tolerance_discrepancy_blocks_issuance(
+        tmp_path):
+    """V7 §5: the scientific numeric measurement is really required."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    run = _v7_issued_once(tmp_path / "science")
+    worker_pid = run["report"]["report"]["worker_pid"]
+
+    def _session_with(science_patch):
+        document = json.loads(run["raw"].decode("utf-8"))
+        document["report"]["runtime"] = {
+            **runner.PINNED_RUNTIME, "pins_match": True, "technical_only": False,
+            "qualification": "PINS_MATCH", "measured_inside_worker": True}
+        document["report"]["science"].update(science_patch)
+        raw = json.dumps(document).encode("utf-8")
+        return _v7_session_from_transport(raw, worker_pid=worker_pid), document
+
+    # a control the report CLAIMS while its own measurement says otherwise is a
+    # contradiction: refused as an inconsistency, before any record is built
+    def _expect_refused(session, *, allow):
+        with pytest.raises((runner.NativeRunnerRefusal,
+                            evidence.EvidenceRefusal)) as excinfo:
+            runner.consume_worker_session(
+                session=session, snapshot=run["snapshot"],
+                identity=run["identity"], anchors=run["anchors"],
+                custody=run["snapshot"].custody,
+                authorization_id=run["authorization_id"])
+        codes = str(getattr(excinfo.value, "code", "")) + str(
+            getattr(excinfo.value, "detail", ""))
+        assert any(token in codes for token in allow), codes
+
+    # (a) the measurement is MISSING
+    session, document = _session_with({})
+    del document["report"]["science"]["max_abs_discrepancy"]
+    raw = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(raw, worker_pid=worker_pid)
+    _expect_refused(session, allow=("discrepancy_within_tolerance",
+                                    "a2_report_controls_inconsistent"))
+
+    # (b) the measurement is OUTSIDE tolerance
+    session, _document = _session_with({"max_abs_discrepancy": 5e-3})
+    _expect_refused(session, allow=("discrepancy_within_tolerance",
+                                    "a2_report_controls_inconsistent"))
+
+    # (c) the measurement is an integer that is numerically "in tolerance": the
+    # control requires a MEASURED float, so an int must not be laundered into a pass
+    session, _document = _session_with({"max_abs_discrepancy": 0})
+    _expect_refused(session, allow=("discrepancy_within_tolerance",
+                                    "a2_report_controls_inconsistent"))
+
+    # (d) a non-finite measurement is never in tolerance
+    session, _document = _session_with({"max_abs_discrepancy": float("nan")})
+    _expect_refused(session, allow=("discrepancy_within_tolerance",
+                                    "a2_report_controls_inconsistent"))
+
+    # and when the CLAIM is also corrected to match the measurement, the control is
+    # the thing that refuses -- proving the check is not merely a consistency trap
+    session, document = _session_with({"max_abs_discrepancy": 5e-3})
+    document["report"]["controls"]["discrepancy_within_tolerance"] = False
+    raw = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(raw, worker_pid=worker_pid)
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        runner.consume_worker_session(
+            session=session, snapshot=run["snapshot"], identity=run["identity"],
+            anchors=run["anchors"], custody=run["snapshot"].custody,
+            authorization_id=run["authorization_id"])
+    assert "discrepancy_within_tolerance" in excinfo.value.code
+
+
+def test_v7_missing_or_nonzero_worker_exit_code_blocks_cleanup(tmp_path):
+    """V7-F02: the exit status is a MEASURED integer from the launch result."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    run = _v7_issued_once(tmp_path / "exit")
+    worker_pid = run["report"]["report"]["worker_pid"]
+
+    def _cleanup(session):
+        report = runner.read_worker_report_from_session(session=session)[0]
+        return evidence.measure_cleanup_from_session(session=session,
+                                                     worker_report=report)
+
+    # the field the previous code searched does not exist on the success path, so
+    # removing the real one must FAIL -- never default to a pass. Both published
+    # mirrors are removed, because either one is a valid source.
+    session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid)
+    session["worker_execution"].pop("exit_code")
+    session["worker_exit_status"].pop("exit_code")
+    cleanup = _cleanup(session)
+    assert cleanup["worker_exit_code"] is None
+    assert cleanup["worker_exit_code_zero"] is None
+    assert evidence.cleanup_verified(cleanup) is False
+    assert "worker_exit_code_zero" in evidence.cleanup_failures(cleanup)
+
+    # a NONZERO measured exit is never a clean run
+    session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid,
+                                        exit_code=3)
+    cleanup = _cleanup(session)
+    assert cleanup["worker_exit_code"] == 3
+    assert cleanup["worker_exit_code_zero"] is False
+    assert evidence.cleanup_verified(cleanup) is False
+
+    # a boolean or a string is not a measured status
+    for malformed in (True, "0", 0.0, None):
+        session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid)
+        session["worker_execution"]["exit_code"] = malformed
+        session["worker_exit_status"]["exit_code"] = malformed
+        cleanup = _cleanup(session)
+        assert cleanup["worker_exit_code_zero"] is None, malformed
+        assert evidence.cleanup_verified(cleanup) is False, malformed
+
+    # two DIFFERENT published mirrors is a defect, not an observation
+    session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid)
+    session["worker_exit_status"]["exit_code"] = 1
+    cleanup = _cleanup(session)
+    assert cleanup["worker_exit_code"] is None
+    assert cleanup["observations"]["worker_exit_code_source"] == "conflict"
+    assert evidence.cleanup_verified(cleanup) is False
+
+
+def test_v7_absent_or_inconsistent_cleanup_observations_block_issuance(tmp_path):
+    """V7 §5: cleanup is observed, never inferred from worker status."""
+    run = _v7_issued_once(tmp_path / "cleanup")
+    worker_pid = run["report"]["report"]["worker_pid"]
+
+    def _attempt(mutate):
+        session = _v7_session_from_transport(run["raw"], worker_pid=worker_pid)
+        mutate(session)
+        return runner.consume_worker_session(
+            session=session, snapshot=run["snapshot"], identity=run["identity"],
+            anchors=run["anchors"], custody=run["snapshot"].custody,
+            authorization_id=run["authorization_id"])
+
+    # the whole cleanup block is absent
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _attempt(lambda session: session.pop("resource_and_cleanup"))
+    assert excinfo.value.code == "cleanup_unverified"
+
+    # the disposable root SURVIVED: both the disposable and the persistent counts
+    # must refuse, and the distinction between them is explicit
+    def survived(session):
+        session["resource_and_cleanup"]["run_root_removed_verified"] = False
+
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _attempt(survived)
+    assert excinfo.value.code == "cleanup_unverified"
+    assert "files_written" in excinfo.value.detail
+    assert "persistent_files_remaining" in excinfo.value.detail
+
+    # a surviving job process
+    def leftover_process(session):
+        session["resource_and_cleanup"]["active_job_processes_remaining"] = 1
+
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _attempt(leftover_process)
+    assert "processes_left" in excinfo.value.detail
+
+    # handles still open
+    def handles_open(session):
+        session["resource_and_cleanup"]["open_handles_remaining"] = 2
+
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _attempt(handles_open)
+    assert "buffers_released" in excinfo.value.detail
+
+    # "EXECUTED" worker status with no observed exit status is NOT a clean cleanup
+    def no_exit_observation(session):
+        for key in ("worker_execution", "worker_exit_status"):
+            session[key].pop("exit_code", None)
+
+    with pytest.raises(runner.NativeRunnerRefusal) as excinfo:
+        _attempt(no_exit_observation)
+    assert "worker_exit_code_zero" in excinfo.value.detail
+
+
+def test_v7_a_fabricated_envelope_can_never_be_presented_as_genuine(tmp_path):
+    """V7 §5: the classification lives INSIDE the signature."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    run = _v7_issued_once(tmp_path / "genuine")
+    document = json.loads(run["raw"].decode("utf-8"))
+    document["report"]["runtime"] = {
+        **runner.PINNED_RUNTIME, "pins_match": True, "technical_only": False,
+        "qualification": "PINS_MATCH", "measured_inside_worker": True}
+    raw = json.dumps(document).encode("utf-8")
+    session = _v7_session_from_transport(raw,
+                                         worker_pid=document["report"]["worker_pid"])
+    post = runner.consume_worker_session(
+        session=session, snapshot=run["snapshot"], identity=run["identity"],
+        anchors=run["anchors"], custody=run["snapshot"].custody,
+        authorization_id=run["authorization_id"])
+    envelope = post["envelope"]
+
+    # relabelling the signed payload breaks the MAC
+    relabelled = json.loads(json.dumps(envelope))
+    relabelled["payload"]["issuable_as_genuine"] = True
+    relabelled["payload"]["evidence_class"] = evidence.EVIDENCE_CLASS_GENUINE
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_envelope(
+            envelope=relabelled, issuance_key=run["anchors"].evidence_issuance_key,
+            expected_authorization_id=run["authorization_id"],
+            expected_commit=run["identity"]["commit"],
+            expected_tree=run["identity"]["tree"],
+            expected_deployment_id=run["anchors"].deployment_id,
+            expected_identity=run["snapshot"].identity,
+            expected_sibling_sha256s=run["snapshot"].sibling_sha256s)
+    assert excinfo.value.code == evidence.REFUSAL_ENVELOPE_TAMPERED
+
+    # flipping the DOMAIN alone is refused too: the signature covers it
+    flipped = json.loads(json.dumps(envelope))
+    flipped["domain"] = evidence.GENUINE_DOMAIN
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_envelope(
+            envelope=flipped, issuance_key=run["anchors"].evidence_issuance_key,
+            expected_authorization_id=run["authorization_id"],
+            expected_commit=run["identity"]["commit"],
+            expected_tree=run["identity"]["tree"],
+            expected_deployment_id=run["anchors"].deployment_id,
+            expected_identity=run["snapshot"].identity,
+            expected_sibling_sha256s=run["snapshot"].sibling_sha256s)
+    assert excinfo.value.code == evidence.REFUSAL_ENVELOPE_TAMPERED
+
+    # the honest envelope still verifies -- and is then REFUSED for genuine use
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_envelope(
+            envelope=envelope, issuance_key=run["anchors"].evidence_issuance_key,
+            expected_authorization_id=run["authorization_id"],
+            expected_commit=run["identity"]["commit"],
+            expected_tree=run["identity"]["tree"],
+            expected_deployment_id=run["anchors"].deployment_id,
+            expected_identity=run["snapshot"].identity,
+            expected_sibling_sha256s=run["snapshot"].sibling_sha256s)
+    assert excinfo.value.code == evidence.REFUSAL_NOT_ISSUABLE_AS_GENUINE
+
+    # an unsigned key is refused, and genuine provisioning stays closed
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.verify_envelope(
+            envelope=envelope, issuance_key=b"Z" * 32,
+            expected_authorization_id=run["authorization_id"],
+            expected_commit=run["identity"]["commit"],
+            expected_tree=run["identity"]["tree"],
+            expected_deployment_id=run["anchors"].deployment_id,
+            expected_identity=run["snapshot"].identity,
+            expected_sibling_sha256s=run["snapshot"].sibling_sha256s)
+    assert excinfo.value.code == evidence.REFUSAL_ISSUANCE_KEY
+    with pytest.raises(evidence.EvidenceRefusal) as excinfo:
+        evidence.AuthorityProvenance.genuine(
+            root_digest="a" * 64, host_is_native_windows=True,
+            review_anchor=b"k" * 32)
+    assert excinfo.value.code == evidence.REFUSAL_GENUINE_ISSUANCE_CLOSED
+
+
+def test_v7_the_diagnostic_sanitizer_stays_bounded_and_lossy_for_its_purpose():
+    """V7 §5: the accepted sanitizer is NOT weakened or widened."""
+    sanitize = windows_protected_staging._sanitize_diagnostic_value
+
+    # dotted keys (i.e. every sibling filename) still cannot survive
+    assert sanitize({"model.joblib": "abc"}) == {}
+    assert sanitize({"preprocessing.json": "abc"}) == {}
+    # floats are still dropped
+    assert sanitize({"max_abs_discrepancy": 1.0e-16}) == {"max_abs_discrepancy": None}
+    # SIDs are still removed
+    assert sanitize("S-1-5-21-1-2-3") is None
+    # long or non-allowlisted strings are still dropped
+    assert sanitize("a" * 200) is None
+    assert sanitize("/etc/passwd") is None
+    # bounds still hold
+    assert len(sanitize({f"k{i}": 1 for i in range(100)})) == 32
+    assert len(sanitize(list(range(100)))) == 32
+    # and the producer still declares its own copy lossy
+    assert windows_protected_staging.CALLER_PROGRAM_REPORT_CONTRACT == {
+        "authoritative_field": "caller_program_report_raw",
+        "diagnostic_field": "caller_program_report",
+        "diagnostic_purpose": windows_protected_staging.CALLER_PROGRAM_DIAGNOSTIC_ONLY}
+    assert windows_protected_staging.CALLER_PROGRAM_DIAGNOSTIC_ONLY == \
+        "diagnostic_publication_lossy"

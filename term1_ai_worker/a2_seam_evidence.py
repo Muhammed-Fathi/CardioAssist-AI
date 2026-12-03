@@ -64,8 +64,8 @@ REQUIRED_CONTROLS = (
     "authorization_verified_inside_worker", "runtime_measured_inside_worker",
     "cleanup_verified",
 )
-CLEANUP_KEYS = ("files_written", "processes_left", "buffers_released",
-                "database_opened", "worker_exit_code_zero")
+CLEANUP_KEYS = ("files_written", "persistent_files_remaining", "processes_left",
+                "buffers_released", "database_opened", "worker_exit_code_zero")
 
 
 class EvidenceRefusal(Exception):
@@ -205,12 +205,52 @@ def _cleanup_ok(cleanup: Mapping) -> bool:
             and cleanup.get("processes_left") == 0
             and cleanup.get("buffers_released") is True
             and cleanup.get("database_opened") is False
-            # a cleanup claim without a zero exit is not a clean run
-            and cleanup.get("worker_exit_code_zero", True) is True)
+            # a cleanup claim without a MEASURED zero exit is not a clean run; there
+            # is deliberately no default, so a missing observation fails
+            and cleanup.get("worker_exit_code_zero") is True)
 
 
-CLEANUP_OBSERVED_KEYS = ("files_written", "processes_left", "buffers_released",
+CLEANUP_OBSERVED_KEYS = ("files_written", "persistent_files_remaining",
+                         "processes_left", "buffers_released",
                          "worker_exit_code_zero")
+
+
+#: Where the ACCEPTED protected-staging session actually records the launched
+#: worker's exit status. ``windows_protected_staging`` builds
+#: ``worker_execution.exit_code`` from ``run_process_with_logon``'s measured result and
+#: mirrors it in ``worker_exit_status``; ``resource_and_cleanup`` appears in the
+#: failure/diagnostic reports but carries NO exit status on the success path. Reading
+#: a field the success path never writes made every real native run fail cleanup
+#: (V7-F02), so the source is now stated once, here, and read from one place.
+SESSION_EXIT_STATUS_FIELDS: tuple[tuple[str, str], ...] = (
+    ("worker_execution", "exit_code"),
+    ("worker_exit_status", "exit_code"),
+)
+
+
+def _measured_exit_code(session: Mapping) -> tuple[int | None, str | None]:
+    """The measured integer exit status, from the field the session actually writes.
+
+    An integer published as a bool, a float, a string or ``True``/``False`` is NOT a
+    measured status and yields ``None`` -- the caller then refuses rather than
+    defaulting. A conflict between the two published mirrors is also ``None``: two
+    different exit statuses for one process is not an observation, it is a defect.
+    """
+    observed: list[tuple[str, int]] = []
+    for container_name, field_name in SESSION_EXIT_STATUS_FIELDS:
+        container = session.get(container_name)
+        if not isinstance(container, Mapping):
+            continue
+        value = container.get(field_name)
+        if type(value) is not int:          # `bool` is an int subclass: reject it
+            continue
+        observed.append((f"{container_name}.{field_name}", value))
+    if not observed:
+        return None, None
+    values = {value for _, value in observed}
+    if len(values) != 1:
+        return None, "conflict"
+    return observed[0][1], observed[0][0]
 
 
 def measure_cleanup_from_session(*, session: Mapping,
@@ -218,9 +258,19 @@ def measure_cleanup_from_session(*, session: Mapping,
     """B04: cleanup OBSERVED from the accepted session, never asserted here.
 
     Every value is taken from the accepted protected-staging session's own
-    ``resource_and_cleanup`` block or from the worker's own report. A value the run
-    did not produce is ``None`` and therefore fails ``cleanup_verified`` -- it is
-    never defaulted to the comfortable answer.
+    ``resource_and_cleanup`` / ``worker_execution`` blocks or from the worker's own
+    report. A value the run did not produce is ``None`` and therefore fails
+    ``cleanup_verified`` -- it is never defaulted to the comfortable answer.
+
+    Two distinct facts are kept apart, because conflating them is what made a clean
+    run look dirty (V7-F02):
+
+    * ``files_written`` -- DISPOSABLE files the run wrote into its own scratch /
+      worker_io area. These are supposed to exist during the run and to be gone after
+      cleanup: the clean value is ``0`` AFTER the disposable root was verified removed.
+    * ``persistent_files_remaining`` -- files that survive cleanup. The clean value is
+      also ``0``, but it is measured from the root being gone, not inferred from the
+      worker having reported success.
 
     ``database_opened`` stays a STRUCTURAL statement (this code path imports no
     database), labelled as such, exactly as the accepted connected path does.
@@ -230,33 +280,44 @@ def measure_cleanup_from_session(*, session: Mapping,
     handles_open = resources.get("open_handles_remaining")
     job_processes = resources.get("active_job_processes_remaining")
     session_cleanup_ok = resources.get("cleanup_ok")
-    exit_code_zero = worker_report.get("runtime", {}).get("exit_code_zero")
-    if exit_code_zero is None:
-        exit_code_zero = resources.get("worker_exit_code_zero")
+    exit_code, exit_source = _measured_exit_code(session)
+    exit_code_zero = None if exit_code is None else exit_code == 0
     worker_wrote = worker_report.get("files_written")
     if worker_wrote is None:
+        # the worker's own report does not enumerate files it wrote; the worker writes
+        # none inside its scratch root, and that is a STATEMENT ABOUT THE WORKER, not a
+        # measurement of the host. It never substitutes for the host observation below.
         worker_wrote = 0 if worker_report.get("status") == "EXECUTED" else None
 
     files_written = None
     if tree_removed is True and worker_wrote == 0:
         files_written = 0
+    persistent_remaining = None
+    if tree_removed is True:
+        persistent_remaining = 0
     buffers_released = None
     if handles_open == 0 and session_cleanup_ok is True:
         buffers_released = True
     return {
         "files_written": files_written,
+        "persistent_files_remaining": persistent_remaining,
         "processes_left": job_processes if type(job_processes) is int else None,
         "buffers_released": buffers_released,
-        "worker_exit_code_zero": (exit_code_zero is True),
+        "worker_exit_code": exit_code,
+        "worker_exit_code_zero": exit_code_zero,
         "database_opened": False,
         "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT",
-        "observed_from": ["session.resource_and_cleanup", "worker_report"],
+        "observed_from": ["session.resource_and_cleanup", "session.worker_execution",
+                          "worker_report"],
         "observations": {
             "run_root_removed_verified": tree_removed,
             "open_handles_remaining": handles_open,
             "active_job_processes_remaining": job_processes,
             "session_cleanup_ok": session_cleanup_ok,
+            "worker_exit_code": exit_code,
+            "worker_exit_code_source": exit_source,
             "worker_reported_files_written": worker_wrote,
+            "persistent_files_remaining": persistent_remaining,
         },
     }
 
@@ -268,6 +329,8 @@ def cleanup_failures(cleanup: Mapping) -> tuple[str, ...]:
     failures = []
     if cleanup.get("files_written") != 0:
         failures.append("files_written")
+    if cleanup.get("persistent_files_remaining") != 0:
+        failures.append("persistent_files_remaining")
     if cleanup.get("processes_left") != 0:
         failures.append("processes_left")
     if cleanup.get("buffers_released") is not True:
