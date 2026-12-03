@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -1802,17 +1804,19 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
 
-    identity = {}
-
     class FakeHandle:
         pass
 
     def fake_open(path, *, is_directory, expected_volume_serial,
                   allow_write_dac=False):
-        relative = Path(path).relative_to(root).as_posix()
-        data = Path(path).read_bytes() if Path(path).is_file() else b""
+        # F03: the accepted pin compares the volume unconditionally, so a None or
+        # foreign serial could never pin anything -- this double says so out loud
+        assert expected_volume_serial == 0xCAFE1234, \
+            "the established volume serial must be carried to every pin"
+        p = Path(path)
+        data = p.read_bytes() if p.is_file() else b""
         ident = SimpleNamespace(
-            file_id_tuple=identity.get(relative, (1, relative.__hash__() % 1000)),
+            file_id_tuple=(0xCAFE1234, 0, int(p.lstat().st_ino)),
             link_count=1, is_reparse_point=False, size_bytes=len(data))
         return FakeHandle(), ident
 
@@ -1828,11 +1832,18 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     monkeypatch.setattr(staging, "evaluate_stage_handle_dacl_policy",
                         lambda *a, **k: security.PolicyDecision(True))
 
-    # the pinned identities the pre-worker stage recorded
-    staged_tree = {"root": root, "files": {}}
+    # the pinned identities the pre-worker stage recorded -- F01 records the ROOT and
+    # every DIRECTORY too, not just the files, and on the established volume
+    def recorded(path):
+        return [0xCAFE1234, 0, int(Path(path).lstat().st_ino)]
+
+    staged_tree = {"root": root, "files": {},
+                   "root_file_id_tuple": recorded(root),
+                   "directory_identities": {name: recorded(root / name)
+                                            for name in ("pkg", "pkg/sub")}}
     for name in fixtures:
         staged_tree["files"][name] = {
-            "file_id_tuple": list(identity.get(name, (1, name.__hash__() % 1000))),
+            "file_id_tuple": recorded(root / name),
             "size_bytes": len(fixtures[name])}
 
     # patch the byte reader per path, since the real one takes a handle
@@ -1840,7 +1851,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
 
     def fake_open_tracking(path, **kwargs):
         handle, ident = fake_open(path, **kwargs)
-        handle.bytes = Path(path).read_bytes()
+        handle.bytes = b"" if Path(path).is_dir() else Path(path).read_bytes()
         opened[Path(path).relative_to(root).as_posix()] = handle
         return handle, ident
 
@@ -1848,7 +1859,8 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
 
     result = staging._verify_nested_tree_after_worker(
         staged_tree=staged_tree, fixture_files=fixtures,
-        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        vol_serial=0xCAFE1234)
     assert result["recursive_inventory_verified"] is True
     assert result["file_count_verified"] == 3
     assert result["directory_count_verified"] == 2      # pkg and pkg/sub
@@ -1859,7 +1871,8 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
     (root / "pkg" / "injected.py").unlink()
 
@@ -1868,7 +1881,8 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
     (root / "pkg" / "a.py").write_bytes(b"alpha")
 
@@ -1877,7 +1891,8 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=0xCAFE1234)
     assert excinfo.value.code in ("staged_tree_bytes_modified",
                                   "staged_tree_file_identity_or_link_changed")
     (root / "pkg" / "a.py").write_bytes(b"alpha")
@@ -1891,7 +1906,8 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=0xCAFE1234)
     assert excinfo.value.code in ("staged_tree_reparse_after_worker",
                                   "staged_tree_inventory_changed")
     (root / "pkg" / "a.py").unlink()
@@ -1902,13 +1918,15 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
 
 
 def _OkDescriptor():
     return SimpleNamespace(owner_sid="S-1-5-21-custodian", dacl_present=True,
-                           dacl_is_null=False, dacl_protected=True, aces=())
+                           dacl_is_null=False, dacl_protected=True, aces=(),
+                           self_relative_sd=b"")
 
 
 # --------------------------------------------------------------------------- #
@@ -2558,3 +2576,482 @@ def _recording_launcher(*, pair, password_buffer):
         return Result()
 
     return launcher
+
+
+# --------------------------------------------------------------------------- #
+# F01–F03 -- minimal native staging execution corrections
+#
+# Three deterministic blockers made the nested packaged-source path unexecutable:
+#   F01 the nested staging ROOT was never created (``CreateDirectoryW`` is not
+#       recursive) and its identity/DACL were never held;
+#   F02 the accepted probe required ``set(os.listdir(stage_dir))`` to equal the flat
+#       fixture set, which a staged package can never satisfy;
+#   F03 post-worker verification passed ``expected_volume_serial=None``, which the
+#       accepted pin can never match, so every valid NTFS file was refused.
+# Each test below is decisive for exactly one of those, against the REAL accepted
+# functions where they can run off Windows, and against an explicit, non-recursive
+# NTFS boundary double where they cannot. NATIVE_WINDOWS_EXECUTED = False.
+# --------------------------------------------------------------------------- #
+
+TREE_FIXTURES = {
+    "pkg/__init__.py": b"",
+    "pkg/a.py": b"alpha",
+    "pkg/sub/b.py": b"beta",
+}
+
+
+class _TreeStageBoundary:
+    """An explicit non-recursive NTFS boundary double for the nested staging tree.
+
+    It deliberately mirrors the ACCEPTED primitives, including their refusals:
+    ``create_fresh_protected_directory`` is NOT recursive (a missing parent raises),
+    it refuses reuse, and ``open_pinned_readonly_handle`` refuses a ``None`` or
+    mismatched volume serial, a wrong object type, and a link count other than one.
+    Nothing here quietly repairs an inventory or volume mismatch.
+    """
+
+    def __init__(self, volume_serial=0xCAFE1234):
+        self.volume_serial = volume_serial
+        self.created: list[str] = []
+        self.pinned: list[str] = []
+        self.sddl_by_path: dict[str, str] = {}
+        self.handles: dict[int, tuple[str, bool]] = {}
+        self.next_handle = 500
+        self.refuse_mkdir_for: set[str] = set()
+        self.identity_override: dict[str, tuple[int, int, int]] = {}
+        from term1_ai_worker.windows_stage_security import HandleFileIdentity
+        self._ident_cls = HandleFileIdentity
+
+    # -- helpers -----------------------------------------------------------
+    def identity(self, path, is_directory):
+        stat = path.lstat()
+        override = self.identity_override.get(str(path))
+        return self._ident_cls(
+            attributes=0x10 if is_directory else 0x01,
+            volume_serial=self.volume_serial if override is None else override[0],
+            size_bytes=0 if is_directory else int(stat.st_size),
+            link_count=int(stat.st_nlink),
+            file_index_high=0 if override is None else override[1],
+            file_index_low=int(stat.st_ino) if override is None else override[2],
+        )
+
+    # -- accepted primitives ----------------------------------------------
+    def create_fresh_protected_directory(self, path, sddl):
+        target = Path(path)
+        if str(target) in self.refuse_mkdir_for:
+            raise AssertionError("mkdir refusal injected")
+        if target.exists():
+            from term1_ai_worker.windows_stage_security import ProtectedStagingError
+            raise ProtectedStagingError(
+                "stage_directory_already_exists",
+                "Refusing to reuse a pre-existing directory.")
+        # NON-recursive, exactly like CreateDirectoryW
+        target.mkdir(parents=False, exist_ok=False)
+        self.created.append(str(target))
+        self.sddl_by_path[str(target)] = sddl
+
+    def write_exclusive_protected_file(self, path, content, *, creation_sddl,
+                                       sealed_sddl, expected_volume_serial):
+        target = Path(path)
+        assert not target.exists()
+        assert expected_volume_serial == self.volume_serial, \
+            "the established volume serial must reach every write"
+        target.write_bytes(content)
+        self.sddl_by_path[str(target)] = sealed_sddl
+        return self.identity(target, False)
+
+    def open_pinned_readonly_handle(self, path, *, is_directory,
+                                    expected_volume_serial, allow_write_dac=False):
+        from term1_ai_worker.windows_stage_security import ProtectedStagingError
+        target = Path(path)
+        ident = self.identity(target, is_directory)
+        if (expected_volume_serial is None
+                or ident.volume_serial != expected_volume_serial
+                or ident.is_directory != is_directory
+                or ident.is_reparse_point):
+            raise ProtectedStagingError(
+                "unsafe_pinned_handle_type_or_reparse",
+                "Pinned handle is a reparse point/junction, wrong type, or wrong volume.")
+        if not is_directory and ident.link_count != 1:
+            raise ProtectedStagingError("unsafe_hardlink_count", "link_count != 1")
+        self.next_handle += 1
+        self.handles[self.next_handle] = (str(target), is_directory)
+        self.pinned.append(str(target))
+        return self.next_handle, ident
+
+    def close_win32_handle(self, handle):
+        if isinstance(handle, int):
+            self.handles.pop(handle, None)
+
+    def inspect_handle_security_descriptor(self, handle):
+        return _OkDescriptor()
+
+    def apply_sddl_to_handle(self, handle, sddl):
+        path, _ = self.handles[handle]
+        self.sddl_by_path[path] = sddl
+
+    def read_all_bytes_from_pinned_handle(self, handle):
+        path, _ = self.handles[handle]
+        return Path(path).read_bytes()
+
+    def check_effective_access_with_token(self, raw_sd, token, *, is_directory):
+        from term1_ai_worker.windows_stage_security import (
+            EffectiveAccessCheckResult,
+        )
+        from term1_ai_worker.windows_stage_security import (
+            WORKER_ALLOWED_DIR_MASK,
+            WORKER_ALLOWED_FILE_MASK,
+        )
+        return EffectiveAccessCheckResult(
+            ok=True,
+            granted_mask=(WORKER_ALLOWED_DIR_MASK if is_directory
+                          else WORKER_ALLOWED_FILE_MASK),
+            denied_rights_verified=("all_forbidden_bits",))
+
+    def install(self, monkeypatch, staging):
+        for name in ("create_fresh_protected_directory",
+                     "write_exclusive_protected_file",
+                     "open_pinned_readonly_handle",
+                     "close_win32_handle",
+                     "inspect_handle_security_descriptor",
+                     "apply_sddl_to_handle",
+                     "read_all_bytes_from_pinned_handle",
+                     "check_effective_access_with_token"):
+            monkeypatch.setattr(staging, name, getattr(self, name))
+
+
+def _tree_stage_harness(monkeypatch, stage_parent, fixtures=None):
+    """Stage a packaged source tree through the REAL ``_stage_nested_tree``."""
+    from term1_ai_worker import windows_protected_staging as staging
+    from term1_ai_worker import windows_stage_security as security
+
+    boundary = _TreeStageBoundary()
+    boundary.install(monkeypatch, staging)
+    monkeypatch.setattr(
+        staging, "evaluate_stage_handle_dacl_policy",
+        lambda *args, **kwargs: security.PolicyDecision(True))
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    tree_root = stage_parent / staging.WORKER_STAGE_SUBDIR_NAME
+    pinned: list = []
+    staged = staging._stage_nested_tree(
+        tree_root=tree_root,
+        fixture_files=dict(TREE_FIXTURES if fixtures is None else fixtures),
+        custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
+        sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
+        custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
+        sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+        vol_serial=boundary.volume_serial,
+        custodian_sid="S-1-5-21-custodian",
+        worker_sid="S-1-5-21-worker",
+        worker_primary_token_handle=4242,
+        pinned_handles=pinned,
+    )
+    return boundary, staged, tree_root, pinned
+
+
+def test_f01_the_root_is_created_before_any_descendant(tmp_path, monkeypatch):
+    """F01: the nested root is created FIRST, and only via the accepted lifecycle."""
+    boundary, staged, tree_root, pinned = _tree_stage_harness(
+        monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
+
+    # the root exists on disk and was the very first directory created
+    assert tree_root.is_dir()
+    assert boundary.created[0] == str(tree_root)
+    # and it was created custodian-only, not sealed-open, by the accepted call
+    assert boundary.sddl_by_path[str(tree_root)] == "D:PAI(A;OICI;FA;;;CT)"
+
+    # every descendant was created strictly AFTER its own ancestor
+    for relative in staged["directories"]:
+        directory = str(tree_root / Path(relative))
+        creator_index = boundary.created.index(directory)
+        parent = str((tree_root / Path(relative)).parent)
+        parent_index = (0 if parent == str(tree_root)
+                        else boundary.created.index(parent))
+        assert parent_index < creator_index, (parent, directory)
+
+    # the root identity and volume are retained for the post-worker comparison
+    assert staged["root_file_id_tuple"][0] == boundary.volume_serial
+    assert staged["root_volume_serial"] == boundary.volume_serial
+    # the root was pinned (its handle is held for the whole session) and its
+    # identity is exactly what is recorded
+    assert str(tree_root) in boundary.pinned
+    assert [0xCAFE1234, 0, int(tree_root.lstat().st_ino)] == \
+        staged["root_file_id_tuple"]
+
+
+def test_f01_a_root_creation_failure_refuses_the_whole_tree(tmp_path, monkeypatch):
+    """F01: a missing parent is a refusal, never a silent recursive repair."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    boundary = _TreeStageBoundary()
+    boundary.install(monkeypatch, staging)
+    # the parent does not exist: CreateDirectoryW could never create the root
+    tree_root = tmp_path / "absent_parent" / "worker_stage"
+    with pytest.raises((staging.ProtectedStagingError, FileNotFoundError,
+                        AssertionError)):
+        staging._stage_nested_tree(
+            tree_root=tree_root,
+            fixture_files=dict(TREE_FIXTURES),
+            custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
+            sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
+            custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
+            sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+            vol_serial=boundary.volume_serial,
+            custodian_sid="S-1-5-21-custodian",
+            worker_sid="S-1-5-21-worker",
+            worker_primary_token_handle=4242,
+            pinned_handles=[],
+        )
+    # nothing was created, and no descendant was attempted
+    assert not tree_root.exists()
+    assert boundary.created == []
+
+    # an EXISTING (possibly adversarial) root is refused, never reused or resealed
+    tree_root.parent.mkdir(parents=True)
+    tree_root.mkdir()
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._stage_nested_tree(
+            tree_root=tree_root,
+            fixture_files=dict(TREE_FIXTURES),
+            custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
+            sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
+            custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
+            sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+            vol_serial=boundary.volume_serial,
+            custodian_sid="S-1-5-21-custodian",
+            worker_sid="S-1-5-21-worker",
+            worker_primary_token_handle=4242,
+            pinned_handles=[],
+        )
+    assert excinfo.value.code == "stage_directory_already_exists"
+    assert os.listdir(tree_root) == []
+
+
+def test_f03_the_established_volume_serial_is_required_and_carried(
+        tmp_path, monkeypatch):
+    """F03: post-worker verification pins every object on the established volume."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    boundary, staged, tree_root, _pinned = _tree_stage_harness(
+        monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
+
+    # the serial is a REQUIRED keyword argument -- it cannot be omitted or defaulted
+    with pytest.raises(TypeError):
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+    # ... and the source contains no path that pins with a None serial
+    assert "expected_volume_serial=None" not in inspect.getsource(
+        staging._verify_nested_tree_after_worker)
+
+    # the accepted pin refuses a None serial exactly as the kernel comparison does
+    with pytest.raises(staging.ProtectedStagingError):
+        staging.open_pinned_readonly_handle(
+            tree_root, is_directory=True, expected_volume_serial=None)
+
+    # the verification runs the WHOLE nested tree on the established serial
+    result = staging._verify_nested_tree_after_worker(
+        staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
+        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        vol_serial=boundary.volume_serial)
+    assert result["volume_serial_verified"] is True
+    assert result["directory_identities_verified"] is True
+    assert result["recursive_inventory_verified"] is True
+    assert result["file_count_verified"] == len(TREE_FIXTURES)
+    assert result["directory_count_verified"] == 2          # pkg, pkg/sub
+    assert sorted(result["directories"]) == ["pkg", "pkg/sub"]
+    assert result["directories"]["pkg"][0] == boundary.volume_serial
+
+    # a DIFFERENT volume is refused on the root, on a directory and on a file --
+    # same-volume enforcement is never made optional
+    wrong = boundary.volume_serial + 1
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._verify_nested_tree_after_worker(
+            staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
+            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            vol_serial=wrong)
+    assert excinfo.value.code == "unsafe_pinned_handle_type_or_reparse"
+
+
+def test_f01_f03_directory_identity_changes_are_refused(tmp_path, monkeypatch):
+    """F01/F03: identity continuity survives the worker, for root AND directories."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    boundary, staged, tree_root, _pinned = _tree_stage_harness(
+        monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
+    verify = lambda: staging._verify_nested_tree_after_worker(  # noqa: E731
+        staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
+        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        vol_serial=boundary.volume_serial)
+    verify()                                   # baseline: identical tree passes
+
+    # the ROOT is a different object than the one sealed before the worker ran
+    boundary.identity_override[str(tree_root)] = (
+        boundary.volume_serial, 0, 999999)
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        verify()
+    assert excinfo.value.code == "staged_tree_root_identity_changed"
+    boundary.identity_override.pop(str(tree_root))
+
+    # a SUBDIRECTORY was swapped -- names alone are not continuity
+    swapped = str(tree_root / "pkg" / "sub")
+    boundary.identity_override[swapped] = (boundary.volume_serial, 0, 888888)
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        verify()
+    assert excinfo.value.code == "staged_tree_dir_identity_changed"
+    boundary.identity_override.pop(swapped)
+
+    # and the tree still verifies once the substitution is gone
+    assert verify()["directory_identities_verified"] is True
+
+
+def test_f02_the_declared_extra_stage_entry_is_strictly_validated():
+    """F02: the nested extension is a single safe name -- never a path, never a skip."""
+    from term1_ai_worker import windows_stage_worker_probe as probe
+
+    files = {"f0.bin": {}, "f1.bin": {}}
+    # absent key: exactly the accepted flat expectation, byte for byte
+    assert probe.expected_stage_inventory(files) == {"f0.bin", "f1.bin"}
+    assert probe.expected_stage_inventory(files, None) == {"f0.bin", "f1.bin"}
+    assert probe.expected_stage_inventory(files, []) == {"f0.bin", "f1.bin"}
+    # one declared directory widens the expectation by exactly that name
+    assert probe.expected_stage_inventory(files, ["worker_stage"]) == {
+        "f0.bin", "f1.bin", "worker_stage"}
+
+    for bad in (["a/b"], ["a\\b"], [".."], ["."], [""], ["/abs"], ["C:\\x"],
+                [" worker"], ["a\x00b"], ["dup", "dup"], "worker_stage",
+                ("worker_stage",), (), {"worker_stage"}, [1], ["a" * 65],
+                ["one", "two", "three", "four", "five"]):
+        with pytest.raises(probe.WorkerProbeValidationError) as excinfo:
+            probe.expected_stage_inventory(files, bad)
+        assert excinfo.value.code == "invalid_extra_stage_entries", bad
+    # the probe image computes its expectation through this one function, and the
+    # three lines of expectation are kept in step with it VERBATIM rather than
+    # re-derived (a drift between them would be a silent contract change)
+    source = inspect.getsource(probe._execute_windows_worker_probe)
+    assert "expected_stage_entries = expected_stage_inventory(" in source
+    assert "set(os.listdir(stage_dir)) != expected_stage_entries" in source
+
+
+def test_f02_the_probe_expectation_matches_the_actual_staged_inventory(
+        tmp_path, monkeypatch):
+    """F02: the accepted probe's inventory check passes on a REAL nested stage."""
+    from term1_ai_worker import windows_stage_worker_probe as probe
+    from term1_ai_worker import windows_protected_staging as staging
+
+    stage_dir = tmp_path / "stage"
+    flat = {"f0.bin": b"zero", "f1.bin": b"one"}
+    stage_dir.mkdir()
+    for name, data in flat.items():
+        (stage_dir / name).write_bytes(data)
+    tree_root = stage_dir / staging.WORKER_STAGE_SUBDIR_NAME
+    tree_root.mkdir()
+    (tree_root / "candidate.py").write_bytes(b"print('x')")
+
+    spec_expected = {name: {"size_bytes": len(data),
+                            "sha256": hashlib.sha256(data).hexdigest()}
+                     for name, data in flat.items()}
+    # the pre-fix contract could never describe this stage
+    assert set(os.listdir(stage_dir)) != set(spec_expected)
+    # the corrected contract describes exactly what the accepted session staged
+    expected = probe.expected_stage_inventory(
+        spec_expected, [staging.WORKER_STAGE_SUBDIR_NAME])
+    assert set(os.listdir(stage_dir)) == expected
+
+    # and an UNDECLARED extra entry is still an inventory mismatch: the extension
+    # is a declaration, not a blanket tolerance
+    (stage_dir / "stray.bin").write_bytes(b"x")
+    assert set(os.listdir(stage_dir)) != expected
+    (stage_dir / "stray.bin").unlink()
+
+    # the session declares the entry only when a tree was actually staged
+    session_source = inspect.getsource(staging.execute_protected_stage_session)
+    assert 'if staged_tree is not None:' in session_source
+    assert ('spec_payload["expected_extra_stage_dirs"] = '
+            '[WORKER_STAGE_SUBDIR_NAME]') in session_source
+    assert ('{WORKER_STAGE_SUBDIR_NAME} if staged_tree is not None else set()'
+            in session_source)
+
+
+def test_f02_a_declared_entry_cannot_widen_the_permitted_reads():
+    """F02: the declared directory widens the INVENTORY check only, never reads."""
+    from term1_ai_worker import windows_stage_worker_probe as probe
+
+    source = inspect.getsource(probe._execute_windows_worker_probe)
+    # the read verification still iterates the flat expected files, and only those
+    assert "for fname, meta in sorted(expected_files.items()):" in source
+    assert "for fname in expected_stage_entries" not in source
+    # the declaration is consumed exactly once, for the inventory comparison
+    assert source.count("expected_stage_inventory(") == 1
+    # the comparison is still exact equality -- never a subset or containment test
+    assert "!= expected_stage_entries" in source
+    assert "issubset(expected_stage_entries)" not in source
+    assert "& expected_stage_entries" not in source
+
+
+def test_f02_the_a2_worker_runs_only_after_the_probe_controls_pass(tmp_path):
+    """F02: with the nested stage accepted, the A2 leg still runs behind the probe."""
+    from term1_ai_worker import a2_seam_native_runner as runner_mod
+
+    spec_bytes = b'{"a2": 1}'
+    _accepted_stage_layout(tmp_path, spec_bytes)
+    order: list[str] = []
+
+    def accepted_launcher(*args):
+        order.append("probe")
+        return SimpleNamespace(report_present=True, exit_code=0)
+
+    def fake_runner(argv, **kwargs):
+        order.append("a2")
+        assert argv[1:4] == ["-I", "-P", "-B"]
+        entry = Path(argv[4])
+        assert entry == (tmp_path / "trusted_stage_parent" / runner.A2_STAGE_DIR_NAME
+                         / runner.WORKER_STAGE_SUBDIR_NAME
+                         / runner.A2_ENTRY_RELATIVE_PATH)
+        assert entry.is_file()
+        return _execution_result(_a2_containment(), raw=b'{"ok": 1}')
+
+    launcher = runner_mod.build_a2_launcher(
+        accepted_launcher=accepted_launcher, python_exe=Path("/py312"),
+        spec_bytes=spec_bytes, report_path=Path(runner_mod.A2_REPORT_FILENAME),
+        runner=fake_runner, stage_dir_name=runner_mod.A2_STAGE_DIR_NAME)
+    result = launcher(Path("/py312"), tmp_path / "probe_code" / "probe.py",
+                      tmp_path / "probe_code" / "spec.json",
+                      tmp_path / "worker_io" / "probe_report.json")
+    assert order == ["probe", "a2"]
+    assert result.report_present is True
+    assert launcher.a2_evidence["probe_ok"] is True
+
+    # a probe that did NOT pass means the A2 leg never runs at all
+    order.clear()
+
+    def failing_probe(*args):
+        order.append("probe")
+        return SimpleNamespace(report_present=True, exit_code=1)
+
+    launcher2 = runner_mod.build_a2_launcher(
+        accepted_launcher=failing_probe, python_exe=Path("/py312"),
+        spec_bytes=spec_bytes, report_path=Path(runner_mod.A2_REPORT_FILENAME),
+        runner=fake_runner, stage_dir_name=runner_mod.A2_STAGE_DIR_NAME)
+    returned = launcher2(Path("/py312"), tmp_path / "probe_code" / "probe.py",
+                         tmp_path / "probe_code" / "spec.json",
+                         tmp_path / "worker_io" / "probe_report.json")
+    assert order == ["probe"]
+    assert returned.exit_code == 1
+
+
+def test_f01_a_failed_tree_stage_still_fails_closed_on_cleanup():
+    """F01/F03: a tree-stage refusal reaches the accepted fail-closed cleanup."""
+    from term1_ai_worker import windows_protected_staging as staging
+
+    session = inspect.getsource(staging.execute_protected_stage_session)
+    # a tree-stage refusal is raised inside the guarded session body ...
+    assert "staged_tree = _stage_nested_tree(" in session
+    # ... whose failure path closes every pinned handle and removes the run root
+    assert "for h in reversed(pinned_handles):" in session
+    assert "safe_remove_disposable_tree(" in session
+    # a cleanup problem is RAISED, never swallowed
+    assert '"stage_cleanup_failed"' in session
+    assert "if not cleanup_ok or not run_root_removed:" in session
+    # and the volume serial is threaded into the post-worker verification call
+    assert "vol_serial=vol_serial," in session

@@ -598,3 +598,147 @@ tests that fail if the fix is removed.
 
 No A2 execution, no genuine authority or evidence, no historical admission reopening, no
 model/dataset/science change, no backend/database/C3/Streamlit change, no merge, no A3/B.
+
+---
+
+# Addendum III — minimal native staging execution fix (F01–F03)
+
+Central's review of the T01–T03 publication identified three deterministic blockers that
+would each stop the *first* native fabricated run in a different way. They are corrected
+here, on the same implementation, with no redesign and no new candidate layer. The
+T01–T03 closure, B01–B04, and every accepted A1.1-R2 behaviour are retained unchanged.
+
+## F01 — the nested staging root was never created
+
+`_stage_nested_tree` passed `tree_root = stage_dir / "worker_stage"` and then created only
+its *descendants*. The accepted `create_fresh_protected_directory` uses `CreateDirectoryW`,
+which does not create missing parents, and refuses to reuse a pre-existing directory — so
+the first descendant creation failed with `create_protected_directory_failed` and the
+nested path could never execute.
+
+Correction: the root is created **first**, by that *same* accepted lifecycle call, then
+pinned immediately with the established volume serial, and its DACL is proven
+custodian-only (`allow_worker_read=False`) before any descendant exists — otherwise
+`staged_tree_root_dacl_invalid`. The root handle stays pinned for the whole session, so
+the object the stage was built on is the object the worker ran against. Each *descendant*
+directory's identity is captured from the very handle its seal is applied on, so pre-seal
+and post-seal identity are provably the same object
+(`staged_tree_dir_identity_changed`). `root_file_id_tuple`, `root_volume_serial` and
+`directory_identities` are recorded in the stage record, and every one of them is
+re-checked after the worker runs. Nothing recursive was added: a missing parent remains a
+refusal, and an existing root is refused rather than reused.
+
+## F02 — the preliminary probe rejected the nested inventory
+
+The A2 launcher runs the unchanged accepted probe first. That probe required
+`set(os.listdir(stage_dir))` to equal exactly the flat fixture set, which a staged package
+can never satisfy, so the A2 leg was unreachable.
+
+Correction: the probe now computes its expectation through one function,
+`expected_stage_inventory(expected_files, declared)`, which returns **exactly** the flat
+keys when nothing is declared — the accepted default is byte-identical by construction.
+A caller that stages a package declares the one safe top-level name
+(`expected_extra_stage_dirs: ["worker_stage"]`), and the staging session writes that key
+**only when a tree was actually staged**. The declaration is strictly validated
+(`invalid_extra_stage_entries`): a single segment, no separator or traversal, no dotfile,
+no duplicate, at most four names. It widens the *inventory* comparison only: the permitted
+read verification still iterates the flat expected files, the comparison remains exact
+equality, and no permitted read, control, or denial probe is skipped or substituted.
+
+## F03 — post-worker verification passed an impossible volume
+
+`_verify_nested_tree_after_worker` pinned every file with
+`expected_volume_serial=None`; the accepted `open_pinned_readonly_handle` compares the
+serial unconditionally, so it refused with `unsafe_pinned_handle_type_or_reparse` and every
+valid NTFS file was rejected.
+
+Correction: `vol_serial` is a required keyword argument, threaded from the independently
+established workspace-volume serial through the **entire** nested lifecycle — the root
+re-pin, every directory re-pin, every file pin. Same-volume enforcement is therefore
+strict and never optional: a foreign or absent serial is still refused on the root, on a
+directory, and on a file. The result records `volume_serial_verified`,
+`directory_identities_verified` and the per-directory identities actually verified.
+
+## Focused results
+
+| lane | result |
+|---|---|
+| `test_term1_a2_native_runner_interface.py` | **65 passed** (was 56) |
+| `test_term1_a2_seam_connected.py` | **65 passed** |
+| `test_term1_a2_seam_single_path.py` | **60 passed** |
+| `test_term1_a2_admission_candidate.py` | **43 passed** |
+| accepted staging suite | **146 passed, 5 skipped** |
+| all five A2/staging lanes, `-W error` | **379 passed, 5 skipped** |
+
+Nine tests were added, each decisive for one blocker, and none of them can pass if its fix
+is removed. The F01/F03 stage harness drives the **real** `_stage_nested_tree` through an
+explicit NTFS boundary double that reproduces the accepted refusals — non-recursive
+`CreateDirectoryW`, refuse-reuse, wrong-type/reparse/wrong-volume refusal, `link_count != 1`
+refusal — and never creates a missing parent recursively or ignores an inventory or volume
+mismatch.
+
+Six mutations were re-introduced against the focused set and all six were caught:
+
+| mutation | caught by |
+|---|---|
+| F01 root not created | 3 failed |
+| F01 root not pinned / DACL unchecked | 2 failed |
+| F03 `expected_volume_serial=None` | 2 failed |
+| F03 directory identity check removed | 1 failed |
+| F02 declared entry ignored | 2 failed |
+| F02 entry validation weakened | 1 failed |
+
+## Windows fabricated verification command (unchanged form)
+
+Run from an elevated prompt in the repository root, with the **existing Python 3.12.9**
+interpreter that owns the pinned dependency set:
+
+```
+py -3.12 -m term1_ai_worker.a2_seam_native_runner ^
+  --workspace D:\cai_ws --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --python C:\Python3129\python.exe
+```
+
+Preflight, in order:
+
+1. `C:\Python3129\python.exe --version` reports exactly `Python 3.12.9`.
+2. `--workspace D:\cai_ws` is on an **NTFS** volume, exists, and is outside the repository
+   and outside `%USERPROFILE%`; `worker_io` and its `scratch` are writable by the custodian
+   only, and absent or empty beforehand (a leftover stage is refused).
+3. `DOMAIN\cust` and `DOMAIN\wk` are distinct, real accounts; the worker is a non-admin,
+   non-SYSTEM standard user with logon rights and no dangerous privileges; their SIDs must
+   differ from each other and from the reserved C2 service accounts.
+4. The pinned runtime and dependency set are present in that interpreter; off-pin is
+   reported as `OFF_PIN_TECHNICAL_ONLY`, never as a pass.
+5. The worker password is typed at the prompt (never an argument, never an environment
+   variable). No producer key, evidence key or genuine authority is required for the
+   fabricated leg.
+
+Exit `0` = fabricated run completed with the sanitized report; exit `2` =
+`windows_required` (nothing executed); exit `3` = bounded refusal code. On a non-Windows
+host the run is `OFF_PIN_TECHNICAL_ONLY`.
+
+## Remaining deterministic implementation blockers
+
+**None in code.** The three deterministic blockers Central identified are closed and each
+is pinned by a test that fails if the fix is undone. What remains is execution evidence
+that only a Windows host can produce — and that is an observation, not a known defect:
+
+* **W-1…W-5** native legs remain unexecuted; this host is Python 3.11.2, so no
+  pinned-runtime result is claimed.
+* The real `run_process_with_logon` containment, the NTFS nested-directory seal and
+  handle-bound `AccessCheck`, and `_build_worker_launcher`'s working directory inside the
+  nested tree are exercised only on Windows. Their POSIX-side logic, refusals and volume
+  propagation are covered here; the Win32 calls themselves are not.
+* Every one of the above fails **closed** with a bounded refusal code, never with a
+  substituted success.
+
+Next engineering step is owner-local fabricated native execution (W-1…W-5) in the pinned
+3.12.9 environment. No A2 execution, no genuine authority provisioning, no owner artifact
+access, no historical admission reopening, no model/dataset/backend/database change, no
+A3/B activation, no merge. Governance is unchanged:
+`HISTORICAL_ADMISSION=CLOSED`, `HISTORICAL_PROVENANCE=UNRESOLVED`,
+`MARKER_PROVENANCE=UNRESOLVED`, `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`,
+`HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`,
+`A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
+`SERVING_ELIGIBILITY=RESEARCH_ONLY`.

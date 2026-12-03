@@ -471,6 +471,59 @@ def compute_protected_identities_commitment(
     return _commitment(run_nonce, "|".join(parts))
 
 
+_STAGE_ENTRY_SEGMENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
+
+
+def _extra_stage_entries(declared: Any) -> tuple[str, ...]:
+    """The declared extra top-level stage entries, or a refusal (F02).
+
+    This is a single-segment directory name and nothing else: no separators, no
+    traversal, no absolute path, no dotfile, no duplicates. It can only widen the
+    expected inventory by whole, safe top-level entries that the custodian itself
+    created through the accepted protected-directory lifecycle.
+    """
+    # an ABSENT declaration is exactly ``None``; a JSON spec can only ever carry a
+    # list, so any other type is refused rather than coerced
+    if declared is None:
+        return ()
+    if type(declared) is not list or len(declared) > 4:
+        raise WorkerProbeValidationError(
+            "invalid_extra_stage_entries",
+            "expected_extra_stage_dirs must be a list of at most four names.",
+        )
+    names: list[str] = []
+    for name in declared:
+        if (type(name) is not str or not name
+                or "/" in name or "\\" in name or name in (".", "..")
+                or _STAGE_ENTRY_SEGMENT.fullmatch(name) is None):
+            raise WorkerProbeValidationError(
+                "invalid_extra_stage_entries",
+                "An extra stage entry is not a single safe directory name.",
+            )
+        if name in names:
+            raise WorkerProbeValidationError(
+                "invalid_extra_stage_entries",
+                "An extra stage entry is declared twice.",
+            )
+        names.append(name)
+    return tuple(names)
+
+
+def expected_stage_inventory(
+    expected_files: Mapping[str, Mapping[str, Any]], declared: Any = None
+) -> set[str]:
+    """The exact top-level stage inventory the probe expects (F02).
+
+    ``expected_files`` is the accepted flat fixture contract and is unchanged: this
+    function returns exactly its keys when nothing extra is declared, which is the
+    only path the accepted A1.1-R2 run takes. A caller that stages a PACKAGE through
+    the accepted session declares the single safe directory name holding it, and the
+    expectation becomes the flat fixtures plus those names -- never a prefix, never a
+    wildcard, never a skipped check.
+    """
+    return set(expected_files) | set(_extra_stage_entries(declared))
+
+
 def validate_worker_probe_report(
     raw_bytes: bytes,
     *,
@@ -1788,6 +1841,13 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
     custodian_secret_probe = Path(spec["custodian_secret_probe"])
     scratch_dir = Path(spec["worker_scratch_dir"])
     expected_files: Mapping[str, Mapping[str, Any]] = spec["expected_files"]
+    # F02: a caller that stages a PACKAGE alongside the flat fixtures declares the one
+    # safe directory name that holds it. The expected inventory is then exactly the
+    # flat fixtures plus that single directory -- byte-for-byte the flat contract when
+    # the key is absent, which is the only path the accepted A1.1-R2 run takes.
+    expected_stage_entries = expected_stage_inventory(
+        expected_files, spec.get("expected_extra_stage_dirs")
+    )
     expected_obj_identities: Mapping[str, list[int]] = spec["expected_object_identities"]
 
     # Bind exact worker OS process instance (PID + creation FILETIME).
@@ -2249,7 +2309,7 @@ def _execute_windows_worker_probe(spec: Mapping[str, Any]) -> dict[str, Any]:
         verified_reads = 0
         all_digests_ok = True
         all_single_link_non_reparse = True
-        if set(os.listdir(stage_dir)) != set(expected_files):
+        if set(os.listdir(stage_dir)) != expected_stage_entries:
             raise _WorkerStageFailure(
                 "worker_observed_unexpected_inventory",
                 stage="permitted_read_verification",

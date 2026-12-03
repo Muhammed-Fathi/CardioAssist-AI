@@ -616,9 +616,36 @@ def _stage_nested_tree(
     Any deviation is a refusal, never a warning.
     """
     directories = _require_nested_fixture_map(fixture_files)
+
+    # F01: ``create_fresh_protected_directory`` uses CreateDirectoryW, which does NOT
+    # create missing parents. The tree root is therefore created FIRST by that SAME
+    # accepted call (custodian-only at creation), then pinned immediately with the
+    # established volume serial, so its identity and DACL are held continuously for
+    # the rest of the session.
+    create_fresh_protected_directory(tree_root, custodian_only_dir_sddl)
+    root_handle, root_ident = open_pinned_readonly_handle(
+        tree_root, is_directory=True, expected_volume_serial=vol_serial
+    )
+    pinned_handles.append(root_handle)
+    root_policy = evaluate_stage_handle_dacl_policy(
+        inspect_handle_security_descriptor(root_handle),
+        custodian_sid=custodian_sid,
+        worker_sid=worker_sid,
+        is_directory=True,
+        allow_worker_read=False,
+    )
+    if not root_policy.ok:
+        raise ProtectedStagingError(
+            "staged_tree_root_dacl_invalid",
+            "The packaged-source root is not custodian-only at creation.",
+        )
+
     created_directories: list[str] = []
     for relative in directories:
         directory = _contained_tree_path(tree_root, relative)
+        # every descendant's parent exists already: the root above, or an ancestor
+        # created earlier in this loop -- ``directories`` is sorted, so ancestors
+        # always precede their descendants
         create_fresh_protected_directory(directory, custodian_only_dir_sddl)
         created_directories.append(relative)
     if set(os.listdir(tree_root)) != {entry.split("/")[0] for entry in directories}:
@@ -686,9 +713,11 @@ def _stage_nested_tree(
     # seal every directory from the DEEPEST up, so a directory is never writable by
     # anything but the custodian once its contents are final
     sealed_directories: list[str] = []
+    directory_identities: dict[str, list[int]] = {}
     for relative in sorted(created_directories, key=lambda item: -item.count("/")):
         directory = _contained_tree_path(tree_root, relative)
-        seal_handle = open_pinned_readonly_handle(
+        # the pre-seal identity, taken from the very handle the seal is applied on
+        seal_handle, pre_seal_ident = open_pinned_readonly_handle(
             directory,
             is_directory=True,
             expected_volume_serial=vol_serial,
@@ -698,10 +727,17 @@ def _stage_nested_tree(
             apply_sddl_to_handle(seal_handle, sealed_dir_sddl)
         finally:
             close_win32_handle(seal_handle)
-        pinned_directory, _ident = open_pinned_readonly_handle(
+        pinned_directory, directory_ident = open_pinned_readonly_handle(
             directory, is_directory=True, expected_volume_serial=vol_serial
         )
         pinned_handles.append(pinned_directory)
+        # the directory is the same object it was before the seal was applied
+        if directory_ident.file_id_tuple != pre_seal_ident.file_id_tuple:
+            raise ProtectedStagingError(
+                "staged_tree_dir_identity_changed",
+                "A packaged-source directory identity changed while it was sealed.",
+            )
+        directory_identities[relative] = list(directory_ident.file_id_tuple)
         directory_sd = inspect_handle_security_descriptor(pinned_directory)
         directory_policy = evaluate_stage_handle_dacl_policy(
             directory_sd,
@@ -727,6 +763,11 @@ def _stage_nested_tree(
 
     return {
         "directories": sealed_directories,
+        "root_file_id_tuple": list(root_ident.file_id_tuple),
+        "root_volume_serial": int(root_ident.volume_serial),
+        "directory_identities": {
+            relative: list(identity)
+            for relative, identity in directory_identities.items()},
         "files": staged,
         "file_count": len(staged),
         "total_bytes": sum(entry["size_bytes"] for entry in staged.values()),
@@ -744,11 +785,15 @@ def _verify_nested_tree_after_worker(
     fixture_files: Mapping[str, bytes],
     custodian_sid: str,
     worker_sid: str,
+    vol_serial: int,
 ) -> dict[str, Any]:
     """Recursive post-worker verification of the packaged source tree.
 
-    Complete inventory (files AND directories), then every file's identity, link
-    count, size, bytes and DACL again -- the same guarantees the flat inventory gets.
+    Complete inventory (files AND directories), then every file's and directory's
+    identity, volume, link count, size, bytes and DACL again -- the same guarantees the
+    flat inventory gets. ``vol_serial`` is the independently established serial of the
+    workspace volume; it is compared on every handle, so same-volume enforcement stays
+    strict and is never made optional.
     """
     tree_root: Path = staged_tree["root"]
     directories = _require_nested_fixture_map(fixture_files)
@@ -780,11 +825,66 @@ def _verify_nested_tree_after_worker(
             "staged_tree_inventory_changed",
             "Packaged source directory inventory changed after worker execution.",
         )
+    # F01: the tree ROOT itself is re-pinned on the established volume; if the root was
+    # swapped for another directory, every child check below would be meaningless
+    root_handle, root_ident = open_pinned_readonly_handle(
+        tree_root, is_directory=True, expected_volume_serial=vol_serial
+    )
+    try:
+        if root_ident.file_id_tuple != tuple(staged_tree["root_file_id_tuple"]):
+            raise ProtectedStagingError(
+                "staged_tree_root_identity_changed",
+                "The packaged-source root identity changed after the worker ran.",
+            )
+        if not evaluate_stage_handle_dacl_policy(
+            inspect_handle_security_descriptor(root_handle),
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=True,
+            allow_worker_read=True,
+        ).ok:
+            raise ProtectedStagingError(
+                "staged_tree_root_sd_changed",
+                "The packaged-source root security descriptor changed after the worker ran.",
+            )
+    finally:
+        close_win32_handle(root_handle)
+
+    # F01/F03: each directory is re-pinned on the established volume and its identity
+    # and security descriptor are compared -- names alone are not continuity
+    verified_directories: dict[str, list[int]] = {}
+    for relative in sorted(directories):
+        directory = _contained_tree_path(tree_root, relative)
+        handle, ident = open_pinned_readonly_handle(
+            directory, is_directory=True, expected_volume_serial=vol_serial
+        )
+        try:
+            if ident.file_id_tuple != tuple(
+                    staged_tree["directory_identities"][relative]):
+                raise ProtectedStagingError(
+                    "staged_tree_dir_identity_changed",
+                    "A packaged-source directory identity changed after the worker ran.",
+                )
+            if not evaluate_stage_handle_dacl_policy(
+                inspect_handle_security_descriptor(handle),
+                custodian_sid=custodian_sid,
+                worker_sid=worker_sid,
+                is_directory=True,
+                allow_worker_read=True,
+            ).ok:
+                raise ProtectedStagingError(
+                    "staged_tree_dir_sd_changed",
+                    "A packaged-source directory security descriptor changed after the worker ran.",
+                )
+            verified_directories[relative] = list(ident.file_id_tuple)
+        finally:
+            close_win32_handle(handle)
+
     verified: dict[str, str] = {}
     for name in sorted(fixture_files):
         fpath = _contained_tree_path(tree_root, name)
         handle, ident = open_pinned_readonly_handle(
-            fpath, is_directory=False, expected_volume_serial=None
+            fpath, is_directory=False, expected_volume_serial=vol_serial
         )
         try:
             if (
@@ -822,6 +922,9 @@ def _verify_nested_tree_after_worker(
     return {
         "inventory_unchanged": True,
         "recursive_inventory_verified": True,
+        "directory_identities_verified": True,
+        "volume_serial_verified": True,
+        "directories": verified_directories,
         "file_count_verified": len(found_files),
         "directory_count_verified": len(found_directories),
         "hardlink_counts_all_one": True,
@@ -1209,6 +1312,12 @@ def execute_protected_stage_session(
             "expected_files": expected_files_spec,
             "expected_object_identities": expected_object_identities,
         }
+        # F02: with a packaged source staged, the probe's inventory expectation must
+        # describe the ACTUAL stage -- the flat fixtures PLUS the one directory the
+        # nested extension created. Absent (the accepted default), the probe's
+        # expectation is exactly the flat fixture set, unchanged.
+        if staged_tree is not None:
+            spec_payload["expected_extra_stage_dirs"] = [WORKER_STAGE_SUBDIR_NAME]
         if diagnostic_stop_after is not None:
             spec_payload["diagnostic_stop_after"] = diagnostic_stop_after
         spec_bytes = (
@@ -1444,6 +1553,8 @@ def execute_protected_stage_session(
                     fixture_files=nested_stage_fixtures,
                     custodian_sid=custodian_sid,
                     worker_sid=worker_sid,
+                    # the serial independently established for this workspace volume
+                    vol_serial=vol_serial,
                 )
 
             if post_worker_stage_hook is not None:
