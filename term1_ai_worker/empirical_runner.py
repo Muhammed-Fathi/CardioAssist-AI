@@ -32,6 +32,7 @@ artifact. That is the correct state, and it is a refusal rather than an omission
 from __future__ import annotations
 
 import hashlib
+import hmac
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -630,7 +631,8 @@ def build_anchor_manifest(*, route: Any, test_only: bool) -> dict:
 
 def build_operative_spec(*, route: Any, now_utc: str, workdir: Path,
                          package: Mapping[str, bytes] | None = None,
-                         anchor_manifest: Mapping[str, Any] | None = None) -> dict:
+                         anchor_manifest: Mapping[str, Any] | None = None,
+                         authorized_custody: str | None = None) -> dict:
     """Assemble the ONE bounded spec a native empirical leg is launched with (F01/F02).
 
     The spec is the v2 transport: the signed policy, the signed registry entry and the
@@ -642,6 +644,19 @@ def build_operative_spec(*, route: Any, now_utc: str, workdir: Path,
     What is deliberately ABSENT: the producer HMAC key, the execution authorization's
     private key, the reviewer's private key and the evidence-issuance secret. The
     worker never needs them, and a spec that carried one would be a capability leak.
+
+    R2/R04 — THE CUSTODY COMES FROM THE AUTHORIZATION, NOT FROM THE DOMAIN.
+    V13-R1 derived it from ``boundary.test_only``, which conflates two independent
+    properties: a fabricated-authority run inside the accepted protected session has REAL
+    native custody, and telling the worker it has ``SIMULATED_CAPTURE_BYTES`` made its own
+    report contradict the session it ran in. The caller supplies the custody the
+    authorization was granted under (``ticket.custody``), and this function refuses any
+    disagreement with the ticket rather than choosing:
+
+    * a NON-test boundary may only be described as ``NATIVE_HANDLE_PINNED``;
+    * a test boundary may be either, because the test domain may legitimately run in a
+      protected session OR over an ordinary staged directory -- but the value must be the
+      one the authorization actually established, never an inference from the domain.
     """
     boundary = route.boundary
     identity = route.identity
@@ -653,14 +668,10 @@ def build_operative_spec(*, route: Any, now_utc: str, workdir: Path,
         # the lane is the route's DECLARED lane, authenticated by the policy and the
         # signed authorization; it is not re-derived from a caller label here
         "lane": _declared_lane(route),
-        # V12/F05: the custody class travels with the LEG, not with the wish. The
-        # production path is native; a fabricated connected leg is executed over an
-        # ordinary staged directory with no protected handle, so it must DECLARE
-        # ``SIMULATED_CAPTURE_BYTES``. Hard-coding ``NATIVE_HANDLE_PINNED`` here made the
-        # worker's own report claim native custody it never had -- the precise kind of
-        # false claim F03/F04 exist to prevent, caught by reading the transcript.
-        "custody": (CUSTODY_SIMULATED
-                    if getattr(boundary, "test_only", False) else CUSTODY_NATIVE),
+        # R2/R04: the custody the AUTHORIZATION established, supplied by the caller and
+        # cross-checked against the ticket. See the docstring: the domain does not imply
+        # the custody in either direction.
+        "custody": _spec_custody(route=route, authorized_custody=authorized_custody),
         "grant": dict(route.authorization),
         # the v1 anchor the accepted worker authenticates with: the PUBLIC execution
         # authorization key, as raw bytes. No private material.
@@ -703,6 +714,41 @@ def build_operative_spec(*, route: Any, now_utc: str, workdir: Path,
     return spec
 
 
+#: The two custody classes an execution may be granted. Anything else is a refusal.
+CUSTODY_CLASSES = (CUSTODY_SIMULATED, CUSTODY_NATIVE)
+
+
+def _spec_custody(*, route: Any, authorized_custody: str | None) -> str:
+    """The custody the spec declares: the AUTHORIZED class, verified (R2/R04).
+
+    Two facts, both required: the caller states the custody the authorization established,
+    and the AUTHORIZED ticket agrees. A caller that supplies neither is refused rather
+    than defaulted -- that is what "no fallback authority" means here.
+
+    A non-test boundary may only be native custody (D8: no genuine evidence without
+    native custody). A test boundary may be either: the fabricated domain may exercise
+    the protected session (native custody, no genuine authority) or an ordinary staged
+    directory (simulated custody).
+    """
+    ticket = getattr(route, "ticket", None)
+    declared = authorized_custody
+    if declared is None:
+        declared = getattr(ticket, "custody", None)
+    if declared not in CUSTODY_CLASSES:
+        raise EmpiricalRunRefusal("empirical_custody_absent",
+                                  str(declared))
+    ticket_custody = getattr(ticket, "custody", None)
+    if ticket_custody:
+        if str(ticket_custody) != str(declared):
+            # the spec may not describe a custody the authorization did not grant
+            raise EmpiricalRunRefusal("empirical_custody_contradiction",
+                                      f"{declared}!={ticket_custody}")
+    if not getattr(route.boundary, "test_only", False) and declared != CUSTODY_NATIVE:
+        raise EmpiricalRunRefusal("empirical_custody_contradiction",
+                                  "operational_boundary_without_native_custody")
+    return str(declared)
+
+
 def consume_worker_report(*, session: Mapping) -> tuple[dict, dict]:
     """The ACCEPTED transport consumer: exact bytes, process binding, strict parse.
 
@@ -729,7 +775,8 @@ def native_worker_leg(*, route: Any, now_utc: str, workdir: Path,
                       anchor_manifest: Mapping[str, Any] | None = None,
                       allow_test_only: bool = False,
                       pair: Any = None,
-                      password_buffer: Any = None) -> dict:
+                      password_buffer: Any = None,
+                      authorized_custody: str | None = None) -> dict:
     """Execute the empirical route through the ACCEPTED native session (F01).
 
     Two callers, one mechanism:
@@ -758,7 +805,7 @@ def native_worker_leg(*, route: Any, now_utc: str, workdir: Path,
                 else build_anchor_manifest(route=route, test_only=allow_test_only))
     operative = dict(spec or build_operative_spec(
         route=route, now_utc=now_utc, workdir=Path(workdir), package=staged,
-        anchor_manifest=manifest))
+        anchor_manifest=manifest, authorized_custody=authorized_custody))
     spec_bytes = native.serialize_spec(operative)
     manifest_bytes = native.serialize_anchor_manifest(manifest)
     # R01: the accepted account pair and credential, supplied by the owner's context.
@@ -892,12 +939,27 @@ def run_native_empirical_verification(*, route: Any, state: Any,
                                 high_water_seq=ticket.high_water_seq)
         site.reached_phase("reservation_proof")
         site.reached_phase("reservation_binding")
-        routed = _ReservationRoute(route, proof=proof, binding=binding)
+        # R2/R03: the ticket this function AUTHENTICATED (step B), and the receipt it
+        # just minted, are handed over explicitly. Nothing is read back off the route.
+        routed = _ReservationRoute(route, ticket=ticket, proof=proof, binding=binding)
+        # the durable reservation and the wrapper's position are the same position; a
+        # disagreement here would let the spec claim a continuity it does not have
+        if int(reservation.get("high_water_seq", routed.high_water)) != routed.high_water:
+            raise EmpiricalRunRefusal("empirical_reservation_position_mismatch",
+                                      "ticket_vs_reservation")
         # ---- D. native execution through the accepted protected session ----
         staged = build_candidate_source_package()
         manifest = build_anchor_manifest(route=routed, test_only=test_only)
+        # R2/R04: the custody the AUTHORIZATION established travels into the spec, so the
+        # spec, the worker's report and the continuity snapshot all carry ONE class.
+        # R2/R04: the AUTHORIZED class is the one the ticket carries, established by
+        # ``authorize_empirical_execution`` above. There is no fallback to this
+        # function's argument: a ticket without a custody is refused by
+        # ``_spec_custody`` (``empirical_custody_absent``) rather than defaulted.
+        authorized_custody = str(getattr(ticket, "custody", "") or "")
         operative = build_operative_spec(route=routed, now_utc=now, workdir=work,
-                                        package=staged, anchor_manifest=manifest)
+                                        package=staged, anchor_manifest=manifest,
+                                        authorized_custody=authorized_custody)
         site.reached_phase("spec_built")
         if pair is None or password_buffer is None:
             # R01: there is no default session. A native leg without the owner's
@@ -907,12 +969,16 @@ def run_native_empirical_verification(*, route: Any, state: Any,
                                spec=operative, package=staged,
                                anchor_manifest=manifest,
                                allow_test_only=test_only, pair=pair,
-                               password_buffer=password_buffer)
+                               password_buffer=password_buffer,
+                               authorized_custody=authorized_custody)
         site.reached_phase("leg_executed")
         worker_report = dict(leg["report"])
         site.reached_phase("report_consumed")
+        # R2/R04: the snapshot's custody is the AUTHORIZED one, so the continuity
+        # verifier compares like with like instead of re-deriving a class from the route
         continuity = native.verify_capture_continuity(
-            snapshot=_snapshot_view(route, marker_sha256, sibling_sha256s),
+            snapshot=_snapshot_view(route, marker_sha256, sibling_sha256s,
+                                    custody=authorized_custody),
             worker_report=worker_report)
         site.reached_phase("continuity_verified")
         view = _session_view(report=worker_report, scratch=None, executed=True,
@@ -951,14 +1017,31 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     report_sha256 = hashlib.sha256(report_bytes).hexdigest()
     report_len = len(report_bytes)
 
-    # ---- R04: the six independent facts of this execution --------------------- #
+    # ---- R04/R2-R02: the six independent facts of this execution -------------- #
+    # R2/R02: the domain and the origin are DERIVED from independently authenticated
+    # inputs, not hard-coded. V13-R1 wrote ``AUTHORITY_TEST_ONLY``/``ORIGIN_SYNTHETIC``
+    # unconditionally, which permanently classified the operational route as fabricated
+    # (a genuine run could never have been declared) while telling nobody, because both
+    # answers were the same constant.
+    #
+    #   authority domain  <- the BOUNDARY the run actually executed under (its frozen
+    #                        ``test_only`` flag) AND the entry argument, which
+    #                        ``native_worker_leg`` already refuses to let disagree
+    #   artifact origin   <- the AUTHORIZED ticket's artifact origin
     from term1_ai_worker import empirical_declaration as declaration_module
 
+    authority_domain, artifact_origin = _declared_domain_and_origin(
+        boundary=boundary, ticket=ticket, test_only=test_only)
+
     declaration = declaration_module.build_declaration(
-        authority_domain=declaration_module.AUTHORITY_TEST_ONLY,
-        artifact_origin=declaration_module.ORIGIN_SYNTHETIC,
+        authority_domain=authority_domain,
+        artifact_origin=artifact_origin,
         execution_mode=declaration_module.MODE_NATIVE,
-        measured_custody=declaration_module.CUSTODY_NATIVE,
+        # the measured custody is the SESSION's own published class, cross-checked
+        # against the native observations -- R2-R04, not a constant
+        measured_custody=_measured_custody(
+            session=dict(leg["session"]),
+            observations=leg["native_observations"]),
         staged_program=leg["candidate_source_entry"],
         staged_program_sha256=leg["candidate_source_entry_sha256"],
         report_bytes=report_bytes,
@@ -996,6 +1079,13 @@ def run_native_empirical_verification(*, route: Any, state: Any,
         # perfectly bound run (``leg_result_contract_invalid pid_binding``).
         "pid_binding": native.report_pid_binding(
             session=dict(leg["session"]), worker_report=worker_report),
+        # R2/R02: the execution-declaration field the ISSUANCE entry reads. V13-R1 named
+        # the declaration ``declaration`` and the issuance entry read
+        # ``execution_declaration``, so the two halves of one contract could never meet:
+        # ``issue_genuine_evidence`` would have seen an absent declaration and refused
+        # with ``declaration_absent`` on a run that had one. ONE object, two names, and
+        # both are the same dict -- not a copy that can drift.
+        "execution_declaration": declaration,
         "report_transport": leg["report_transport"],
         "continuity": continuity,
         "cleanup": cleanup, "cleanup_failures": failures,
@@ -1025,30 +1115,138 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     }
 
 
-class _ReservationRoute:
-    """The route with the LIVE reservation's receipt and binding attached (F03).
+#: The authenticated artifact origins this code recognises, and the ONE that may ever be
+#: genuine. A value outside the set is a refusal, never a default.
+OPERATIONAL_ARTIFACT_ORIGINS = ("HISTORICAL_ORIGIN",)
+FABRICATED_ARTIFACT_ORIGINS = ("SYNTHETIC_ORIGIN",)
 
-    ``build_operative_spec`` reads ``route.reservation_proof`` and
-    ``route.reservation_binding``, and the worker refuses a spec without them. V12's
-    native orchestrator passed the raw route, so the spec it built carried no receipt at
-    all and the staged worker refused every native leg with ``reservation_proof_missing``
-    before executing a single byte. The receipt must also be the one this process just
-    minted from the state it reserved -- not one a caller supplied.
+
+def _declared_domain_and_origin(*, boundary: Any, ticket: Any,
+                                test_only: bool) -> tuple[str, str]:
+    """Derive (authority_domain, artifact_origin) from authenticated inputs (R2/R02).
+
+    V13-R1 hard-coded ``AUTHORITY_TEST_ONLY`` and ``ORIGIN_SYNTHETIC``, so every native
+    run -- including an operational one -- was permanently classified as fabricated. The
+    two facts are derived here instead, and deliberately from DIFFERENT material:
+
+    ``authority_domain``
+        the frozen boundary's ``test_only`` flag: the authority the run actually executed
+        under, fixed at provisioning and re-read (not a caller's label). The caller's
+        entry argument must agree with it, or this refuses rather than picking a winner.
+
+    ``artifact_origin``
+        whether the artifact the AUTHORIZATION was minted for is the ratified original
+        artifact. That comparison is made against ``ORIGINAL_ARTIFACT`` -- the accepted
+        constant the genuine parser itself requires -- and cross-checked against the
+        boundary's own target, so neither the ticket nor the boundary can decide alone.
+
+    Why not the registry entry's ``artifact_origin`` string: the accepted registry
+    validator pins it to ``HISTORICAL_ORIGIN`` for the empirical lane, because that field
+    records where the BYTES came from historically; a fabricated fixture re-declares it
+    and stays internally consistent. It is therefore not the fact that distinguishes a
+    fabricated run from an operational one -- the target artifact is.
+
+    A test authority over the original artifact, or operational authority over anything
+    else, is a contradiction and refuses. Operational authority is never produced by
+    default: it needs a non-test boundary AND the ratified target.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+    from term1_ai_worker import empirical_declaration as declaration_module
+
+    boundary_test_only = bool(getattr(boundary, "test_only", True))
+    if bool(test_only) is not boundary_test_only:
+        raise EmpiricalRunRefusal("empirical_native_entry_mode_mismatch",
+                                  "declaration_domain")
+    original = dict(candidate.ORIGINAL_ARTIFACT)
+    ticket_identity = dict(getattr(ticket, "artifact_identity", None) or {})
+    boundary_target = dict(getattr(boundary, "target_identity", None) or {})
+    if not ticket_identity or not boundary_target:
+        raise EmpiricalRunRefusal("empirical_artifact_identity_absent",
+                                  "declaration_origin")
+    ticket_matches_original = all(ticket_identity.get(key) == value
+                                  for key, value in original.items())
+    boundary_matches_original = all(boundary_target.get(key) == value
+                                    for key, value in original.items())
+    if ticket_matches_original is not boundary_matches_original:
+        # the authorized artifact and the boundary's target are different artifacts
+        raise EmpiricalRunRefusal("empirical_artifact_identity_discontinuous",
+                                  "ticket_vs_boundary_target")
+    origin_is_historical = ticket_matches_original
+    if boundary_test_only and origin_is_historical:
+        raise EmpiricalRunRefusal("empirical_domain_origin_contradiction",
+                                  "test_authority_over_historical_artifact")
+    if not boundary_test_only and not origin_is_historical:
+        raise EmpiricalRunRefusal("empirical_domain_origin_contradiction",
+                                  "operational_authority_over_synthetic_artifact")
+    return (
+        (declaration_module.AUTHORITY_TEST_ONLY if boundary_test_only
+         else declaration_module.AUTHORITY_OPERATIONAL),
+        (declaration_module.ORIGIN_HISTORICAL if origin_is_historical
+         else declaration_module.ORIGIN_SYNTHETIC))
+
+
+def _measured_custody(*, session: Mapping[str, Any],
+                      observations: Mapping[str, Any]) -> str:
+    """The custody the SESSION measured, cross-checked with the observations (R2/R04).
+
+    Never a constant and never the mode's convenience. ``custody_from_session`` is the
+    one reader of the session's own custody evidence; the observation taxonomy is the
+    second opinion, so a session that published native custody while its values were
+    labelled stand-ins cannot declare native custody here.
+    """
+    from term1_ai_worker import empirical_declaration as declaration_module
+
+    custody = declaration_module.custody_from_session(
+        session=dict(session),
+        simulated_labels=dict(dict(session).get("simulated_labels") or {}),
+        mode=declaration_module.MODE_NATIVE)
+    if custody == declaration_module.CUSTODY_NATIVE:
+        classes = dict(observations.get("observation_classes") or {})
+        substituted = sorted(name for name, kind in classes.items()
+                             if kind == "SIMULATED_SUBSTITUTE")
+        if substituted:
+            raise EmpiricalRunRefusal("native_observation_simulated",
+                                      ",".join(substituted))
+        if str(observations.get("source") or "") != "accepted_native_session":
+            raise EmpiricalRunRefusal("native_observations_absent",
+                                      str(observations.get("source") or "unknown"))
+    return custody
+
+
+class _ReservationRoute:
+    """The route with the LIVE reservation's receipt, binding and TICKET attached (F03).
+
+    ``build_operative_spec`` reads ``route.reservation_proof``,
+    ``route.reservation_binding``, ``route.ticket`` and ``route.high_water``, and the
+    worker refuses a spec without the first two. V12's native orchestrator passed the raw
+    route, so the spec carried no receipt at all and the staged worker refused every
+    native leg with ``reservation_proof_missing`` before executing a byte.
+
+    R2/R03: the ticket and the reservation position are now REQUIRED ARGUMENTS. V13-R1
+    read ``getattr(route, "ticket", None)`` and fell back to
+    ``getattr(route, "high_water", 0)``; a ``FabricatedRoute`` defines neither, so the
+    wrapper silently carried ``ticket=None`` and position ``0`` -- an executor with
+    fallback authority, disconnected from the durable reservation that had just been
+    minted. There is no fallback here: the exact authenticated ticket must be handed in,
+    and the position comes from that ticket.
     """
 
-    def __init__(self, route: Any, *, proof: Any, binding: Any):
+    def __init__(self, route: Any, *, ticket: Any, proof: Any, binding: Any):
+        if ticket is None:
+            raise EmpiricalRunRefusal("empirical_reservation_ticket_absent",
+                                      "_ReservationRoute")
+        position = getattr(ticket, "high_water_seq", None)
+        if type(position) is not int or position < 0:
+            # a reservation without its durable position establishes no continuity
+            raise EmpiricalRunRefusal("empirical_reservation_position_absent",
+                                      str(position))
         self._route = route
+        self.ticket = ticket
         self.reservation_proof = proof
         self.reservation_binding = binding
-        # the route may carry the ticket (a connected route does); expose it here so the
-        # lane reader finds the AUTHORIZED lane. The value still comes from the ticket the
-        # orchestrator authenticated, never from a caller attribute.
-        self.ticket = getattr(route, "ticket", None)
-        # the reservation POSITION is the ticket's, never a route attribute: V13 read
-        # ``route.high_water`` and a fabricated route has no such attribute, so the native
-        # spec could not even be built.
-        self.high_water = int(self.ticket.high_water_seq) if self.ticket is not None \
-            else int(getattr(route, "high_water", 0))
+        # the position is the TICKET's -- the position the durable reservation was taken
+        # at -- and never a route attribute
+        self.high_water = int(position)
 
     def empirical_anchors(self):
         return route_anchor_documents(self._route)
@@ -1059,7 +1257,7 @@ class _ReservationRoute:
 
 def _snapshot_view(route: Any, marker_sha256: str,
                    sibling_sha256s: Mapping[str, str],
-                   custody: str | None = None) -> Any:
+                   custody: str) -> Any:
     """The accepted continuity verifier's view of the authenticated capture.
 
     Three different callers read this view and they read it DIFFERENTLY: the continuity
@@ -1076,8 +1274,11 @@ def _snapshot_view(route: Any, marker_sha256: str,
         identity=dict(route.identity),
         marker_sha256=marker_sha256,
         sibling_sha256s=dict(sibling_sha256s),
-        custody=custody if custody is not None else getattr(
-            route, "custody", CUSTODY_SIMULATED))
+        # R2/R03-R04: the AUTHORIZED custody, passed by the caller that established it.
+        # The former ``getattr(route, "custody", CUSTODY_SIMULATED)`` fallback let a
+        # caller that never established a custody silently get the simulated class,
+        # which is exactly a fallback authority position.
+        custody=custody)
 
 
 def _record_route(route: Any, ticket: Any) -> Any:
@@ -1420,6 +1621,59 @@ def _require_operational_boundary() -> Any:
     return boundary
 
 
+#: Key material must be raw bytes of a plausible size; anything else is not a key.
+MIN_KEY_BYTES, MAX_KEY_BYTES = 32, 4096
+
+
+def _verify_issuance_key_identity(*, boundary: Any, issuance_key: bytes) -> dict:
+    """R2/R06: the issuance key must be the AUTHORITY's evidence-issuance key.
+
+    Two independently established facts, compared:
+
+    * the boundary names the evidence-issuance role's public key (provisioned with the
+      rest of the anchor store, and role-separated from the execution and review keys);
+    * the caller supplies the key that will sign.
+
+    The identity recorded in the result is the digest of the PUBLIC key -- the anchor
+    identity -- not of the secret, and the secret is checked against it by
+    signing/verification, which is the only sound way to test a private key's identity.
+    A caller-selected key is refused by name.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+
+    if type(issuance_key) is not bytes or not (
+            MIN_KEY_BYTES <= len(issuance_key) <= MAX_KEY_BYTES):
+        raise EmpiricalRunRefusal("issuance_key_invalid", "type_or_length")
+    try:
+        expected = candidate.public_key_digest(boundary.evidence_issuance_public)
+    except Exception as error:                      # noqa: BLE001 - normalized
+        raise EmpiricalRunRefusal("issuance_key_identity_unavailable",
+                                  type(error).__name__) from None
+    # Ed25519: derive the public key from the supplied seed and compare identities. A
+    # non-seed key cannot be tested this way, and an HMAC-only issuance contract is
+    # refused here rather than silently accepted as unidentified.
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+            Ed25519PrivateKey)
+        derived = Ed25519PrivateKey.from_private_bytes(bytes(issuance_key))
+        from cryptography.hazmat.primitives import serialization
+        derived_public = derived.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw)
+        actual = hashlib.sha256(derived_public).hexdigest()
+    except Exception as error:                      # noqa: BLE001 - normalized
+        raise EmpiricalRunRefusal("issuance_key_not_a_signing_key",
+                                  type(error).__name__) from None
+    if not hmac.compare_digest(actual, expected):
+        raise EmpiricalRunRefusal("issuance_key_identity_mismatch",
+                                  "not_the_authority_role_key")
+    return {"key_id": actual[:16], "public_key_sha256": actual,
+            "role": "evidence_issuance",
+            "bound_to_anchor_commitment": str(
+                getattr(boundary, "anchor_commitment_sha256", "") or "")[:16],
+            "basis": "ed25519_public_derived_from_supplied_seed"}
+
+
 def genuine_supplemental_facts(*, completed: Mapping[str, Any], review: Mapping[str, Any],
                                ticket: Any, authorization_id: str,
                                completion: Mapping[str, Any],
@@ -1456,6 +1710,34 @@ def genuine_supplemental_facts(*, completed: Mapping[str, Any], review: Mapping[
     }
 
 
+def execution_declaration_from_result(completed: Mapping[str, Any]) -> dict[str, Any]:
+    """R2/R02: the ONE execution declaration a completed result carries.
+
+    The native orchestrator publishes the declaration under two names,
+    ``declaration`` and ``execution_declaration``, because two accepted consumers read
+    different ones. That was V13-R1's contradiction in the making: the result named it
+    one way and this issuance entry read the other, so a run that had a declaration
+    arrived here with ``declaration_absent``.
+
+    The reconciliation lives here, in one place, and it is strict in both directions:
+
+    * a result with NEITHER name is refused -- absence is not a default;
+    * a result with BOTH must carry the SAME document -- a caller cannot satisfy this
+      by writing the field twice and letting the last one win.
+
+    Returns the declaration itself (the object, not a copy that could drift).
+    """
+    names = [name for name in ("declaration", "execution_declaration")
+             if isinstance(completed.get(name), Mapping)]
+    if not names:
+        raise EmpiricalRunRefusal(NOT_ISSUED_DOMAIN, "declaration_absent")
+    first = dict(completed[names[0]])
+    for name in names[1:]:
+        if dict(completed[name]) != first:
+            raise EmpiricalRunRefusal("empirical_declaration_inconsistent", name)
+    return first
+
+
 def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str, Any],
                            issuance_key: bytes, authorization_id: str,
                            now_utc: str, route: Any, state: Any,
@@ -1489,6 +1771,14 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
     from term1_ai_worker import empirical_issuance as issuance
 
     boundary = _require_operational_boundary()
+    # ---- R2/R06: the issuance KEY IDENTITY, bound to the protected commitment ---- #
+    # The envelope MAC is only as good as the claim about WHOSE key produced it. The
+    # boundary carries the evidence-issuance role's PUBLIC key, established independently
+    # of this call; the key supplied here must be that key's private half, so a caller
+    # cannot substitute its own secret and have the result reported as issued by the
+    # authority. Checked before anything is signed.
+    issuance_key_id = _verify_issuance_key_identity(
+        boundary=boundary, issuance_key=issuance_key)
     if review is None:
         raise EmpiricalRunRefusal(NOT_ISSUED_NO_REVIEW, "absent")
     if state is None:
@@ -1508,7 +1798,10 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
     if completion.get("decision") != "COMMITTED":
         raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED,
                                   str(completion.get("decision") or "absent"))
-    execution = dict(completed.get("execution_declaration") or {})
+    # R2/R02: ONE declaration travels under two names -- see
+    # ``execution_declaration_from_result``, which is the reconciliation itself, so the
+    # contract can be exercised directly instead of only from behind this gate.
+    execution = execution_declaration_from_result(completed)
     if execution.get("genuine_eligible") is not True:
         # a fabricated domain, a portable leg or simulated custody: never genuine
         raise EmpiricalRunRefusal(
@@ -1519,23 +1812,45 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
         raise EmpiricalRunRefusal(NOT_ISSUED_NO_NATIVE_OBSERVATIONS, "pid_absent")
 
     # ---- the TERMINAL authorization state, re-read from the durable ledger ------ #
-    if queue is not None:
-        decisions = queue.decision_for(str(authorization_id))
-        if not decisions or decisions.get("decision") != "COMMITTED":
-            raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_absent")
-        if decisions.get("executed") is not True:
-            raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_not_executed")
+    # R2/R06: the ledger is MANDATORY. V13-R1 checked it only ``if queue is not None``,
+    # so a caller that omitted it skipped the completion proof entirely -- the absent
+    # argument was the weakest path. There is no default and no "skip": a missing ledger
+    # is a refusal, and so is a ledger entry that is not this authorization's COMMITTED,
+    # executed decision.
+    if queue is None:
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_absent")
+    decisions = queue.decision_for(str(authorization_id))
+    if not decisions or decisions.get("decision") != "COMMITTED":
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_absent")
+    if decisions.get("executed") is not True:
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_not_executed")
+    if str(decisions.get("authorization_id") or "") != str(authorization_id):
+        # the decision belongs to a different grant
+        raise EmpiricalRunRefusal(NOT_ISSUED_NO_REVIEW, "ledger_authorization_id")
+    expected_position = int(getattr(ticket, "high_water_seq", -1))
+    if int(decisions.get("high_water_seq", -2)) != expected_position:
+        # the ledger's position and the authorized ticket's must be the same position
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "ledger_position")
     try:
         still_reserved = str(authorization_id) in tuple(state.reserved())
     except Exception:                                   # noqa: BLE001 - normalized
-        still_reserved = None
+        # an UNREADABLE state is uncertainty, and uncertainty is never success
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED,
+                                  "reservation_state_unreadable") from None
     try:
         consumed = str(authorization_id) in tuple(state.consumed())
     except Exception:                                   # noqa: BLE001 - normalized
-        consumed = False
-    if not consumed and still_reserved is not False:
-        # a reservation that was never completed cannot be evidence of a completed run
-        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "state_not_terminal")
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED,
+                                  "consumed_state_unreadable") from None
+    if consumed is not True:
+        # R2/R06: V13-R1 refused only when ``not consumed AND still_reserved is not
+        # False``, so an authorization absent from BOTH sets -- the worst state, a run
+        # nobody can account for -- qualified as successful completion. Completion
+        # requires BOTH halves to be positively established.
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "state_not_consumed")
+    if still_reserved is not False:
+        # a reservation that is still live has not reached its terminal transition
+        raise EmpiricalRunRefusal(_NOT_ISSUED_NOT_COMMITTED, "reservation_still_live")
 
     # ---- the review covers THIS record ----------------------------------------- #
     record_digest = hashlib.sha256(
@@ -1585,8 +1900,12 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
 
     issued = {
         "issued": True, "envelope": envelope, "supplemental": supplemental,
-        "record": built["record"], "bindings": built["bindings"],
-        "issuance_key_id": hashlib.sha256(bytes(issuance_key)).hexdigest()[:16],
+        "record": built["record"],
+        # R2/R06: the bindings are CARRIED, not appended to the envelope (R01), so the
+        # caller keeps them for audit without putting them back outside the MAC
+        "bindings": built["bindings"],
+        "issuance_key_id": issuance_key_id["key_id"],
+        "issuance_key_identity": issuance_key_id,
         "native_observations_source": (
             completed.get("native_observations") or {}).get("source"),
         "now_utc": now_utc,
@@ -1600,7 +1919,15 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
             review_identity=dict(review.get("identity") or {}),
             review_siblings=dict(review.get("sibling_sha256s") or {}),
             reference_status=str(built["record"]["reference_status"]),
-            reference_evidence_sha256=built["record"]["reference_evidence_sha256"]))
+            reference_evidence_sha256=built["record"]["reference_evidence_sha256"],
+            # R2/R01: the two genuine bindings the accepted envelope cannot carry are
+            # authenticated by the supplemental document, so the verifier needs their
+            # independently established values too -- from the durable state and the
+            # live observation taxonomy, never from the documents under verification
+            high_water_seq=int(ticket.high_water_seq),
+            observation_classes=dict(
+                (completed.get("native_observations") or {}).get(
+                    "observation_classes") or {})))
     issued["verification"] = verification
     return issued
 
@@ -1615,6 +1942,8 @@ def expected_facts(*, boundary: Any, ticket: Any, state: Any, queue: Any,
                    review_identity: Mapping[str, Any],
                    review_siblings: Mapping[str, Any],
                    reference_status: str, reference_evidence_sha256: str | None,
+                   high_water_seq: int | None = None,
+                   observation_classes: Mapping[str, Any] | None = None,
                    ) -> dict[str, Any]:
     """The INDEPENDENTLY established facts a genuine result is judged against (R06).
 
@@ -1643,8 +1972,13 @@ def expected_facts(*, boundary: Any, ticket: Any, state: Any, queue: Any,
         "sibling_sha256s": dict(review_siblings),
         "review_record_sha256": str(review_digest),
         "runtime_versions": dict(ticket.runtime),
-        "high_water_seq": int(ticket.high_water_seq),
+        # R2/R01: the position travels in the supplemental MAC, so the independent value
+        # must be the AUTHORIZED ticket's -- defaulting it from anywhere would be the
+        # caller-selected default R06 forbids
+        "high_water_seq": (int(ticket.high_water_seq) if high_water_seq is None
+                           else int(high_water_seq)),
         "test_only": False,
+        "observation_classes": dict(observation_classes or {}),
         # ---- supplemental facts --------------------------------------------- #
         "completion_decision": str(completion.get("decision") or ""),
         "completion_phase": str(completion.get("phase") or ""),
@@ -1714,7 +2048,20 @@ def verify_issued_genuine_evidence(*, issued: Mapping[str, Any], issuance_key: b
         # beside it is outside the MAC and must never be accepted as authentication.
         raise issuance.IssuanceRefusal(issuance.REFUSAL_ENVELOPE,
                                        "unsigned_bindings_appended")
-    bindings = expected_bindings_for_verification(expected=expected)
+    # R2/R01: the runner checks the genuine binding set the SUPPLEMENTAL document
+    # authenticates, because the accepted envelope cannot carry it (it is a closed
+    # document with no room for a second dictionary). Neither document is trusted alone:
+    # the envelope MAC covers its payload, the supplemental MAC names that envelope's
+    # digest and covers the remaining bindings, and this function requires BOTH before it
+    # reports anything verified.
+    full_expectations = dict(expected)
+    missing = [field for field in issuance.BINDING_FIELDS
+               if field not in full_expectations]
+    if missing:
+        raise issuance.IssuanceRefusal(
+            issuance.REFUSAL_BINDING,
+            "unexpected_no_expectation:" + ",".join(sorted(missing)))
+    bindings = expected_bindings_for_verification(expected=full_expectations)
     verified = issuance.verify_envelope(
         envelope=envelope, issuance_key=issuance_key, expected_bindings=bindings)
 
@@ -1727,12 +2074,26 @@ def verify_issued_genuine_evidence(*, issued: Mapping[str, Any], issuance_key: b
         document=supplemental, envelope_digest=envelope_digest,
         issuance_key=issuance_key)
     facts = dict(verified_supplemental["facts"])
+    # R2/R01: EVERY supplemental field, and the two genuine bindings that live ONLY in
+    # the supplemental document. A field with no independent expectation is refused, so
+    # "the MAC verified" can never be reported as "these values were confirmed".
+    observations = dict(expected.get("observation_classes") or {})
+    expectations = dict(expected)
+    if observations and dict(facts.get("observation_classes") or {}) != observations:
+        raise issuance.SupplementalRefusal(issuance.REFUSAL_BINDING,
+                                           "observation_classes")
     compared = []
     for field in issuance.SUPPLEMENTAL_FIELDS:
-        if field not in expected:
+        if field not in expectations:
             raise issuance.SupplementalRefusal(issuance.REFUSAL_BINDING,
                                                f"no_expectation:{field}")
-        if facts[field] != expected[field]:
+        if facts[field] != expectations[field]:
+            raise issuance.SupplementalRefusal(issuance.REFUSAL_BINDING, field)
+        compared.append(field)
+    for field in verified["bindings"]["requires_supplemental"]:
+        if facts[field] != expectations[field]:
+            # policy_digest / high_water_seq: carried by the supplemental MAC, so they
+            # are checked against the independently established value here
             raise issuance.SupplementalRefusal(issuance.REFUSAL_BINDING, field)
         compared.append(field)
 

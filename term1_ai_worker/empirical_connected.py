@@ -258,7 +258,11 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
         manifest = runner.build_anchor_manifest(route=routed, test_only=True)
         operative = runner.build_operative_spec(
             route=routed, now_utc=now, workdir=work, package=package,
-            anchor_manifest=manifest)
+            anchor_manifest=manifest,
+            # R2/R04: a PORTABLE leg runs over an ordinary staged directory with no
+            # protected handle, so its custody is simulated -- stated here, by the caller
+            # that knows how it runs, instead of being inferred from the domain.
+            authorized_custody=runner.CUSTODY_SIMULATED)
         spec_bytes = native.serialize_spec(operative)
         manifest_bytes = native.serialize_anchor_manifest(manifest)
         site.reached_phase("spec_built")
@@ -463,9 +467,16 @@ def _snapshot_view(route: Any, ticket: Any) -> Any:
     copy that lived here called ``identity`` and expected a mapping, which only failed
     once the real verifier ran.
     """
+    # R2/R04: the class comes from the AUTHORIZED ticket, which the connected leg
+    # authorized with ``CUSTODY_SIMULATED``. Stating the constant here instead would be a
+    # second, unattested opinion about the same run.
+    custody = str(getattr(ticket, "custody", "") or "")
+    if custody != runner.CUSTODY_SIMULATED:
+        # a portable leg runs over an ordinary staged directory: it can only ever have
+        # simulated custody, and it says so by refusing rather than by assuming
+        raise ConnectedSessionRefusal("connected_custody_not_simulated", custody)
     return runner._snapshot_view(route, ticket.marker_sha256,
-                                 dict(ticket.sibling_sha256s),
-                                 runner.CUSTODY_SIMULATED)
+                                 dict(ticket.sibling_sha256s), custody)
 
 
 class _TicketRoute:

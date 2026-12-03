@@ -1,0 +1,84 @@
+{
+  "chain_exercised": [
+    "argument parsing (empirical_campaign.main)",
+    "secure native context acquisition (empirical_native_context.acquire_native_context)",
+    "read-only prerequisite decision (probe_native_prerequisites)",
+    "fabricated route construction (empirical_verification.build_fabricated_route)",
+    "durable reservation (empirical_candidate.LocalConsumptionState.reserve)",
+    "native test-only entry selection (a2_seam_native_runner.select_entry)",
+    "protected session invocation (execute_empirical_native_leg -> windows_protected_staging)",
+    "production report consumption (empirical_runner.consume_worker_report)",
+    "complete native result contract (empirical_result.validate_result)",
+    "N0-N14 dispatch (empirical_campaign.run_campaign)",
+    "independent N1 path (fresh fabricated session, tampered manifest)",
+    "independent N3 path (n3_kill_on_close.run_direct_kill_on_close)",
+    "terminal-state verification (empirical_ledger.reconcile_terminal_state)",
+    "report construction (sanitized, path-free)",
+    "exit-code handling (0/1/2/3)"
+  ],
+  "generated_utc": "2026-12-02",
+  "host": {
+    "platform": "linux (Arena sandbox)",
+    "python": "3.11.2 (off-pin)",
+    "windows_execution": "NOT_POSSIBLE"
+  },
+  "native_execution_claimed": false,
+  "note": "This transcript proves the OWNER-FACING CHAIN is reachable and correct on a host that cannot run the Windows kernel. It does NOT prove native Windows execution, which requires the owner's host (see the V13-R2 handoff packet, section 4).",
+  "r2_findings_exercised": {
+    "R01": [
+      "genuine envelope signed and verified in the ACCEPTED inner format (4 keys, nothing appended)",
+      "an out-of-MAC bindings block refused by sign/verify parity and by the complete verifier",
+      "supplemental document carries policy_digest/high_water_seq under its own MAC, bound to one envelope digest",
+      "complete verifier refuses an absent supplemental, a non-terminal state, a BURNED ledger and disagreeing identities"
+    ],
+    "R02": [
+      "the returned result carries declaration AND execution_declaration as the SAME expression (AST compared)",
+      "execution_declaration_from_result refuses absence and disagreement",
+      "authority_domain/artifact_origin derived from the boundary and the artifact identity, never literals"
+    ],
+    "R03": [
+      "_ReservationRoute requires the authenticated ticket (keyword-only, no default)",
+      "N1 mints a FRESH authorization and burns it: independent_terminal_state BURNED/consumed/not reserved"
+    ],
+    "R04": [
+      "_spec_custody refuses an absent custody (no simulated default), refuses a contradiction, refuses operational+simulated",
+      "_snapshot_view has no default custody parameter",
+      "the portable leg refuses a ticket that is not simulated custody"
+    ],
+    "R05": [
+      "the documented probe invocation exits 0 on a qualified host with NO credential",
+      "structural / runtime / credential stages are disjoint; the credential is only ever its own stage",
+      "mutations remain none and credential_requested stays false"
+    ],
+    "R06": [
+      "the issuance key identity is the PUBLIC key digest, compared to the boundary's role key",
+      "a substitute secret, a non-key, a non-bytes key and an absent role key all fail closed by name",
+      "the completion ledger is mandatory and the revocation check precedes it"
+    ]
+  },
+  "result": {
+    "file": "tests/experiments/test_term1_a2_v13r1_connected_cli.py",
+    "tests_failed": 0,
+    "tests_passed": 39
+  },
+  "schema_version": "term1.a2.v13r2.connected-cli-transcript/v1",
+  "subject": "tests/experiments/test_term1_a2_v13r1_connected_cli.py",
+  "substituted_operations": {
+    "NOT_substituted": [
+      "run_campaign",
+      "empirical_runner.run_native_empirical_verification",
+      "the worker program itself (a real subprocess is launched and must exit 0 with a report)",
+      "empirical_result.validate_result",
+      "the N0-N14 control bodies",
+      "empirical_ledger durability and reconciliation"
+    ],
+    "items": {
+      "containment_protocol": "CreateJobObjectW/SetInformationJobObject(KILL_ON_JOB_CLOSE)/CreateProcessWithLogonW(CREATE_SUSPENDED)/AssignProcessToJobObject/QueryInformationJobObject/CloseHandle/WaitForSingleObject via n3.SimulatedKernel",
+      "execute_protected_stage_session": "the protected NTFS/ACL/DACL staging session (real worker subprocess IS executed)",
+      "measure_worker_runtime": "the standalone runtime's own pins (the pinned runtime is on the owner's host)",
+      "verify_identities": "LogonUserW-equivalent identity verification: no suitable Windows account exists here",
+      "worker_self_report_in_job_object": "the worker's own IsProcessInJob observation (kernel fact; None off Windows)"
+    },
+    "label": "SIMULATED_WINDOWS_OBSERVATION"
+  }
+}

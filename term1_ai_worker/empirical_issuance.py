@@ -480,7 +480,17 @@ def sign_envelope(*, built: Mapping, issuance_key: bytes, test_only: bool) -> di
     envelope = ea.build_evidence_envelope(
         parsed, authorization_id=bindings["authorization_id"],
         signing_key=issuance_key)
-    envelope["bindings"] = bindings
+    # R2/R01: NOTHING is appended to the accepted envelope. V13-R1 appended the
+    # ``bindings`` block here, which is appending a document from a DIFFERENT key/domain
+    # beside a document whose MAC covers only its own payload -- the appended block was
+    # authenticated by nothing. The genuine verifier refuses exactly that
+    # (``verify_issued_genuine_evidence`` -> ``unsigned_bindings_appended``), so signing
+    # and verification disagreed about the same document.
+    #
+    # The additional bindings now travel ONLY in the separate, versioned, individually
+    # MAC'd supplemental document (``build_supplemental_bindings``), which names this
+    # envelope's digest. The accepted inner format is unchanged: no key added, none
+    # removed.
     return envelope
 
 
@@ -553,19 +563,58 @@ def _verify_bindings(*, bindings: Mapping, expected: Mapping) -> dict:
             "review_record_sha256": bindings["review_record_sha256"]}
 
 
+#: R2/R01 — WHERE EACH BINDING IS AUTHENTICATED, in the genuine format.
+#:
+#: The accepted envelope is a CLOSED document whose MAC covers its own payload. There is
+#: no room in it for a second dictionary, and appending one puts bindings outside the MAC
+#: (that was V13-R1's defect: ``sign_envelope`` appended ``bindings`` while
+#: ``verify_issued_genuine_evidence`` refused an envelope carrying them). So each binding
+#: is checked where it is actually authenticated, and this table is the statement of
+#: where -- used by the verifier's report and asserted by the contract test, so a binding
+#: cannot quietly lose its check.
+GENUINE_BINDING_AUTHENTICATION = {
+    # the accepted envelope MAC + the accepted parser's own comparisons
+    "authorization_id": "accepted_envelope_mac",
+    "commit": "accepted_envelope_mac",
+    "tree": "accepted_envelope_mac",
+    "deployment_id": "accepted_envelope_mac",
+    "identity": "accepted_envelope_mac",
+    "sibling_sha256s": "accepted_envelope_mac",
+    "review_record_sha256": "accepted_envelope_mac",
+    # the authenticated record's own runtime block, compared with the ticket's pins
+    "runtime_versions": "accepted_record",
+    # authenticated by the SEPARATE supplemental MAC, which names this envelope's digest
+    "policy_digest": "supplemental_mac",
+    "high_water_seq": "supplemental_mac",
+    # the domain is decided by the schema and by the expected authority, not by the doc
+    "test_only": "expected_authority",
+}
+
+
 def _verify_genuine(*, envelope: Mapping, issuance_key: bytes,
                     expected_bindings: Mapping) -> dict:
-    if "bindings" not in envelope:
-        raise IssuanceRefusal(REFUSAL_BINDING, "absent")
-    bindings = _verify_bindings(bindings=dict(envelope["bindings"]),
-                               expected=expected_bindings)
-    if envelope["bindings"].get("test_only") is True:
-        # a test-marked envelope is not genuine, whatever its schema string says
+    """Verify the ACCEPTED genuine envelope, and refuse a doctored one.
+
+    The genuine document is the accepted format, unchanged: ``schema_version``,
+    ``payload``, ``authorization_id`` and ``attestation``, MAC'd over exactly that. It
+    therefore CANNOT carry a ``bindings`` block, and one appended beside it is refused by
+    name -- an out-of-MAC dictionary is not authentication, whatever it contains.
+    """
+    if "bindings" in envelope:
+        raise IssuanceRefusal(REFUSAL_ENVELOPE, "unsigned_bindings_appended")
+    # every binding must have an INDEPENDENTLY established expectation; a binding nobody
+    # established is never reported as verified
+    missing = [field for field in BINDING_FIELDS if field not in expected_bindings]
+    if missing:
+        raise IssuanceRefusal(REFUSAL_BINDING,
+                              "unexpected_no_expectation:" + ",".join(sorted(missing)))
+    if expected_bindings["test_only"] is not False:
+        # a test-marked authority is not genuine, whatever the schema string says
         raise IssuanceRefusal(REFUSAL_NOT_GENUINE, "test_only")
 
     try:
         record = ea.parse_evidence_envelope(
-            canonical_json({k: v for k, v in envelope.items() if k != "bindings"}),
+            canonical_json(dict(envelope)),
             signing_key=issuance_key,
             expected_authorization_id=expected_bindings["authorization_id"],
             expected_commit=expected_bindings["commit"],
@@ -583,9 +632,26 @@ def _verify_genuine(*, envelope: Mapping, issuance_key: bytes,
         if "unauthenticated" in code or "conflict" in code:
             raise IssuanceRefusal(REFUSAL_TAMPERED, code) from None
         raise IssuanceRefusal(REFUSAL_SCHEMA, code or type(error).__name__) from None
-    return {"verified": True, "domain": "genuine_accepted_contract",
-            "record_sha256": hashlib.sha256(canonical_json(record)).hexdigest(),
-            "bindings": bindings}
+    # the parser authenticated the envelope MAC and compared the identity-bearing
+    # bindings; the runtime pins are carried by the record itself
+    if dict(record["runtime_versions"]) != dict(expected_bindings["runtime_versions"]):
+        raise IssuanceRefusal(REFUSAL_BINDING, "runtime_versions")
+    authenticated = sorted(GENUINE_BINDING_AUTHENTICATION)
+    return {
+        "verified": True, "domain": "genuine_accepted_contract",
+        "record_sha256": hashlib.sha256(canonical_json(record)).hexdigest(),
+        "bindings": {
+            "bindings_verified": True,
+            "fields": len(authenticated),
+            "compared": authenticated,
+            "authenticated_by": dict(GENUINE_BINDING_AUTHENTICATION),
+            # named, so a consumer can require the supplemental document before relying
+            # on these two: they are NOT in the accepted envelope and cannot be
+            "requires_supplemental": ["policy_digest", "high_water_seq"],
+            "authorization_id": expected_bindings["authorization_id"],
+            "policy_digest": expected_bindings["policy_digest"],
+            "review_record_sha256": expected_bindings["review_record_sha256"],
+        }}
 
 
 def _verify_test(*, envelope: Mapping, issuance_key: bytes,

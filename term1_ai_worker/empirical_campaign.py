@@ -109,7 +109,11 @@ EXPECTED_CODES: dict[str, tuple[str, ...]] = {
     "N7": ("empirical_authorization_already_consumed",),
     "N8": ("empirical_authorization_revoked",),
     "N9": ("empirical_high_water_regressed",),
-    "N10": ("issuance_domain_mismatch", "issuance_domain_is_fabricated"),
+    # R2/R01: the first refusal a relabelled TEST document meets is the accepted-genuine
+    # verifier's "out-of-MAC bindings" refusal; the domain refusal follows on the same
+    # document with that block removed. Both are declared, and the control asserts both.
+    "N10": ("issuance_envelope_malformed", "issuance_domain_mismatch",
+            "issuance_domain_is_fabricated"),
     "N11": ("off_pin_run_never_qualified_as_pinned",),
     "N12": ("simulated_custody_insufficient",),
     "N13": ("issuance_cleanup_incomplete",),
@@ -308,8 +312,15 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
             subject=context, host_can_run_native=host_can_run_native(),
             staging_available=_staging_available())
         if not prerequisites["prerequisites_satisfied"]:
-            raise CampaignRefusal("native_mode_prerequisites_missing",
-                                  ",".join(prerequisites["missing"]))
+            # R2/R05: the refusal names the STAGE that failed, so a missing credential
+            # (an execution question) is never reported as a structural defect
+            failed_stage = next(
+                (name for name in native_context.READINESS_STAGES
+                 if prerequisites["stages"][name]), "structural")
+            raise CampaignRefusal(
+                "native_mode_prerequisites_missing",
+                f"{failed_stage}:" + ",".join(
+                    prerequisites["stages"][failed_stage]))
         native_context.validate_native_context(
             context, host_can_run_native=host_can_run_native(),
             staging_available=_staging_available())
@@ -687,6 +698,11 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
     from term1_ai_worker import empirical_verification as verification
 
     root = Path(base) / "n1"
+    # R2: N1 is driven directly by the contract test as well as by the campaign, and it
+    # builds fabricated authority in either case, so the engineering-harness precondition
+    # that authorizes a TEST-ONLY boundary is asserted here -- the same way
+    # ``run_campaign`` asserts it, and never for an operational route.
+    os.environ.setdefault("CARDIOASSIST_A2_ENGINEERING_HARNESS", "1")
     route = verification.build_fabricated_route(root / "route",
                                                 high_water_seq=1)
     state = _campaign_state(root)
@@ -712,7 +728,10 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
     manifest = runner.build_anchor_manifest(route=routed, test_only=True)
     operative = runner.build_operative_spec(
         route=routed, now_utc=route.now_utc, workdir=root / "work",
-        package=package, anchor_manifest=manifest)
+        package=package, anchor_manifest=manifest,
+        # R2/R04: N1 runs the same production machinery, so it declares the custody its
+        # own authorization established (a staged fabricated run: simulated)
+        authorized_custody=str(getattr(ticket, "custody", "") or ""))
     # ---- the TAMPER: change the manifest, leave the spec's digest alone -------- #
     tampered = dict(manifest, anchor_commitment_sha256="0" * 64)
     tampered_raw = native.serialize_anchor_manifest(tampered)
@@ -749,13 +768,56 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
             manifest_bytes=manifest_raw, package=package)
         outcome = _run_staged_worker_once(stage_dir=stage_layout["stage"])
     _require_worker_refusal(outcome, "anchor_manifest_digest_mismatch")
+    # R2/R06: the independent session's authorization must reach its TERMINAL state, and
+    # the only terminal state a refused run may reach is BURNED. V13-R1 reserved this
+    # authorization and never completed it, leaving a live reservation behind -- the very
+    # defect R07 closed for the positive run, present in the control. It is completed here,
+    # with ``executed=False`` (the worker refused), and the resulting state is read back
+    # and reported rather than assumed.
+    terminal = _burn_independent_authorization(
+        state=state, ticket=ticket, root=root, now=route.now_utc)
     return {"worker_exit_code": outcome["returncode"],
             "worker_refusal": outcome["report"]["code"],
             "tamper": "anchor commitment replaced, spec digest untouched",
             "refusal_raised_by": refused_by,
             "independent_session": True,
             "fresh_authorization": ticket.authorization_id,
+            "independent_terminal_state": terminal,
             "mode": mode}
+
+
+def _burn_independent_authorization(*, state: Any, ticket: Any, root: Path,
+                                    now: str) -> dict:
+    """Drive the N1 authorization to its only lawful terminal state: BURNED (R2/R06).
+
+    A refused run did not execute, so the durable decision must be BURNED, and the store
+    must show the authorization as consumed and no longer reserved. Every clause is read
+    back from the durable store afterwards -- the completion call is not evidence that the
+    state moved, so the state is re-read and reported.
+
+    ``CompletionSite`` reports the phase it actually reached, and it is used rather than
+    invented: the campaign asserts the BURN, not a phase name of its own choosing.
+    """
+    from term1_ai_worker import empirical_ledger as ledger
+
+    site = ledger.CompletionSite(
+        state=state, authorization_id=ticket.authorization_id,
+        high_water_seq=ticket.high_water_seq, now_utc=now,
+        state_dir=Path(root) / "n1")
+    site.finish(executed=False, reason="campaign_n1_anchor_manifest_tampered")
+    entry = site.ledger.decision_for(ticket.authorization_id)
+    reserved = str(ticket.authorization_id) in tuple(state.reserved())
+    consumed = str(ticket.authorization_id) in tuple(state.consumed())
+    if (entry or {}).get("decision") != "BURNED":
+        raise CampaignRefusal("campaign_n1_terminal_decision_not_burned",
+                              str((entry or {}).get("decision")))
+    if consumed is not True or reserved is not False:
+        # the burn did not reach the durable consumption store: fail closed
+        raise CampaignRefusal("campaign_n1_terminal_state_incomplete",
+                              f"consumed={consumed} reserved={reserved}")
+    return {"decision": "BURNED", "consumed": True, "still_reserved": False,
+            "ledger_digest": ledger.ledger_digest(site.ledger),
+            "atomicity": "NOT_CLAIMED"}
 
 
 def _run_staged_worker_once(*, stage_dir: Path,
@@ -987,15 +1049,35 @@ def _n10_relabelled_envelope(*, executed: Mapping[str, Any], route: Any,
     envelope = phases["issuance"]["envelope"]
     if envelope["schema_version"] != issuance.TEST_ENVELOPE_SCHEMA:
         raise CampaignRefusal("campaign_n10_run_was_not_test_domain")
+    bindings = dict(envelope["bindings"])
     relabelled = dict(envelope, schema_version=issuance.GENUINE_ENVELOPE_SCHEMA)
     # the expectation set is the envelope's own bindings, deliberately: this control is
     # about the DOMAIN gate, and a partial expectation would make the binding gate refuse
     # first, so the domain check would never be the reason. (A relabelled test envelope
     # cannot survive either gate; the control pins which one speaks.)
-    expected = {field: relabelled["bindings"][field]
-                for field in issuance.BINDING_FIELDS}
-    issuance.verify_envelope(
-        envelope=relabelled, issuance_key=b"I" * 32, expected_bindings=expected)
+    expected = {field: bindings[field] for field in issuance.BINDING_FIELDS}
+    # R2/R01: a relabelled TEST envelope is now refused by the accepted-genuine verifier
+    # for the most direct reason there is -- the test document carries an out-of-MAC
+    # ``bindings`` block, which the genuine format does not have and never accepts. That
+    # refusal is what the production verifier produces (``verify_issued_genuine_evidence``
+    # refuses the same shape before it reads a single binding), so the control asserts the
+    # verifier that actually speaks. The domain refusal is asserted too, on the same
+    # document WITHOUT the block, so neither gate can regress unnoticed.
+    try:
+        issuance.verify_envelope(
+            envelope=relabelled, issuance_key=b"I" * 32, expected_bindings=expected)
+    except issuance.IssuanceRefusal as refusal:
+        if refusal.code == issuance.REFUSAL_ENVELOPE and \
+                refusal.detail == "unsigned_bindings_appended":
+            stripped = {key: value for key, value in envelope.items()
+                        if key != "bindings"}
+            issuance.verify_envelope(
+                envelope=dict(stripped,
+                              schema_version=issuance.GENUINE_ENVELOPE_SCHEMA),
+                issuance_key=b"I" * 32, expected_bindings=expected)
+            return
+        raise
+    raise CampaignRefusal("campaign_n10_relabelled_envelope_was_not_refused")
 
 
 def _n11_off_pin(*, route: Any, executed: Mapping[str, Any]) -> Control:
@@ -1141,11 +1223,22 @@ def main(argv: list[str] | None = None) -> int:
             subject=subject, host_can_run_native=host_can_run_native(),
             staging_available=_staging_available())
         probe["mode"] = MODE_NATIVE
-        probe["next"] = (
-            "supply the missing items, then re-run with --mode native (no "
-            "credentials are requested by this probe)"
-            if not probe["prerequisites_satisfied"]
-            else "ready: run the same command with --mode native")
+        # R2/R05: the probe reports what it actually established. The read-only verdict
+        # is ``ready_except_credential`` -- a credential nobody was asked for is not a
+        # failed structural prerequisite, and this command must be able to say "ready"
+        # before the owner has typed a secret.
+        if probe["structurally_ready"] and probe["ready_except_credential"]:
+            probe["next"] = ("ready: run the same command with --mode native; the "
+                             "credential will be requested then (not by this probe)")
+        elif probe["structurally_ready"]:
+            probe["next"] = ("structure is ready; the named interpreter's measured pins "
+                             "do not equal the required set: " +
+                             ",".join(probe["stages"]["runtime"]))
+        else:
+            probe["next"] = ("supply the missing structural items (" +
+                             ",".join(probe["stages"]["structural"]) +
+                             "), then re-run this probe; no credentials are requested "
+                             "by it")
         # R1: a read-only probe must not create the directory it would write into.
         # V13-R1 created it here, so ``--probe-only --report <missing dir>`` mutating the
         # filesystem contradicted the probe's own ``"mutations": "none"`` claim.
@@ -1162,7 +1255,9 @@ def main(argv: list[str] | None = None) -> int:
         probe["report"] = written or {"written": None, "requested": False}
         text = json.dumps(probe, indent=2, sort_keys=True)
         print(text)
-        return 0 if probe["prerequisites_satisfied"] else 1
+        # exit 0 only when the READ-ONLY question is fully answered: structure and
+        # runtime qualify. The credential is deliberately not part of this verdict.
+        return 0 if probe["ready_except_credential"] else 1
 
     context = None
     if args.mode == MODE_NATIVE:

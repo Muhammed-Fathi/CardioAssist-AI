@@ -143,7 +143,10 @@ def test_f01_a_fabricated_route_builds_a_test_only_spec(route, tmp_path):
     spec = runner.build_operative_spec(
         route=_Routed(route, lane="contemporary_empirical"),
         now_utc=route.now_utc, workdir=tmp_path, package=package,
-        anchor_manifest=manifest)
+        anchor_manifest=manifest,
+        # R2/R04: the custody is the AUTHORIZED class, stated by the caller. This
+        # fabricated route runs over an ordinary staged directory.
+        authorized_custody=runner.CUSTODY_SIMULATED)
     # the spec carries the manifest DIGEST and no commitment of its own
     assert len(spec["anchor_manifest_sha256"]) == 64
     assert "anchor_commitment_sha256" not in spec["empirical_anchors"]
@@ -156,7 +159,8 @@ def test_f01_the_spec_is_built_and_serialised_without_secrets(route, tmp_path):
         route=_Routed(route, lane="contemporary_empirical",
                       commitment="c" * 64),
         now_utc=route.now_utc, workdir=tmp_path, package=package,
-        anchor_manifest=runner.build_anchor_manifest(route=route, test_only=True))
+        anchor_manifest=runner.build_anchor_manifest(route=route, test_only=True),
+        authorized_custody=runner.CUSTODY_SIMULATED)
     raw = native.serialize_spec(spec)
     document = json.loads(raw)
     assert document["schema_version"] == native.SPEC_SCHEMA_EMPIRICAL

@@ -175,7 +175,8 @@ def test_f02_a_spec_that_names_the_wrong_program_for_its_manifest_is_refused(
     package = runner.build_candidate_source_package()
     spec = runner.build_operative_spec(
         route=_Routed(route), now_utc=route.now_utc, workdir=tmp_path,
-        package=package, anchor_manifest=manifest)
+        package=package, anchor_manifest=manifest,
+        authorized_custody=runner.CUSTODY_SIMULATED)
     assert spec["candidate_source_entry"] == native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH
     # rewrite the spec to claim the operational entry, keeping every digest valid
     tampered = dict(spec, candidate_source_entry=native.A2_ENTRY_RELATIVE_PATH)
@@ -192,7 +193,8 @@ def test_f02_a_manifest_that_names_the_wrong_program_for_its_spec_is_refused(
     package = runner.build_candidate_source_package()
     spec = runner.build_operative_spec(
         route=_Routed(route), now_utc=route.now_utc, workdir=tmp_path,
-        package=package, anchor_manifest=manifest)
+        package=package, anchor_manifest=manifest,
+        authorized_custody=runner.CUSTODY_SIMULATED)
     # an operational MANIFEST (coherent in itself) against a fabricated specification
     operational_manifest = dict(
         manifest, mode="OPERATIONAL", domain="OPERATIONAL", test_only=False,

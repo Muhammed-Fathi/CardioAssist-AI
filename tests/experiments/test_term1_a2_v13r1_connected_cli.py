@@ -504,6 +504,66 @@ def test_r01_the_probe_does_not_create_its_own_output_directory(tmp_path, capsys
                               "reason": "parent_directory_absent"}
 
 
+def test_r05_the_probe_reports_structural_readiness_without_a_credential(
+        native_host, capsys):
+    """R2/R05: the READ-ONLY question is answerable before a secret exists.
+
+    The owner's documented probe invocation supplies the account, the interpreter and the
+    workspace and NO credential. On a host whose structure and runtime qualify, the probe
+    must say so (exit 0), report the credential as the one remaining item of the
+    EXECUTION question, and still claim ``mutations: none``.
+    """
+    assert campaign.main(["--probe-only", "--workspace", str(native_host.workspace),
+                          "--worker-account", WORKER_ACCOUNT,
+                          "--worker-python", str(native_host.python_exe)]) == 0
+    probe = json.loads(capsys.readouterr().out)
+    assert probe["probe"] == "read_only"
+    assert probe["mutations"] == "none"
+    # THE FIX: structure and runtime qualify, and the absent credential is neither
+    assert probe["structurally_ready"] is True
+    assert probe["ready_except_credential"] is True
+    assert probe["stages"]["structural"] == []
+    assert probe["stages"]["runtime"] == []
+    # ... nor a structural prerequisite: it is the credential stage, by name
+    assert probe["stages"]["credential"] == ["password_buffer_present"]
+    assert "password_buffer_present" not in probe["stages"]["structural"]
+    assert "password_buffer_present" not in probe["stages"]["runtime"]
+    # the probe asked for nothing and did not pretend a secret it never saw
+    assert probe["credential_requested"] is False
+    assert probe["prerequisites_satisfied"] is False
+    assert probe["checks"]["password_buffer_present"] is False
+    assert probe["measured_runtime"] == dict(native_context.REQUIRED_PINS)
+    assert probe["required_pins"] == dict(native_context.REQUIRED_PINS)
+    assert probe["next"].startswith("ready")
+
+
+def test_r05_a_missing_credential_is_never_a_structural_failure():
+    """The three stages are disjoint, and the credential is only ever in its own.
+
+    Asserted on the published probe with NO subject at all: the state in which every
+    structural item is genuinely missing. ``password_buffer_present`` must still be
+    reported as an execution stage, never as a structural defect, and the two read-only
+    verdicts must be independently derivable from the stages.
+    """
+    probe = native_context.probe_native_prerequisites(
+        subject=None, host_can_run_native=False, staging_available=False)
+    for stage, names in probe["stages"].items():
+        assert set(names) <= (set(native_context.STRUCTURAL_CHECKS)
+                              | set(native_context.RUNTIME_CHECKS)
+                              | set(native_context.CREDENTIAL_CHECKS)), stage
+    assert set(native_context.STRUCTURAL_CHECKS).isdisjoint(
+        native_context.RUNTIME_CHECKS)
+    assert set(native_context.STRUCTURAL_CHECKS).isdisjoint(
+        native_context.CREDENTIAL_CHECKS)
+    assert set(native_context.RUNTIME_CHECKS).isdisjoint(
+        native_context.CREDENTIAL_CHECKS)
+    assert probe["stages"]["credential"] == ["password_buffer_present"]
+    assert probe["structurally_ready"] is False       # nothing was supplied at all
+    assert probe["ready_except_credential"] is False
+    assert probe["mutations"] == "none"
+    assert probe["missing_by_stage"] == probe["stages"]
+
+
 def test_r01_an_incomplete_context_is_refused_before_anything_is_created(tmp_path,
                                                                         capsys):
     exit_code = campaign.main(["--mode", "native", "--root", str(tmp_path / "root")])
@@ -590,6 +650,13 @@ def test_r03_n1_tampers_an_independent_session_in_native_mode(native_host,
     assert control["fresh_authorization"]
     assert control["refusal_raised_by"] in ("the staged worker program",
                                            "the production launcher gate")
+    # R2/R06: the independent authorization must reach its terminal BURN, read back from
+    # the durable store rather than assumed
+    terminal = control["independent_terminal_state"]
+    assert terminal["decision"] == "BURNED"
+    assert terminal["consumed"] is True
+    assert terminal["still_reserved"] is False
+    assert terminal["atomicity"] == "NOT_CLAIMED"
 
 
 def test_r03_n1_never_reuses_the_positive_run_artifact(tmp_path, monkeypatch):
@@ -845,3 +912,467 @@ def test_s11_fully_passed_requires_every_control_executed(native_host, simulated
     native_report = campaign.run_campaign(root=tmp_path / "native", mode="native",
                                           context=native_host.context())
     assert native_report["fully_passed"] is True
+
+
+# --------------------------------------------------------------------------- #
+# R2/R01 — the GENUINE signing and verification chain, exercised end to end
+# --------------------------------------------------------------------------- #
+#
+# The fixtures below are SEGREGATED: a fabricated authority domain, a synthetic
+# artifact origin and an off-pin runtime, none of which can reach the genuine domain
+# by any route in this tree. They exist to call the ACTUAL production functions
+# (``sign_envelope``, ``verify_envelope``, ``build_supplemental_bindings``,
+# ``verify_supplemental_bindings``, ``verify_issued_genuine_evidence``) with documents
+# shaped like real ones, and to prove that the signing half and the verification half
+# now agree about the same document. No operational evidence is created or implied.
+
+import hashlib as _hashlib
+
+from term1_ai_worker import a2_seam_evidence as _evidence
+from term1_ai_worker import empirical_issuance as _issuance
+
+ISSUANCE_KEY = b"I" * 32
+
+
+def _fixture_identity():
+    return dict(
+        bundle_dir_name="a13_synthetic_ipc_accepted_twin_v1",
+        manifest_sha256="1" * 64, source_sha256="2" * 64,
+        model_id="cai_real_da-a2_da_a2_resting_v1", model_version="0.2.0",
+        protocol_id="CAI-D047-CLEVELAND-EXPLORATORY-V1",
+        execution_profile="CLEVELAND_D047_FROZEN_V1",
+        panel_id="da_a2_resting_v1", panel_version="1.0.0",
+        panel_contract_sha256=(
+            "c18ad4cd2cf08f6fefb2e340573760da7000bc1d8eb4ad38783b873c018e57b8"),
+        marker_sha256="3" * 64)
+
+
+def _fixture_record_chain(*, custody_native: bool = False):
+    """Build the FINAL accepted record with the published builder. Fabricated domain."""
+    identity = _fixture_identity()
+    siblings = {name: _hashlib.sha256(name.encode()).hexdigest()
+                for name in _evidence.ea.SIBLINGS}
+    ticket = SimpleNamespace(
+        authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+        artifact_identity=dict(identity), sibling_sha256s=dict(siblings),
+        high_water_seq=1, lane="contemporary_empirical",
+        artifact_origin="HISTORICAL_ORIGIN", marker_sha256=identity["marker_sha256"],
+        policy_digest="4" * 64, runtime=dict(_evidence.ea.CANDIDATE_PINS))
+    boundary = SimpleNamespace(
+        commit="a" * 40, tree="b" * 40,
+        deployment_id="9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
+        owner_id="owner-01", reviewer_id="reviewer-01",
+        target_identity=dict(identity), test_only=False)
+    report = {"status": "EXECUTED", "identity": dict(identity),
+              "sibling_sha256s": dict(siblings),
+              "authorization": {"verified_inside_worker": True},
+              "runtime": dict(_evidence.ea.CANDIDATE_PINS, measured_inside_worker=True),
+              "continuity": {"identity_matches": True},
+              "refusal_controls": {"passed": True, "measured_in_worker": True},
+              "trace": {"deserializations": 1, "scientific_runs": 1},
+              "controls": {name: True for name in _evidence.REQUIRED_CONTROLS}}
+    cleanup = {"files_written": 0, "persistent_files_remaining": 0,
+               "processes_left": 0, "buffers_released": True,
+               "worker_exit_code": 0, "worker_exit_code_zero": True,
+               "database_opened": False,
+               "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT"}
+    built = _issuance.build_final_record(
+        completed={"worker_report": report, "cleanup": cleanup,
+                   "completed_at_utc": "2026-12-02T12:00:00Z",
+                   "reference_status": "NOT_AVAILABLE",
+                   "reference_evidence_sha256": None},
+        ticket=ticket, boundary=boundary, policy_digest=ticket.policy_digest,
+        review_record_sha256="5" * 64, test_only=False, native=False)
+    if custody_native:
+        # the record the genuine CONTRACT describes: native custody measured. Only the
+        # document is genuine-shaped; the authority behind it is still fabricated.
+        built["record"]["windows_custody_verified"] = True
+    expected = {
+        "authorization_id": ticket.authorization_id,
+        "policy_digest": built["bindings"]["policy_digest"],
+        "commit": boundary.commit, "tree": boundary.tree,
+        "deployment_id": boundary.deployment_id,
+        "identity": dict(built["bindings"]["identity"]),
+        "sibling_sha256s": dict(ticket.sibling_sha256s),
+        "review_record_sha256": built["bindings"]["review_record_sha256"],
+        "runtime_versions": dict(built["record"]["runtime_versions"]),
+        "high_water_seq": ticket.high_water_seq, "test_only": False}
+    return built, ticket, boundary, expected
+
+
+def _fixture_supplemental_facts(expected):
+    return {
+        "authorization_id": expected["authorization_id"], "high_water_seq": 1,
+        "completion_decision": "COMMITTED", "completion_phase": "record_built",
+        "started_at_utc": "2026-12-02T12:00:00Z",
+        "completed_at_utc": "2026-12-02T12:00:00Z",
+        "lane": "contemporary_empirical", "artifact_origin": "HISTORICAL_ORIGIN",
+        "custody": "NATIVE_HANDLE_PINNED", "test_only": False,
+        "entry_relative_path": "candidate_source/a2_test_only_entry.py",
+        "entry_sha256": "6" * 64, "observation_classes": {},
+        "pid_observed_by_parent": 4242, "reference_status": "NOT_AVAILABLE",
+        "reference_evidence_sha256": None,
+        "policy_digest": expected["policy_digest"],
+        "review_record_sha256": expected["review_record_sha256"]}
+
+
+def test_r01_the_genuine_envelope_signs_and_verifies_in_the_accepted_format():
+    """The ACCEPTED inner format, unchanged: four keys, and NOTHING appended.
+
+    V13-R1's contradiction, as a test: ``sign_envelope`` appended a ``bindings`` block
+    beside the document, and the verifier refused exactly that, so the signing half and
+    the verifying half disagreed about the same bytes.
+    """
+    built, _, _, expected = _fixture_record_chain(custody_native=True)
+    envelope = _issuance.sign_envelope(
+        built=built, issuance_key=ISSUANCE_KEY, test_only=False)
+    assert sorted(envelope) == ["attestation", "authorization_id", "payload",
+                               "schema_version"]
+    assert envelope["schema_version"] == _issuance.GENUINE_ENVELOPE_SCHEMA
+    assert "bindings" not in envelope
+    verified = _issuance.verify_envelope(
+        envelope=envelope, issuance_key=ISSUANCE_KEY, expected_bindings=expected)
+    assert verified["verified"] is True
+    assert verified["domain"] == "genuine_accepted_contract"
+    # EVERY binding is still checked -- just where it is actually authenticated
+    assert verified["bindings"]["fields"] == len(_issuance.BINDING_FIELDS)
+    assert verified["bindings"]["requires_supplemental"] == [
+        "policy_digest", "high_water_seq"]
+    assert set(verified["bindings"]["authenticated_by"]) == set(
+        _issuance.BINDING_FIELDS)
+    # a binding with no independent expectation is never reported as verified
+    partial = {key: value for key, value in expected.items()
+               if key != "policy_digest"}
+    with pytest.raises(_issuance.IssuanceRefusal) as excinfo:
+        _issuance.verify_envelope(envelope=envelope, issuance_key=ISSUANCE_KEY,
+                                  expected_bindings=partial)
+    assert excinfo.value.code == _issuance.REFUSAL_BINDING
+
+
+def test_r01_an_out_of_mac_bindings_block_is_refused_by_both_functions():
+    """A doctored envelope cannot be made acceptable by carrying its own bindings."""
+    built, _, _, expected = _fixture_record_chain(custody_native=True)
+    envelope = _issuance.sign_envelope(
+        built=built, issuance_key=ISSUANCE_KEY, test_only=False)
+    doctored = dict(envelope, bindings=dict(expected))
+    with pytest.raises(_issuance.IssuanceRefusal) as excinfo:
+        _issuance.verify_envelope(envelope=doctored, issuance_key=ISSUANCE_KEY,
+                                  expected_bindings=expected)
+    assert excinfo.value.code == _issuance.REFUSAL_ENVELOPE
+    assert excinfo.value.detail == "unsigned_bindings_appended"
+    # ... and the COMPLETE verifier refuses the same shape before reading a binding
+    issued = {"envelope": doctored,
+              "supplemental": _issuance.build_supplemental_bindings(
+                  facts=_fixture_supplemental_facts(expected),
+                  envelope_digest=_hashlib.sha256(
+                      _evidence.ea.canonical_json(envelope)).hexdigest(),
+                  issuance_key=ISSUANCE_KEY)}
+    with pytest.raises(_issuance.IssuanceRefusal) as excinfo:
+        runner.verify_issued_genuine_evidence(
+            issued=issued, issuance_key=ISSUANCE_KEY,
+            expected=dict(expected, terminal_state={}, identity_agreement={}))
+    assert excinfo.value.detail == "unsigned_bindings_appended"
+
+
+def test_r01_the_supplemental_document_carries_the_extra_bindings_under_its_own_mac():
+    """The two bindings the accepted envelope cannot carry travel here, authenticated."""
+    built, _, _, expected = _fixture_record_chain(custody_native=True)
+    envelope = _issuance.sign_envelope(
+        built=built, issuance_key=ISSUANCE_KEY, test_only=False)
+    digest = _hashlib.sha256(_evidence.ea.canonical_json(envelope)).hexdigest()
+    facts = _fixture_supplemental_facts(expected)
+    supplemental = _issuance.build_supplemental_bindings(
+        facts=facts, envelope_digest=digest, issuance_key=ISSUANCE_KEY)
+    assert sorted(supplemental) == ["attestation", "envelope_sha256", "facts",
+                                    "schema_version"]
+    verified = _issuance.verify_supplemental_bindings(
+        document=supplemental, envelope_digest=digest, issuance_key=ISSUANCE_KEY)
+    assert verified["supplemental_verified"] is True
+    assert verified["fields"] == len(_issuance.SUPPLEMENTAL_FIELDS)
+    assert verified["facts"]["policy_digest"] == expected["policy_digest"]
+    assert verified["facts"]["high_water_seq"] == expected["high_water_seq"]
+    # it is bound to THIS envelope: another digest refuses, and so does an edited fact
+    with pytest.raises(_issuance.SupplementalRefusal):
+        _issuance.verify_supplemental_bindings(
+            document=supplemental, envelope_digest="0" * 64,
+            issuance_key=ISSUANCE_KEY)
+    edited = dict(supplemental,
+                  facts=dict(supplemental["facts"], high_water_seq=2))
+    with pytest.raises(_issuance.SupplementalRefusal):
+        _issuance.verify_supplemental_bindings(
+            document=edited, envelope_digest=digest, issuance_key=ISSUANCE_KEY)
+    # and a different key does not authenticate it
+    with pytest.raises(_issuance.SupplementalRefusal):
+        _issuance.verify_supplemental_bindings(
+            document=supplemental, envelope_digest=digest,
+            issuance_key=b"J" * 32)
+
+
+def test_r01_the_complete_verifier_refuses_every_incomplete_result():
+    """``verified`` is only ever reported for a complete, terminal, single-grant result."""
+    built, _, _, expected = _fixture_record_chain(custody_native=True)
+    envelope = _issuance.sign_envelope(
+        built=built, issuance_key=ISSUANCE_KEY, test_only=False)
+    digest = _hashlib.sha256(_evidence.ea.canonical_json(envelope)).hexdigest()
+    supplemental = _issuance.build_supplemental_bindings(
+        facts=_fixture_supplemental_facts(expected), envelope_digest=digest,
+        issuance_key=ISSUANCE_KEY)
+    terminal = {"consumed": True, "still_reserved": False,
+                "review_covers_authorized_siblings": True,
+                "ledger_decision": "COMMITTED"}
+    agreement = {name: expected["authorization_id"] for name in
+                 ("authorization_id", "ticket_authorization_id",
+                  "completion_authorization_id", "ledger_authorization_id",
+                  "execution_authorization_id", "state_authorization_id")}
+    # the complete expectation set: every binding AND every supplemental fact, each
+    # established independently of the documents under verification
+    complete = dict(expected, terminal_state=terminal, identity_agreement=agreement,
+                    **_fixture_supplemental_facts(expected))
+    issued = {"envelope": envelope, "supplemental": supplemental}
+    verified = runner.verify_issued_genuine_evidence(
+        issued=issued, issuance_key=ISSUANCE_KEY, expected=complete)
+    assert verified["verified"] is True
+    assert verified["mac_is_not_proof_of_execution"] is True
+    # an absent supplemental document is INCOMPLETE, never "verified"
+    with pytest.raises(_issuance.SupplementalRefusal):
+        runner.verify_issued_genuine_evidence(
+            issued={"envelope": envelope}, issuance_key=ISSUANCE_KEY,
+            expected=complete)
+    # R06: absent from BOTH the reserved and the consumed set is not success
+    for name, value, detail in (
+            ("terminal_state", dict(terminal, consumed=False), "state_not_terminal"),
+            ("terminal_state", dict(terminal, still_reserved=True), "state_not_terminal"),
+            ("terminal_state", dict(terminal, ledger_decision="BURNED"),
+             "ledger_not_committed"),
+            ("identity_agreement", dict(agreement, state_authorization_id="x" * 8),
+             "identities_disagree")):
+        bad = dict(complete, **{name: value})
+        with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+            runner.verify_issued_genuine_evidence(
+                issued=issued, issuance_key=ISSUANCE_KEY, expected=bad)
+        assert excinfo.value.detail == detail, name
+    # a missing terminal_state block entirely fails closed
+    without = {key: value for key, value in complete.items()
+               if key != "terminal_state"}
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner.verify_issued_genuine_evidence(
+            issued=issued, issuance_key=ISSUANCE_KEY, expected=without)
+    assert excinfo.value.detail == "state_not_terminal"
+
+
+# --------------------------------------------------------------------------- #
+# R2/R02 — the result's declaration IS the field the issuance entry reads
+# --------------------------------------------------------------------------- #
+
+def test_r02_the_result_and_the_issuance_entry_name_one_declaration():
+    """The published native orchestrator emits both names; the entry reads either."""
+    import ast
+    import inspect
+    import textwrap
+
+    source = textwrap.dedent(
+        inspect.getsource(runner.run_native_empirical_verification))
+    tree = ast.parse(source)
+    returned = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
+            for key, value in zip(node.value.keys, node.value.values):
+                if isinstance(key, ast.Constant):
+                    returned[key.value] = value
+    # both names are present in the SAME returned document ...
+    assert "declaration" in returned
+    assert "execution_declaration" in returned
+    # ... and they are the SAME expression, not two dictionaries that can drift
+    assert ast.dump(returned["declaration"]) == ast.dump(
+        returned["execution_declaration"])
+    # the reconciliation is derived, never defaulted
+    declaration = runner.execution_declaration_from_result(
+        {"declaration": {"a": 1}, "execution_declaration": {"a": 1}})
+    assert declaration == {"a": 1}
+    for absent in ({}, {"declaration": None}, {"execution_declaration": []}):
+        with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+            runner.execution_declaration_from_result(absent)
+        assert excinfo.value.detail == "declaration_absent"
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner.execution_declaration_from_result(
+            {"declaration": {"a": 1}, "execution_declaration": {"a": 2}})
+    assert excinfo.value.code == "empirical_declaration_inconsistent"
+
+
+def test_r02_the_domain_and_the_origin_are_derived_from_authenticated_material():
+    """The native declaration is no longer hard-coded; both facts are derived."""
+    import ast
+    import inspect
+    import textwrap
+
+    source = textwrap.dedent(
+        inspect.getsource(runner.run_native_empirical_verification))
+    tree = ast.parse(source)
+    literal_calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and any(isinstance(keyword.value, ast.Constant)
+                and keyword.arg in {"authority_domain", "artifact_origin"}
+                for keyword in node.keywords)]
+    assert literal_calls == [], "the declaration's domain/origin are still literals"
+    # the derivation itself, on the two artifact identities it distinguishes
+    original = dict(_evidence.ea.ORIGINAL_ARTIFACT) if hasattr(
+        _evidence.ea, "ORIGINAL_ARTIFACT") else None
+    fabricated_ticket = SimpleNamespace(
+        artifact_identity={"bundle_dir_name": "fabricated"},
+        high_water_seq=1)
+    fabricated_boundary = SimpleNamespace(test_only=True,
+                                          target_identity={"bundle_dir_name": "fabricated"})
+    assert runner._declared_domain_and_origin(
+        boundary=fabricated_boundary, ticket=fabricated_ticket, test_only=True) == (
+            "TEST_ONLY_FABRICATED", "SYNTHETIC_ORIGIN")
+    if original is not None:
+        operational_ticket = SimpleNamespace(artifact_identity=dict(original),
+                                             high_water_seq=1)
+        operational_boundary = SimpleNamespace(test_only=False,
+                                               target_identity=dict(original))
+        assert runner._declared_domain_and_origin(
+            boundary=operational_boundary, ticket=operational_ticket,
+            test_only=False) == ("OPERATIONAL", "HISTORICAL_ORIGIN")
+        # one half operational and one half fabricated is a contradiction, not a pick
+        with pytest.raises(runner.EmpiricalRunRefusal):
+            runner._declared_domain_and_origin(
+                boundary=operational_boundary, ticket=fabricated_ticket,
+                test_only=False)
+    # and the caller's own entry label must agree with the boundary
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._declared_domain_and_origin(
+            boundary=fabricated_boundary, ticket=fabricated_ticket,
+            test_only=False)
+    assert excinfo.value.code == "empirical_native_entry_mode_mismatch"
+
+
+# --------------------------------------------------------------------------- #
+# R2/R04 — one custody class through the whole chain
+# --------------------------------------------------------------------------- #
+
+def test_r04_the_spec_custody_is_the_authorized_one_and_has_no_default():
+    """No caller, no ticket, no custody -> refusal. Never the simulated default."""
+    from term1_ai_worker import empirical_verification as verification
+
+    boundary = SimpleNamespace(test_only=True, target_identity={"bundle_dir_name": "x"})
+    route = SimpleNamespace(boundary=boundary, ticket=None)
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._spec_custody(route=route, authorized_custody=None)
+    assert excinfo.value.code == "empirical_custody_absent"
+    # a ticket with no custody field is not silently granted one either
+    empty = SimpleNamespace(boundary=boundary, ticket=SimpleNamespace(custody=""))
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._spec_custody(route=empty, authorized_custody=None)
+    assert excinfo.value.code == "empirical_custody_absent"
+    # the authorized class travels, and a contradiction is refused by name
+    granted = SimpleNamespace(boundary=boundary,
+                              ticket=SimpleNamespace(custody=runner.CUSTODY_SIMULATED))
+    assert runner._spec_custody(route=granted, authorized_custody=None) == \
+        runner.CUSTODY_SIMULATED
+    disagreeing = SimpleNamespace(
+        boundary=boundary, ticket=SimpleNamespace(custody=runner.CUSTODY_NATIVE))
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._spec_custody(route=disagreeing,
+                             authorized_custody=runner.CUSTODY_SIMULATED)
+    assert excinfo.value.code == "empirical_custody_contradiction"
+    # an OPERATIONAL boundary may only ever be native custody (D8)
+    operational = SimpleNamespace(test_only=False, target_identity={"bundle_dir_name": "x"})
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._spec_custody(route=SimpleNamespace(boundary=operational, ticket=None),
+                             authorized_custody=runner.CUSTODY_SIMULATED)
+    assert excinfo.value.code == "empirical_custody_contradiction"
+    # the continuity view has no fallback position either: the class is a parameter
+    import inspect
+    signature = inspect.signature(runner._snapshot_view)
+    assert signature.parameters["custody"].default is inspect.Parameter.empty
+
+
+def test_r04_a_portable_leg_can_only_ever_hold_simulated_custody(native_host, tmp_path):
+    """The connected leg refuses to describe a portable run as anything else."""
+    from term1_ai_worker import empirical_connected as connected
+    from term1_ai_worker import empirical_verification as verification
+
+    route = verification.build_fabricated_route(tmp_path / "route")
+    ticket = SimpleNamespace(marker_sha256="0" * 64, sibling_sha256s={},
+                             custody=runner.CUSTODY_NATIVE)
+    with pytest.raises(connected.ConnectedSessionRefusal) as excinfo:
+        connected._snapshot_view(route, ticket)
+    assert excinfo.value.code == "connected_custody_not_simulated"
+
+
+# --------------------------------------------------------------------------- #
+# R2/R06 — the issuance key identity and the terminal-state audit
+# --------------------------------------------------------------------------- #
+
+def test_r06_the_issuance_key_must_be_the_authority_role_key():
+    """The result's key_id is the PUBLIC key's digest, and a substitute is refused."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization
+
+    private = Ed25519PrivateKey.generate()
+    seed = private.private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption())
+    boundary = SimpleNamespace(evidence_issuance_public=private.public_key(),
+                               anchor_commitment_sha256="f" * 64)
+    identity = runner._verify_issuance_key_identity(
+        boundary=boundary, issuance_key=seed)
+    # the identity is the PUBLIC key's digest -- an anchor identity, not the secret
+    assert identity["key_id"] == identity["public_key_sha256"][:16]
+    assert identity["key_id"] != _hashlib.sha256(seed).hexdigest()[:16]
+    assert identity["role"] == "evidence_issuance"
+    # a DIFFERENT secret cannot claim to be that key
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._verify_issuance_key_identity(
+            boundary=boundary,
+            issuance_key=Ed25519PrivateKey.generate().private_bytes(
+                encoding=serialization.Encoding.Raw,
+                format=serialization.PrivateFormat.Raw,
+                encryption_algorithm=serialization.NoEncryption()))
+    assert excinfo.value.code == "issuance_key_identity_mismatch"
+    # a non-key, a non-bytes key and a boundary without the role key all fail closed
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._verify_issuance_key_identity(boundary=boundary, issuance_key=b"short")
+    assert excinfo.value.code == "issuance_key_invalid"
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._verify_issuance_key_identity(boundary=boundary,
+                                             issuance_key="I" * 32)
+    assert excinfo.value.code == "issuance_key_invalid"
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        runner._verify_issuance_key_identity(
+            boundary=SimpleNamespace(evidence_issuance_public=None,
+                                     anchor_commitment_sha256="f" * 64),
+            issuance_key=seed)
+    assert excinfo.value.code == "issuance_key_identity_unavailable"
+
+
+def test_r06_the_completion_ledger_is_mandatory_and_has_no_default():
+    """``queue=None`` must fail closed, not skip the completion proof."""
+    import inspect
+
+    parameters = inspect.signature(runner.issue_genuine_evidence).parameters
+    # R06: a caller that omits the ledger reaches an explicit refusal, not a weak path.
+    # The parameter keeps its ``None`` default ONLY so that the omission is a refusal
+    # with a name rather than a TypeError; the refusal itself is unconditional.
+    assert "queue" in parameters
+    source = inspect.getsource(runner.issue_genuine_evidence)
+    assert 'if queue is None:' in source
+    assert "ledger_absent" in source
+    # and the revocation check precedes it
+    assert "assert_not_revoked" in source
+    assert source.index("assert_not_revoked") < source.index("if queue is None:")
+
+
+def test_r06_the_independent_n1_authorization_reaches_its_terminal_burn(
+        native_host, simulated_kernel, tmp_path):
+    """The separate authorization N1 mints must END, and be read back as ended."""
+    control = campaign._n1_tamper_manifest_fresh_session(
+        base=tmp_path / "root", mode="native", context=native_host.context())
+    terminal = control["independent_terminal_state"]
+    assert terminal["decision"] == "BURNED"
+    assert terminal["consumed"] is True
+    assert terminal["still_reserved"] is False
+    assert terminal["ledger_digest"]
+    assert terminal["atomicity"] == "NOT_CLAIMED"

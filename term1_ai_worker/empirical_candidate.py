@@ -1276,6 +1276,12 @@ class EmpiricalExecutionTicket:
     registry_id: str
     test_boundary: bool
     runtime_pinned: bool
+    #: R2/R04 — the custody the AUTHORIZATION was granted under (D8). It travels with the
+    #: ticket so the spec, the worker report, the continuity snapshot and the execution
+    #: declaration all describe the SAME custody instead of each re-deriving one from
+    #: ``boundary.test_only``. Defaulted to the empty string so an older caller that does
+    #: not carry it is not silently granted a custody class it never established.
+    custody: str = ""
 
 
 def authenticate_capture(*, captured: Any,
@@ -1387,7 +1393,7 @@ def authorize_empirical_execution(*, expected_identity: Any, captured: Any,
         authorization_id=verified["authorization_id"],
         high_water_seq=verified["high_water_seq"], runtime=runtime,
         registry_id=derived["registry_id"], test_boundary=boundary.test_only,
-        runtime_pinned=pinned)
+        runtime_pinned=pinned, custody=str(custody or ""))
 
 
 # --------------------------------------------------------------------------- #

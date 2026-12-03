@@ -227,16 +227,59 @@ def read_password(*, from_stdin: bool) -> str:
 # read-only prerequisite probe
 # --------------------------------------------------------------------------- #
 
+#: R2/R05 — THE THREE READINESS QUESTIONS, answered separately.
+#:
+#: V13-R1 asked ONE question and put the credential in it, so a read-only probe could
+#: never report readiness: the documented ``--probe-only`` invocation (which deliberately
+#: asks for no credential) always returned ``prerequisites_satisfied: false`` because
+#: ``password_buffer_present`` was false BY CONSTRUCTION. Three different questions were
+#: being answered by one boolean:
+#:
+#: ``structural``      is this a host and a layout that could run a native campaign?
+#:                     Nothing here needs a credential, and nothing here mutates.
+#: ``runtime``         does the named interpreter qualify (exists, is executable) and do
+#:                     its measured pins equal the required set?
+#: ``credential``      has a credential been supplied for an actual execution? Only this
+#:                     one depends on the secret, and only an EXECUTION requires it.
+#:
+#: ``prerequisites_satisfied`` is the conjunction -- the answer to "can the campaign run
+#: right now" -- and ``structurally_ready`` / ``ready_except_credential`` are the answers
+#: the owner's read-only probe needs.
+READINESS_STAGES = ("structural", "runtime", "credential")
+
+#: Checks that are facts about the host/layout rather than about any secret.
+STRUCTURAL_CHECKS = ("platform_windows", "native_session_available",
+                     "account_pair_present", "worker_account_is_domain_user",
+                     "worker_python_present",
+                     "workspace_given_outside_repository")
+RUNTIME_CHECKS = ("runtime_pins_match",)
+CREDENTIAL_CHECKS = ("password_buffer_present",)
+
+
 def probe_native_prerequisites(*, subject: NativeContext | None,
                                host_can_run_native: bool,
                                staging_available: bool) -> dict:
-    """A NON-MUTATING answer to "could a native campaign run here?".
+    """A NON-MUTATING answer to "could a native campaign run here?" (R2/R05).
 
-    Creates no directory, writes no file, logs nobody on. ``subject`` may be ``None``
-    -- the state the owner sees before typing anything -- in which case the account,
-    runtime and credential checks are simply reported missing rather than raised, so
-    the owner learns the whole list at once.
+    Creates no directory, writes no file, logs nobody on, and asks for no credential.
+    ``subject`` may be ``None`` -- the state the owner sees before typing anything -- in
+    which case the structural checks are reported missing rather than raised, so the
+    owner learns the whole list at once.
+
+    The verdict is staged (see ``READINESS_STAGES``): a credential that has not been
+    requested yet is NOT a failed structural prerequisite. It is reported as the one
+    remaining item of the execution question, and it is excluded from every verdict that
+    is not about executing.
     """
+    measured_runtime: dict[str, Any] = {}
+    pins_match = False
+    if subject is not None and subject.worker_python:
+        try:
+            measured_runtime = dict(measure_worker_runtime(Path(subject.worker_python)))
+            pins_match = measured_runtime == dict(REQUIRED_PINS)
+        except NativeContextRefusal as refusal:
+            # a runtime that cannot be measured is an honest, reported failure
+            measured_runtime = {"unmeasurable": refusal.code}
     checks: dict[str, Any] = {
         "platform_windows": platform_is_windows(),
         "native_session_available": bool(host_can_run_native and staging_available),
@@ -252,11 +295,31 @@ def probe_native_prerequisites(*, subject: NativeContext | None,
         "workspace_given_outside_repository": bool(
             subject is not None and subject.workspace
             and subject.workspace_outside_repository()),
+        "runtime_pins_match": bool(pins_match),
+    }
+    stages = {
+        "structural": sorted(name for name in STRUCTURAL_CHECKS
+                             if checks[name] is not True),
+        "runtime": sorted(name for name in RUNTIME_CHECKS
+                          if checks[name] is not True),
+        "credential": sorted(name for name in CREDENTIAL_CHECKS
+                             if checks[name] is not True),
     }
     missing = sorted(name for name, value in checks.items() if value is not True)
+    structural_ready = not stages["structural"]
+    ready_except_credential = structural_ready and not stages["runtime"]
     return {"probe": "read_only",
             "mutations": "none",
+            # THE EXECUTION QUESTION: can a campaign run right now, credential included
             "prerequisites_satisfied": not missing,
+            # THE READ-ONLY QUESTIONS, which never need the secret
+            "structurally_ready": structural_ready,
+            "ready_except_credential": ready_except_credential,
+            "credential_requested": False,
+            "stages": stages,
+            "missing_by_stage": {name: list(values) for name, values in stages.items()},
+            "measured_runtime": measured_runtime,
+            "required_pins": dict(REQUIRED_PINS),
             "checks": checks,
             "missing": missing}
 
