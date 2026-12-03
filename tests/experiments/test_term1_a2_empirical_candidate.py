@@ -70,32 +70,43 @@ def test_v9_a_foreign_or_drifted_identity_is_refused():
 
 
 def test_v9_the_custodian_gate_refuses_today():
-    """No policy, no genuine authority: the gate cannot return a ticket."""
+    """No operational authority: the gate cannot return a ticket for the real artifact.
+
+    V10 kept every V9 refusal and made the ORDER explicit: the boundary is resolved
+    first, so the production entry refuses with ``genuine_authority_not_provisioned``
+    before it examines a policy, a grant or a byte of the artifact.
+    """
     identity = candidate.original_artifact_identity()
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
-        candidate.authorize_empirical_execution(expected_identity=identity)
-    # the artifact is checked first, so the refusal is about policy, not the artifact
-    assert excinfo.value.code == candidate.REFUSAL_POLICY_NOT_RATIFIED
+        candidate.authorize_empirical_execution(
+            expected_identity=identity, captured={}, grant={}, registry_entry={},
+            policy={}, now_utc="2026-12-02T00:00:00Z")
+    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
     assert candidate.policy_ratified() is False
     assert candidate.policy_digest() is None
-    assert candidate.genuine_authorities_absent() == {
-        "execution": True, "evidence": True, "review": True}
+    assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
+    assert candidate.OPERATIONAL_BOUNDARY is None
 
 
 def test_v9_the_policy_and_authority_cannot_be_created_from_inside_the_candidate():
     """Ratification and provisioning are owner acts, refused by this module."""
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
         candidate.ratify_empirical_policy(**{k: "x" for k in
-                                             candidate.RATIFIED_POLICY_KEYS})
+                                             candidate.POLICY_KEYS})
     assert excinfo.value.code == candidate.REFUSAL_POLICY_NOT_RATIFIED
-    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
-        candidate.register_genuine_authority("key", b"k" * 32)
-    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
-    # and the registries really stay empty afterwards
+    for attempt in (candidate.register_genuine_authority,
+                    candidate.provision_genuine_authority):
+        with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+            attempt("key", b"k" * 32)
+        assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+    # V10: there is no module-level registry of authorities at all — trust lives in a
+    # boundary OBJECT, and the operational one is None. Nothing can be registered here.
+    assert candidate.OPERATIONAL_BOUNDARY is None
+    assert not hasattr(candidate, "GENUINE_EXECUTION_AUTHORITIES")
+    assert not hasattr(candidate, "GENUINE_EVIDENCE_AUTHORITIES")
+    assert not hasattr(candidate, "GENUINE_REVIEW_ANCHORS")
+    # and the declared policy stays empty afterwards
     assert candidate.RATIFIED_POLICY == {}
-    assert candidate.GENUINE_EXECUTION_AUTHORITIES == {}
-    assert candidate.GENUINE_EVIDENCE_AUTHORITIES == {}
-    assert candidate.GENUINE_REVIEW_ANCHORS == {}
 
 
 # --------------------------------------------------------------------------- #
@@ -103,40 +114,42 @@ def test_v9_the_policy_and_authority_cannot_be_created_from_inside_the_candidate
 # --------------------------------------------------------------------------- #
 
 def test_v9_the_worker_gate_refuses_the_empirical_lane_today():
-    with pytest.raises(worker.WorkerRefusal) as excinfo:
-        candidate.empirical_lane_gate(lane=candidate.LANE_CONTEMPORARY_EMPIRICAL)
-    assert excinfo.value.code == candidate.REFUSAL_POLICY_NOT_RATIFIED
+    """V10: the worker gate now takes ANCHORS rather than a claimed ``verified`` flag.
 
-    # a complete-looking policy but a fabricated provenance is still refused
-    fabricated = {k: "x" for k in candidate.RATIFIED_POLICY_KEYS}
-
-    class FabricatedProvenance:
-        test_only = True
-
+    The V9 property is preserved exactly — nothing fabricated can reach the lane — but
+    the mechanism changed: a caller-supplied ``authorization_verified=True`` no longer
+    has a parameter to occupy, because the gate verifies signatures itself.
+    """
+    # no boundary at all: refused before anything is examined
     with pytest.raises(worker.WorkerRefusal) as excinfo:
         candidate.empirical_lane_gate(
-            lane=candidate.LANE_CONTEMPORARY_EMPIRICAL, policy=fabricated,
-            authorization_verified=True, provenance=FabricatedProvenance())
-    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+            lane=candidate.LANE_CONTEMPORARY_EMPIRICAL, policy=None, boundary=None,
+            grant=None, registry_entry=None, now_utc="2026-12-02T00:00:00Z",
+            measured_runtime_versions=candidate.expected_runtime(),
+            authenticated_identity=None)
+    assert excinfo.value.code == candidate.REFUSAL_ANCHOR_UNTRUSTED
 
-    # a non-test provenance with an unverified authorization is also refused
-    class NotTestProvenance:
-        test_only = False
-
-    with pytest.raises(worker.WorkerRefusal) as excinfo:
-        candidate.empirical_lane_gate(
-            lane=candidate.LANE_CONTEMPORARY_EMPIRICAL, policy=fabricated,
-            authorization_verified=False, provenance=NotTestProvenance())
-    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+    # there is no ``authorization_verified`` parameter to lie with
+    import inspect
+    signature = inspect.signature(candidate.empirical_lane_gate)
+    assert "authorization_verified" not in signature.parameters
+    assert "boundary" in signature.parameters
+    assert "captured" in signature.parameters
 
     # the historical lane is untouched: it refuses unconditionally, with its own code
     with pytest.raises(worker.WorkerRefusal) as excinfo:
-        candidate.empirical_lane_gate(lane=worker.LANE_HISTORICAL)
+        candidate.empirical_lane_gate(
+            lane=worker.LANE_HISTORICAL, policy=None, boundary=None, grant=None,
+            registry_entry=None, now_utc="2026-12-02T00:00:00Z",
+            measured_runtime_versions={}, authenticated_identity=None)
     assert excinfo.value.code == worker.REFUSAL_HISTORICAL
 
     # any other lane is a mismatch, never a silent pass
     with pytest.raises(worker.WorkerRefusal) as excinfo:
-        candidate.empirical_lane_gate(lane=worker.LANE_SYNTHETIC_FIXTURE)
+        candidate.empirical_lane_gate(
+            lane=worker.LANE_SYNTHETIC_FIXTURE, policy=None, boundary=None,
+            grant=None, registry_entry=None, now_utc="2026-12-02T00:00:00Z",
+            measured_runtime_versions={}, authenticated_identity=None)
     assert excinfo.value.code == candidate.REFUSAL_WRONG_LANE
 
 
@@ -221,12 +234,22 @@ def test_v9_a_fabricated_authorization_cannot_reach_the_original_artifact():
             authorization_verified=True, provenance=FabricatedProvenance())
     assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
 
-    # and the custodian side refuses the same material for the same reason
+    # and the custodian side refuses the same material for the same reason: the
+    # operational boundary is absent, so no caller-supplied anchor dict is consulted
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
         candidate.authorize_empirical_execution(
             expected_identity=identity, grant={"fabricated": True},
-            anchors={"fabricated": True})
-    assert excinfo.value.code == candidate.REFUSAL_POLICY_NOT_RATIFIED
+            captured={"fabricated": True}, registry_entry={"fabricated": True},
+            policy={"fabricated": True}, now_utc="2026-12-02T00:00:00Z")
+    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+    # a caller cannot smuggle an anchor mapping in place of a boundary object
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.authorize_empirical_execution(
+            expected_identity=identity, grant={"fabricated": True},
+            captured={"fabricated": True}, registry_entry={"fabricated": True},
+            policy={"fabricated": True}, now_utc="2026-12-02T00:00:00Z",
+            boundary={"anchors": "fabricated"})
+    assert excinfo.value.code == candidate.REFUSAL_ANCHOR_UNTRUSTED
 
 
 # --------------------------------------------------------------------------- #
@@ -287,8 +310,10 @@ def test_v9_the_condition_set_is_declared_and_unobserved():
 
 def test_v9_the_offline_validity_interval_is_not_silently_chosen():
     """D1 is a decision, not a default: no interval exists to read."""
-    assert "not_before_utc" in candidate.RATIFIED_POLICY_KEYS
-    assert "expires_at_utc" in candidate.RATIFIED_POLICY_KEYS
+    assert "not_before_utc" in candidate.POLICY_KEYS
+    assert "expires_at_utc" in candidate.POLICY_KEYS
+    # V10 chose the bound explicitly rather than leaving it to chance
+    assert candidate.MAX_VALIDITY_SECONDS == 24 * 60 * 60
     assert "not_before_utc" not in candidate.RATIFIED_POLICY
     assert "expires_at_utc" not in candidate.RATIFIED_POLICY
     # and the accepted schema is the one a future record must satisfy
@@ -329,15 +354,15 @@ def test_v9_the_historical_gate_and_governance_are_unchanged():
 
 def test_v9_a_ratified_policy_would_need_every_key_and_still_refuse_execution():
     """Even a complete-looking policy does not unlock the route by itself."""
-    # simulate a complete policy in a COPY: the module's registry is never touched
-    complete = {key: "value" for key in candidate.RATIFIED_POLICY_KEYS}
+    # simulate a complete-looking policy in a COPY: the module's registry is untouched
+    complete = {key: "value" for key in candidate.POLICY_KEYS}
     complete["reference_evidence_sha256"] = "3" * 64
-    assert set(complete) == set(candidate.RATIFIED_POLICY_KEYS)
-    # the gate still refuses, because the genuine authority is absent
-    with pytest.raises(worker.WorkerRefusal) as excinfo:
-        candidate.empirical_lane_gate(
-            lane=candidate.LANE_CONTEMPORARY_EMPIRICAL, policy=complete,
-            authorization_verified=True, provenance=None)
-    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
+    complete["attestation"] = {"scheme": candidate.POLICY_ATTESTATION_SCHEME,
+                               "key_id": "0" * 64, "signature_b64": "AAAA"}
+    # V10: a complete-looking dict is now REJECTED FIELD BY FIELD rather than accepted
+    # by truthiness, which is the F01 correction
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.validate_policy(complete, now_utc="2026-12-02T00:00:00Z")
+    assert excinfo.value.code == candidate.REFUSAL_POLICY_MALFORMED
     # and the module's own policy is still not ratified
     assert candidate.policy_ratified() is False

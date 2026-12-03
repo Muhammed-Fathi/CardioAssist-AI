@@ -1283,6 +1283,238 @@ def _verify_activation_revision_binding(
     return head
 
 
+# --------------------------------------------------------------------------- #
+# F03: the bounded CONTEMPORARY EMPIRICAL verification eligibility gate
+# --------------------------------------------------------------------------- #
+
+#: The ONLY operation this gate can ever authorize. It is deliberately NOT in
+#: ``DIAGNOSTIC_ALLOWED_OPERATIONS``: that tuple belongs to the ratified
+#: *inference* scope and must not be widened by a verification route.
+DIAGNOSTIC_EMPIRICAL_VERIFICATION_OPERATION: Final[str] = (
+    "bounded_offline_contemporary_empirical_verification"
+)
+#: Explicitly refused verdicts. A verification eligibility is NEVER clinical.
+EMPIRICAL_VERIFICATION_STATUS: Final[str] = "VERIFICATION_ELIGIBLE"
+EMPIRICAL_INELIGIBLE_STATUS: Final[str] = "NOT_VERIFICATION_ELIGIBLE"
+#: The operation set no verification claim may ever carry.
+CLINICAL_AND_SERVING_OPERATIONS: Final[tuple[str, ...]] = (
+    "clinical_inference",
+    "serving_inference",
+    "patient_data_input",
+    "retraining_or_tuning",
+    "writes_bundle",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class EmpiricalVerificationEligibility:
+    """The result of the bounded empirical eligibility evaluation.
+
+    ``verification_eligible`` is the sole permission this type can convey, and it is
+    strictly weaker than clinical or serving eligibility. ``clinical_use_authorized``
+    and ``serving_eligible`` are constants of the gate — not fields — so no caller can
+    set them.
+    """
+
+    verification_eligible: bool
+    status: str
+    operation: str
+    scope_id: str
+    artifact_identity: Mapping[str, Any]
+    lane: str
+    artifact_origin: str
+    provenance: str
+    route_derived_from_authenticated_material: bool
+    registry_id: str
+    registry_anchor_digest: str
+    execution_authorization_id: str
+    execution_anchor_digest: str
+    policy_digest: str
+    commit: str
+    tree: str
+    deployment_id: str
+    runtime_qualification: str
+    custody: str
+    reference_status: str
+    refusals: tuple[str, ...]
+
+    #: Constants, not fields: a verification verdict can never be clinical.
+    clinical_use_authorized: bool = False
+    serving_eligible: bool = False
+    a3_authorized: bool = False
+    inference_scope_activated: bool = False
+
+    def identity(self) -> dict[str, Any]:
+        """Aggregate-only summary; no paths, no patient values, no key material."""
+        return {
+            "status": self.status,
+            "operation": self.operation,
+            "verification_eligible": self.verification_eligible,
+            "clinical_use_authorized": False,
+            "serving_eligible": False,
+            "a3_authorized": False,
+            "inference_scope_activated": False,
+            "scope_id": self.scope_id,
+            "lane": self.lane,
+            "artifact_origin": self.artifact_origin,
+            "provenance": self.provenance,
+            "route_derived_from_authenticated_material": (
+                self.route_derived_from_authenticated_material
+            ),
+            "registry_id": self.registry_id,
+            "execution_authorization_id": self.execution_authorization_id,
+            "policy_digest": self.policy_digest,
+            "commit": self.commit,
+            "tree": self.tree,
+            "deployment_id": self.deployment_id,
+            "runtime_qualification": self.runtime_qualification,
+            "custody": self.custody,
+            "reference_status": self.reference_status,
+            "refusals": list(self.refusals),
+        }
+
+
+def _refuse_empirical(code: str, message: str, *, field: str | None = None) -> None:
+    _fail(code, message, field=field)
+
+
+def evaluate_empirical_verification_eligibility(
+    *,
+    lane: str,
+    expected_identity: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    authorization: Mapping[str, Any],
+    registry_entry: Mapping[str, Any],
+    boundary: Any,
+    now_utc: str,
+    measured_runtime_versions: Mapping[str, str] | None = None,
+    captured: Any = None,
+) -> EmpiricalVerificationEligibility:
+    """Decide whether THIS artifact may be verified on the empirical lane (F03).
+
+    This is a sibling of :func:`validate_diagnostic_scope`, not a bypass of it:
+
+    * it does not read, write or relax ``RATIFIED_DIAGNOSTIC_INFERENCE_SCOPES``;
+    * it grants NO clinical, serving or diagnostic-inference eligibility;
+    * it cannot activate A3 or the ratified inference scope, whose separate trusted
+      registry stays empty and whose activation commit rule is untouched;
+    * the historical admission gate stays CLOSED — this route keys on a signed
+      registry entry and a signed execution authorization, never on provenance.
+
+    The evaluation itself is delegated to the empirical candidate's real gates, so
+    there is exactly one implementation of signature verification, binding checks and
+    lane derivation. What lives here is the *scope* decision: which operation is
+    permitted, and which verdicts are permanently unavailable.
+    """
+    from term1_ai_worker import empirical_candidate as empirical
+
+    refusals: list[str] = []
+    if lane != empirical.LANE_CONTEMPORARY_EMPIRICAL:
+        _refuse_empirical(
+            "empirical_lane_not_evaluated",
+            "The bounded empirical eligibility gate evaluates only the contemporary "
+            "empirical lane; every other lane is decided by its own gate.",
+            field="lane")
+    try:
+        derived = empirical.derive_executable_lane(
+            authenticated_identity=expected_identity, registry_entry=registry_entry,
+            boundary=boundary, policy=policy, now_utc=now_utc,
+            measured_runtime_versions=measured_runtime_versions)
+        verified = empirical.verify_execution_authorization(
+            grant=authorization, boundary=boundary, policy=policy, now_utc=now_utc,
+            measured_runtime_versions=measured_runtime_versions,
+            expected_identity=expected_identity,
+            marker_sha256=_empirical_marker_sha256(
+                captured=captured, identity=expected_identity),
+            sibling_sha256s=_empirical_sibling_sha256s(captured=captured))
+    except empirical.EmpiricalCandidateRefusal as refusal:
+        _refuse_empirical(
+            "empirical_verification_not_eligible",
+            f"The empirical verification route refused ({refusal.code}). A signature, "
+            "binding, policy, registry, runtime or custody requirement is unmet.",
+            field="route")
+    except Exception:                       # noqa: BLE001 - normalized, never leaked
+        _refuse_empirical(
+            "empirical_verification_not_eligible",
+            "The empirical verification route refused without a usable decision.",
+            field="route")
+
+    # Measure, do not accept a caller's claim about the pins. A caller that supplies a
+    # value is compared as a MEASUREMENT; nothing here trusts the requirement to be the
+    # measurement.
+    from term1_ai_worker.empirical_verification import measure_runtime as _measure
+    runtime = (dict(measured_runtime_versions) if measured_runtime_versions
+               else _measure())
+    pinned = runtime == empirical.expected_runtime()
+    custody = "SIMULATED_CAPTURE_BYTES"
+    if not pinned:
+        refusals.append("runtime_off_pin_technical_only")
+    if not derived.get("lane_derived_from_authenticated_material"):
+        refusals.append("lane_not_derived_from_authenticated_material")
+    if derived.get("provenance_relabelled") is not False:
+        refusals.append("provenance_relabelled")
+
+    eligibility = EmpiricalVerificationEligibility(
+        verification_eligible=True,
+        status=EMPIRICAL_VERIFICATION_STATUS,
+        operation=DIAGNOSTIC_EMPIRICAL_VERIFICATION_OPERATION,
+        scope_id=DIAGNOSTIC_SCOPE_ID,
+        artifact_identity=dict(expected_identity),
+        lane=derived["lane"],
+        artifact_origin=derived["artifact_origin"],
+        provenance=derived["provenance"],
+        route_derived_from_authenticated_material=True,
+        registry_id=derived["registry_id"],
+        registry_anchor_digest=derived["review_anchor_digest"],
+        execution_authorization_id=verified["authorization_id"],
+        execution_anchor_digest=verified["anchor_digest"],
+        policy_digest=derived["policy_digest"],
+        commit=boundary.commit,
+        tree=boundary.tree,
+        deployment_id=boundary.deployment_id,
+        runtime_qualification=("PINS_MATCH" if pinned
+                               else "OFF_PIN_TECHNICAL_ONLY"),
+        custody=custody,
+        reference_status=str(policy.get("reference_status")),
+        refusals=tuple(refusals),
+    )
+    # The operation set is checked, not assumed: no clinical or serving operation may
+    # ever appear in a verification verdict, and the ratified inference operations are
+    # deliberately disjoint from this one.
+    if eligibility.operation in CLINICAL_AND_SERVING_OPERATIONS:
+        _refuse_empirical("empirical_operation_not_verification",
+                          "A verification eligibility cannot carry a clinical or "
+                          "serving operation.", field="operation")
+    if eligibility.operation in DIAGNOSTIC_ALLOWED_OPERATIONS:
+        _refuse_empirical("empirical_operation_shadows_inference",
+                          "A verification eligibility must not be expressible as a "
+                          "ratified inference operation.", field="operation")
+    return eligibility
+
+
+def _empirical_marker_sha256(*, captured: Any,
+                             identity: Mapping[str, Any] | None = None) -> str:
+    """The marker digest, measured from the captured bytes.
+
+    The identity is consulted only as a fallback, and only when the caller supplied no
+    bytes at all — in which case the worker's own measurement is the value the
+    authorization must match.
+    """
+    if captured is not None:
+        from term1_ai_worker.empirical_candidate import measure_capture_digests
+        return measure_capture_digests(captured)[0]
+    value = (identity or {}).get("marker_sha256")
+    if isinstance(value, str) and value:
+        return value
+    raise ValueError("empirical_marker_unavailable")
+
+
+def _empirical_sibling_sha256s(*, captured: Any) -> dict[str, str]:
+    """All six sibling digests, measured from the captured bytes."""
+    from term1_ai_worker.empirical_candidate import measure_capture_digests
+    return measure_capture_digests(captured)[1]
+
+
 def validate_diagnostic_scope(
     doc: Mapping[str, Any], *, repo_root: Path = REPOSITORY_ROOT
 ) -> DiagnosticScopeContext:

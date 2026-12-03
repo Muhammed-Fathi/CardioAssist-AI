@@ -538,25 +538,23 @@ def run_worker(brief: WorkerBrief) -> dict:
     identity = {**derived["identity"], "bundle_dir_name": brief.bundle_dir_name}
     siblings = derived["siblings"]
     if derived["lane"] != brief.lane:
-        raise WorkerRefusal(REFUSAL_IDENTITY_MISMATCH)
+        # V10 (D10): the empirical lane is the ONE exception, and only for
+        # non-synthetic bytes that carry a complete empirical document set. It is not
+        # taken on the brief's word: ``resolve_worker_lane`` decides which gate runs,
+        # and the empirical gate then has to AUTHENTICATE the documents or refuse. The
+        # derived lane from the bytes is unchanged (non-synthetic => historical).
+        from term1_ai_worker.empirical_candidate import resolve_worker_lane
+        if (brief.lane == LANE_CONTEMPORARY_EMPIRICAL
+                and derived["lane"] == LANE_HISTORICAL
+                and resolve_worker_lane(
+                    derived_lane=derived["lane"], declared_lane=brief.lane,
+                    anchors=brief.trust_anchors) == LANE_CONTEMPORARY_EMPIRICAL):
+            pass
+        else:
+            raise WorkerRefusal(REFUSAL_IDENTITY_MISMATCH)
     if brief.lane == LANE_HISTORICAL:
         # Unconditional, before authorization and before any byte interpretation.
         raise WorkerRefusal(REFUSAL_HISTORICAL)
-    if brief.lane == LANE_CONTEMPORARY_EMPIRICAL:
-        # V9: the contemporary empirical route is PREPARED, not open. Its gate runs
-        # here -- after the staged source authenticated and the identity was re-derived
-        # from the bytes, before any authorization is accepted and before anything is
-        # constructed. The worker needs no trust in the custodian to refuse: a patched
-        # or compromised parent still cannot get this process to deserialize, because
-        # the gate requires a RATIFIED policy and a GENUINE provenance, neither of
-        # which exists in this tree.
-        from term1_ai_worker.empirical_candidate import empirical_lane_gate
-        empirical_lane_gate(
-            lane=brief.lane,
-            policy=brief.trust_anchors.get("empirical_policy"),
-            authorization_verified=False,
-            provenance=None)
-
     seal = hashlib.sha256(
         b"cardioassist.term1.a2.worker-seal/v1\x00" + _canonical({
             "identity": identity, "siblings": siblings,
@@ -564,18 +562,38 @@ def run_worker(brief: WorkerBrief) -> dict:
                       for n, d in brief.captured.items()},
         })).hexdigest()
 
-    token = verify_authorization(
-        grant=brief.grant, anchors=brief.trust_anchors, identity=identity,
-        sibling_sha256s=siblings, seal=seal, lane=brief.lane,
-        now_utc=brief.now_utc, high_water=brief.high_water,
-        expected_commit=brief.expected_commit, expected_tree=brief.expected_tree,
-        expected_deployment_id=brief.expected_deployment_id,
-        required_route=("synthetic_verification"
-                        if brief.lane == LANE_SYNTHETIC_FIXTURE
-                        else "contemporary_empirical"),
-        excluded_owner_ids=tuple(brief.excluded_owner_ids),
-        revoked_authorization_ids=tuple(brief.revoked_authorization_ids),
-        consumed_authorization_ids=tuple(brief.consumed_authorization_ids))
+    if brief.lane == LANE_CONTEMPORARY_EMPIRICAL:
+        # V10: the contemporary empirical route. The gate runs here -- after the staged
+        # source authenticated and the identity, marker digest and six sibling digests
+        # were re-derived from the bytes, before any authorization is accepted and
+        # before anything is constructed. The worker re-verifies every signature
+        # itself against its own view of the public anchors, so a patched or
+        # compromised parent cannot get this process to deserialize: without a
+        # provisioned operational boundary no valid signature exists to present.
+        #
+        # It mints the SAME token type as the synthetic lane, bound to the same seal,
+        # so there is exactly ONE execution path below and no second staging,
+        # inference or evidence pipeline.
+        from term1_ai_worker.empirical_candidate import empirical_worker_gate
+        gate = empirical_worker_gate(
+            brief=brief, identity=identity, siblings=siblings, seal=seal,
+            derived_lane=derived["lane"], already_resolved=True)
+        token = gate["token"]
+        empirical_admission = gate["gate"]
+    else:
+        token = verify_authorization(
+            grant=brief.grant, anchors=brief.trust_anchors, identity=identity,
+            sibling_sha256s=siblings, seal=seal, lane=brief.lane,
+            now_utc=brief.now_utc, high_water=brief.high_water,
+            expected_commit=brief.expected_commit, expected_tree=brief.expected_tree,
+            expected_deployment_id=brief.expected_deployment_id,
+            required_route=("synthetic_verification"
+                            if brief.lane == LANE_SYNTHETIC_FIXTURE
+                            else "contemporary_empirical"),
+            excluded_owner_ids=tuple(brief.excluded_owner_ids),
+            revoked_authorization_ids=tuple(brief.revoked_authorization_ids),
+            consumed_authorization_ids=tuple(brief.consumed_authorization_ids))
+        empirical_admission = None
     token.assert_bound_to(seal=seal)
     # B03/T03: a supplied grant plus a prior state snapshot is NOT enough. The
     # custodian must have durably RESERVED this exact grant, and the receipt must come
@@ -700,6 +718,12 @@ def run_worker(brief: WorkerBrief) -> dict:
                   "scientific_runs": trace.scientific_runs,
                   "unbound_descriptor_path_absent": trace.unbound_path_absent},
     }
+    if empirical_admission is not None:
+        # D10: the lane this run actually executed on, and WHY. The artifact ORIGIN is
+        # reported separately from the execution basis, and neither relabels the other.
+        report["empirical_admission"] = empirical_admission
+        report["artifact_origin"] = empirical_admission["artifact_origin"]
+        report["provenance"] = empirical_admission["provenance"]
     if not all(controls.values()):
         raise WorkerRefusal(REFUSAL_SCIENCE_INCOMPLETE)
     return report
