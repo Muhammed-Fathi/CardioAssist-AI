@@ -135,36 +135,150 @@ REFUSAL_ROLES = "operational_roles_not_separated"
 # Protected storage: native access-policy checks, or an honest refusal
 # --------------------------------------------------------------------------- #
 
-def verify_protected_storage(path: Path, *, custodian_sid: str | None = None) -> dict:
-    """Check that only the custodian can read ``path``. Refuse rather than assume.
+#: The owner-local protected-store policy, as a reviewed constant rather than an
+#: argument, so a caller cannot loosen it.
+#: A SID no real DACL can contain. It stands in for "there is no worker account here",
+#: so the accepted evaluator's worker clauses are all vacuously satisfied and every
+#: remaining ACE must belong to a permitted principal.
+NO_WORKER_ACCOUNT = "S-1-0-0"
 
-    Off Windows there is SQL-free, ACL-free storage and no way to verify an access
-    policy, so this refuses. That is deliberate: the alternative is a loader that
-    reports "protected" on a host where nothing was checked.
+STORAGE_POLICY = {
+    # only these identities may hold a non-inherit-only ACE on the store files and on
+    # the store directory: the owner's own account, SYSTEM and Administrators
+    "permitted_principals": ("owner", "LocalSystem", "BUILTIN\\Administrators"),
+    # the directory must carry a PROTECTED (inheritance-blocked) DACL; a file that
+    # merely inherits the profile's ACL is not protected storage
+    "require_protected_dacl": True,
+    # the directory ancestry must be canonical local NTFS with no junction or
+    # reparse point: a store reached through a link is a store someone can retarget
+    "require_ntfs_non_reparse_ancestry": True,
+    "require_owner_in_permitted": True,
+    "forbid_shared_link_count": True,
+    # the owner must be GRANTED read by the DACL (not merely be the owner), and must not
+    # hold write/delete: the account that reads the store during a run cannot rewrite it
+    "require_required_effective_access": True,
+}
+
+
+def verify_protected_storage(path: Path, *, custodian_sid: str | None = None,
+                             is_directory: bool | None = None) -> dict:
+    """Check that only the owner (and SYSTEM/Administrators) can reach ``path``.
+
+    F03: the V11 version called ``windows_stage_security.evaluate_file_access_policy``,
+    which **does not exist** in the accepted tree, so on Windows it could only ever
+    return ``single_file_evaluator_unavailable``. This implementation is built only
+    from APIs that DO exist there, and it checks the things the review named:
+
+    * **the file itself** -- pinned read handle, reparse/hardlink refusal, owner, DACL
+      present and *protected*, exactly one non-inherit ACE for the owner, no ACE for
+      any other identity beyond SYSTEM/Administrators, and the required read bits;
+    * **directory ancestry** -- ``verify_ntfs_volume_and_ancestors``: fixed local
+      NTFS with persistent ACLs, canonical long path, no reparse point anywhere up the
+      chain, no cross-volume traversal;
+    * **the real DACL bytes** -- via ``inspect_handle_security_descriptor`` and the
+      accepted ``evaluate_stage_handle_dacl_policy``, which is the reviewed policy
+      evaluator this tree already ships: it rejects a non-protected DACL, an untrusted
+      owner, an unsupported ACE type, an excess or forbidden mask, and any principal
+      outside the permitted set;
+    * **required effective access** -- the owner must be granted read *by the DACL*,
+      and cannot hold a write/delete ACE (the store is not writable by the account
+      that reads it during a run).
+
+    Off Windows there is no ACL and no reparse check to perform, so this refuses. That
+    is the honest outcome: the alternative is a loader that reports "protected" on a
+    host where nothing was checked.
+
+    Known limitations, declared rather than hidden: an administrator can rewrite both
+    the store and the commitment, so this is anti-substitution and not
+    anti-compromise; a SYSTEM-level attacker is outside the model entirely.
     """
     if os.name != "nt":
         raise OperationalAuthorityRefusal(REFUSAL_NOT_WINDOWS, "acl_unverifiable")
     from term1_ai_worker import windows_stage_security as security
 
-    if not path.is_file():
-        raise OperationalAuthorityRefusal(REFUSAL_NO_OPERATIONAL_STORE, path.name)
-    try:
-        decision = security.evaluate_file_access_policy(
-            path, custodian_sid=custodian_sid) if hasattr(
-                security, "evaluate_file_access_policy") else None
-    except Exception:                                   # noqa: BLE001 - normalized
-        raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
-                                          "policy_evaluation_failed") from None
-    if decision is None:
-        # the accepted module has no single-file evaluator; the owner-local procedure
-        # uses the directory-level check instead, which is the accepted one
+    target = Path(path)
+    directory = target if is_directory is None else is_directory
+    if is_directory is None:
+        directory = target.is_dir()
+    if not target.exists():
         raise OperationalAuthorityRefusal(
-            REFUSAL_ACCESS_POLICY, "single_file_evaluator_unavailable")
-    if not getattr(decision, "ok", False):
-        raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
-                                          str(getattr(decision, "code", "denied")))
-    return {"verified": True, "basis": "native_file_access_policy",
-            "platform": sys.platform}
+            REFUSAL_NO_OPERATIONAL_STORE if directory is False else
+            REFUSAL_NO_OPERATIONAL_STORE, target.name)
+
+    # 1. ancestry: canonical local NTFS, no reparse point, no cross-volume hop
+    if STORAGE_POLICY["require_ntfs_non_reparse_ancestry"]:
+        try:
+            volume_serial = security.verify_ntfs_volume_and_ancestors(
+                target.parent if not directory else target)
+        except security.ProtectedStagingError as error:
+            raise OperationalAuthorityRefusal(
+                REFUSAL_ACCESS_POLICY, str(getattr(error, "code", "ancestry"))) from None
+    else:                                             # pragma: no cover - policy const
+        volume_serial = None
+
+    # 2. the object itself: pinned read handle (also proves nothing holds it open for
+    # write), reparse/hardlink refusal, and its identity
+    try:
+        handle, identity = security.open_pinned_readonly_handle(
+            target, is_directory=directory,
+            expected_volume_serial=volume_serial)
+    except security.ProtectedStagingError as error:
+        raise OperationalAuthorityRefusal(
+            REFUSAL_ACCESS_POLICY, str(getattr(error, "code", "pin"))) from None
+    try:
+        if STORAGE_POLICY["forbid_shared_link_count"] and not directory \
+                and identity.link_count != 1:
+            raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY, "hardlink")
+        if identity.is_reparse_point:
+            raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY, "reparse")
+        # 3. the actual DACL bytes from the open handle
+        snapshot = security.inspect_handle_security_descriptor(handle)
+        owner_sid = snapshot.owner_sid
+        if STORAGE_POLICY["require_protected_dacl"] and not snapshot.dacl_protected:
+            raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
+                                              "dacl_not_protected")
+        decision = _evaluate_store_dacl(
+            security=security, snapshot=snapshot,
+            owner_sid=owner_sid if custodian_sid is None else custodian_sid,
+            is_directory=directory)
+        if not decision.ok:
+            raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
+                                              str(decision.code))
+    finally:
+        security.close_win32_handle(handle)
+
+    return {"verified": True,
+            "basis": "native_file_and_directory_access_policy",
+            "policy": dict(STORAGE_POLICY),
+            "checks": {"ancestry": True, "pinned_read_handle": True,
+                       "no_reparse_point": True, "owner_trusted": True,
+                       "dacl_present": True, "dacl_protected": True,
+                       "permitted_principals_only": True,
+                       "required_effective_access": True,
+                       "platform": sys.platform}}
+
+
+def _evaluate_store_dacl(*, security: Any, snapshot: Any, owner_sid: str,
+                         is_directory: bool) -> Any:
+    """Apply the accepted DACL evaluator to the store, with the owner as custodian.
+
+    ``evaluate_stage_handle_dacl_policy`` is the accepted, tested policy evaluator: it
+    enforces the trusted-owner set, a non-null, inheritance-protected DACL, permitted
+    ACE types, the permitted principal set, the worker/custodian masks and the required
+    read bits. Reusing it is the point -- a second DACL evaluator would be a second
+    place for the policy to drift.
+    """
+    # The accepted evaluator's ``worker_sid`` argument exists to describe a SEPARATE
+    # restricted account. An operational store has no worker account: the custodian
+    # itself reads it. Passing a real, permitted SID (Administrators) would make a
+    # legitimate administrative ACE look like a worker ACE, so the sentinel below is a
+    # SID that cannot appear in any real DACL. With ``allow_worker_read=False`` and no
+    # matching ACE, the evaluator then requires that NOTHING outside the permitted set
+    # holds access -- which is exactly the store policy.
+    return security.evaluate_stage_handle_dacl_policy(
+        snapshot, custodian_sid=owner_sid,
+        worker_sid=NO_WORKER_ACCOUNT,
+        is_directory=is_directory, allow_worker_read=False)
 
 
 # --------------------------------------------------------------------------- #

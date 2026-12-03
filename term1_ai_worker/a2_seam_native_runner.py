@@ -63,6 +63,10 @@ WORKER_STAGE_SUBDIR_NAME = "worker_stage"
 A2_SOURCE_DIR = "candidate_source"
 A2_ENTRY_NAME = "a2_seam_native_runner.py"
 A2_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_ENTRY_NAME}"
+#: F05: the explicit TEST-ONLY entry. Staged under the same tree so the packaged source
+#: inventory covers it; a fabricated leg executes THIS program, never the operational one.
+A2_TEST_ONLY_ENTRY_NAME = "a2_test_only_entry.py"
+A2_TEST_ONLY_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_TEST_ONLY_ENTRY_NAME}"
 #: v1 is the accepted fabricated transport contract, byte for byte. v2 adds the
 #: empirical document set and is used ONLY for the contemporary empirical lane, so the
 #: accepted synthetic contract is neither widened nor reinterpreted.
@@ -77,16 +81,41 @@ SPEC_MAX_BYTES = 192 * 1024 * 1024
 EMPIRICAL_ANCHOR_PUBLIC_FIELDS = (
     "execution_authorization_public", "evidence_issuance_public", "review_public",
     "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
-    # F03: the digest of the INDEPENDENTLY established anchor commitment. Public by
-    # construction -- it carries no capability -- and REQUIRED, so a spec can never
-    # make the worker trust bare public keys.
-    "anchor_commitment_sha256")
+    # the two DOMAIN flags: which trust domain this leg runs in, and which artifact it
+    # may target. Not secrets, and the worker's own view cannot be reconstructed
+    # without them (V11 connected execution refused for exactly this gap).
+    "test_only", "target_identity")
+#: V12/F03: the anchor commitment is deliberately NOT in this block. It belongs to the
+#: PROTECTED ANCHOR MANIFEST, staged beside the spec and named by digest inside it. A
+#: commitment that travelled with the keys it vouches for would be recomputable by
+#: whoever forged the keys, which is not independent establishment.
 EMPIRICAL_ANCHOR_DOCUMENT_FIELDS = (
     "empirical_policy", "empirical_authorization", "empirical_registry")
 #: Field names that would make a spec a key-transport rather than a document transport.
 EMPIRICAL_ANCHOR_SECRET_MARKERS = (
     "private", "secret", "hmac_key", "signing_key", "producer_hmac", "password",
     "key_bytes")
+#: F03/V12: the PROTECTED ANCHOR MANIFEST. It travels as its own staged fixture, never
+#: inside the worker spec, because a commitment carried in the same document as the keys
+#: it vouches for is not independent.
+#:
+#: Layout: the accepted protected session stages it flat, beside the spec:
+#:
+#:     <stage_dir>/a2_worker_spec.json
+#:     <stage_dir>/a2_anchor_manifest.json   <-- this
+#:     <stage_dir>/worker_io/
+#:
+#: The worker therefore learns the commitment from a file the CUSTODIAN staged (ACL'd,
+#: digest-pinned by the spec) and not from the document it was asked to authenticate.
+ANCHOR_MANIFEST_FILENAME = "a2_anchor_manifest.json"
+ANCHOR_MANIFEST_SCHEMA = "term1.a2.anchor-manifest/v1"
+ANCHOR_MANIFEST_MODE_OPERATIONAL = "OPERATIONAL"
+ANCHOR_MANIFEST_MODE_TEST = "TEST_ONLY_FABRICATED"
+ANCHOR_MANIFEST_MAX_BYTES = 8 * 1024
+ANCHOR_MANIFEST_FIELDS = ("schema_version", "domain", "anchor_commitment_sha256",
+                          "deployment_id", "commit", "tree", "owner_id",
+                          "reviewer_id", "test_only", "mode")
+
 PINNED_PYTHON = "3.12.9"
 PINNED_RUNTIME = {"python": "3.12.9", "numpy": "1.26.4", "scipy": "1.15.3",
                   "scikit_learn": "1.6.1", "joblib": "1.4.2",
@@ -270,12 +299,15 @@ def _empirical_anchors(anchors: Mapping) -> dict:
         if isinstance(value, (bytes, bytearray)):
             block[name] = _b64(bytes(value))
             continue
+        if isinstance(value, Mapping):
+            # only ``target_identity`` is a document; it is closed and JSON-clean
+            if name != "target_identity":
+                raise NativeRunnerRefusal("spec_empirical_field_type", name)
+            block[name] = json.loads(json.dumps(dict(value), sort_keys=True))
+            continue
         if not isinstance(value, (str, bool, int)):
             raise NativeRunnerRefusal("spec_empirical_field_type", name)
         block[name] = value
-    commitment = block.get("anchor_commitment_sha256")
-    if not isinstance(commitment, str) or not _SHA256_RE.fullmatch(commitment):
-        raise NativeRunnerRefusal("spec_empirical_commitment_malformed")
     for name in EMPIRICAL_ANCHOR_DOCUMENT_FIELDS:
         document = anchors[name]
         if not isinstance(document, Mapping):
@@ -288,6 +320,92 @@ def _empirical_anchors(anchors: Mapping) -> dict:
             raise NativeRunnerRefusal("spec_empirical_document_malformed",
                                       name) from None
     return block
+
+
+def serialize_anchor_manifest(manifest: Mapping) -> bytes:
+    """Serialize the protected anchor manifest, strictly (F03).
+
+    The manifest is a small closed document. It is staged by the same protected-file
+    lifecycle as the spec and is named by digest INSIDE the spec, so the worker can
+    prove that the commitment it is handed is the one the custodian staged -- and can
+    refuse a spec whose payload disagrees with the manifest's own identity fields.
+    """
+    if type(manifest) is not dict or set(manifest) != set(ANCHOR_MANIFEST_FIELDS):
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "fields")
+    if manifest["schema_version"] != ANCHOR_MANIFEST_SCHEMA:
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "schema")
+    if manifest["domain"] != "OPERATIONAL" and not str(
+            manifest["domain"]).startswith("FABRICATED"):
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "domain")
+    digest = manifest["anchor_commitment_sha256"]
+    if type(digest) is not str or not _SHA256_RE.fullmatch(digest):
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "commitment")
+    if type(manifest["test_only"]) is not bool:
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "test_only")
+    if manifest["mode"] not in ("OPERATIONAL", "TEST_ONLY_FABRICATED"):
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "mode")
+    encoded = json.dumps(dict(manifest), sort_keys=True, ensure_ascii=True,
+                         allow_nan=False).encode("utf-8")
+    if len(encoded) > ANCHOR_MANIFEST_MAX_BYTES:
+        raise NativeRunnerRefusal("anchor_manifest_bounds")
+    return encoded
+
+
+def deserialize_anchor_manifest(raw: bytes) -> dict:
+    """Strict inverse of :func:`serialize_anchor_manifest`."""
+    if type(raw) is not bytes or not 0 < len(raw) <= ANCHOR_MANIFEST_MAX_BYTES:
+        raise NativeRunnerRefusal("anchor_manifest_bounds")
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise NativeRunnerRefusal("anchor_manifest_malformed") from None
+    if type(doc) is not dict or set(doc) != set(ANCHOR_MANIFEST_FIELDS):
+        raise NativeRunnerRefusal("anchor_manifest_malformed", "fields")
+    serialize_anchor_manifest(doc)                 # one validator, both directions
+    return doc
+
+
+def verify_anchor_manifest(*, manifest: Mapping, spec: Mapping) -> dict:
+    """Bind the protected manifest to the spec it accompanies (F03).
+
+    Two independent documents must agree on every identity field, and the spec must
+    carry the manifest's digest. A worker given a manifest for a different deployment,
+    a different commit, a different pair of principals or a different domain refuses.
+    """
+    for manifest_field, spec_field in (
+            ("deployment_id", "expected_deployment_id"),
+            ("commit", "expected_commit"), ("tree", "expected_tree")):
+        if manifest[manifest_field] != spec[spec_field]:
+            raise NativeRunnerRefusal("anchor_manifest_identity_conflict",
+                                      manifest_field)
+    anchors = spec.get("empirical_anchors") or {}
+    # the commitment is NOT in the closed anchor set (V12 F03): it travels only in this
+    # manifest, and the worker re-derives it from the manifest's own content. Comparing
+    # it against a spec field would be comparing the caller's document with itself.
+    for manifest_field, anchor_field in (("deployment_id", "deployment_id"),
+                                         ("commit", "commit"), ("tree", "tree"),
+                                         ("owner_id", "owner_id"),
+                                         ("reviewer_id", "reviewer_id")):
+        if manifest[manifest_field] != anchors.get(anchor_field):
+            raise NativeRunnerRefusal("anchor_manifest_identity_conflict",
+                                      anchor_field)
+    if anchors.get("anchor_commitment_sha256") is not None:
+        # if a caller smuggles one in anyway, it is not ignored: it must agree, or the
+        # documents are inconsistent and the worker refuses rather than picking a side
+        if anchors["anchor_commitment_sha256"] != manifest["anchor_commitment_sha256"]:
+            raise NativeRunnerRefusal("anchor_manifest_commitment_conflict")
+    # The manifest's DOMAIN must be the domain this leg is running in. A fabricated leg
+    # runs with ``test_only=True`` in its anchors; an operational leg with False. A
+    # manifest from the other domain is a substitution, so it is refused here -- in the
+    # worker, before anything is executed -- and not merely "noted".
+    domain_test_only = manifest["mode"] == ANCHOR_MANIFEST_MODE_TEST
+    if domain_test_only is not (anchors.get("test_only") is True):
+        raise NativeRunnerRefusal("anchor_manifest_domain_mismatch",
+                                  "test_only" if domain_test_only else "operational")
+    return {"anchor_manifest_verified": True,
+            "anchor_commitment_sha256": manifest["anchor_commitment_sha256"],
+            "mode": manifest["mode"],
+            "source": "protected_staged_fixture"}
 
 
 def serialize_spec(spec: Mapping) -> bytes:
@@ -323,6 +441,15 @@ def serialize_spec(spec: Mapping) -> bytes:
         "candidate_source_sha256s": dict(spec["candidate_source_sha256s"]),
     }
     if empirical is not None:
+        # F03: the digest of the PROTECTED ANCHOR MANIFEST that travels beside this
+        # spec. The commitment itself is NOT here -- this names where it can be read.
+        # It is emitted ONLY in the empirical transport: the accepted v1 fabricated
+        # contract must stay byte-for-byte what V8 accepted, and adding a field to it
+        # would change the contract Central required to remain unchanged.
+        anchor_manifest_sha256 = spec.get("anchor_manifest_sha256")
+        if type(anchor_manifest_sha256) is not str:
+            raise NativeRunnerRefusal("anchor_manifest_digest_absent")
+        payload["anchor_manifest_sha256"] = anchor_manifest_sha256
         payload["empirical_anchors"] = _empirical_anchors(empirical)
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
                          allow_nan=False).encode("utf-8")
@@ -350,11 +477,13 @@ def deserialize_spec(raw: bytes) -> dict:
                      "now_utc", "high_water", "expected_commit", "expected_tree",
                      "expected_deployment_id", "scientific",
                      "candidate_source_sha256", "candidate_source_sha256s"}
-    # v1 and v2 differ by exactly one closed block, and the schema name must agree
-    # with whether that block is present: a v1 document carrying empirical fields, or
-    # a v2 document missing them, is malformed rather than "close enough".
+    # v1 and v2 differ by exactly the empirical block plus the protected-manifest
+    # digest, and the schema name must agree with whether they are present: a v1
+    # document carrying empirical fields, or a v2 document missing them, is malformed
+    # rather than "close enough". V1 itself is UNCHANGED from the accepted contract.
     if schema == SPEC_SCHEMA_EMPIRICAL:
-        expected_keys = expected_keys | {"empirical_anchors"}
+        expected_keys = expected_keys | {"empirical_anchors",
+                                         "anchor_manifest_sha256"}
     if set(doc) != expected_keys:
         # the schema and the payload must agree; the diagnosis names which side broke
         raise NativeRunnerRefusal(
@@ -371,6 +500,9 @@ def deserialize_spec(raw: bytes) -> dict:
         raise NativeRunnerRefusal("spec_malformed")
     restored = {**doc, "captured": captured, "trust_anchors": anchors}
     if schema == SPEC_SCHEMA_EMPIRICAL:
+        manifest_sha256 = doc["anchor_manifest_sha256"]
+        if type(manifest_sha256) is not str or not _SHA256_RE.fullmatch(manifest_sha256):
+            raise NativeRunnerRefusal("spec_malformed", "anchor_manifest_sha256")
         # F02: the empirical documents and public fields are restored EXACTLY, and the
         # same secret-field refusal is applied on the way in as on the way out, so a
         # hand-crafted spec cannot introduce key material the encoder would reject.
@@ -410,6 +542,11 @@ def _empirical_anchors_decode(block: Mapping) -> dict:
                     raise NativeRunnerRefusal("spec_empirical_key_malformed", name)
                 continue
             decoded[name] = value
+            continue
+        if type(value) is dict:
+            if name != "target_identity":
+                raise NativeRunnerRefusal("spec_empirical_field_type", name)
+            decoded[name] = dict(value)
             continue
         if type(value) in (bool, int):
             decoded[name] = value
@@ -676,18 +813,64 @@ def pack_candidate_source(repo_root: Path) -> dict[str, bytes]:
     return included
 
 
-def candidate_source_package(packed: Mapping[str, bytes]) -> dict[str, bytes]:
-    """The staged fixtures: the source tree plus this program as ``__main__``.
+def _repo_source_bytes(relative_name: str) -> bytes:
+    """Read one reviewed source file from THIS repository, for packaging only."""
+    path = Path(__file__).resolve().parent.parent / relative_name
+    data = path.read_bytes()
+    if not data or len(data) > 2 * 1024 * 1024:
+        raise NativeRunnerRefusal("candidate_source_entry_absent", relative_name)
+    return data
 
-    The program is staged under the fixed name the launcher executes, so the entry
-    point can authenticate its OWN file by digest before importing anything.
+
+def candidate_source_package(packed: Mapping[str, bytes]) -> dict[str, bytes]:
+    """The staged fixtures: the source tree plus the entry program.
+
+    V12/F05 made two of these names fixed rather than incidental:
+
+    * ``A2_ENTRY_RELATIVE_PATH`` is the operational program the production launcher
+      executes, and
+    * ``A2_TEST_ONLY_ENTRY_RELATIVE_PATH`` is the explicit TEST-ONLY program a fabricated
+      connected leg executes.
+
+    Both are staged from the SAME packaging operation, so the digest map the worker
+    authenticates is the map of what is actually on disk -- including the entry that is
+    running. Deriving either name separately is what made V11's source verification
+    unmatchable.
     """
     package = {f"{A2_SOURCE_DIR}/{name}": data for name, data in packed.items()}
+    if "term1_ai_worker/a2_test_only_entry.py" not in packed:
+        # the TEST-ONLY entry is not reachable from the worker's import graph, so the
+        # closure walk does not pull it in. It is packaged HERE, from the same call, so
+        # the digest map still describes the bytes that are actually staged.
+        package[f"{A2_SOURCE_DIR}/{A2_TEST_ONLY_ENTRY_NAME}"] = (
+            _repo_source_bytes("term1_ai_worker/a2_test_only_entry.py"))
     package[A2_ENTRY_RELATIVE_PATH] = packed["term1_ai_worker/a2_seam_native_runner.py"]
+    package[A2_TEST_ONLY_ENTRY_RELATIVE_PATH] = package[
+        f"{A2_SOURCE_DIR}/{A2_TEST_ONLY_ENTRY_NAME}"]
     return package
 
 
-def _install_staged_candidate_source() -> str:
+def staged_source_root(running_program: Path | None = None) -> Path:
+    """The custodian-staged source tree, derived from the RUNNING program's location.
+
+    Two layouts exist and both are legitimate:
+
+    * production: the operational entry IS ``<stage>/candidate_source/a2_seam_native_runner.py``,
+      so the tree is its own directory;
+    * the explicit TEST-ONLY entry runs ``<stage>/candidate_source/a2_test_only_entry.py``
+      and imports the operational module from the package beside it, so the tree is
+      again the directory the running program lives in.
+
+    Deriving the tree from ``this module's`` path instead only worked for the first
+    layout -- the module lives one level deeper (``.../candidate_source/term1_ai_worker/``)
+    and produced a doubled path. That is the difference the V11 connected leg never
+    exercised, because it never ran the staged program at all.
+    """
+    program = Path(running_program) if running_program is not None else Path(__file__)
+    return program.resolve().parent
+
+
+def _install_staged_candidate_source(*, running_program: Path | None = None) -> str:
     """Make the staged copy of THIS program the importable ``term1_ai_worker``.
 
     Under ``python -I`` there is no script directory on ``sys.path`` and no
@@ -700,7 +883,7 @@ def _install_staged_candidate_source() -> str:
     import importlib
     digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
     # the staged tree sits beside this file: <A2_SOURCE_DIR>/...
-    staged = Path(__file__).resolve().parent.parent / A2_SOURCE_DIR
+    staged = staged_source_root(running_program)
     if not (staged / "term1_ai_worker" / "__init__.py").is_file():
         raise NativeRunnerRefusal("candidate_source_unimportable", "stage_root")
     if str(staged) not in sys.path:
@@ -716,13 +899,20 @@ def _install_staged_candidate_source() -> str:
     return digest
 
 
-def _verify_staged_source(sha256s: Mapping[str, str]) -> None:
+def _verify_staged_source(sha256s: Mapping[str, str], *,
+                          entry_name: str | None = None,
+                          running_program: Path | None = None) -> None:
     """B02: authenticate EVERY staged module, not only the entry point.
 
     A file that reached the stage but is not in the reviewed digest map, or a
     reviewed file that is missing or altered, is refused before any import.
+
+    ``entry_name`` (F05) is the staged name of the program that is SUPPOSED to be
+    executing. The whole tree is authenticated either way; the difference is that the
+    running file must be exactly the one the spec named, so a fabricated leg cannot be
+    executed by the operational entry (or the reverse) while every digest still checks.
     """
-    staged = Path(__file__).resolve().parent.parent / A2_SOURCE_DIR
+    staged = staged_source_root(running_program)
     # the digest map is keyed by the STAGED path, which carries the source prefix
     present = {f"{A2_SOURCE_DIR}/{path.relative_to(staged).as_posix()}": path
                for path in staged.rglob("*") if path.is_file()}
@@ -737,6 +927,14 @@ def _verify_staged_source(sha256s: Mapping[str, str]) -> None:
         actual = hashlib.sha256(present[name].read_bytes()).hexdigest()
         if not hmac.compare_digest(actual, expected):
             raise NativeRunnerRefusal("candidate_source_sha256_mismatch", name)
+    if entry_name is not None:
+        if entry_name not in sha256s:
+            raise NativeRunnerRefusal("candidate_source_entry_absent", entry_name)
+        running = hashlib.sha256(
+            Path(running_program or __file__).read_bytes()).hexdigest()
+        if not hmac.compare_digest(running, sha256s[entry_name]):
+            # the program executing is not the program the spec declared
+            raise NativeRunnerRefusal("candidate_source_entry_mismatch", entry_name)
 
 
 def _containment_self(pid: int) -> dict:
@@ -786,8 +984,15 @@ def _worker_refusal() -> type:
     return worker.WorkerRefusal
 
 
-def worker_entry(spec_path: Path, report_path: Path) -> int:
-    """Executed IN the worker account. Rebuilds the brief and runs the A2 leg."""
+def worker_entry(spec_path: Path, report_path: Path, *,
+                 running_program: Path | None = None) -> int:
+    """Executed IN the worker account. Rebuilds the brief and runs the A2 leg.
+
+    ``running_program`` names the file that is executing. The production launcher leaves
+    it unset (this module IS the program). The explicit TEST-ONLY entry passes its own
+    path, so the same authentication proves that the program running is the program the
+    spec declared -- not merely that both files exist in the tree.
+    """
     pid = os.getpid()
     try:
         brief_doc = deserialize_spec(Path(spec_path).read_bytes())
@@ -801,8 +1006,47 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
         staged_sha256s = brief_doc.get("candidate_source_sha256s")
         if type(staged_sha256s) is not dict or not staged_sha256s:
             raise NativeRunnerRefusal("candidate_source_sha256_absent", "inventory")
-        _verify_staged_source(staged_sha256s)
-        staged_sha256 = _install_staged_candidate_source()
+        # F03: the anchor commitment is read from the PROTECTED MANIFEST the custodian
+        # staged beside the spec, and bound to the exact manifest digest the spec
+        # names. It is deliberately NOT transported inside the spec: a commitment that
+        # arrives with the keys it vouches for proves nothing, because whoever forged
+        # the keys could have recomputed the commitment over them.
+        #
+        # The manifest is MANDATORY for the empirical transport (v2) and absent from the
+        # accepted v1 fabricated contract, which must keep the exact bytes V8 accepted.
+        # A v2 spec without a staged manifest therefore refuses; a v1 spec is unchanged.
+        empirical_transport = (brief_doc.get("schema_version")
+                               == SPEC_SCHEMA_EMPIRICAL)
+        anchor_manifest = None
+        if empirical_transport:
+            # the ANCHOR MANIFEST is proved FIRST: it is the document that decides which
+            # entry program this leg may run, so the source gate below must not run (and
+            # must not pick an entry) before the manifest has been authenticated.
+            manifest_path = Path(spec_path).parent / ANCHOR_MANIFEST_FILENAME
+            if not manifest_path.is_file():
+                raise NativeRunnerRefusal("anchor_manifest_not_staged")
+            manifest_raw = manifest_path.read_bytes()
+            declared_manifest_sha256 = brief_doc.get("anchor_manifest_sha256")
+            if type(declared_manifest_sha256) is not str:
+                raise NativeRunnerRefusal("anchor_manifest_digest_absent")
+            if not hmac.compare_digest(
+                    hashlib.sha256(manifest_raw).hexdigest(),
+                    declared_manifest_sha256):
+                raise NativeRunnerRefusal("anchor_manifest_digest_mismatch")
+            anchor_manifest = deserialize_anchor_manifest(manifest_raw)
+            verify_anchor_manifest(manifest=anchor_manifest, spec=brief_doc)
+        # F05: a fabricated leg executes the TEST-ONLY entry, and that entry is what must
+        # be staged -- not the operational one. A spec that names one program and stages
+        # another cannot authenticate either. The choice is made from the AUTHENTICATED
+        # manifest, never from a file that merely happens to be on disk.
+        entry_name = A2_ENTRY_RELATIVE_PATH
+        if (anchor_manifest is not None
+                and anchor_manifest["mode"] == ANCHOR_MANIFEST_MODE_TEST):
+            entry_name = A2_TEST_ONLY_ENTRY_RELATIVE_PATH
+        _verify_staged_source(staged_sha256s, entry_name=entry_name,
+                              running_program=running_program)
+        staged_sha256 = _install_staged_candidate_source(
+            running_program=running_program)
         if not hmac.compare_digest(source_sha256, staged_sha256):
             raise NativeRunnerRefusal("candidate_source_sha256_mismatch")
         # imported ONLY after the staged tree is on sys.path and authenticated
@@ -813,6 +1057,21 @@ def worker_entry(spec_path: Path, report_path: Path) -> int:
         # verifies every signature itself -- this only transports the documents.
         anchors = dict(brief_doc["trust_anchors"])
         anchors.update(brief_doc.get("empirical_anchors") or {})
+        if anchor_manifest is not None:
+            # the manifest -- not the spec -- is the source of the commitment
+            anchors["anchor_manifest_commitment_sha256"] = anchor_manifest[
+                "anchor_commitment_sha256"]
+            anchors["anchor_manifest_verified"] = True
+            # ... and that commitment is the one the empirical anchors must reproduce.
+            # The keys in the spec are worthless unless they hash to the manifest's
+            # value. (A fabricated manifest has a derived commitment and says so; only an
+            # operational one asserts an independently established value.)
+            from term1_ai_worker import empirical_authority as authority
+            if anchor_manifest["test_only"] is False:
+                authority.verify_anchor_commitment(
+                    anchors=anchors,
+                    expected_commitment_sha256=anchor_manifest[
+                        "anchor_commitment_sha256"])
         brief = worker.WorkerBrief(
             captured=brief_doc["captured"],
             bundle_dir_name=brief_doc["bundle_dir_name"],
@@ -949,6 +1208,25 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
         if not hmac.compare_digest(a2_spec.read_bytes(), spec_bytes):
             raise NativeRunnerRefusal("a2_spec_bytes_mismatch")
         observed.update({"a2_spec_staged": True})
+        # F03: the anchor manifest is a SECOND staged fixture. It is proved by the
+        # digest the spec names, so the worker cannot be handed a manifest that was
+        # swapped after the spec was signed off.
+        # The manifest is part of the EMPIRICAL transport only. The accepted v1
+        # fabricated confirmation has no manifest and must behave exactly as V8 did.
+        spec_document = json.loads(spec_bytes.decode("utf-8"))
+        expected_manifest_hex = spec_document.get("anchor_manifest_sha256")
+        a2_manifest = (run_root / "trusted_stage_parent" / stage_dir_name
+                       / ANCHOR_MANIFEST_FILENAME)
+        if spec_document.get("schema_version") == SPEC_SCHEMA_EMPIRICAL:
+            if not isinstance(expected_manifest_hex, str):
+                raise NativeRunnerRefusal("anchor_manifest_digest_absent")
+            if not a2_manifest.is_file():
+                raise NativeRunnerRefusal("anchor_manifest_not_staged")
+            if not hmac.compare_digest(
+                    hashlib.sha256(a2_manifest.read_bytes()).hexdigest(),
+                    expected_manifest_hex):
+                raise NativeRunnerRefusal("anchor_manifest_digest_mismatch")
+            observed.update({"anchor_manifest_staged": True})
         # T02: the A2 report is written into the ACCEPTED protected worker_io
         # directory -- the same directory, and the same DACL, the accepted probe's
         # report uses. Nothing is written to an ordinary workspace path.
@@ -1030,6 +1308,7 @@ def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
                                  candidate_package: Mapping[str, bytes],
                                  stage_dir_name: str = A2_STAGE_DIR_NAME,
                                  report_filename: str = A2_REPORT_FILENAME,
+                                 anchor_manifest: bytes | None = None,
                                  workflow_id: str = "a2_seam_empirical_native"
                                  ) -> dict:
     """Run ONE empirical worker leg inside the accepted protected session (F01).
@@ -1056,7 +1335,9 @@ def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
         session = staging.execute_protected_stage_session(
             workspace_parent=Path(workspace_parent),
             stage_dir_name=stage_dir_name,
-            fixture_files={A2_SPEC_FILENAME: spec_bytes},
+            fixture_files={A2_SPEC_FILENAME: spec_bytes,
+                           **({ANCHOR_MANIFEST_FILENAME: anchor_manifest}
+                              if anchor_manifest is not None else {})},
             worker_launcher=launcher, custodian_token=tokens.custodian,
             worker_token_snapshot=tokens.worker,
             worker_primary_token_handle=tokens.worker_handle,
@@ -1283,10 +1564,13 @@ def read_worker_report_from_session(*, session: Mapping) -> tuple[dict, dict]:
     if not hmac.compare_digest(str(declared.get("report_bytes_sha256") or ""), digest):
         raise NativeRunnerRefusal("a2_report_transport_mismatch",
                                   "report_bytes_sha256")
-    # ... and the report must be the one THIS process wrote
+    # ... and the report must be the one THIS process wrote.
     execution = session.get("worker_execution") or {}
     launched_pid = execution.get("worker_pid")
-    if type(launched_pid) is not int or declared.get("worker_pid") != launched_pid:
+    if type(launched_pid) is not int or launched_pid <= 0:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "worker_pid")
+    if declared.get("worker_pid") != launched_pid:
+        # the transport was committed for a different process than the one launched
         raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "worker_pid")
     if execution.get("report_present") is not True:
         raise NativeRunnerRefusal("a2_report_absent")

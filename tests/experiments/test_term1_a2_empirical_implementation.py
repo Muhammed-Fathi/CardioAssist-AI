@@ -690,7 +690,7 @@ def test_isolation_genuine_issuance_is_closed():
         runner.issue_genuine_evidence(
             completed={}, review=None, issuance_key=b"k" * 32,
             authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
-            now_utc="2026-12-02T00:00:00Z")
+            now_utc="2026-12-02T00:00:00Z", state=None, route=None)
     assert "genuine_authority_not_provisioned" in excinfo.value.code
 
 

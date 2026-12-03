@@ -1,14 +1,37 @@
-# Term-1 A2 — V11 Native Empirical Integration and Owner-Local Runbook
+# Term-1 A2 — V12 Connected Execution Contract Correction (supersedes V11 §8A)
 
 **Date:** 2026-12-02
 **Branch:** `arena/b7a7d9ec-cardioassist-ai`
-**Base:** `abdda14705d36ce648d1bdca2f6a39cca5376bc4` (V10, tree `1cc00604…`)
-**Supersedes:** §8 of the V10 packet, whose key-provisioning instruction was wrong (F06)
+**Base:** `4617ae2c16c03a97ba39077773d55019b13308b5` (V11, tree `10317d94…`)
+**Supersedes:** V11 §8A, whose N1–N14 procedure was neither the V9 set nor executable
+**Governance:** `V11_COMPONENT_IMPLEMENTATION=ACCEPTED_BOUNDED`,
+`V11_CONNECTED_EXECUTION=NOT_ACCEPTED` → this packet answers the second clause only.
 
-This packet reports an **executable implementation** and its **executed technical
-verification**. It does not report a genuine run, a native Windows observation, a
-provisioned authority, or issued genuine evidence. Those remain absent, and the
-sections below say exactly where they stop and why.
+This packet reports an **executable implementation** and, for the first time, a
+**connected portable execution that actually ran**: a real isolated subprocess over the
+exact packaged source, its real report bytes consumed by the production consumer, its
+intermediate record reviewed separately and sealed in the dedicated fabricated-test
+domain. It does **not** report a genuine run, a native Windows observation, a provisioned
+authority, or issued genuine evidence. Those remain absent, and the sections below say
+exactly where they stop and why.
+
+## 0A. V12 — the six connected-execution findings, and how each is closed
+
+V11's components were accepted; the connected path was not. The defects Central named
+were deterministic — each would have failed on the owner's host — and each is now closed
+by code with a refusal that names itself, plus a test that fails if the guard is removed.
+
+| Finding | V11 defect | V12 closure |
+| --- | --- | --- |
+| **F01** report transport | the connected leg could take the lossy diagnostic digest, and the process binding was compared against a session value the consumer itself supplied | `consume_worker_report(session=…)` delegates to the accepted `read_worker_report_from_session`: raw bytes only, digest bound, strict parse, and the report's **own** PID compared with the launched PID |
+| **F02** source identity | the entry digest was computed over repository-relative names while the worker checks **staged** names, so verification was unmatchable; the digest map could be monkeypatched | one `build_candidate_source_package()` operation produces the bytes, the staged names and the digest map; the production spec and the real serialization are exercised; the staged subprocess authenticates its own program by digest |
+| **F03** operational trust | `verify_protected_storage` called `evaluate_file_access_policy`, which **does not exist**, so Windows could only ever return `single_file_evaluator_unavailable`; the commitment travelled with the keys it vouched for | rebuilt on APIs that exist; the commitment moved to a separate protected manifest proved by the digest the spec names; a key swap **and** a matching recomputed commitment are both refused; off-Windows refuses honestly |
+| **F04** issuance contract | ten named defects (A–J): caller-flag gate, self-continuity, partial sibling set, intermediate record, relabelling, optional revocation state, un-derived controls, exit-code-only cleanup, self-signed review, unsafe bindings | `empirical_issuance.py`: one final-schema builder, one format for signing and verification, every binding compared against an independent value, and a fabricated-test domain that is structurally unable to issue genuine evidence |
+| **F05** connected test | none existed that ran the real staged program | `empirical_connected.py` + `a2_test_only_entry.py`: a real `python -I -P -B` subprocess with a foreign cwd, over the exact package, with the real consumer, and 22 tests including six substitution refusals |
+| **F06** campaign | §8A listed operator steps that were neither the V9 set nor executable | one command, `python -m term1_ai_worker.empirical_campaign`, restoring the V9 identities: 13 expected refusals observed, N3 recorded as `REQUIRES_NATIVE_WINDOWS`, 0 failures |
+
+Section 8A is now the executable campaign. The V11 text above remains as the record of
+what V11 claimed, with the two claims V12 changed marked inline.
 
 ## 0. V11 — what Central asked for, and what changed
 
@@ -443,37 +466,100 @@ historical producer versions, not historical admission — all of which remain
 
 ---
 
-## 8A. Owner-local native verification — the exact N1–N14 procedure
+## 8A. N1–N14 — ONE executable campaign (V12/F06)
 
-**Not run. Not runnable here.** Every step below requires the owner's Windows host, the
-qualified runtime, and operational material that does not exist in this tree. This
-section is a procedure, and its presence is not evidence that any of it happened.
+### 8A.1 The command
 
-Run each step in its own PowerShell session on the owner's machine. Steps N1–N4 are
-read-only. **Stop at the first refusal and record the code**; a refusal is a result.
+```
+py -3.12 -m term1_ai_worker.empirical_campaign --report campaign.json
+```
 
-| # | Step | Command / call | Expected |
+One command, one scratch root, one report. It runs on the **owner's host** without
+provisioning anything and without touching the original artifact: the campaign builds a
+fabricated route over the accepted synthetic bundle, a **test-only** trust boundary, and
+the real staged worker subprocess. Exit code `0` means "no control failed"; a failure is
+only ever *something that should have refused and did not*.
+
+The V11 packet had this section wrong: it listed N1–N14 as a set of operator steps in
+PowerShell, which is not what V9 defined and is not executable as a campaign. The
+identities and meanings below are the **V9** ones, restored.
+
+### 8A.2 The V9 identities and meanings (restored, authoritative)
+
+| # | Control | Meaning | V12 class on this host |
 | --- | --- | --- | --- |
-| **N1** | Prerequisites, read-only | `& E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe -c "import platform,numpy,scipy,sklearn,joblib,threadpoolctl;print(platform.python_version(),numpy.__version__,scipy.__version__,sklearn.__version__,joblib.__version__,threadpoolctl.__version__)"` | exactly `3.12.9 1.26.4 1.15.3 1.6.1 1.4.2 3.6.0` |
-| **N2** | Code identity, read-only | `git rev-parse HEAD; git write-tree` | the reviewed commit and tree; record both, they go into the policy and the anchor commitment |
-| **N3** | Artifact identity, read-only | `python -m term1_ai_worker.empirical_candidate --print-original-identity` (or the equivalent read of `original_artifact_identity()`) | bundle `cai_real_cleveland_d047_20261027T070610Z_deffa577`, manifest `089f931b…5d4a`, source `a74b7efa…27c8`, contract `c18ad4cd…57b8`, six sibling digests |
-| **N4** | Confirm no accidental authority, read-only | `python -c "from term1_ai_worker import empirical_candidate as c; print(c.genuine_authorities_absent())"` | `{'operational_boundary': True}` — nothing was provisioned by installation |
-| **N5** | Offline key establishment, **authorized act** | §8 Phase 1 steps 4–5: execution-authorization, evidence-issuance and (by the reviewer) review keys; producer HMAC key **read, never regenerated** | four distinct role digests; the producer key unchanged from the accepted bundle |
-| **N6** | Anchor store + independent commitment, **authorized act** | §8 Phase 1 steps 6–7: write `operational_anchor_store.json` and `operational_anchor_commitment.json` under the operational root, then `load_operational_authority(root=...)` | the loader returns a verified `OperationalAuthority`; a mismatched store/commitment pair refuses `operational_anchor_commitment_mismatch` |
-| **N7** | Boundary construction | `load_boundary_with_producer_key(authority=..., producer_hmac_key=<existing>, state_dir=...)` | a boundary with `test_only=False`, `anchor_commitment_sha256` set, and four separated role digests |
-| **N8** | Consumption state and revocation | create the protected state directory; load the revocation list | `reserve`/`complete`/`revoke` work; a second `reserve` of the same authorization refuses `empirical_authorization_already_consumed` |
-| **N9** | Signed policy | `sign_policy` with the review role over the N1/N2/N3 facts, `reference_status` per D6 | `policy_digest()` recorded; `NOT_AVAILABLE` carries a null digest |
-| **N10** | Signed registry entry | `sign_registry_entry` with the review role | verifies against `boundary.review_public`; a foreign-signed entry refuses `empirical_registry_untrusted` |
-| **N11** | Signed execution authorization | `sign_execution_authorization` with the execution role, binding all eleven parts | `verify_execution_authorization` accepts; any changed field refuses with its own code |
-| **N12** | Native controls pre-flight | `native_worker_leg` **dry stage only** is not offered — instead run the custodial pre-flight the accepted V8 harness provides, then confirm `job_kill_on_close_configured`, `created_suspended`, `job_bound_bound_before_resume` are observable | all three observed `True` **before** the origin artifact is touched |
-| **N13** | The single original-artifact execution | `build_operative_spec` → `native_worker_leg` → `handle_native_session` | one deserialization, the accepted battery, `native_observations` complete, `require_native_observations` passes |
-| **N14** | Independent review, then issuance, then verification | the **reviewer** runs `review_completed_run` with their key on their machine; the **issuer** runs `issue_genuine_evidence` with the issuance key; an auditor runs `evidence.verify_envelope` | review verifies against the anchor; envelope verifies strictly; the audit result is recorded with its `record_sha256` |
+| **N1** | anchor-manifest tampering | a manifest whose content was changed is refused by the SHA-256 the spec names, not by its own consistency | `EXECUTED_REFUSAL` → `anchor_manifest_digest_mismatch` |
+| **N2** | sibling-set substitution | one substituted sibling digest cannot enter the record | `EXECUTED_REFUSAL` → `issuance_sibling_set_wrong` |
+| **N3** | direct Job-Object kill-on-close | the kernel observation itself, on the owner's host | `REQUIRES_NATIVE_WINDOWS` — **NOT CLAIMED** |
+| **N4** | quarantine refusal | a capture carrying the quarantine sentinel is refused before inventory | `EXECUTED_REFUSAL` → `empirical_malformed` |
+| **N5** | second deserialization refusal | a report whose trace records two deserializations cannot issue | `EXECUTED_REFUSAL` → `issuance_controls_incomplete` |
+| **N6** | unexpected warning refusal | a warning inside the strict scope is an error | `EXECUTED_REFUSAL` → `UserWarning` |
+| **N7** | authorization replay | the same authorization cannot be reserved twice | `EXECUTED_REFUSAL` → `empirical_authorization_already_consumed` |
+| **N8** | revocation between reservation and issuance | a revoked authorization fails the issue-time re-check | `EXECUTED_REFUSAL` → `empirical_authorization_revoked` |
+| **N9** | high-water regression | the durable counter cannot go backwards | `EXECUTED_REFUSAL` → `empirical_high_water_regressed` |
+| **N10** | fabricated evidence refused for genuine use | a test-domain envelope relabelled as genuine is refused | `EXECUTED_REFUSAL` → `issuance_binding_mismatch` |
+| **N11** | off-pin runtime refusal | an off-pin measurement is never qualified as a pinned run | `EXECUTED_REFUSAL` → `off_pin_run_never_qualified_as_pinned` |
+| **N12** | simulated custody refused as native | simulated custody cannot satisfy the native controls | `EXECUTED_REFUSAL` → `simulated_custody_insufficient` |
+| **N13** | surviving process / incomplete cleanup | any incomplete cleanup clause blocks issuance | `EXECUTED_REFUSAL` → `issuance_cleanup_incomplete` |
+| **N14** | structural claim refused as measured evidence | the no-database claim stays `STRUCTURAL`, never `measured` | `EXECUTED_REFUSAL` → `structural_claim_as_measurement` |
+
+**A refusal is a success.** Thirteen controls end in their expected refusal; N3 is
+recorded as not claimed rather than passed; none of them stops the campaign.
+
+### 8A.3 Result on the Arena host (V12, actual execution)
+
+```
+controls=14  passed=13  failed=0  not_claimed=1
+classifications: EXECUTED_REFUSAL=13  REQUIRES_NATIVE_WINDOWS=1
+connected: subprocess rc=0, report 4466 bytes,
+           staged program candidate_source/a2_test_only_entry.py,
+           flags [-I, -P, -B], cwd outside the repository,
+           cleanup_verified=true, custody=SIMULATED_CAPTURE_BYTES (not native)
+```
+
+`failed=0` is the only claim made. `N3` was **not** observed: the Job Object is a Windows
+kernel facility and no fabricated route on this host can produce that observation.
+
+### 8A.4 Operational-only prerequisites — named, never claimed
+
+| # | Prerequisite | State |
+| --- | --- | --- |
+| **O1** | genuine Ed25519 execution-authorization key | does not exist in this tree and may not be created here |
+| **O2** | evidence-issuance key and an independent review anchor | operational provisioning, `NOT_AUTHORIZED` |
+| **O3** | the owner's real producer HMAC key | exists in the accepted bundle; **not** read, copied or regenerated |
+| **O4** | native Windows Job Object + restricted logon observations (N3) | requires the owner's Windows host and the qualified runtime |
+| **O5** | the single original-artifact execution | `REAL_A2=NOT_RUN`; the artifact was never accessed |
+| **O6** | genuine evidence issuance and audit | `GENUINE_EVIDENCE_ISSUANCE=NOT_AUTHORIZED` |
+
+### 8A.5 The native procedure that remains unexecuted
+
+The owner-local native verification — key establishment, the anchor store with an
+independent commitment, the boundary, the signing chain, the protected staging run and
+the separate review — is **described in §8** and remains an **unexecuted procedure**. Two
+things changed in V12 and are worth stating precisely:
+
+* `verify_protected_storage` now uses **only APIs that exist** (`verify_ntfs_volume_and_ancestors`,
+  `open_pinned_readonly_handle`, `inspect_handle_security_descriptor`,
+  `evaluate_stage_handle_dacl_policy`, `close_win32_handle`). The V11 version called
+  `evaluate_file_access_policy`, which **does not exist in this tree**, so on Windows it
+  could only ever have returned `single_file_evaluator_unavailable`.
+* Off Windows the loader still **refuses** (`operational_authority_requires_native_host`,
+  detail `acl_unverifiable`). No Windows execution of the new loader has occurred. Its
+  decision logic is exercised in `test_term1_a2_empirical_storage_policy.py` against a
+  **simulated** native surface, and those tests are labelled as simulations.
+
+**Host/admin limitations, declared rather than hidden:** the store policy is
+anti-substitution, not anti-compromise. An administrator can rewrite both the store and
+the commitment; a SYSTEM-level actor is outside the model entirely. The store's DACL is
+required to be protected, to permit only the owner, `LocalSystem` and
+`BUILTIN\Administrators`, and to grant the owner read without write. The worker account
+is represented by the sentinel `S-1-0-0`, a SID that cannot appear in a real DACL, so a
+legitimate administrative ACE cannot be mistaken for a worker ACE.
 
 **Prohibitions that this procedure does not relax:** do not edit source to enable
 authority; do not assign `OPERATIONAL_BOUNDARY`; do not set an environment variable to
 mean "operational"; do not regenerate the producer key; do not run the reviewer's step
-on the owner's machine. If any of those is needed, the answer is that provisioning is
-incomplete, not that the code needs patching.
+on the owner's machine.
 
 ---
 
@@ -516,6 +602,10 @@ MERGE=HOLD
 verified. Every execution in this packet is fabricated and labelled
 `TECHNICAL_ONLY_FABRICATED` / `OFF_PIN_TECHNICAL_ONLY`.
 
+**V12 additions to this block, unchanged in force:**
+`V12_CONNECTED_EXECUTION=COMPLETED_PORTABLE` (real subprocess, simulated custody),
+`V12_NATIVE_OBSERVATION=ABSENT`, `V12_OPERATIONAL_PROVISIONING=NOT_AUTHORIZED`.
+
 ## 11. V11 status, stated in four separate claims
 
 These are four different statements and Central should read them separately. Only the
@@ -524,12 +614,16 @@ engineering here changes them.
 
 | Claim | Status | Basis |
 | --- | --- | --- |
-| **Engineering complete (F01–F06)** | **YES** | Every finding is closed by code with a named refusal and a test: accepted-session execution, v2 transport, commitment-based operational trust, real native observations, split issuance phases, corrected runbook. |
-| **Technical verification complete** | **YES, and bounded** | 46/46 harness controls; 43 new V11 tests; 1932 passing across the suite. The quality is `OFF_PIN_TECHNICAL_ONLY` on a simulated-custody host. |
-| **Native verification** | **PENDING** | N1–N14 in §8A have not run. No Windows native observation exists for this route. `REAL_A2=NOT_RUN`. |
+| **Engineering complete (F01–F06)** | **YES** | Every finding is closed by code with a named refusal and a test: accepted-session execution, v2 transport, commitment-based operational trust, real native observations, split issuance phases, one executable campaign. |
+| **Connected portable execution** | **YES — and it actually ran** | A real `python -I -P -B` subprocess, cwd outside the repository, executing the staged test-only entry over the exact packaged source; 4,466 report bytes consumed by the production transport consumer; continuity, cleanup, intermediate record, separate review and test-domain envelope all verified. Custody is `SIMULATED_CAPTURE_BYTES`. |
+| **F04 fabricated issuance domain** | **YES** | The complete final schema, signing and independent verification, 11/11 bindings compared, in a domain structurally unable to issue genuine evidence. |
+| **F03 operational store policy** | **CODE COMPLETE, NATIVE EXECUTION ABSENT** | Real APIs only; off-Windows refusal executed; decision logic exercised against a **simulated** native surface; no Windows run has occurred. |
+| **N1–N14 campaign** | **13 executed, 1 not claimable, 0 failed** | One command (§8A.1); 13 expected refusals observed; N3 is a Windows kernel observation and is recorded as `REQUIRES_NATIVE_WINDOWS`, not as a pass. |
+| **Native verification** | **PENDING** | N3 and the protected-staging run have not happened. No Windows native observation exists for this route. `REAL_A2=NOT_RUN`. |
 | **Operational authorization** | **PENDING** | No operational key material exists; `OPERATIONAL_BOUNDARY` is `None`; the anchor loader refuses off Windows. |
 
 **No recommendation to provision.** Provisioning should not begin while a deterministic
 engineering gap is open. As of this packet none is known to me — which is the statement
-Central should test, not accept. What remains is: (a) the N1–N14 native procedure, and
-(b) the owner's authorized provisioning, in that order.
+Central should test, not accept. What remains is: (a) the native-only observations
+(N3 and the protected staging run), and (b) the owner's authorized provisioning, in that
+order.

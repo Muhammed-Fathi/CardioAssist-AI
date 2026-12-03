@@ -446,11 +446,14 @@ def test_worker_entry_really_executes_the_a2_worker(fixture_parts, tmp_path,
     # path is tested separately below.
     staged = []
 
-    def staged_source():
+    def staged_source(**_kwargs):
+        # V12/F05: the installer now takes the RUNNING program, because a fabricated leg
+        # must install the staged tree the executing file lives in, not this module's
         staged.append(True)
         return spec["candidate_source_sha256"]
 
-    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_verify_staged_source",
+                        lambda sha256s, **_kwargs: None)
     monkeypatch.setattr(runner, "_install_staged_candidate_source", staged_source)
     monkeypatch.setattr(worker, "run_worker", spy)
     code = runner.worker_entry(spec_path, report_path)
@@ -503,9 +506,10 @@ def test_the_worker_refuses_a_program_that_is_not_the_staged_copy(
     # and a declared digest for a different program is refused even when staged
     foreign = {**spec, "candidate_source_sha256": "0" * 64}
     spec_path.write_bytes(runner.serialize_spec(foreign))
-    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_verify_staged_source",
+                        lambda sha256s, **_kwargs: None)
     monkeypatch.setattr(runner, "_install_staged_candidate_source",
-                        lambda: spec["candidate_source_sha256"])
+                        lambda **_kwargs: spec["candidate_source_sha256"])
     assert runner.worker_entry(spec_path, report_path) == 3
     assert json.loads(report_path.read_text())["code"] == \
         "candidate_source_sha256_mismatch"
@@ -1345,9 +1349,10 @@ def test_the_spec_inventory_is_bounded_by_the_accepted_limits(fixture_parts,
     report_path = tmp_path / "worker_side_report.json"
     # Satisfy the staged-source gate so this test isolates the INVENTORY bound that
     # the worker applies to the spec it received (that gate is tested separately).
-    monkeypatch.setattr(runner, "_verify_staged_source", lambda sha256s: None)
+    monkeypatch.setattr(runner, "_verify_staged_source",
+                        lambda sha256s, **_kwargs: None)
     monkeypatch.setattr(runner, "_install_staged_candidate_source",
-                        lambda: spec["candidate_source_sha256"])
+                        lambda **_kwargs: spec["candidate_source_sha256"])
     assert runner.worker_entry(spec_path, report_path) == 3
     report = json.loads(report_path.read_text())
     assert report["status"] == "REFUSED"

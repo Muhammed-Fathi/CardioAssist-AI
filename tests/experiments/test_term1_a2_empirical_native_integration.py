@@ -28,6 +28,7 @@ have faked one instead assert the refusal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -128,21 +129,34 @@ def test_f01_the_native_leg_requires_an_operational_boundary(route, tmp_path):
     assert "operational_boundary" in excinfo.value.code
 
 
-def test_f01_a_fabricated_route_cannot_build_an_empirical_spec(route, tmp_path):
-    """F03 consequence: no anchor commitment, no empirical transport -- refused."""
-    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
-        runner.build_operative_spec(
-            route=_Routed(route, lane="contemporary_empirical"),
-            now_utc=route.now_utc, workdir=tmp_path)
-    assert excinfo.value.code == "empirical_anchor_commitment_absent"
+def test_f01_a_fabricated_route_builds_a_test_only_spec(route, tmp_path):
+    """V12/F03: the commitment is NOT in the spec, so a fabricated route can transport.
+
+    This is the F05 requirement in miniature: the test-only route must be able to build
+    the real spec, and the thing that keeps it honest is the MANIFEST domain and the
+    boundary's ``test_only``, not an inability to construct the document.
+    """
+    package = _minimal_package()
+    manifest = runner.build_anchor_manifest(route=route, test_only=True)
+    assert manifest["mode"] == "TEST_ONLY_FABRICATED"
+    assert manifest["domain"].startswith("FABRICATED")
+    spec = runner.build_operative_spec(
+        route=_Routed(route, lane="contemporary_empirical"),
+        now_utc=route.now_utc, workdir=tmp_path, package=package,
+        anchor_manifest=manifest)
+    # the spec carries the manifest DIGEST and no commitment of its own
+    assert len(spec["anchor_manifest_sha256"]) == 64
+    assert "anchor_commitment_sha256" not in spec["empirical_anchors"]
 
 
 def test_f01_the_spec_is_built_and_serialised_without_secrets(route, tmp_path):
     """The operative spec carries the signed documents; the file is bounded JSON."""
+    package = _minimal_package()
     spec = runner.build_operative_spec(
         route=_Routed(route, lane="contemporary_empirical",
                       commitment="c" * 64),
-        now_utc=route.now_utc, workdir=tmp_path)
+        now_utc=route.now_utc, workdir=tmp_path, package=package,
+        anchor_manifest=runner.build_anchor_manifest(route=route, test_only=True))
     raw = native.serialize_spec(spec)
     document = json.loads(raw)
     assert document["schema_version"] == native.SPEC_SCHEMA_EMPIRICAL
@@ -163,6 +177,13 @@ def test_f01_the_spec_is_built_and_serialised_without_secrets(route, tmp_path):
 # --------------------------------------------------------------------------- #
 # F02 — the versioned transport contract
 # --------------------------------------------------------------------------- #
+
+def _minimal_package():
+    """A smallest-possible STAGED package: the entry must be present by staged name."""
+    from term1_ai_worker import a2_seam_native_runner as native
+    return {native.A2_ENTRY_RELATIVE_PATH: b"print(1)",
+            f"{native.A2_SOURCE_DIR}/x.py": b"print(2)"}
+
 
 class _Routed:
     """The route plus what phase A/B established before staging (lane, reservation).
@@ -229,6 +250,9 @@ def test_f02_v1_is_byte_identical_and_has_no_empirical_block():
     assert document["schema_version"] == native.SPEC_SCHEMA == \
         "term1.a2.native-worker-spec/v1"
     assert "empirical_anchors" not in document
+    # V12: the protected-manifest digest belongs to the EMPIRICAL transport only, so the
+    # accepted v1 key set stays at the 17 fields V8 accepted
+    assert "anchor_manifest_sha256" not in document
     assert len(document) == 17
     assert native.deserialize_spec(raw)["captured"] == _minimal_v1()["captured"]
 
@@ -237,6 +261,7 @@ def test_f02_v1_refuses_an_empirical_block_and_v2_requires_one():
     """Schema and payload must agree; neither version tolerates the other's shape."""
     with_anchors = dict(_minimal_v1())
     with_anchors["empirical_anchors"] = _anchors()
+    with_anchors["anchor_manifest_sha256"] = "e" * 64
     document = json.loads(native.serialize_spec(with_anchors))
     assert document["schema_version"] == native.SPEC_SCHEMA_EMPIRICAL
     # a v2 document stripped of its block is refused
@@ -244,6 +269,20 @@ def test_f02_v1_refuses_an_empirical_block_and_v2_requires_one():
     with pytest.raises(native.NativeRunnerRefusal) as excinfo:
         native.deserialize_spec(json.dumps(document).encode())
     assert "schema" in excinfo.value.code or "empirical" in excinfo.value.code
+
+    # ... and so is a v2 document that names no protected anchor manifest
+    document = json.loads(native.serialize_spec(with_anchors))
+    del document["anchor_manifest_sha256"]
+    with pytest.raises(native.NativeRunnerRefusal):
+        native.deserialize_spec(json.dumps(document).encode())
+
+    # the empirical transport REFUSES to serialize without the manifest digest: the
+    # commitment has no other way to reach the worker
+    missing_manifest = {k: v for k, v in with_anchors.items()
+                        if k != "anchor_manifest_sha256"}
+    with pytest.raises(native.NativeRunnerRefusal) as excinfo:
+        native.serialize_spec(missing_manifest)
+    assert excinfo.value.code == "anchor_manifest_digest_absent"
 
 
 def _anchors(**overrides):
@@ -254,7 +293,10 @@ def _anchors(**overrides):
         "deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
         "commit": "a" * 40, "tree": "b" * 40,
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
-        "anchor_commitment_sha256": "c" * 64,
+        # V12/F05: the domain flags are transported. The worker's own trust view cannot
+        # be reconstructed without them; they carry no secret.
+        "test_only": True,
+        "target_identity": {"bundle_dir_name": "b1", "source_sha256": "d" * 64},
         "empirical_policy": {"schema_version": "p", "n": 1},
         "empirical_authorization": {"sig": "s"},
         "empirical_registry": {"sig": "g"},
@@ -282,10 +324,6 @@ def test_f02_the_block_is_closed_and_typed():
         native._empirical_anchors(_anchors(empirical_policy=[]))
     assert excinfo.value.code == "spec_empirical_document_malformed"
 
-    with pytest.raises(native.NativeRunnerRefusal) as excinfo:
-        native._empirical_anchors(_anchors(anchor_commitment_sha256="nothex"))
-    assert excinfo.value.code == "spec_empirical_commitment_malformed"
-
     # a public key of the wrong LENGTH is a malformed key, refused on the decode side
     encoded = native._empirical_anchors(_anchors())
     with pytest.raises(native.NativeRunnerRefusal) as excinfo:
@@ -297,7 +335,8 @@ def test_f02_the_block_is_closed_and_typed():
 def test_f02_a_tampered_v2_schema_is_refused_on_decode():
     """The decoder agrees the schema with the payload; neither shape is tolerated."""
     document = json.loads(native.serialize_spec(
-        dict(_minimal_v1(), empirical_anchors=_anchors())))
+        dict(_minimal_v1(), empirical_anchors=_anchors(),
+             anchor_manifest_sha256="e" * 64)))
     document["schema_version"] = native.SPEC_SCHEMA
     with pytest.raises(native.NativeRunnerRefusal):
         native.deserialize_spec(json.dumps(document).encode())
@@ -307,6 +346,7 @@ def test_f02_the_worker_refuses_an_identity_conflict_in_the_transport():
     """Two disagreeing statements of the same fact are a refusal, not a precedence."""
     spec = dict(_minimal_v1())
     spec["empirical_anchors"] = _anchors(commit="e" * 40)
+    spec["anchor_manifest_sha256"] = "e" * 64
     raw = native.serialize_spec(spec)
     # the transport itself is valid; the conflict is caught when the brief is built
     assert native.deserialize_spec(raw)["empirical_anchors"]["commit"] == "e" * 40
@@ -549,7 +589,7 @@ def test_f05_issuance_refuses_without_operational_authority(route):
         runner.issue_genuine_evidence(
             completed={}, review=None, issuance_key=b"k" * 32,
             authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
-            now_utc=route.now_utc, route=route)
+            now_utc=route.now_utc, route=route, state=None)
     assert "authority_not_provisioned" in str(excinfo.value.code) or \
         "genuine" in str(excinfo.value.code)
 
@@ -568,7 +608,7 @@ def test_f05_the_operational_gate_cannot_be_opened_by_a_module_assignment(monkey
                        "cleanup": {}},
             review=None, issuance_key=b"k" * 32,
             authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
-            now_utc="2026-12-02T00:00:00Z")
+            now_utc="2026-12-02T00:00:00Z", state=None, route=None)
 
 
 def test_f05_a_patched_root_registry_cannot_authorize_genuine_issuance(monkeypatch):
@@ -802,3 +842,119 @@ def test_f06_the_runbook_documents_the_operational_loader():
     text = _runbook()
     assert "load_operational_authority" in text
     assert "anchor commitment" in text.lower()
+
+
+# --------------------------------------------------------------------------- #
+# F02 — the PRODUCTION spec, over the REAL packaged source, without exemptions
+# --------------------------------------------------------------------------- #
+
+def test_f02_the_production_spec_is_built_from_one_package_and_serializes(tmp_path):
+    """No monkeypatched digest map, no guard bypass: the real builder, for real."""
+    import os
+
+    from term1_ai_worker import empirical_candidate as candidate
+    from term1_ai_worker import empirical_runner as runner
+
+    previous = os.environ.get("CARDIOASSIST_A2_ENGINEERING_HARNESS")
+    os.environ["CARDIOASSIST_A2_ENGINEERING_HARNESS"] = "1"
+    try:
+        from term1_ai_worker import empirical_verification as verification
+        route = verification.build_fabricated_route(tmp_path / "route")
+        state = candidate.LocalConsumptionState(tmp_path / "state")
+        ticket = candidate.authorize_empirical_execution(
+            expected_identity=route.identity, captured=route.captured,
+            grant=route.authorization, registry_entry=route.registry,
+            policy=route.policy, now_utc=route.now_utc, boundary=route.boundary,
+            measured_runtime_versions=route.measured_runtime,
+            custody=runner.CUSTODY_SIMULATED)
+        state.reserve(authorization_id=ticket.authorization_id,
+                      high_water_seq=ticket.high_water_seq, now_utc=route.now_utc)
+        proof = state.proof(authorization_id=ticket.authorization_id,
+                            high_water_seq=ticket.high_water_seq)
+        binding = state.binding(proof=proof,
+                               authorization_id=ticket.authorization_id,
+                                high_water_seq=ticket.high_water_seq)
+
+        class _Routed:
+            def __init__(self):
+                self.ticket = ticket
+                self.high_water = ticket.high_water_seq
+                self.reservation_proof = proof
+                self.reservation_binding = binding
+                for name in ("captured", "identity", "authorization", "registry",
+                             "policy", "boundary", "now_utc", "measured_runtime"):
+                    setattr(self, name, getattr(route, name))
+                # the DECLARED lane: authenticated by the signed authorization, exactly
+                # as ``build_operative_spec`` reads it, not re-derived from a label
+                self.lane = route.authorization["lane"]
+
+            def empirical_anchors(self):
+                return runner.route_anchor_documents(route)
+
+        routed = _Routed()
+        package = runner.build_candidate_source_package()
+        entry_sha256, inventory = runner.candidate_source_identity(package)
+        manifest = runner.build_anchor_manifest(route=routed, test_only=True)
+        spec = runner.build_operative_spec(
+            route=routed, now_utc=route.now_utc, workdir=tmp_path / "work",
+            package=package, anchor_manifest=manifest)
+
+        # F02: the entry digest and the inventory come from the SAME package that is
+        # staged -- not from a second walk that could disagree with it
+        assert spec["candidate_source_sha256"] == entry_sha256
+        assert spec["candidate_source_sha256s"] == inventory
+        assert native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH in inventory
+        assert native.A2_ENTRY_RELATIVE_PATH in inventory
+        for name, digest in inventory.items():
+            assert hashlib.sha256(package[name]).hexdigest() == digest
+
+        raw = native.serialize_spec(spec)
+        document = json.loads(raw)
+        assert document["schema_version"] == native.SPEC_SCHEMA_EMPIRICAL
+        assert set(document) == {
+            "schema_version", "captured", "bundle_dir_name", "lane", "custody",
+            "grant", "trust_anchors", "reservation_proof", "reservation_binding",
+            "now_utc", "high_water", "expected_commit", "expected_tree",
+            "expected_deployment_id", "scientific", "candidate_source_sha256",
+            "candidate_source_sha256s", "empirical_anchors",
+            "anchor_manifest_sha256"}
+        assert document["anchor_manifest_sha256"] == hashlib.sha256(
+            native.serialize_anchor_manifest(manifest)).hexdigest()
+        restored = native.deserialize_spec(raw)
+        assert restored["candidate_source_sha256s"] == inventory
+        assert restored["captured"] == spec["captured"]
+
+        # the transported anchors are the CLOSED set, and carry no capability
+        anchors = restored["empirical_anchors"]
+        assert set(anchors) == set(native.EMPIRICAL_ANCHOR_PUBLIC_FIELDS) | set(
+            native.EMPIRICAL_ANCHOR_DOCUMENT_FIELDS)
+        for forbidden in ("producer_hmac_key", "private", "secret", "signature_key"):
+            assert all(forbidden not in name for name in anchors)
+    finally:
+        if previous is None:
+            os.environ.pop("CARDIOASSIST_A2_ENGINEERING_HARNESS", None)
+        else:
+            os.environ["CARDIOASSIST_A2_ENGINEERING_HARNESS"] = previous
+
+
+def test_f02_the_package_is_derived_from_the_repository_once():
+    """Two calls agree, and the entry is the reviewed program's own bytes."""
+    from term1_ai_worker import empirical_runner as runner
+
+    first = runner.build_candidate_source_package()
+    second = runner.build_candidate_source_package()
+    assert first == second
+    assert len(first) > 60
+    # the staged names are the REPOSITORY-RELATIVE module paths, so the source of each
+    # packaged byte is the repository root joined with the staged name
+    repo = Path(__file__).resolve().parents[2]
+    for name, data in first.items():
+        assert name.startswith(f"{native.A2_SOURCE_DIR}/")
+        relative = name[len(native.A2_SOURCE_DIR) + 1:]
+        if relative in (native.A2_ENTRY_NAME, native.A2_TEST_ONLY_ENTRY_NAME):
+            # the two entry programs are staged FLAT, directly under the source root,
+            # because that is the name the launcher executes; their source is the
+            # package file of the same name
+            assert data == (repo / "term1_ai_worker" / relative).read_bytes(), name
+            continue
+        assert data == (repo / relative).read_bytes(), name
