@@ -169,8 +169,15 @@ MEDIUM_INTEGRITY_RID: Final[int] = 0x2000  # 8192
 HIGH_INTEGRITY_RID: Final[int] = 0x3000    # 12288
 
 SID_FORMAT_RE: Final[re.Pattern[str]] = re.compile(r"^S-1-\d+(?:-\d+){1,15}$")
+# R3/F04: the DOMAIN may be a local computer name, and a Windows computer name may
+# contain non-ASCII characters. The owner's host is named in non-ASCII, so requiring
+# ``[A-Za-z0-9._-]`` for the domain left exactly two options: rename the machine (not
+# authorised) or use ``.\worker``. Neither is necessary: the domain half is only a
+# lookup scope, so any non-separator, non-control character is accepted there. The
+# ACCOUNT half stays ASCII -- it must be creatable and matchable by the local SAM -- and
+# the existing reserved/builtin account guards below are unchanged.
 SAFE_ACCOUNT_LABEL_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?:[A-Za-z0-9._-]{1,64}\\|\.\\)?[A-Za-z0-9._-]{1,64}$"
+    r"^(?:[^\\/:*?\"<>|\x00-\x1f]{1,64}\\|\.\\)?[A-Za-z0-9._-]{1,64}$"
 )
 
 # CreateFile / CreateDirectory / Token / Process constants

@@ -240,6 +240,10 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
     site.reached_phase("reserve_durable")
     executed_ok = False
     reason = ""
+    # V13-R3/F03: the mandatory evidence is validated INSIDE the site, so a declaration
+    # that cannot be built burns the authorization instead of being raised after the
+    # terminal decision had already been taken.
+    declaration: dict | None = None
     try:
         ledger.require_live_reservation(
             state=state, authorization_id=ticket.authorization_id,
@@ -313,27 +317,46 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
         if not executed_ok:
             reason = ("cleanup_incomplete:" + ",".join(failures) if failures
                       else "worker_report_not_executed")
+
+        # ---- F03: the MANDATORY EVIDENCE, before the terminal decision ---------- #
+        report_bytes = executed["report_bytes"]
+        if type(report_bytes) is not bytes or not report_bytes:
+            raise ConnectedSessionRefusal("worker_wrote_no_report", "post_consume")
+        report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+        consumed_digest = str((transport or {}).get("report_bytes_sha256") or "")
+        if consumed_digest and consumed_digest != report_sha256:
+            raise ConnectedSessionRefusal("report_identity_mismatch",
+                                          "transport_vs_leg")
+        site.reached_phase("report_identity_verified")
+        from term1_ai_worker import empirical_declaration as declaration_module
+
+        measured_custody = declaration_module.custody_from_session(
+            session=session, simulated_labels=None,
+            mode=declaration_module.MODE_PORTABLE)
+        site.reached_phase("custody_declared")
+        # R04: the six independent facts. A portable leg measured simulated custody and
+        # ran in a portable mode -- and the one equality that binds the two is checked by
+        # ``build_declaration``, not assumed by either side.
+        declaration = declaration_module.build_declaration(
+            authority_domain=declaration_module.AUTHORITY_TEST_ONLY,
+            artifact_origin=declaration_module.ORIGIN_SYNTHETIC,
+            execution_mode=execution_mode,
+            measured_custody=measured_custody,
+            staged_program=str(operative["candidate_source_entry"]),
+            staged_program_sha256=str(operative["candidate_source_sha256"]),
+            report_bytes=report_bytes,
+            simulated_observations=_simulation_labels(session=session,
+                                                      execution_mode=execution_mode))
+        declaration["pid_observed_by_parent"] = int(executed.get("child_pid") or 0)
+        site.reached_phase("execution_declaration_built")
     finally:
         # ONE decision, whatever happened above: complete if the whole sequence was
         # reached and the report/cleanup were sound, BURN otherwise.
         completion = site.finish(executed=executed_ok, reason=reason)
 
-    from term1_ai_worker import empirical_declaration as declaration_module
-
+    # F03: the declaration was built INSIDE the completion site, under the terminal
+    # decision, so ``completion`` describes a validated result.
     report_sha256 = hashlib.sha256(executed["report_bytes"]).hexdigest()
-    # R04: the six independent facts. The portable leg measured simulated custody and ran
-    # in a portable mode -- and the one equality that binds the two is checked here, not
-    # assumed by either side.
-    declaration = declaration_module.build_declaration(
-        authority_domain=declaration_module.AUTHORITY_TEST_ONLY,
-        artifact_origin=declaration_module.ORIGIN_SYNTHETIC,
-        execution_mode=execution_mode,
-        measured_custody=declaration_module.CUSTODY_SIMULATED,
-        staged_program=str(operative["candidate_source_entry"]),
-        staged_program_sha256=str(operative["candidate_source_sha256"]),
-        report_bytes=executed["report_bytes"],
-        simulated_observations=session["simulated_labels"])
-    declaration["pid_observed_by_parent"] = int(executed.get("child_pid") or 0)
 
     return {
         "label": CONNECTED_LABEL,
@@ -384,6 +407,23 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
                    "child_pid_observed_by": executed.get("child_pid_observed_by"),
                    "entry_selected_by": "closed_table(schema_version,manifest_mode)"},
     }
+
+
+def _simulation_labels(*, session: Mapping, execution_mode: str) -> dict:
+    """F02: the session's simulation labels, from EITHER label field.
+
+    A native-mode leg refuses any label at all (``build_declaration``); a portable leg
+    publishes them so its declaration says the custody values are stand-ins. Both
+    spellings are read here, so a producer cannot bypass classification by using the
+    other one.
+    """
+    from term1_ai_worker import empirical_declaration as declaration_module
+
+    labels = declaration_module._simulation_labels(dict(session))
+    if execution_mode == declaration_module.MODE_NATIVE and labels:
+        raise declaration_module.DeclarationRefusal(
+            declaration_module.REFUSAL_SIMULATION, ",".join(sorted(labels)[:5]))
+    return labels
 
 
 def _session_from_real_bytes(*, executed: Mapping[str, Any], stage_dir: Path,

@@ -880,6 +880,7 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     from term1_ai_worker import a2_seam_evidence as ev
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_candidate as candidate
+    from term1_ai_worker import empirical_declaration as declaration_module
     from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_verification as verification
 
@@ -922,6 +923,16 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     site.reached_phase("reserve_durable")
     executed = False
     reason = ""
+    # V13-R3/F03: the mandatory EVIDENCE of this attempt is validated INSIDE the
+    # completion site. Before this correction the report identity, the measured custody
+    # and the execution declaration were built after ``site.finish`` had already run, so
+    # the owner's real run -- which refused in ``custody_from_session`` -- left a
+    # COMMITTED authorization behind for an attempt whose declared result never existed.
+    declaration: dict | None = None
+    report_bytes = b""
+    report_sha256 = ""
+    report_len = 0
+    completion: dict = {}
     try:
         # V13/F03: re-read the reservation from disk before it is turned into anything,
         # so a receipt minted elsewhere (or against a state file that has since moved) is
@@ -998,62 +1009,70 @@ def run_native_empirical_verification(*, route: Any, state: Any,
         executed = not failures
         if failures:
             reason = "cleanup_incomplete:" + ",".join(failures)
+
+        # ---- F03: the MANDATORY EVIDENCE, before the terminal decision ---------- #
+        # Each step below can refuse. Because they run INSIDE the site, a refusal
+        # reaches ``finish`` and the authorization BURNS naming the phase it reached --
+        # it can no longer commit and then fail in the declaration.
+        report_bytes = leg.get("report_bytes")
+        if type(report_bytes) is not bytes or not report_bytes:
+            raise EmpiricalRunRefusal("empirical_report_bytes_absent", "native_leg")
+        report_sha256 = hashlib.sha256(report_bytes).hexdigest()
+        report_len = len(report_bytes)
+        # the transported commitment must describe the bytes this leg published
+        consumed_digest = str((leg.get("report_transport") or {}).get(
+            "report_bytes_sha256") or "")
+        if consumed_digest and consumed_digest != report_sha256:
+            raise EmpiricalRunRefusal("empirical_report_identity_mismatch",
+                                      "transport_vs_leg")
+        site.reached_phase("report_identity_verified")
+        # R3/F01: the custody comes from the session's MEASUREMENTS, and a session that
+        # did not measure native custody refuses here -- inside the site.
+        measured_custody = _measured_custody(
+            session=dict(leg["session"]),
+            observations=leg["native_observations"])
+        site.reached_phase("custody_declared")
+        authority_domain, artifact_origin = _declared_domain_and_origin(
+            boundary=boundary, ticket=ticket, test_only=test_only)
+        declaration = declaration_module.build_declaration(
+            authority_domain=authority_domain,
+            artifact_origin=artifact_origin,
+            execution_mode=declaration_module.MODE_NATIVE,
+            measured_custody=measured_custody,
+            staged_program=leg["candidate_source_entry"],
+            staged_program_sha256=leg["candidate_source_entry_sha256"],
+            report_bytes=report_bytes,
+            # R04: the session's OWN simulation labels travel into the binding, so a
+            # native leg that ran against stand-ins is a CONTRADICTION the declaration
+            # refuses, not a silent claim that native custody was measured.
+            simulated_observations=dict(
+                dict(leg["session"]).get("simulated_labels") or {}))
+        declaration["pid_observed_by_parent"] = int(
+            (leg["native_observations"].get("pid_binding") or {}
+             ).get("pid_observed_by_parent") or 0)
+        site.reached_phase("execution_declaration_built")
     finally:
         # ONE decision, whatever happened: success commits, failure burns. It is taken
-        # AFTER continuity, cleanup and the record -- V12 completed before them, so a
-        # failed continuity check left a committed authorization behind.
+        # AFTER the mandatory evidence, continuity, cleanup and the record -- V12 and
+        # V13-R2 completed before them, so a failed declaration left a committed
+        # authorization behind.
         completion = site.finish(executed=executed, reason=reason)
+        # F03/F04: a refusal must not ERASE the decision it produced. The in-flight
+        # exception (if any) carries the terminal disposition, so the campaign's refusal
+        # report can state the BURN instead of leaving a blank.
+        in_flight = sys.exc_info()[1]
+        if in_flight is not None and getattr(in_flight, "completion", None) is None:
+            try:
+                setattr(in_flight, "completion", dict(completion))
+            except (AttributeError, TypeError):        # pragma: no cover - read-only exc
+                pass
 
-    # ---- E. the completed result (continuity, cleanup and the record were built
-    # INSIDE the completion site, so the decision covers them -- V13/F08) ---- #
+    # ---- E. the completed result -------------------------------------------------- #
+    # F03: everything the decision covers -- report identity, measured custody, the
+    # execution declaration, continuity, cleanup and the intermediate record -- is
+    # built INSIDE the completion site above, so ``completion["decision"]`` is a
+    # statement about a VALIDATED result, not merely about a process that exited.
     digest = hashlib.sha256(ev.ea.canonical_json(record)).hexdigest()
-    # R02: ONE identity for the report, and it is the bytes the leg actually produced.
-    # V13 computed the contract's digest from the transported bytes and the
-    # declaration's from a re-serialization of the parsed mapping, so the two identities
-    # described different byte strings and the consumer refused the leg.
-    report_bytes = leg.get("report_bytes")
-    if type(report_bytes) is not bytes or not report_bytes:
-        raise EmpiricalRunRefusal("empirical_report_bytes_absent", "native_leg")
-    report_sha256 = hashlib.sha256(report_bytes).hexdigest()
-    report_len = len(report_bytes)
-
-    # ---- R04/R2-R02: the six independent facts of this execution -------------- #
-    # R2/R02: the domain and the origin are DERIVED from independently authenticated
-    # inputs, not hard-coded. V13-R1 wrote ``AUTHORITY_TEST_ONLY``/``ORIGIN_SYNTHETIC``
-    # unconditionally, which permanently classified the operational route as fabricated
-    # (a genuine run could never have been declared) while telling nobody, because both
-    # answers were the same constant.
-    #
-    #   authority domain  <- the BOUNDARY the run actually executed under (its frozen
-    #                        ``test_only`` flag) AND the entry argument, which
-    #                        ``native_worker_leg`` already refuses to let disagree
-    #   artifact origin   <- the AUTHORIZED ticket's artifact origin
-    from term1_ai_worker import empirical_declaration as declaration_module
-
-    authority_domain, artifact_origin = _declared_domain_and_origin(
-        boundary=boundary, ticket=ticket, test_only=test_only)
-
-    declaration = declaration_module.build_declaration(
-        authority_domain=authority_domain,
-        artifact_origin=artifact_origin,
-        execution_mode=declaration_module.MODE_NATIVE,
-        # the measured custody is the SESSION's own published class, cross-checked
-        # against the native observations -- R2-R04, not a constant
-        measured_custody=_measured_custody(
-            session=dict(leg["session"]),
-            observations=leg["native_observations"]),
-        staged_program=leg["candidate_source_entry"],
-        staged_program_sha256=leg["candidate_source_entry_sha256"],
-        report_bytes=report_bytes,
-        # R04: the session's OWN simulation labels travel into the binding, so a native
-        # leg that somehow ran against stand-ins is a CONTRADICTION (the declaration
-        # refuses with ``execution_simulation_in_native_declaration``) instead of a
-        # silent claim that native custody was measured. Hard-coding ``None`` here was
-        # the native half of the defect R04 names.
-        simulated_observations=dict(dict(leg["session"]).get("simulated_labels") or {}))
-    declaration["pid_observed_by_parent"] = int(
-        (leg["native_observations"].get("pid_binding") or {}
-         ).get("pid_observed_by_parent") or 0)
 
     # ---- R02: the closed result contract both legs satisfy -------------------- #
     return {
@@ -1105,7 +1124,10 @@ def run_native_empirical_verification(*, route: Any, state: Any,
         # raised KeyError('spec') on the owner's path and N10 could not even run.
         "spec": operative,
         "declaration": declaration,
-        "simulated": {},
+        # R3/F02: the session's labels, from BOTH label fields, so a native leg that ran
+        # against labelled stand-ins reports them instead of an empty dictionary
+        "simulated": dict(declaration_module._simulation_labels(
+            dict(leg["session"]))),
         "test_only_run": test_only,
         "technical_only": True if test_only else None,
         "lane": ticket.lane, "artifact_origin": ticket.artifact_origin,
@@ -1196,9 +1218,13 @@ def _measured_custody(*, session: Mapping[str, Any],
     """
     from term1_ai_worker import empirical_declaration as declaration_module
 
+    # R3/F01: the WHOLE session is handed over, and the reader derives native custody
+    # from the accepted measurements (handle pinning, NTFS/ACL, inventory, transport,
+    # post-worker verification, containment) instead of looking for a convenience
+    # ``custody_class`` field the producer never publishes. Both simulation-label fields
+    # are read by the reader itself, so a labelled stand-in cannot pass as a measurement.
     custody = declaration_module.custody_from_session(
-        session=dict(session),
-        simulated_labels=dict(dict(session).get("simulated_labels") or {}),
+        session=dict(session), simulated_labels=None,
         mode=declaration_module.MODE_NATIVE)
     if custody == declaration_module.CUSTODY_NATIVE:
         classes = dict(observations.get("observation_classes") or {})

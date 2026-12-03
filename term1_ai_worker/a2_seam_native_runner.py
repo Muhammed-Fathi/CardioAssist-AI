@@ -1749,7 +1749,13 @@ def _observation_classes(*, session: Mapping, containment: Mapping) -> dict:
     happens to equal -- and a Windows-only fact this host did not measure is
     ``NOT_OBSERVABLE_ON_HOST``, not ``False``.
     """
-    simulated = dict(session.get("simulated_labels") or {})
+    # R3/F02: BOTH label spellings are read. The accepted session publishes
+    # ``simulated_session_observations`` and the portable leg publishes
+    # ``simulated_labels``; reading only one of them let a producer label a value as a
+    # stand-in and still have it classified as a measurement.
+    from term1_ai_worker import empirical_declaration as _declaration
+
+    simulated = _declaration._simulation_labels(session)
     classes: dict[str, str] = {}
     for field, channel in _OBSERVATION_CHANNEL.items():
         if field in simulated:

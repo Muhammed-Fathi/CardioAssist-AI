@@ -83,24 +83,222 @@ class DeclarationRefusal(Exception):
         self.detail = detail
 
 
+#: F01/V13-R3 — THE SESSION BLOCKS this module reads, and why each one is required.
+#:
+#: The first revision of this reader looked for a ``custody_class`` field on the session.
+#: ``windows_protected_staging.execute_protected_stage_session`` has never published one
+#: (its caller-staged-program return is the block set below), so the real owner run
+#: refused with ``custody_unmeasured`` *after* the protected session had already
+#: executed -- a producer/consumer mismatch that only the fabricated double, which
+#: injected the field, could hide. These are the accepted blocks, named by contract.
+SESSION_CUSTODY_BLOCKS = ("status", "stage_protection", "identity_separation",
+                          "worker_execution", "report_transport",
+                          "caller_program_report_contract", "post_worker_custodian_verification",
+                          "resource_and_cleanup", "report_kind")
+
+#: F01: every clause that must be POSITIVELY measured before native custody may be
+#: claimed, with the block it lives in. A clause that is absent, ``None`` or false
+#: refuses -- an unmeasured custody is never rounded up to native.
+STAGE_PROTECTION_CUSTODY_CLAUSES = (
+    "ntfs_persistent_acls_verified", "created_fresh_with_security_descriptor",
+    "populated_under_custodian_only_dacl", "handle_bound_sd_verified",
+    "dacl_protected_against_inheritance", "trusted_owner_verified",
+    "custodian_effective_access_check_worker_readonly",
+    "worker_live_effective_access_check_readonly",
+)
+POST_WORKER_CUSTODY_CLAUSES = (
+    "inventory_unchanged", "file_indices_unchanged", "hardlink_counts_all_one",
+    "bytes_unchanged_sha256_verified", "security_descriptors_unchanged",
+)
+IDENTITY_CUSTODY_CLAUSES = ("custodian_and_worker_distinct_sids",)
+
+#: F01: the simulation-label fields a session may use to say a value is a stand-in.
+#: BOTH are read: ``simulated_labels`` (portable leg) and
+#: ``simulated_session_observations`` (the labelled Windows substitutes). A producer that
+#: labels a value in either one cannot have that value counted as a measurement.
+SIMULATION_LABEL_FIELDS = ("simulated_labels", "simulated_session_observations")
+
+CUSTODY_NATIVE_REFUSAL = {
+    "native_custody_blocks_absent": "the session is not a caller-staged-program return",
+    "native_custody_labelled_simulated": "the session labelled its values as stand-ins",
+    "native_custody_stage_unprotected": "the stage-protection clauses were not measured",
+    "native_custody_identity_not_distinct": "custodian and worker were not distinct",
+    "native_custody_handle_pinning_unmeasured": "pinned handles were not measured",
+    "native_custody_report_transport_unbound": "the report did not arrive bound",
+    "native_custody_post_check_unverified": "the post-worker verification was not measured",
+    "native_custody_worker_not_contained": "the worker's containment was not measured",
+}
+
+#: the exact refusal codes this reader may raise about native custody
+REFUSAL_CUSTODY_ABSENT = "native_custody_blocks_absent"
+REFUSAL_CUSTODY_SIMULATED = "native_custody_labelled_simulated"
+REFUSAL_CUSTODY_STAGE = "native_custody_stage_unprotected"
+REFUSAL_CUSTODY_IDENTITY = "native_custody_identity_not_distinct"
+REFUSAL_CUSTODY_HANDLES = "native_custody_handle_pinning_unmeasured"
+REFUSAL_CUSTODY_TRANSPORT = "native_custody_report_transport_unbound"
+REFUSAL_CUSTODY_POST = "native_custody_post_check_unverified"
+REFUSAL_CUSTODY_CONTAINED = "native_custody_worker_not_contained"
+
+
+def _simulation_labels(*sources: Mapping | None) -> dict:
+    """Every simulation label a session declares, from EITHER label field.
+
+    Both spellings are read because two producers exist: the portable leg publishes
+    ``simulated_labels`` and the labelled Windows substitutes publish
+    ``simulated_session_observations``. Reading only one of them was the F02 bypass.
+    """
+    merged: dict = {}
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for field in SIMULATION_LABEL_FIELDS:
+            values = source.get(field)
+            if isinstance(values, Mapping):
+                merged.update({str(key): str(value) for key, value in values.items()})
+    return merged
+
+
+def native_custody_measurement(*, session: Mapping) -> dict:
+    """F01: native custody, derived from the ACTUAL protected-session measurements.
+
+    This is a narrow empirical adapter over the accepted producer's published blocks --
+    ``execute_protected_stage_session`` is not modified, and no accepted V8 security
+    primitive is changed. It answers one question: *did this session MEASURE the
+    conditions that make its custody native?* and it answers it only from the session's
+    own measurements.
+
+    Never inferred from: the platform, ``execution_mode``, ``test_only``, ``status``.
+    ``status == "PASS"`` is a consequence of the session completing, not a custody
+    measurement, so it is not consulted at all.
+
+    Returns ``{"custody_class": ..., "basis": ..., "measured": {...}}`` and refuses with a
+    distinct code for every way the measurement can fall short.
+    """
+    if not isinstance(session, Mapping):
+        raise DeclarationRefusal(REFUSAL_CUSTODY_ABSENT, "session_type")
+    missing = [name for name in SESSION_CUSTODY_BLOCKS if name not in session]
+    if missing:
+        # a session without the caller-staged-program blocks is not that contract
+        raise DeclarationRefusal(REFUSAL_CUSTODY_ABSENT, ",".join(missing))
+    if session.get("report_kind") != "caller_staged_program":
+        # the probe session's return is a different contract and cannot be read as this
+        raise DeclarationRefusal(REFUSAL_CUSTODY_ABSENT,
+                                 f"report_kind:{session.get('report_kind')!r}")
+    labels = _simulation_labels(session)
+    if labels:
+        # the producer said these values are stand-ins; custody is not native
+        raise DeclarationRefusal(REFUSAL_CUSTODY_SIMULATED,
+                                 ",".join(sorted(labels)[:5]))
+
+    stage = dict(session.get("stage_protection") or {})
+    unmeasured = [name for name in STAGE_PROTECTION_CUSTODY_CLAUSES
+                  if stage.get(name) is not True]
+    if unmeasured:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_STAGE, ",".join(unmeasured))
+
+    identity = dict(session.get("identity_separation") or {})
+    if any(identity.get(name) is not True for name in IDENTITY_CUSTODY_CLAUSES):
+        raise DeclarationRefusal(REFUSAL_CUSTODY_IDENTITY)
+
+    resources = dict(session.get("resource_and_cleanup") or {})
+    opened = resources.get("pinned_handles_opened")
+    remaining = resources.get("open_handles_remaining")
+    if type(opened) is not int or opened <= 0 or type(remaining) is not int:
+        # a session that pinned nothing has no pinned-handle custody to report
+        raise DeclarationRefusal(REFUSAL_CUSTODY_HANDLES,
+                                 f"opened={opened!r} remaining={remaining!r}")
+
+    transport = dict(session.get("report_transport") or {})
+    contract = dict(session.get("caller_program_report_contract") or {})
+    bound = dict(contract.get("transport") or {})
+    if (transport.get("source") != "protected_worker_io"
+            or bound.get("source") != "protected_worker_io"):
+        raise DeclarationRefusal(REFUSAL_CUSTODY_TRANSPORT,
+                                 str(transport.get("source")))
+    if transport.get("report_present") is not True:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_TRANSPORT, "report_present")
+    raw = session.get("caller_program_report_raw")
+    if type(raw) is not bytes or not raw:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_TRANSPORT, "raw_bytes_absent")
+    measured_digest = hashlib.sha256(raw).hexdigest()
+    for label, claimed in (("report_transport", transport.get("report_bytes_sha256")),
+                           ("caller_program_report_contract",
+                            bound.get("report_bytes_sha256"))):
+        if claimed != measured_digest:
+            # the transport commitment must describe the bytes actually published
+            raise DeclarationRefusal(REFUSAL_CUSTODY_TRANSPORT,
+                                     f"{label}:digest_disagrees")
+
+    post = dict(session.get("post_worker_custodian_verification") or {})
+    unmeasured_post = [name for name in POST_WORKER_CUSTODY_CLAUSES
+                       if post.get(name) is not True]
+    if unmeasured_post:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_POST, ",".join(unmeasured_post))
+
+    execution = dict(session.get("worker_execution") or {})
+    contained = {
+        "created_suspended": execution.get("created_suspended"),
+        "job_bound": execution.get("job_bound"),
+        "job_bound_before_resume": execution.get("job_bound_before_resume"),
+        "descendants_terminated_verified": execution.get(
+            "descendants_terminated_verified"),
+        "active_job_processes_remaining": execution.get(
+            "active_job_processes_remaining"),
+    }
+    failed = sorted(name for name, value in contained.items()
+                    if (value != 0 if name == "active_job_processes_remaining"
+                        else value is not True))
+    if failed:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_CONTAINED, ",".join(failed))
+    if type(execution.get("worker_pid")) is not int or execution["worker_pid"] <= 0:
+        raise DeclarationRefusal(REFUSAL_CUSTODY_CONTAINED, "worker_pid")
+
+    return {
+        "custody_class": CUSTODY_NATIVE,
+        "basis": "accepted_protected_session_measurement",
+        "measured": {
+            "stage_protection_clauses": len(STAGE_PROTECTION_CUSTODY_CLAUSES),
+            "pinned_handles_opened": opened,
+            "open_handles_remaining": remaining,
+            "report_bytes_sha256": measured_digest,
+            "worker_pid": execution["worker_pid"],
+            "post_worker_clauses": len(POST_WORKER_CUSTODY_CLAUSES),
+        },
+    }
+
+
 def custody_from_session(*, session: Mapping, simulated_labels: Mapping | None,
                          mode: str) -> str:
     """The custody the SESSION measured — never the mode's convenience.
 
-    The protected session publishes ``custody_class`` when it measured native custody
-    (kernel-held, pinned handles). A portable leg publishes ``simulated_labels`` and no
-    custody class. Neither is inferred from the platform, and a native-mode leg that
-    measured nothing is an ABSENCE, not an assumption: it refuses.
+    V13-R3/F01: the session does not publish a convenience ``custody_class``. Native
+    custody is DERIVED from the accepted protected-session measurements by
+    :func:`native_custody_measurement`; a session that carries simulation labels, or
+    whose measurements are absent or contradictory, cannot yield native custody.
+
+    A ``custody_class`` field is still honoured for the PORTABLE leg's own session shape,
+    but a NATIVE mode never accepts it: a label is not a measurement, and the one path
+    that used to supply it was the test double.
     """
+    if not isinstance(session, Mapping):
+        raise DeclarationRefusal(REFUSAL_DECLARATION, f"session_type:{mode}")
+    labelled = _simulation_labels(session, simulated_labels)
     published = session.get("custody_class")
-    labelled = dict(simulated_labels or {})
-    if published == CUSTODY_NATIVE:
-        return CUSTODY_NATIVE
+    if mode == MODE_NATIVE:
+        if labelled:
+            raise DeclarationRefusal(REFUSAL_CUSTODY_SIMULATED,
+                                     ",".join(sorted(labelled)[:5]))
+        return native_custody_measurement(session=session)["custody_class"]
     if labelled:
-        # the session says its custody values are stand-ins
+        # the portable leg says its custody values are stand-ins
         return CUSTODY_SIMULATED
     if published == CUSTODY_SIMULATED:
         return CUSTODY_SIMULATED
+    if published == CUSTODY_NATIVE:
+        # a portable-mode session claiming native custody is a contradiction: the mode
+        # and the measurement describe the same thing from two sides
+        raise DeclarationRefusal(REFUSAL_CUSTODY_MODE,
+                                 "portable_session_claimed_native")
     raise DeclarationRefusal(REFUSAL_DECLARATION,
                              f"custody_unmeasured:{mode}:{published!r}")
 

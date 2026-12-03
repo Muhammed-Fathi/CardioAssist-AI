@@ -68,7 +68,30 @@ PHASES = (
     "continuity_verified",
     "cleanup_verified",
     "record_built",
+    # V13-R3/F03: the result's MANDATORY evidence validation. The completion decision
+    # must not be able to say COMMITTED for an attempt whose reported bytes did not bind,
+    # whose custody was not measured, or whose execution declaration could not be built.
+    # Those steps used to run AFTER ``finish``, so an owner run that failed in the
+    # declaration still left a COMMITTED authorization behind.
+    "report_identity_verified",
+    "custody_declared",
+    "execution_declaration_built",
 )
+
+#: F03 — the phases a COMMITTED decision REQUIRES beyond the physical sequence. This is
+#: deliberately the same list as the tail of ``PHASES``: a run that executed but whose
+#: mandatory evidence did not validate cannot be represented as a committed success.
+MANDATORY_EVIDENCE_PHASES = ("report_identity_verified", "custody_declared",
+                             "execution_declaration_built")
+
+#: F03 — the three facts a terminal decision keeps SEPARATE in the ledger entry, because
+#: they are three different claims:
+#:   executor_ran            a process executed (nothing about its evidence)
+#:   evidence_validated      every mandatory evidence phase was reached
+#:   campaign_accepted       the whole campaign (controls included) accepted the run
+#: ``decision`` is the AUTHORIZATION's terminal disposition and is committed only when
+#: BOTH the executor ran and the evidence validated.
+TERMINAL_DISPOSITIONS = ("COMMITTED", "BURNED")
 
 
 class LedgerRefusal(Exception):
@@ -134,7 +157,9 @@ class CompletionLedger:
 
     def record_once(self, *, authorization_id: str, decision: str,
                     phase: str, executed: bool, reason: str = "",
-                    now_utc: str = "", high_water_seq: int | None = None) -> dict:
+                    now_utc: str = "", high_water_seq: int | None = None,
+                    executor_ran: bool | None = None,
+                    evidence_validated: bool | None = None) -> dict:
         """Write the FIRST terminal decision for ``authorization_id``. Once, only.
 
         A second call for the same authorization does not overwrite and does not
@@ -168,6 +193,14 @@ class CompletionLedger:
                 # instead of a remembered value the dead process took with it.
                 "high_water_seq": (int(high_water_seq)
                                    if high_water_seq is not None else None),
+                # F03: THREE facts, kept apart on purpose. ``executed`` is retained for
+                # the existing readers and means "the decision was a commit".
+                "executor_ran": (bool(executor_ran) if executor_ran is not None
+                                 else bool(executed)),
+                "evidence_validated": (bool(evidence_validated)
+                                       if evidence_validated is not None
+                                       else bool(executed)),
+                "campaign_accepted": False,
             }
             document["entries"][authorization_id] = entry
             self._write(document)
@@ -318,17 +351,31 @@ class CompletionSite:
             # that there is one. Refuse loudly rather than rewrite the ledger.
             raise LedgerRefusal(REFUSAL_COMPLETION_NOT_LEDGERED, "finish_called_twice")
         complete_sequence = self.furthest == PHASES[-1]
-        commit = bool(executed) and complete_sequence
+        evidence_validated = all(phase in self.reached
+                                 for phase in MANDATORY_EVIDENCE_PHASES)
+        commit = bool(executed) and complete_sequence and evidence_validated
         decision = COMMITTED if commit else BURNED
         if not commit and not reason:
-            reason = ("incomplete_sequence:" + self.furthest) if executed \
-                else "execution_failed"
+            if not executed:
+                reason = "execution_failed"
+            elif not evidence_validated:
+                missing = [phase for phase in MANDATORY_EVIDENCE_PHASES
+                           if phase not in self.reached]
+                # named, so the burn says WHICH mandatory evidence was missing
+                reason = "mandatory_evidence_invalid:" + ",".join(missing)
+            else:
+                reason = "incomplete_sequence:" + self.furthest
         # the durable journal first: if the process dies between the two writes, the
         # ledger says what was decided and the state machine is reconciled against it
         entry = self.ledger.record_once(
             authorization_id=self.authorization_id, decision=decision,
             phase=self.furthest, executed=commit, reason=reason,
-            now_utc=self.now_utc, high_water_seq=self.high_water_seq)
+            now_utc=self.now_utc, high_water_seq=self.high_water_seq,
+            # F03: the three facts are recorded separately, so a reader can tell
+            # "the worker ran" from "the required evidence validated" from "the
+            # authorization was disposed of as committed".
+            executor_ran=bool(executed),
+            evidence_validated=evidence_validated)
         self.state.complete(authorization_id=self.authorization_id,
                             high_water_seq=self.high_water_seq, executed=commit)
         self._finished = dict(entry, committed=commit)

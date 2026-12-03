@@ -44,7 +44,9 @@ Every test states which of the four evidence classes it belongs to.
 """
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
 import sys
 import types
@@ -117,10 +119,45 @@ class ProtectedSessionDouble:
     SIMULATED_LABELS = {"containment_self.in_job_object":
                         "SIMULATED_WINDOWS_OBSERVATION"}
 
-    def __init__(self, workspace: Path):
+    #: R3/F02 — the clause names the ACCEPTED producer publishes. They are read out of
+    #: the producer's own block contract, so the fixture cannot drift from it.
+    STAGE_PROTECTION_CLAUSES = {
+        "ntfs_persistent_acls_verified": True,
+        "created_fresh_with_security_descriptor": True,
+        "populated_under_custodian_only_dacl": True,
+        "handle_bound_sd_verified": True,
+        "dacl_protected_against_inheritance": True,
+        "trusted_owner_verified": True,
+        "custodian_effective_access_check_worker_readonly": True,
+        "worker_live_effective_access_check_readonly": True,
+        "worker_stage_dir_granted_mask_hex": "0x001200a9",
+        "worker_stage_file_granted_mask_hex": "0x00120089",
+        "expected_dir_mask_hex": "0x001200a9",
+        "expected_file_mask_hex": "0x00120089",
+    }
+    POST_WORKER_CLAUSES = {
+        "inventory_unchanged": True, "file_indices_unchanged": True,
+        "hardlink_counts_all_one": True, "bytes_unchanged_sha256_verified": True,
+        "security_descriptors_unchanged": True,
+    }
+    #: the containment clauses the LABELLED Windows substitute reports (see
+    #: ``ContainmentRecorder``). ``labels`` decides whether the session says so.
+    CONTAINMENT_CLAUSES = {
+        "created_suspended": True, "job_bound": True,
+        "job_bound_before_resume": True, "descendants_terminated_verified": True,
+        "active_job_processes_remaining": 0,
+    }
+
+    def __init__(self, workspace: Path, *, labels: bool = False):
         self.workspace = Path(workspace)
         self.calls: list[dict] = []
-        self.custody_class = declaration.CUSTODY_NATIVE
+        # R3/F02: with ``labels=True`` the session says, in the producer's own
+        # ``simulated_labels`` field, that the Windows-only values it reports are
+        # STAND-INS -- and a native execution declaration must then refuse it. The
+        # default (``labels=False``) is the contract double: it claims the measurements
+        # so the consumer's acceptance path can be exercised on a host that cannot make
+        # them. Neither setting is evidence; see the module docstring.
+        self.labels = dict(self.SIMULATED_LABELS) if labels else {}
 
     def _windows_only_self_report(self, raw: bytes) -> bytes:
         """Fill ONLY the worker's own Windows kernel self-observation, explicitly."""
@@ -153,6 +190,7 @@ class ProtectedSessionDouble:
             raise RuntimeError("invalid_nested_fixture_map")
         self.calls.append({"fixtures": sorted(fixtures), "nested": len(nested),
                            "workflow_id": kwargs["workflow_id"]})
+        self._call_index = getattr(self, "_call_index", 0) + 1
         run_root = Path(self.workspace) / "cai_a1_stage_contract"
         (run_root / "probe_code").mkdir(parents=True, exist_ok=True)
         stage_root = run_root / "trusted_stage_parent" / kwargs["stage_dir_name"]
@@ -177,37 +215,88 @@ class ProtectedSessionDouble:
         # mistake it for a measurement.
         raw = self._windows_only_self_report(raw)
         kwargs["untrusted_report_validator"](raw, {"worker_pid": result.worker_pid})
-        return {
+        # R3/F02: the ACTUAL caller-staged-program return contract of
+        # ``windows_protected_staging.execute_protected_stage_session`` -- the blocks and
+        # clause names that function really publishes, with no convenience field. The
+        # previous revision invented ``custody_class`` here, so the production consumer
+        # was exercised against a shape no producer ever returns (F01's defect).
+        digest = __import__("hashlib").sha256(raw).hexdigest()
+        clauses = dict(self.CONTAINMENT_CLAUSES)
+        transport = {"source": "protected_worker_io",
+                     "report_file_name": native.A2_REPORT_FILENAME,
+                     "report_present": True,
+                     "report_bytes_len": len(raw),
+                     "report_bytes_sha256": digest,
+                     "worker_pid": result.worker_pid,
+                     "exit_code": result.exit_code}
+        session = {
+            "schema_version": "a1.1-r2-stage-session/v1",
             "status": "PASS",
+            "workflow": kwargs["workflow_id"],
+            "report_kind": "caller_staged_program",
+            "identity_separation": {
+                "custodian_and_worker_distinct_sids": True,
+                "custodian_and_worker_distinct_pids": (
+                    result.worker_pid != os.getpid()),
+                "launched_worker_process_matched_report": True,
+                "worker_integrity_rid": 8192,
+            },
+            "stage_protection": dict(self.STAGE_PROTECTION_CLAUSES),
+            "staged_file_count": len(fixtures),
+            "staged_tree": {"root": str(tree_root), "file_count": len(nested),
+                            "directory_count": 0,
+                            "inventory_sha256": digest,
+                            "recursive_inventory_verified": True,
+                            "directories_sealed": []},
+            "worker_execution": {
+                "exit_code": result.exit_code,
+                "worker_pid": result.worker_pid,
+                "worker_creation_filetime": 0,
+                "created_suspended": clauses["created_suspended"],
+                "job_bound": clauses["job_bound"],
+                "job_bound_before_resume": clauses["job_bound_before_resume"],
+                "descendants_terminated_verified": clauses[
+                    "descendants_terminated_verified"],
+                "active_job_processes_remaining": clauses[
+                    "active_job_processes_remaining"],
+                "report_present": True,
+            },
+            "report_transport": transport,
             "caller_program_report_raw": raw,
+            "caller_program_report": {"worker_pid": result.worker_pid},
             "caller_program_report_contract": {
                 "authoritative_field": "caller_program_report_raw",
                 "diagnostic_field": "caller_program_report",
                 "diagnostic_is_lossy": True,
-                "transport": {"source": "protected_worker_io",
-                              "report_present": True,
-                              "report_bytes_len": len(raw),
-                              "report_bytes_sha256": __import__("hashlib").sha256(
-                                  raw).hexdigest(),
-                              "worker_pid": result.worker_pid},
+                "transport": dict(transport),
             },
-            "worker_execution": {"exit_code": result.exit_code,
-                                 "worker_pid": result.worker_pid,
-                                 "report_present": True},
             "worker_exit_status": {"measured": True, "exit_code": result.exit_code,
-                                   "source": "run_process_with_logon"},
+                                   "source": "run_process_with_logon",
+                                   "worker_pid": result.worker_pid},
+            "post_worker_custodian_verification": dict(
+                self.POST_WORKER_CLAUSES),
             "resource_and_cleanup": {
+                "pinned_handles_opened": 12,
                 "open_handles_remaining": 0,
-                "active_job_processes_remaining": 0,
-                "job_kill_on_close_configured": True,
-                "total_job_processes_observed": 1,
+                "worker_created_suspended": clauses["created_suspended"],
+                "worker_job_bound": clauses["job_bound"],
+                "worker_job_bound_before_resume": clauses["job_bound_before_resume"],
+                "worker_descendants_cleaned_verified": clauses[
+                    "descendants_terminated_verified"],
+                "active_job_processes_remaining": clauses[
+                    "active_job_processes_remaining"],
                 "run_root_removed_verified": True,
                 "cleanup_ok": True,
             },
-            "custody_class": declaration.CUSTODY_NATIVE,
-            # labelled: these session facts are Windows-shaped substitutions
-            "simulated_session_observations": dict(self.SIMULATED_LABELS),
         }
+        # labelled: these session facts are Windows-shaped substitutions, and the label
+        # is the ONLY thing that may say so (F02: no unlabelled bypass)
+        if self.labels:
+            session["simulated_labels"] = dict(self.labels)
+        # the R3 tests read the session the double just produced, rather than calling it
+        # a second time and depending on the caller's fixture wiring
+        self.last_session = session
+        return session
 
 
 class ContainmentRecorder:
@@ -1376,3 +1465,457 @@ def test_r06_the_independent_n1_authorization_reaches_its_terminal_burn(
     assert terminal["still_reserved"] is False
     assert terminal["ledger_digest"]
     assert terminal["atomicity"] == "NOT_CLAIMED"
+
+
+# --------------------------------------------------------------------------- #
+# V13-R3 — the ACTUAL Windows execution contract
+# --------------------------------------------------------------------------- #
+#
+# The owner ran the published V13-R2 candidate on the real Windows host. The protected
+# session executed, the worker authenticated, and the run then refused in
+# ``empirical_declaration.custody_from_session`` because that reader looked for a
+# ``custody_class`` field ``execute_protected_stage_session`` never publishes -- a field
+# only the test double above injected. The tests below pin each correction.
+
+#: the fields ``execute_protected_stage_session`` actually publishes for a
+#: caller-staged-program session. Anything outside this set is an invention.
+PRODUCTION_SESSION_KEYS = {
+    "schema_version", "status", "workflow", "report_kind", "identity_separation",
+    "stage_protection", "staged_file_count", "staged_tree", "worker_execution",
+    "report_transport", "caller_program_report_raw", "caller_program_report",
+    "caller_program_report_contract", "worker_exit_status",
+    "post_worker_custodian_verification", "resource_and_cleanup",
+}
+
+
+def _absolute_production_session(native_host, *, labels: bool = False) -> dict:
+    """One session from the production-shaped double, as the producer returns it."""
+    session = native_host.session
+    session.labels = dict(session.SIMULATED_LABELS) if labels else {}
+    session(
+        fixture_files={native.A2_SPEC_FILENAME: b"{}"},
+        stage_dir_name="producer_contract_stage",
+        nested_stage_fixtures={"entry.py": b"print(1)"},
+        workflow_id="a2_seam_empirical_native",
+        worker_launcher=lambda *args, **kwargs: _Containment(
+            exit_code=0, worker_pid=4242, raw_report_bytes=b"{}"),
+        untrusted_report_validator=lambda raw, context: {},
+    )
+    return session.last_session
+
+
+def test_f01_native_custody_is_derived_from_the_actual_producer_blocks(native_host):
+    """F01: the exact production return yields native custody, with no convenience field.
+
+    The reader must succeed on the session the PRODUCER returns -- the one whose block
+    set is asserted here -- and must never consult a ``custody_class`` field.
+    """
+    session = _absolute_production_session(native_host)
+    assert set(session) <= PRODUCTION_SESSION_KEYS, set(session) - PRODUCTION_SESSION_KEYS
+    assert "custody_class" not in session
+    measured = declaration.native_custody_measurement(session=session)
+    assert measured["custody_class"] == declaration.CUSTODY_NATIVE
+    assert measured["basis"] == "accepted_protected_session_measurement"
+    # the measurement names what it actually read, so the claim is auditable
+    assert measured["measured"]["pinned_handles_opened"] > 0
+    assert measured["measured"]["report_bytes_sha256"] == _hashlib.sha256(
+        session["caller_program_report_raw"]).hexdigest()
+    assert measured["measured"]["stage_protection_clauses"] == len(
+        declaration.STAGE_PROTECTION_CUSTODY_CLAUSES)
+    # and the reader the orchestrator uses reaches the same answer
+    assert declaration.custody_from_session(
+        session=session, simulated_labels=None,
+        mode=declaration.MODE_NATIVE) == declaration.CUSTODY_NATIVE
+
+
+def test_f01_the_exact_owner_failure_is_reproduced_and_refused_by_name(native_host):
+    """F01: the session WITHOUT ``custody_class`` -- the owner's actual session.
+
+    V13-R2 raised ``execution_declaration_invalid / custody_unmeasured:...`` here, after
+    the protected session had already executed. The corrected reader derives custody from
+    the measurements instead; and a session that genuinely measured nothing still
+    refuses, with a code that names WHICH measurement is missing.
+    """
+    session = dict(_absolute_production_session(native_host))
+    # ---- the owner's session shape: no convenience field, real measurements -------- #
+    session.pop("custody_class", None)
+    assert declaration.custody_from_session(
+        session=session, simulated_labels=None,
+        mode=declaration.MODE_NATIVE) == declaration.CUSTODY_NATIVE
+
+    # ---- and every way the measurement can be missing refuses by name -------------- #
+    def refused(mutate, code):
+        broken = copy.deepcopy(session)
+        mutate(broken)
+        with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+            declaration.native_custody_measurement(session=broken)
+        assert excinfo.value.code == code, (excinfo.value.code, excinfo.value.detail)
+        assert excinfo.value.code in declaration.CUSTODY_NATIVE_REFUSAL
+
+    refused(lambda s: s.pop("stage_protection"), "native_custody_blocks_absent")
+    refused(lambda s: s.pop("resource_and_cleanup"), "native_custody_blocks_absent")
+    refused(lambda s: s.update(report_kind="accepted_probe"),
+            "native_custody_blocks_absent")
+    refused(lambda s: s.update(simulated_labels={"x": "SIMULATED"}),
+            "native_custody_labelled_simulated")
+    refused(lambda s: s.update(simulated_session_observations={"x": "SIMULATED"}),
+            "native_custody_labelled_simulated")
+    refused(lambda s: s["stage_protection"].update(ntfs_persistent_acls_verified=False),
+            "native_custody_stage_unprotected")
+    refused(lambda s: s["stage_protection"].pop("handle_bound_sd_verified"),
+            "native_custody_stage_unprotected")
+    refused(lambda s: s["identity_separation"].update(
+        custodian_and_worker_distinct_sids=False), "native_custody_identity_not_distinct")
+    refused(lambda s: s["resource_and_cleanup"].update(pinned_handles_opened=0),
+            "native_custody_handle_pinning_unmeasured")
+    refused(lambda s: s["resource_and_cleanup"].update(open_handles_remaining=None),
+            "native_custody_handle_pinning_unmeasured")
+    refused(lambda s: s["report_transport"].update(source="unprotected_temp"),
+            "native_custody_report_transport_unbound")
+    refused(lambda s: s["report_transport"].update(report_bytes_sha256="0" * 64),
+            "native_custody_report_transport_unbound")
+    # a tampered payload is caught by the LOCALLY recomputed digest, not the claimed one
+    refused(lambda s: s.update(caller_program_report_raw=b'{"tampered": true}'),
+            "native_custody_report_transport_unbound")
+    refused(lambda s: s["post_worker_custodian_verification"].update(
+        security_descriptors_unchanged=False), "native_custody_post_check_unverified")
+    refused(lambda s: s["worker_execution"].update(job_bound=False),
+            "native_custody_worker_not_contained")
+    refused(lambda s: s["worker_execution"].update(worker_pid=0),
+            "native_custody_worker_not_contained")
+    refused(lambda s: s["worker_execution"].update(active_job_processes_remaining=1),
+            "native_custody_worker_not_contained")
+
+
+def test_f01_custody_is_never_inferred_from_a_label_the_mode_or_the_platform(native_host):
+    """F01: ``status``/``test_only``/platform are not custody measurements."""
+    session = _absolute_production_session(native_host)
+    # a PASSING session whose measurements were not made is not native custody
+    for name in declaration.STAGE_PROTECTION_CUSTODY_CLAUSES:
+        broken = dict(session, stage_protection={
+            **session["stage_protection"], name: None})
+        with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+            declaration.native_custody_measurement(session=broken)
+        assert name in excinfo.value.detail
+    # a ``custody_class`` label alone does not constitute a measurement ...
+    label_only = {"custody_class": declaration.CUSTODY_NATIVE, "status": "PASS"}
+    with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+        declaration.native_custody_measurement(session=label_only)
+    assert excinfo.value.code == "native_custody_blocks_absent"
+    # ... and in NATIVE mode the reader never accepts one, however it is spelled
+    for labelled in (label_only, dict(label_only, test_only=True),
+                     dict(label_only, execution_mode="native", status="PASS")):
+        with pytest.raises(declaration.DeclarationRefusal):
+            declaration.custody_from_session(
+                session=labelled, simulated_labels=None,
+                mode=declaration.MODE_NATIVE)
+    # portable custody keeps its own reader, and a portable MODE session cannot claim
+    # native custody: the two sides of the same fact must agree
+    assert declaration.custody_from_session(
+        session={"custody_class": declaration.CUSTODY_SIMULATED},
+        simulated_labels=None, mode=declaration.MODE_PORTABLE) == \
+        declaration.CUSTODY_SIMULATED
+    # (a session with no custody field at all is simply unmeasured, and says so)
+    with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+        declaration.custody_from_session(
+            session=dict(session), simulated_labels=None,
+            mode=declaration.MODE_PORTABLE)
+    assert excinfo.value.code == declaration.REFUSAL_DECLARATION
+    assert "custody_unmeasured" in excinfo.value.detail
+
+
+def test_f02_either_simulation_label_field_blocks_a_native_declaration(native_host):
+    """F02: BOTH label spellings are read; neither can silently bypass classification."""
+    clean = _absolute_production_session(native_host)
+    assert declaration._simulation_labels(clean) == {}
+    # the producer's spelling
+    labelled_a = dict(clean, simulated_labels={"created_suspended": "SIM"})
+    # the other spelling used elsewhere in the tree
+    labelled_b = dict(clean, simulated_session_observations={
+        "created_suspended": "SIM"})
+    for labelled in (labelled_a, labelled_b):
+        assert declaration._simulation_labels(labelled)
+        with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+            declaration.native_custody_measurement(session=labelled)
+        assert excinfo.value.code == "native_custody_labelled_simulated"
+    # the observation taxonomy classifies from either spelling
+    for labelled in (labelled_a, labelled_b):
+        observations = native.native_observations_from_session(
+            session=labelled, containment={})
+        assert observations["observation_classes"]["created_suspended"] == \
+            native.SIMULATED_SUBSTITUTE
+    # a native execution declaration refuses a labelled session outright
+    with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+        declaration.build_declaration(
+            authority_domain=declaration.AUTHORITY_TEST_ONLY,
+            artifact_origin=declaration.ORIGIN_SYNTHETIC,
+            execution_mode=declaration.MODE_NATIVE,
+            measured_custody=declaration.CUSTODY_NATIVE,
+            staged_program="a/b.py", staged_program_sha256="a" * 64,
+            report_bytes=b"{}", simulated_observations={"created_suspended": "SIM"})
+    assert excinfo.value.code == declaration.REFUSAL_SIMULATION
+    # ... and the portable leg's own label helper refuses it too
+    from term1_ai_worker import empirical_connected as connected
+
+    with pytest.raises(declaration.DeclarationRefusal):
+        connected._simulation_labels(session=labelled_a,
+                                     execution_mode=declaration.MODE_NATIVE)
+
+
+def test_f03_a_failed_mandatory_declaration_burns_instead_of_committing(
+        native_host, simulated_kernel, tmp_path, monkeypatch):
+    """F03: the EXACT owner failure -- a declaration that cannot be built.
+
+    On the real host the protected session executed and then the declaration refused.
+    V13-R2 took the terminal decision in ``finally`` and built the declaration AFTERWARDS,
+    so the ledger recorded ``COMMITTED`` for an attempt whose declared result never
+    existed. Now the declaration is built inside the completion site: the same failure
+    BURNS, names the phase it reached, and separates the three facts.
+
+    The refusal here is the PRODUCTION one -- ``native_custody_measurement``, unpatched --
+    applied to the owner's actual session shape (a session with no custody measurement),
+    so this test cannot pass by monkeypatching the subject into refusing.
+    """
+    from term1_ai_worker import empirical_ledger as ledger
+
+    owner_session = {"status": "PASS", "report_kind": "caller_staged_program"}
+    with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+        declaration.native_custody_measurement(session=owner_session)
+    assert excinfo.value.code == "native_custody_blocks_absent"
+
+    # the orchestrator's own session view, replaced by the session that DOES fail: one
+    # the accepted producer could return for a leg that measured no custody
+    real_measurement = declaration.native_custody_measurement
+
+    def measured_or_refused(*, session, **kwargs):
+        return real_measurement(session=owner_session)
+
+    monkeypatch.setattr(runner, "_measured_custody", measured_or_refused)
+    root = tmp_path / "root"
+    # the campaign's leg REFUSES (``main`` is the boundary that turns a refusal into the
+    # F04 report) -- and the refusal carries the decision it produced
+    with pytest.raises(declaration.DeclarationRefusal) as excinfo:
+        campaign.run_campaign(root=root, mode="native",
+                              context=native_host.context())
+    completion = dict(getattr(excinfo.value, "completion", {}) or {})
+    assert completion, "a refusal must carry the terminal decision it produced"
+    # the ONE terminal decision is BURNED, with the three facts separated
+    assert completion["decision"] == ledger.BURNED
+    assert completion["executor_ran"] is True          # the worker really ran
+    assert completion["evidence_validated"] is False   # its evidence did not validate
+    assert completion["reason"] == (
+        "mandatory_evidence_invalid:custody_declared,execution_declaration_built")
+    # the phase named is the LAST one actually reached: the identity verified, the
+    # custody measurement refused
+    assert completion["phase"] == "report_identity_verified"
+    assert completion["campaign_accepted"] is False
+    # the durable ledger holds exactly that, once, and the authorization is consumed
+    ledger_entry = ledger.CompletionLedger(root / "state").entries()
+    assert len(ledger_entry) == 1
+    recorded = next(iter(ledger_entry.values()))
+    assert recorded["decision"] == ledger.BURNED
+    assert recorded["executor_ran"] is True
+    assert recorded["evidence_validated"] is False
+    # the F04 report states the same disposition, and still refuses to look like success
+    report = campaign._failure_report(error=excinfo.value, mode="native", root=root)
+    disposition = report["terminal_authorization_disposition"]
+    assert disposition["state"] == ledger.BURNED
+    assert disposition["source"] in ("durable_ledger", "completion_site_in_process")
+    assert report["worker_execution_observed"] is True
+    assert report["mandatory_evidence_validated"] is False
+    assert report["status"] == "REFUSED"
+    assert report["claim"] == "NOT_A_CLAIM"
+    assert report["evidence_decisive"] is False
+
+
+def test_f03_the_ledger_separates_the_four_claims(native_host, simulated_kernel, tmp_path):
+    """F03: executor ran / evidence validated / disposition / campaign acceptance."""
+    from term1_ai_worker import empirical_ledger as ledger
+
+    report = campaign.run_campaign(root=tmp_path / "root", mode="native",
+                                   context=native_host.context())
+    # a successful campaign: the two authorization facts are positively true ...
+    assert report["terminal_state"]["ledger_decision"] == ledger.COMMITTED
+    assert report["completion"]["executor_ran"] is True
+    assert report["completion"]["evidence_validated"] is True
+    # ... and ``campaign_accepted`` is a SEPARATE fact, written by whoever accepts a
+    # campaign -- never by the completion point, which cannot know it
+    assert report["completion"]["campaign_accepted"] is False
+    assert report["fully_passed"] is True
+    # the mandatory evidence phases are part of the published sequence
+    for phase in ledger.MANDATORY_EVIDENCE_PHASES:
+        assert phase in ledger.PHASES
+        assert ledger.PHASES.index(phase) > ledger.PHASES.index("record_built")
+    # a site that reaches only record_built cannot commit, whatever it is told
+    site = ledger.CompletionSite(
+        state=type("S", (), {"complete": lambda self, **kwargs: None, "reserved": tuple,
+                             "consumed": tuple})(),
+        authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91", high_water_seq=1,
+        state_dir=tmp_path / "ledger", now_utc="2026-12-02T00:00:00Z")
+    for phase in ledger.PHASES[1:-3]:
+        site.reached_phase(phase)
+    finished = site.finish(executed=True)
+    assert finished["decision"] == ledger.BURNED
+    assert finished["evidence_validated"] is False
+    assert finished["reason"].startswith("mandatory_evidence_invalid:")
+
+
+def test_f04_an_unhandled_failure_leaves_a_bounded_refusal_report(
+        native_host, simulated_kernel, owner_typed_password, tmp_path, monkeypatch,
+        capsys):
+    """F04: the owner's crash produced NO report. It now produces a REFUSAL report."""
+    secret = "owner-typed-secret"
+
+    def explode(**kwargs):
+        raise RuntimeError(f"internal failure while holding {secret}")
+
+    monkeypatch.setattr(campaign, "run_campaign", explode)
+
+    def run(report_path):
+        return campaign.main([
+            "--mode", "native",
+            "--worker-account", WORKER_ACCOUNT,
+            "--custodian", CUSTODIAN_ACCOUNT,
+            "--worker-python", str(native_host.python_exe),
+            "--workspace", str(native_host.workspace),
+            "--root", str(tmp_path / "root"), "--report", str(report_path)])
+
+    assert run(tmp_path / "failed.json") == 1     # a refusal is never exit 0
+    written_path = tmp_path / "failed.json"
+    assert written_path.is_file()
+    written = json.loads(written_path.read_text())
+    printed = json.loads(capsys.readouterr().out)
+    # the file and the console carry the SAME refusal, field for field
+    assert printed == written
+    for report in (printed, written):
+        assert report["status"] == "REFUSED"
+        assert report["claim"] == "NOT_A_CLAIM"
+        assert report["evidence_decisive"] is False
+        assert report["traceback_published"] is False
+        assert report["mandatory_evidence_validated"] is False
+        assert report["failure_phase"] in campaign.FAILURE_PHASES
+        assert report["refusal"]["exception"] == "RuntimeError"
+        assert set(report["terminal_authorization_disposition"]) >= {"state", "source"}
+        assert report["atomicity"] == "NOT_CLAIMED"
+        assert report["governance"]["MERGE"] == "HOLD"
+        text = json.dumps(report)
+        assert secret not in text
+        for forbidden in campaign.FORBIDDEN_REPORT_FIELDS:
+            assert forbidden not in text, forbidden
+
+
+def test_f04_the_refusal_report_reads_the_real_terminal_disposition(
+        native_host, simulated_kernel, tmp_path):
+    """F04: the disposition is read from the durable ledger, never assumed."""
+    from term1_ai_worker import empirical_ledger as ledger
+
+    # nothing was ever reserved: the report says so, and says it is not a claim
+    report = campaign._failure_report(error=ValueError("boom"), mode="native",
+                                      root=tmp_path / "nothing_here")
+    assert report["terminal_authorization_disposition"]["state"] == "UNKNOWN"
+    assert report["status"] == "REFUSED"
+
+    # a real ledger holding a BURNED decision is read back as BURNED, with the facts
+    # the completion point recorded -- and the report still refuses to call it success
+    state_dir = tmp_path / "root" / "state"
+    journal = ledger.CompletionLedger(state_dir)
+    journal.record_once(authorization_id="3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+                        decision=ledger.BURNED, phase="record_built",
+                        executed=False, reason="mandatory_evidence_invalid:x",
+                        now_utc="2026-12-02T00:00:00Z", high_water_seq=0,
+                        executor_ran=True, evidence_validated=False)
+    report = campaign._failure_report(error=ValueError("boom"), mode="native",
+                                      root=tmp_path / "root")
+    disposition = report["terminal_authorization_disposition"]
+    assert disposition["state"] == ledger.BURNED
+    assert disposition["executor_ran"] is True
+    assert disposition["evidence_validated"] is False
+    assert disposition["source"] == "durable_ledger"
+    assert report["worker_execution_observed"] is True
+    assert report["mandatory_evidence_validated"] is False
+    assert report["status"] == "REFUSED"
+    assert report["evidence_decisive"] is False
+
+
+def test_f02_every_session_field_the_consumers_read_is_a_producer_field(native_host):
+    """F02: a direct producer-consumer contract matrix, checked against the producer.
+
+    The consumer's reads are enumerated from the SOURCE (``ast``), so a new read of a
+    field the producer never publishes fails this test instead of the owner's run.
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    producer_source = (
+        Path("term1_ai_worker/windows_protected_staging.py").read_text(encoding="utf-8"))
+    tree = ast.parse(producer_source)
+    published: set[str] = set()
+    for node in ast.walk(tree):
+        # the caller-staged-program return is the one with ``report_kind``
+        if isinstance(node, ast.Dict):
+            keys = {key.value for key in node.keys
+                    if isinstance(key, ast.Constant) and isinstance(key.value, str)}
+            if "report_kind" in keys:
+                published |= keys
+    assert published, "the producer's caller-program return was not found"
+    assert {"stage_protection", "resource_and_cleanup", "report_transport",
+            "post_worker_custodian_verification", "worker_execution"} <= published
+    assert "custody_class" not in published
+
+    consumers = {
+        "term1_ai_worker/empirical_declaration.py": None,
+        "term1_ai_worker/empirical_runner.py": None,
+        "term1_ai_worker/a2_seam_native_runner.py": None,
+        "term1_ai_worker/empirical_connected.py": None,
+    }
+    read: set[str] = set()
+    for name in consumers:
+        module_tree = ast.parse(Path(name).read_text(encoding="utf-8"))
+        for node in ast.walk(module_tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get" and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)):
+                target = node.func.value
+                if isinstance(target, ast.Name) and "session" in target.id:
+                    read.add(node.args[0].value)
+    # the reads are a subset of what the producer publishes ...
+    unknown = sorted(read - published)
+    # ``simulated_labels`` is the PORTABLE leg's own field, added by its producer; the
+    # native path reaches ``custody_class`` only through the refusal diagnostic below.
+    allowed_extra = {"simulated_labels", "custody_class"}
+    assert set(unknown) <= allowed_extra, unknown
+    # ... and the two extras are named as what they are
+    from term1_ai_worker import empirical_connected as connected
+    assert "custody_class" in inspect.getsource(declaration.custody_from_session)
+    assert "simulated_labels" in inspect.getsource(connected._session_from_real_bytes)
+
+
+def test_f04_the_owner_account_specification_and_unicode_computer_name():
+    """F04/R4: `.\\user` must work, and a Unicode computer name must not be renamed away.
+
+    The owner's host is named in non-ASCII characters. The account spec is
+    ``DOMAIN\\user``, so the DOMAIN half is the computer name; requiring ASCII there
+    forced either a machine rename (not authorised) or `.\\user`, which the V13-R2
+    ladder refused.
+    """
+    from term1_ai_worker import empirical_native_context as context
+    from term1_ai_worker import windows_stage_security as stage_security
+
+    split = stage_security.split_windows_account_spec
+    assert split(".\\cai-a1-stage-worker") == (".", "cai-a1-stage-worker")
+    # a Unicode computer name is accepted as the DOMAIN half -- no machine rename
+    assert split("\u03a9MACHINE-\u00dc\\cai-a1-stage-worker") == (
+        "\u03a9MACHINE-\u00dc", "cai-a1-stage-worker")
+    # the accepted context reports the account facts inside its readiness stages
+    assert context.READINESS_STAGES == ("structural", "runtime", "credential")
+    # the ACCOUNT half stays ASCII, and the accepted guards are unchanged
+    with pytest.raises(stage_security.ProtectedStagingError) as excinfo:
+        split(".\\cai-backend")
+    assert excinfo.value.code == "reserved_c2_account_prohibited"
+    with pytest.raises(stage_security.ProtectedStagingError) as excinfo:
+        split(".\\Administrator")
+    assert excinfo.value.code == "disallowed_builtin_worker_account"
+    with pytest.raises(stage_security.ProtectedStagingError):
+        split("a/b\\c")

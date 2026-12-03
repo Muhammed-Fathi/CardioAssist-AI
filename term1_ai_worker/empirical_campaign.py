@@ -257,15 +257,43 @@ def _execute_native_leg(*, route: Any, state: Any, work: Path,
     # R01: the accepted pair and the credential come from the owner's validated context
     # and from nowhere else -- there is no global, no environment variable and no
     # default that could supply a session the owner did not authorize.
-    return runner.run_native_empirical_verification(
-        route=route, state=state, workdir=work, custody=runner.CUSTODY_NATIVE,
-        test_only=True, pair=context.pair,
-        password_buffer=context.password_buffer)
+    try:
+        return runner.run_native_empirical_verification(
+            route=route, state=state, workdir=work, custody=runner.CUSTODY_NATIVE,
+            test_only=True, pair=context.pair,
+            password_buffer=context.password_buffer)
+    except BaseException as error:
+        # V13-R3/F03: the orchestrator takes ONE terminal decision and, if a later step
+        # refuses, attaches that decision to the error. A refusal must never erase the
+        # disposition it produced -- the caller reports the BURN, not a blank.
+        completion = getattr(error, "completion", None)
+        if isinstance(completion, dict) and completion:
+            global LAST_COMPLETION
+
+            LAST_COMPLETION = dict(completion)
+        raise
 
 
 # --------------------------------------------------------------------------- #
 # the campaign
 # --------------------------------------------------------------------------- #
+
+#: F04 — the phase the campaign has reached, so a failure report names it. It is a
+#: plain module value rather than a return value because the failure path may be an
+#: exception raised several modules deep; the report reads what actually ran.
+FAILURE_CONTEXT: dict[str, str] = {"phase": "not_started"}
+
+#: F03 — the terminal decision the run produced, when it produced one, so a refusal
+#: report can state it. Written ONLY from a completion decision the orchestrator actually
+#: took; never synthesised, never inferred from the mode or from an exit code.
+LAST_COMPLETION: dict = {}
+
+
+def _phase(name: str) -> None:
+    """Record how far the campaign got. Bounded: only the names below are accepted."""
+    if name in FAILURE_PHASES:
+        FAILURE_CONTEXT["phase"] = name
+
 
 def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
                  context: Any = None) -> dict:
@@ -278,6 +306,10 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
     """
     if mode not in MODES:
         raise CampaignRefusal("campaign_mode_unknown", str(mode))
+    # F03/F04: the failure context is per-RUN state, reset here so a refusal can never
+    # report a decision that belonged to an earlier campaign in the same process
+    FAILURE_CONTEXT["phase"] = "prerequisite_check"
+    LAST_COMPLETION.clear()
 
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_connected as connected
@@ -287,6 +319,7 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
     from term1_ai_worker import empirical_verification as verification
 
     os.environ.setdefault("CARDIOASSIST_A2_ENGINEERING_HARNESS", "1")
+    _phase("prerequisite_check")
     if mode == MODE_PORTABLE and context is not None:
         raise CampaignRefusal("campaign_portable_refuses_native_context")
 
@@ -336,6 +369,9 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
     host_native = host_can_run_native()
 
     controls: list[Control] = []
+    # F04: from here on the campaign is RUNNING, so a failure anywhere below is
+    # reported as a campaign failure rather than a prerequisite failure
+    _phase("campaign_run")
     route = verification.build_fabricated_route(base / "route")
     state = _campaign_state(base)
 
@@ -1181,6 +1217,8 @@ def main(argv: list[str] | None = None) -> int:
     from term1_ai_worker import empirical_native_context as native_context
 
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    FAILURE_CONTEXT["phase"] = "not_started"
+    LAST_COMPLETION.clear()
 
     # ---- R01: the credential may never arrive through argv or the environment ---- #
     offending = native_context.password_on_command_line(raw_argv)
@@ -1287,6 +1325,26 @@ def main(argv: list[str] | None = None) -> int:
                           "detail": refusal.detail,
                           "mode": args.mode}, sort_keys=True))
         return 2
+    except BaseException as error:                      # noqa: BLE001 - normalized
+        # V13-R3/F04: the owner's real native run exited on an unhandled traceback with
+        # NO sanitized report, so the failure left the operator nothing to send. A
+        # bounded refusal report is written instead -- and it is written as a REFUSAL,
+        # never as evidence: it cannot be mistaken for a successful result because
+        # ``status`` is REFUSED and ``claim`` is NOT_A_CLAIM.
+        refusal = _failure_report(error=error, mode=args.mode, root=args.root)
+        text = json.dumps(refusal, indent=2, sort_keys=True, default=str)
+        if args.report is not None:
+            try:
+                args.report.parent.mkdir(parents=True, exist_ok=True)
+                args.report.write_text(text + "\n", encoding="utf-8")
+            except OSError as write_error:              # pragma: no cover - io failure
+                refusal["report_write"] = {"written": False,
+                                           "code": type(write_error).__name__}
+                text = json.dumps(refusal, indent=2, sort_keys=True, default=str)
+        print(text)
+        # 1: the campaign ran (or started to) and did not pass. Never 0 -- a refusal is
+        # never a success, and never 2/3, which mean "nothing was spent".
+        return 1
     finally:
         if context is not None:
             context.release()
@@ -1300,6 +1358,141 @@ def main(argv: list[str] | None = None) -> int:
     # for was executed. ``fully_passed`` stays the stricter statement (all fifteen), so a
     # portable run exits 0 while its report still says it is not fully passed.
     return 0 if report.get("no_required_control_failed") else 1
+
+
+#: F04 — the bounded phases a failure report may name. Closed on purpose: an operator
+#: message that names the phase is useful, one that echoes an arbitrary attribute is not.
+FAILURE_PHASES = (
+    "argument_parsing", "prerequisite_check", "credential_read",
+    "context_acquisition", "campaign_run", "report_write",
+)
+
+#: F04 — the field a report may never carry, whatever happens
+FORBIDDEN_REPORT_FIELDS = ("password", "passwd", "private_key", "issuance_key",
+                           "producer_hmac_key", "password_buffer", "worker_password",
+                           "reservation_proof", "reservation_binding", "secret",
+                           "api_key", "token", "credential")
+
+
+def _sanitized_detail(error: BaseException) -> str:
+    """A bounded, path-free, secret-free description of what went wrong.
+
+    Only the exception TYPE and its refusal code/detail are reported, and the code and
+    detail are reduced to an allowlisted shape (``[A-Za-z0-9_:,.=-]``, 120 chars). A
+    traceback is never published and never written into the report: it can contain
+    absolute paths and, in some paths, the values that caused the failure.
+    """
+    import re as _re
+
+    code = str(getattr(error, "code", "") or "")
+    detail = str(getattr(error, "detail", "") or "")
+    scrub = lambda text: _re.sub(r"[^A-Za-z0-9_:,.=\[\]/-]", "?", text)[:120]
+    # the missing MODULE is named (it is a public module name, never a value) so an
+    # operator can act on the refusal instead of guessing
+    if isinstance(error, ModuleNotFoundError):
+        detail = f"missing_module:{getattr(error, 'name', '')}"
+    return json.dumps({"exception": type(error).__name__,
+                       "code": scrub(code),
+                       "detail": scrub(detail)}, sort_keys=True)
+
+
+def _failure_report(*, error: BaseException, mode: str,
+                    root: Path | None) -> dict:
+    """F04: what a failed campaign leaves behind, and what it must NOT claim.
+
+    The report distinguishes the four things V13 conflated when it crashed:
+
+    * did a worker execute? (``worker_execution_observed``)
+    * did the mandatory evidence validate? (``mandatory_evidence_validated``)
+    * what is the authorization's terminal disposition? (read from the durable ledger,
+      never assumed)
+    * is this a successful result? (``status: REFUSED``, ``claim: NOT_A_CLAIM``)
+
+    It carries no credential, no key, no path from inside the campaign root, no raw
+    protected artifact and no reservation secret. ``evidence_decisive`` is false: a
+    failure report is never evidence of a run, whatever it happens to contain.
+    """
+    from term1_ai_worker import empirical_ledger as ledger
+
+    phase = str(FAILURE_CONTEXT.get("phase") or "campaign_run")
+    if phase not in FAILURE_PHASES:
+        phase = "campaign_run"
+    disposition = {"state": "UNKNOWN", "source": "durable_ledger_not_reached"}
+    try:
+        if root is not None:
+            entries = ledger.CompletionLedger(Path(root) / "state").entries()
+            # the campaign's own authorization is the LAST decision the ledger holds
+            if entries:
+                last = list(entries.values())[-1]
+                disposition = {
+                    "state": str(last.get("decision") or "UNKNOWN"),
+                    "phase": str(last.get("phase") or ""),
+                    "phase_index": last.get("phase_index"),
+                    "executed": last.get("executed"),
+                    "executor_ran": last.get("executor_ran"),
+                    "evidence_validated": last.get("evidence_validated"),
+                    "reason": str(last.get("reason") or "")[:120],
+                    "high_water_seq": last.get("high_water_seq"),
+                    "source": "durable_ledger",
+                }
+    except Exception:                                   # noqa: BLE001 - never fatal
+        disposition = {"state": "UNREADABLE", "source": "durable_ledger"}
+
+    # the decision the FAILING call itself carried takes precedence over any module
+    # state, and then over an unreadable ledger -- but only ever a decision that was
+    # actually taken (``decision`` present), never an inferred one
+    attached = getattr(error, "completion", None)
+    carried = attached if isinstance(attached, dict) and attached else LAST_COMPLETION
+    if carried and disposition.get("state") in ("UNKNOWN", "UNREADABLE"):
+        disposition = {
+            "state": str(carried.get("decision") or "UNKNOWN"),
+            "phase": str(carried.get("phase") or ""),
+            "phase_index": carried.get("phase_index"),
+            "executed": carried.get("executed"),
+            "executor_ran": carried.get("executor_ran"),
+            "evidence_validated": carried.get("evidence_validated"),
+            "reason": str(carried.get("reason") or "")[:120],
+            "high_water_seq": carried.get("high_water_seq"),
+            "source": "completion_site_in_process",
+        }
+    report = {
+        "campaign": CAMPAIGN_ID,
+        "schema_version": CAMPAIGN_SCHEMA,
+        "status": "REFUSED",
+        "claim": "NOT_A_CLAIM",
+        "mode": str(mode),
+        "failure_phase": phase,
+        "refusal": json.loads(_sanitized_detail(error)),
+        "worker_execution_observed": bool(
+            disposition.get("executor_ran") is True),
+        "mandatory_evidence_validated": bool(
+            disposition.get("evidence_validated") is True),
+        "terminal_authorization_disposition": disposition,
+        # a refusal report is a diagnostic artifact, not evidence, and it says so
+        "evidence_decisive": False,
+        "evidence_preserved": "NOTHING_WAS_ISSUED",
+        "traceback_published": False,
+        "atomicity": "NOT_CLAIMED",
+        "governance": {
+            "REAL_A2": "NOT_RUN",
+            "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+            "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+            "HISTORICAL_ADMISSION": "CLOSED",
+            "A3": "NOT_AUTHORIZED", "B": "NOT_AUTHORIZED",
+            "C3": "NOT_ADDRESSED", "MERGE": "HOLD",
+        },
+    }
+    # the closed-field guard: a failure report may never carry a secret-shaped field
+    forbidden = [name for name in FORBIDDEN_REPORT_FIELDS
+                 if name in json.dumps(report, sort_keys=True, default=str)]
+    if forbidden:                                       # pragma: no cover - guard
+        report = {"campaign": CAMPAIGN_ID, "schema_version": CAMPAIGN_SCHEMA,
+                  "status": "REFUSED", "claim": "NOT_A_CLAIM",
+                  "failure_phase": phase,
+                  "refusal": {"exception": "RedactedRefusal",
+                              "code": "failure_report_redacted", "detail": ""},
+                  "evidence_decisive": False, "evidence_preserved": "REDACTED"}
+    return report
 
 
 def _native_arguments(args: Any) -> bool:
