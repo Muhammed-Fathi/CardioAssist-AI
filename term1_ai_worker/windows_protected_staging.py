@@ -761,10 +761,67 @@ def _stage_nested_tree(
             )
         sealed_directories.append(relative)
 
+    # F01 (root seal): the root was created custodian-only, so the worker cannot even
+    # traverse into the packaged source. It is now sealed on its HANDLE with the same
+    # accepted handle-bound DACL transition the parent stage directory uses -- after
+    # population, never before -- and its identity is proven unchanged across it.
+    root_seal_handle, root_pre_seal_ident = open_pinned_readonly_handle(
+        tree_root,
+        is_directory=True,
+        expected_volume_serial=vol_serial,
+        allow_write_dac=True,
+    )
+    try:
+        apply_sddl_to_handle(root_seal_handle, sealed_dir_sddl)
+        # open the read-only pin BEFORE releasing WRITE_DAC, so the FILE_SHARE_READ
+        # lock on the root is continuous across the transition
+        sealed_root_handle, sealed_root_ident = open_pinned_readonly_handle(
+            tree_root, is_directory=True, expected_volume_serial=vol_serial
+        )
+        pinned_handles.append(sealed_root_handle)
+    finally:
+        close_win32_handle(root_seal_handle)
+    if not (
+        root_pre_seal_ident.file_id_tuple
+        == root_ident.file_id_tuple
+        == sealed_root_ident.file_id_tuple
+    ):
+        raise ProtectedStagingError(
+            "staged_tree_root_identity_changed",
+            "The packaged-source root identity changed while it was sealed.",
+        )
+    sealed_root_sd = inspect_handle_security_descriptor(sealed_root_handle)
+    sealed_root_policy = evaluate_stage_handle_dacl_policy(
+        sealed_root_sd,
+        custodian_sid=custodian_sid,
+        worker_sid=worker_sid,
+        is_directory=True,
+        allow_worker_read=True,
+    )
+    if not sealed_root_policy.ok:
+        raise ProtectedStagingError(
+            sealed_root_policy.code or "staged_tree_root_dacl_invalid",
+            sealed_root_policy.detail,
+        )
+    # the worker's ACTUAL effective access on the sealed root: read/traverse only
+    sealed_root_access = check_effective_access_with_token(
+        sealed_root_sd.self_relative_sd, worker_primary_token_handle,
+        is_directory=True,
+    )
+    if not sealed_root_access.ok:
+        raise ProtectedStagingError(
+            "staged_tree_root_access_check_failed", sealed_root_access.detail
+        )
+
     return {
         "directories": sealed_directories,
         "root_file_id_tuple": list(root_ident.file_id_tuple),
         "root_volume_serial": int(root_ident.volume_serial),
+        # F01: the root's creation policy and its final policy are DIFFERENT and each
+        # was verified on a handle bound to the root object itself
+        "root_created_custodian_only": True,
+        "root_sealed_read_only_verified": True,
+        "root_worker_access_read_only_verified": True,
         "directory_identities": {
             relative: list(identity)
             for relative, identity in directory_identities.items()},

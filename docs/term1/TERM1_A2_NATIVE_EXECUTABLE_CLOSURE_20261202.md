@@ -742,3 +742,117 @@ A3/B activation, no merge. Governance is unchanged:
 `HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`,
 `A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
 `SERVING_ELIGIBILITY=RESEARCH_ONLY`.
+
+---
+
+# Addendum IV — minimal root DACL closure
+
+Central's review of `6ce4141` found one remaining deterministic F01 defect, in the root
+lifecycle only. F02 and F03 are retained exactly as published. Nothing else changed.
+
+## The defect
+
+`_stage_nested_tree` created the tree root custodian-only, pinned it, and verified
+`allow_worker_read=False` — and then never sealed it. The accepted
+`evaluate_stage_handle_dacl_policy` requires the worker to hold real `FILE_LIST_DIRECTORY`
+and `FILE_TRAVERSE` on any directory checked with `allow_worker_read=True`, and
+`_verify_nested_tree_after_worker` checks the root exactly that way. The root therefore
+failed its own required post-worker policy, and the previous focused test wrongly asserted
+that the root's *final* DACL stays custodian-only.
+
+## The correction (one lifecycle, four steps)
+
+1. **Create custodian-only** — unchanged: `create_fresh_protected_directory(tree_root,
+   custodian_only_dir_sddl)`, pinned immediately on the established volume serial, and
+   `allow_worker_read=False` proven on that handle.
+2. **Retain identity and continuous handle protection** — the creation handle stays pinned
+   in `pinned_handles` for the whole session, so the object the stage was built on is the
+   object the worker ran against.
+3. **Seal the root after population, on its handle** — the *same* accepted handle-bound
+   transition the parent stage directory uses: open the root with `allow_write_dac=True`,
+   `apply_sddl_to_handle(root_seal_handle, sealed_dir_sddl)`, and open the read-only pin
+   *before* releasing the `WRITE_DAC` handle so the `FILE_SHARE_READ` lock is continuous
+   across the transition.
+4. **Verify the sealed root** — identity equal across the seal
+   (`staged_tree_root_identity_changed`), the accepted policy with `allow_worker_read=True`
+   (`staged_tree_root_dacl_invalid` on the policy's own code), and the worker's actual
+   effective access (`staged_tree_root_access_check_failed`). Post-worker root identity and
+   DACL verification are unchanged and still run.
+
+The stage record now carries `root_created_custodian_only`,
+`root_sealed_read_only_verified` and `root_worker_access_read_only_verified` next to
+`root_file_id_tuple`, `root_volume_serial` and `directory_identities`.
+
+No ACL or volume check was relaxed: the root is now checked against *both* policies, each
+on a handle bound to the root object. No layer was added — the seal is the accepted
+`apply_sddl_to_handle` on the accepted `open_pinned_readonly_handle(..., allow_write_dac=True)`.
+
+## Focused evidence
+
+The F01/F03 harness now uses the **accepted SDDL builders verbatim**
+(`build_custodian_only_sddl`, `build_sealed_stage_directory_sddl`,
+`build_sealed_stage_file_sddl`) with realistic SIDs, and its NTFS boundary double returns a
+handle-bound descriptor built from whatever DACL the lifecycle last applied to that object.
+The **real** `evaluate_stage_handle_dacl_policy` and
+`evaluate_effective_worker_mask` decide every question; only the kernel `AccessCheck` is
+stood in for, evaluated against the descriptor's actual DACL. The two policies are proven
+separately:
+
+* creation descriptor → `allow_worker_read=False` **passes**; the same descriptor with
+  `allow_worker_read=True` **fails** (`worker_missing_required_read_bits`);
+* sealed descriptor → `allow_worker_read=True` **passes**, the worker's mask really carries
+  `FILE_LIST_DIRECTORY | FILE_TRAVERSE`, `evaluate_effective_worker_mask` passes, and the
+  same descriptor can never satisfy the creation policy.
+
+A separate test pins the seal itself: a root whose identity changes *only after its own
+seal* is refused at the seal (`staged_tree_root_identity_changed`, "while it was sealed"),
+and a worker that cannot actually traverse the sealed root is refused with
+`staged_tree_root_access_check_failed`.
+
+| lane | result |
+|---|---|
+| `test_term1_a2_native_runner_interface.py` (`-W error`) | **66 passed** |
+| accepted staging suite (`-W error`) | **146 passed, 5 skipped** |
+
+Four mutations of this correction were re-introduced and all four were caught:
+
+| mutation | caught by |
+|---|---|
+| root never sealed | 4 failed |
+| root "sealed" with the custodian-only DACL | 4 failed |
+| sealed-root worker AccessCheck dropped | 1 failed |
+| root identity across the seal unchecked | 1 failed |
+
+pyflakes: only the six pre-existing findings, none introduced here.
+
+## Native verification command (unchanged)
+
+```
+py -3.12 -m term1_ai_worker.a2_seam_native_runner ^
+  --workspace D:\cai_ws --custodian DOMAIN\cust --worker-account DOMAIN\wk ^
+  --python C:\Python3129\python.exe
+```
+
+Preflight unchanged: `C:\Python3129\python.exe --version` = exactly `3.12.9`; NTFS
+workspace outside the repository and `%USERPROFILE%`, with custodian-only `worker_io` and
+`scratch`; distinct, real custodian/worker accounts (worker non-admin, non-SYSTEM, no
+dangerous privileges, not a reserved C2 account); worker password at the prompt only. Exit
+`0` = fabricated run completed; `2` = `windows_required`; `3` = bounded refusal code. On a
+non-Windows host the run is `OFF_PIN_TECHNICAL_ONLY`.
+
+## Remaining blockers
+
+**No deterministic implementation blocker remains in code.** The root now completes the
+full accepted lifecycle, and each step of it is pinned by a test that fails when removed.
+What remains is Windows-only execution evidence, not a known defect: the native legs are
+still unexecuted on this host (3.11.2), so no pinned-runtime result is claimed, and the real
+`apply_sddl_to_handle`/`AccessCheck` behaviour on NTFS nested directories — including this
+root seal — is only exercised natively. Every such path fails closed with a bounded code.
+
+No A2 execution, no genuine artifact access, no authority provisioning, no historical
+admission reopening, no model/dataset/backend/database change, no A3/B activation, no merge.
+Governance unchanged: `HISTORICAL_ADMISSION=CLOSED`, `HISTORICAL_PROVENANCE=UNRESOLVED`,
+`MARKER_PROVENANCE=UNRESOLVED`, `HISTORICAL_PRODUCER_VERSIONS=UNPROVEN`,
+`HISTORICAL_REPRODUCIBILITY=UNPROVEN`, `LEGACY_EVIDENCE_ISSUANCE=CLOSED`, `A2=NOT_RUN`,
+`A3=B=NOT_AUTHORIZED`, `CLINICAL_USE_AUTHORIZED=False`,
+`SERVING_ELIGIBILITY=RESEARCH_ONLY`.

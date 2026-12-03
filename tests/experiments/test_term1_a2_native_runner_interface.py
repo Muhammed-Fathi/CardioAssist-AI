@@ -31,6 +31,18 @@ from term1_ai_worker import a2_seam_native_runner as runner
 from term1_ai_worker import a2_seam_trust as trust
 from term1_ai_worker import a2_seam_worker as worker
 from term1_ai_worker import synthetic_ipc_harness as harness
+from term1_ai_worker.windows_stage_security import (
+    FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA,
+    FILE_TRAVERSE,
+    GENERIC_ALL_ACCESS,
+    SID_BUILTIN_ADMINS,
+    SID_LOCAL_SYSTEM,
+    build_custodian_only_sddl,
+    build_sealed_stage_directory_sddl,
+    build_sealed_stage_file_sddl,
+)
 
 NATIVE_WINDOWS_EXECUTED = False
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1859,7 +1871,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
 
     result = staging._verify_nested_tree_after_worker(
         staged_tree=staged_tree, fixture_files=fixtures,
-        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
         vol_serial=0xCAFE1234)
     assert result["recursive_inventory_verified"] is True
     assert result["file_count_verified"] == 3
@@ -1871,7 +1883,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
     (root / "pkg" / "injected.py").unlink()
@@ -1881,7 +1893,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
     (root / "pkg" / "a.py").write_bytes(b"alpha")
@@ -1891,7 +1903,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=0xCAFE1234)
     assert excinfo.value.code in ("staged_tree_bytes_modified",
                                   "staged_tree_file_identity_or_link_changed")
@@ -1906,7 +1918,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=0xCAFE1234)
     assert excinfo.value.code in ("staged_tree_reparse_after_worker",
                                   "staged_tree_inventory_changed")
@@ -1918,7 +1930,7 @@ def test_t01_the_post_worker_tree_verification_refuses_every_deviation(tmp_path,
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged_tree, fixture_files=fixtures,
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=0xCAFE1234)
     assert excinfo.value.code == "staged_tree_inventory_changed"
 
@@ -2619,6 +2631,16 @@ class _TreeStageBoundary:
         self.next_handle = 500
         self.refuse_mkdir_for: set[str] = set()
         self.identity_override: dict[str, tuple[int, int, int]] = {}
+        # ordered evidence: what the accepted lifecycle actually did, and when
+        self.events: list[tuple[str, str]] = []
+        self.creation_sddl: dict[str, str] = {}
+        self.latest_descriptor = None
+        self.latest_descriptor_path: str | None = None
+        # identity that changes only once the path has been SEALED, so a seal-time
+        # identity comparison is the only thing that can catch it
+        self.identity_after_seal: dict[str, tuple[int, int, int]] = {}
+        # a path whose worker AccessCheck is forced to fail
+        self.refuse_access_for: str | None = None
         from term1_ai_worker.windows_stage_security import HandleFileIdentity
         self._ident_cls = HandleFileIdentity
 
@@ -2626,6 +2648,9 @@ class _TreeStageBoundary:
     def identity(self, path, is_directory):
         stat = path.lstat()
         override = self.identity_override.get(str(path))
+        if (override is None and str(path) in self.identity_after_seal
+                and ("seal", str(path)) in self.events):
+            override = self.identity_after_seal[str(path)]
         return self._ident_cls(
             attributes=0x10 if is_directory else 0x01,
             volume_serial=self.volume_serial if override is None else override[0],
@@ -2648,6 +2673,8 @@ class _TreeStageBoundary:
         # NON-recursive, exactly like CreateDirectoryW
         target.mkdir(parents=False, exist_ok=False)
         self.created.append(str(target))
+        self.events.append(("create", str(target)))
+        self.creation_sddl[str(target)] = sddl
         self.sddl_by_path[str(target)] = sddl
 
     def write_exclusive_protected_file(self, path, content, *, creation_sddl,
@@ -2657,6 +2684,7 @@ class _TreeStageBoundary:
         assert expected_volume_serial == self.volume_serial, \
             "the established volume serial must reach every write"
         target.write_bytes(content)
+        self.events.append(("write", str(target)))
         self.sddl_by_path[str(target)] = sealed_sddl
         return self.identity(target, False)
 
@@ -2684,29 +2712,23 @@ class _TreeStageBoundary:
             self.handles.pop(handle, None)
 
     def inspect_handle_security_descriptor(self, handle):
-        return _OkDescriptor()
+        # the REAL handle-bound descriptor of the object this handle is open on: the
+        # DACL state is whatever the accepted lifecycle last applied to that path, so
+        # the accepted policy (not a stub) decides whether it passes
+        path, is_directory = self.handles[handle]
+        self.latest_descriptor = _tree_descriptor(
+            self.sddl_by_path[path], is_directory)
+        self.latest_descriptor_path = path
+        return self.latest_descriptor
 
     def apply_sddl_to_handle(self, handle, sddl):
         path, _ = self.handles[handle]
+        self.events.append(("seal", path))
         self.sddl_by_path[path] = sddl
 
     def read_all_bytes_from_pinned_handle(self, handle):
         path, _ = self.handles[handle]
         return Path(path).read_bytes()
-
-    def check_effective_access_with_token(self, raw_sd, token, *, is_directory):
-        from term1_ai_worker.windows_stage_security import (
-            EffectiveAccessCheckResult,
-        )
-        from term1_ai_worker.windows_stage_security import (
-            WORKER_ALLOWED_DIR_MASK,
-            WORKER_ALLOWED_FILE_MASK,
-        )
-        return EffectiveAccessCheckResult(
-            ok=True,
-            granted_mask=(WORKER_ALLOWED_DIR_MASK if is_directory
-                          else WORKER_ALLOWED_FILE_MASK),
-            denied_rights_verified=("all_forbidden_bits",))
 
     def install(self, monkeypatch, staging):
         for name in ("create_fresh_protected_directory",
@@ -2715,9 +2737,75 @@ class _TreeStageBoundary:
                      "close_win32_handle",
                      "inspect_handle_security_descriptor",
                      "apply_sddl_to_handle",
-                     "read_all_bytes_from_pinned_handle",
-                     "check_effective_access_with_token"):
+                     "read_all_bytes_from_pinned_handle"):
             monkeypatch.setattr(staging, name, getattr(self, name))
+
+
+# realistic SIDs: the accepted SDDL builders validate them
+TREE_CUSTODIAN_SID = "S-1-5-21-100000001-200000002-300000003-1001"
+TREE_WORKER_SID = "S-1-5-21-100000001-200000002-300000003-1002"
+
+# the ACCEPTED SDDL builders, used verbatim -- these are the very DACLs the accepted
+# staging session applies to stage_parent/stage_dir and to every staged file
+_CUSTODIAN_ONLY_TREE_DIR_SDDL = build_custodian_only_sddl(
+    TREE_CUSTODIAN_SID, inherit_children=True)
+_SEALED_TREE_DIR_SDDL = build_sealed_stage_directory_sddl(
+    TREE_CUSTODIAN_SID, TREE_WORKER_SID)
+_SEALED_TREE_FILE_SDDL = build_sealed_stage_file_sddl(
+    TREE_CUSTODIAN_SID, TREE_WORKER_SID)
+
+# SDDL principal abbreviations -> the SIDs the accepted builders mean
+_SDDL_SID_ALIASES = {"SY": SID_LOCAL_SYSTEM, "BA": SID_BUILTIN_ADMINS,
+                     "WD": "S-1-5-32-545"}
+
+# SDDL access rights -> Win32 access mask, for exactly the rights these DACLs use
+_SDDL_RIGHT_MASKS = {
+    "FA": GENERIC_ALL_ACCESS,
+    "FRFX": FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+    "FR": FILE_READ_DATA | FILE_READ_ATTRIBUTES,
+}
+
+
+def _dacl_aces_from_sddl(sddl):
+    """Parse the (A;;rights;;;sid) ACEs of an SDDL DACL into real ACE records."""
+    from ai.filesystem_security import (
+        ACCESS_ALLOWED_ACE_TYPE,
+        INHERIT_ONLY_ACE_FLAG,
+        ParsedWindowsAce,
+    )
+    aces = []
+    for flags, rights, sid in re.findall(
+            r"\(A;([A-Z]*);([A-Z]+);;;([^)]+)\)", sddl):
+        aces.append(ParsedWindowsAce(
+            ACCESS_ALLOWED_ACE_TYPE,
+            INHERIT_ONLY_ACE_FLAG if "IO" in flags else 0,
+            _SDDL_RIGHT_MASKS[rights], _SDDL_SID_ALIASES.get(sid, sid)))
+    return tuple(aces)
+
+
+def _tree_descriptor(sddl, is_directory):
+    """A handle-bound descriptor whose DACL is exactly the SDDL the stage applied."""
+    from ai.filesystem_security import build_windows_acl_bytes
+    aces = _dacl_aces_from_sddl(sddl)
+    return SimpleNamespace(
+        owner_sid=TREE_CUSTODIAN_SID, dacl_present=True, dacl_is_null=False,
+        dacl_protected=sddl.startswith("D:PAI"), aces=aces,
+        self_relative_sd=build_windows_acl_bytes(aces))
+
+
+def _granted_mask(descriptor, *, worker_sid, is_directory):
+    """The worker's allowed mask per the descriptor's real DACL."""
+    mask = 0
+    for ace in descriptor.aces:
+        if ace.sid == worker_sid:
+            mask |= ace.access_mask
+    return mask
+
+
+def boundary_handle_path(boundary, handle):
+    """The path a boundary handle is currently open on, or None if it was closed."""
+    entry = boundary.handles.get(handle)
+    return None if entry is None else entry[0]
 
 
 def _tree_stage_harness(monkeypatch, stage_parent, fixtures=None):
@@ -2727,22 +2815,38 @@ def _tree_stage_harness(monkeypatch, stage_parent, fixtures=None):
 
     boundary = _TreeStageBoundary()
     boundary.install(monkeypatch, staging)
+    # the REAL accepted policy decides every DACL question in this harness; only the
+    # kernel AccessCheck is stood in for, evaluated against the descriptor's actual DACL
+    def real_access_check(raw_sd, token, *, is_directory):
+        if boundary.refuse_access_for == boundary.latest_descriptor_path:
+            return security.EffectiveAccessCheckResult(
+                ok=False, granted_mask=0, denied_rights_verified=(),
+                detail="injected effective-access refusal")
+        mask = _granted_mask(boundary.latest_descriptor,
+                             worker_sid=TREE_WORKER_SID,
+                             is_directory=is_directory)
+        decision = security.evaluate_effective_worker_mask(
+            mask, is_directory=is_directory)
+        return security.EffectiveAccessCheckResult(
+            ok=decision.ok, granted_mask=mask,
+            denied_rights_verified=("all_forbidden_bits",) if decision.ok else (),
+            detail=decision.detail)
     monkeypatch.setattr(
-        staging, "evaluate_stage_handle_dacl_policy",
-        lambda *args, **kwargs: security.PolicyDecision(True))
+        staging, "check_effective_access_with_token", real_access_check)
     stage_parent.mkdir(parents=True, exist_ok=True)
     tree_root = stage_parent / staging.WORKER_STAGE_SUBDIR_NAME
     pinned: list = []
     staged = staging._stage_nested_tree(
         tree_root=tree_root,
         fixture_files=dict(TREE_FIXTURES if fixtures is None else fixtures),
-        custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
-        sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
-        custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
-        sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+        custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+        sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+        custodian_only_file_sddl=build_custodian_only_sddl(
+            TREE_CUSTODIAN_SID, inherit_children=False),
+        sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
         vol_serial=boundary.volume_serial,
-        custodian_sid="S-1-5-21-custodian",
-        worker_sid="S-1-5-21-worker",
+        custodian_sid=TREE_CUSTODIAN_SID,
+        worker_sid=TREE_WORKER_SID,
         worker_primary_token_handle=4242,
         pinned_handles=pinned,
     )
@@ -2750,15 +2854,76 @@ def _tree_stage_harness(monkeypatch, stage_parent, fixtures=None):
 
 
 def test_f01_the_root_is_created_before_any_descendant(tmp_path, monkeypatch):
-    """F01: the nested root is created FIRST, and only via the accepted lifecycle."""
+    """F01: the nested root is created FIRST, then SEALED — two distinct policies.
+
+    The root cannot stay custodian-only: the accepted
+    ``evaluate_stage_handle_dacl_policy`` requires the worker to hold real
+    FILE_LIST_DIRECTORY and FILE_TRAVERSE on any directory checked with
+    ``allow_worker_read=True``, and the post-worker verification checks the root that
+    way. So the lifecycle is create custodian-only -> populate -> seal on the handle
+    -> prove the sealed read-only policy. Both policies are proven separately, with
+    the REAL accepted policy function, on a descriptor built from the SDDL the
+    lifecycle actually applied.
+    """
+    from term1_ai_worker import windows_stage_security as security
+
     boundary, staged, tree_root, pinned = _tree_stage_harness(
         monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
 
-    # the root exists on disk and was the very first directory created
+    # ---- creation policy: custodian-only, and the root is the FIRST directory made
     assert tree_root.is_dir()
     assert boundary.created[0] == str(tree_root)
-    # and it was created custodian-only, not sealed-open, by the accepted call
-    assert boundary.sddl_by_path[str(tree_root)] == "D:PAI(A;OICI;FA;;;CT)"
+    assert boundary.creation_sddl[str(tree_root)] == _CUSTODIAN_ONLY_TREE_DIR_SDDL
+    created = _tree_descriptor(
+        boundary.creation_sddl[str(tree_root)], is_directory=True)
+    assert security.evaluate_stage_handle_dacl_policy(
+        created, custodian_sid=TREE_CUSTODIAN_SID,
+        worker_sid=TREE_WORKER_SID, is_directory=True,
+        allow_worker_read=False).ok is True
+    # ... and the SAME descriptor FAILS the sealed policy — the two are not the same
+    creation_decision = security.evaluate_stage_handle_dacl_policy(
+        created, custodian_sid=TREE_CUSTODIAN_SID,
+        worker_sid=TREE_WORKER_SID, is_directory=True,
+        allow_worker_read=True)
+    assert creation_decision.ok is False
+    assert creation_decision.code == "worker_missing_required_read_bits"
+
+    # ---- final policy: sealed on the handle, read-only for the worker
+    assert boundary.sddl_by_path[str(tree_root)] == _SEALED_TREE_DIR_SDDL
+    sealed = _tree_descriptor(_SEALED_TREE_DIR_SDDL, is_directory=True)
+    assert security.evaluate_stage_handle_dacl_policy(
+        sealed, custodian_sid=TREE_CUSTODIAN_SID,
+        worker_sid=TREE_WORKER_SID, is_directory=True,
+        allow_worker_read=True).ok is True
+    # the worker really gets list/traverse, and nothing that could mutate the tree
+    mask = _granted_mask(sealed, worker_sid=TREE_WORKER_SID, is_directory=True)
+    assert mask & (FILE_LIST_DIRECTORY | FILE_TRAVERSE) == (
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE)
+    assert security.evaluate_effective_worker_mask(
+        mask, is_directory=True).ok is True
+    # the sealed descriptor can never satisfy the creation (custodian-only) policy:
+    # the worker ACE is present, so the pre-seal policy refuses it by name
+    reseal_refusal = security.evaluate_stage_handle_dacl_policy(
+        sealed, custodian_sid=TREE_CUSTODIAN_SID,
+        worker_sid=TREE_WORKER_SID, is_directory=True,
+        allow_worker_read=False)
+    assert reseal_refusal.ok is False
+    assert reseal_refusal.code in ("worker_unexpected_preseal_access",
+                                   "unauthorized_stage_principal")
+
+    # the stage recorded exactly those two measurements
+    assert staged["root_created_custodian_only"] is True
+    assert staged["root_sealed_read_only_verified"] is True
+    assert staged["root_worker_access_read_only_verified"] is True
+
+    # ---- the seal happened strictly AFTER population, and the root was never re-made
+    assert boundary.created.count(str(tree_root)) == 1
+    root_seal_index = boundary.events.index(("seal", str(tree_root)))
+    populate_indexes = [index for index, (kind, _path) in enumerate(boundary.events)
+                        if kind in ("create", "write")]
+    assert populate_indexes, "nothing was populated"
+    assert root_seal_index > max(populate_indexes), \
+        "the root must be sealed only after the tree is populated"
 
     # every descendant was created strictly AFTER its own ancestor
     for relative in staged["directories"]:
@@ -2772,11 +2937,99 @@ def test_f01_the_root_is_created_before_any_descendant(tmp_path, monkeypatch):
     # the root identity and volume are retained for the post-worker comparison
     assert staged["root_file_id_tuple"][0] == boundary.volume_serial
     assert staged["root_volume_serial"] == boundary.volume_serial
-    # the root was pinned (its handle is held for the whole session) and its
-    # identity is exactly what is recorded
-    assert str(tree_root) in boundary.pinned
     assert [0xCAFE1234, 0, int(tree_root.lstat().st_ino)] == \
         staged["root_file_id_tuple"]
+    # THREE root handles, each with its own role: the creation pin, the WRITE_DAC
+    # handle the seal is applied on, and the post-seal read-only pin the session keeps
+    # (``pinned_handles``) -- the creation pin and the seal handle are NOT retained
+    assert boundary.pinned.count(str(tree_root)) == 3
+    root_handles_retained = [handle for handle in pinned
+                             if boundary_handle_path(boundary, handle) == str(tree_root)]
+    assert len(root_handles_retained) == 2, \
+        "the creation pin and the post-seal pin are retained, the seal handle is not"
+
+
+def test_f01_the_root_seal_itself_is_verified(tmp_path, monkeypatch):
+    """F01: the root seal is a verified transition, not an unobserved DACL write.
+
+    Two things must be true of the seal specifically, and neither can be inferred from
+    the post-seal policy check:
+      * the root is the SAME object across the seal (a substituted root would be sealed
+        and would pass a policy check on the wrong directory);
+      * the worker's ACTUAL effective access on the sealed root is checked, so a
+        failure is ``staged_tree_root_access_check_failed`` rather than a later guess.
+    """
+    from term1_ai_worker import windows_protected_staging as staging
+
+    # (a) an identity that only changes once the seal is applied is caught AT THE SEAL
+    boundary = _TreeStageBoundary()
+    boundary.install(monkeypatch, staging)
+    stage_parent = tmp_path / "trusted_stage_parent" / "stage"
+    stage_parent.mkdir(parents=True)
+    tree_root = stage_parent / staging.WORKER_STAGE_SUBDIR_NAME
+    # resolved lazily: the root path does not exist yet at harness-build time
+    original_install = boundary.install
+
+    def install_with_swap(monkeypatch_, staging_):
+        original_install(monkeypatch_, staging_)
+
+        def fake_apply(handle, sddl):
+            boundary.apply_sddl_to_handle(handle, sddl)
+            path, _ = boundary.handles[handle]
+            # ONLY the tree root is substituted, and only after its own seal
+            if path == str(tree_root):
+                boundary.identity_after_seal[path] = (
+                    boundary.volume_serial, 0, 777777)
+        monkeypatch_.setattr(staging_, "apply_sddl_to_handle", fake_apply)
+    install_with_swap(monkeypatch, staging)
+    monkeypatch.setattr(
+        staging, "check_effective_access_with_token",
+        lambda raw_sd, token, *, is_directory: SimpleNamespace(
+            ok=True, granted_mask=0, denied_rights_verified=(), detail=""))
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._stage_nested_tree(
+            tree_root=tree_root, fixture_files=dict(TREE_FIXTURES),
+            custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+            sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+            custodian_only_file_sddl=build_custodian_only_sddl(
+                TREE_CUSTODIAN_SID, inherit_children=False),
+            sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
+            vol_serial=boundary.volume_serial,
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
+            worker_primary_token_handle=4242, pinned_handles=[])
+    assert excinfo.value.code == "staged_tree_root_identity_changed"
+    assert "while it was sealed" in excinfo.value.detail
+
+    # (b) a worker that cannot actually traverse the sealed root is refused there
+    boundary2 = _TreeStageBoundary()
+    boundary2.install(monkeypatch, staging)
+    stage_parent2 = tmp_path / "trusted_stage_parent2" / "stage"
+    stage_parent2.mkdir(parents=True)
+    tree_root2 = stage_parent2 / staging.WORKER_STAGE_SUBDIR_NAME
+
+    def access_check_that_refuses_the_root(raw_sd, token, *, is_directory):
+        if boundary2.latest_descriptor_path == str(tree_root2):
+            return SimpleNamespace(ok=False, granted_mask=0,
+                                   denied_rights_verified=(),
+                                   detail="root not traversable by the worker")
+        return SimpleNamespace(
+            ok=True, granted_mask=(FILE_LIST_DIRECTORY | FILE_TRAVERSE
+                                   if is_directory else FILE_READ_DATA),
+            denied_rights_verified=("all_forbidden_bits",), detail="")
+    monkeypatch.setattr(
+        staging, "check_effective_access_with_token", access_check_that_refuses_the_root)
+    with pytest.raises(staging.ProtectedStagingError) as excinfo:
+        staging._stage_nested_tree(
+            tree_root=tree_root2, fixture_files=dict(TREE_FIXTURES),
+            custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+            sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+            custodian_only_file_sddl=build_custodian_only_sddl(
+                TREE_CUSTODIAN_SID, inherit_children=False),
+            sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
+            vol_serial=boundary2.volume_serial,
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
+            worker_primary_token_handle=4242, pinned_handles=[])
+    assert excinfo.value.code == "staged_tree_root_access_check_failed"
 
 
 def test_f01_a_root_creation_failure_refuses_the_whole_tree(tmp_path, monkeypatch):
@@ -2792,13 +3045,14 @@ def test_f01_a_root_creation_failure_refuses_the_whole_tree(tmp_path, monkeypatc
         staging._stage_nested_tree(
             tree_root=tree_root,
             fixture_files=dict(TREE_FIXTURES),
-            custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
-            sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
-            custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
-            sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+            custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+            sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+            custodian_only_file_sddl=build_custodian_only_sddl(
+                TREE_CUSTODIAN_SID, inherit_children=False),
+            sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
             vol_serial=boundary.volume_serial,
-            custodian_sid="S-1-5-21-custodian",
-            worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID,
+            worker_sid=TREE_WORKER_SID,
             worker_primary_token_handle=4242,
             pinned_handles=[],
         )
@@ -2813,13 +3067,14 @@ def test_f01_a_root_creation_failure_refuses_the_whole_tree(tmp_path, monkeypatc
         staging._stage_nested_tree(
             tree_root=tree_root,
             fixture_files=dict(TREE_FIXTURES),
-            custodian_only_dir_sddl="D:PAI(A;OICI;FA;;;CT)",
-            sealed_dir_sddl="D:PAI(A;;FA;;;CT)(A;;FRFX;;;WD)",
-            custodian_only_file_sddl="D:PAI(A;;FA;;;CT)",
-            sealed_file_sddl="D:PAI(A;;FA;;;CT)(A;;FR;;;WD)",
+            custodian_only_dir_sddl=_CUSTODIAN_ONLY_TREE_DIR_SDDL,
+            sealed_dir_sddl=_SEALED_TREE_DIR_SDDL,
+            custodian_only_file_sddl=build_custodian_only_sddl(
+                TREE_CUSTODIAN_SID, inherit_children=False),
+            sealed_file_sddl=_SEALED_TREE_FILE_SDDL,
             vol_serial=boundary.volume_serial,
-            custodian_sid="S-1-5-21-custodian",
-            worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID,
+            worker_sid=TREE_WORKER_SID,
             worker_primary_token_handle=4242,
             pinned_handles=[],
         )
@@ -2839,7 +3094,7 @@ def test_f03_the_established_volume_serial_is_required_and_carried(
     with pytest.raises(TypeError):
         staging._verify_nested_tree_after_worker(
             staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker")
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID)
     # ... and the source contains no path that pins with a None serial
     assert "expected_volume_serial=None" not in inspect.getsource(
         staging._verify_nested_tree_after_worker)
@@ -2852,7 +3107,7 @@ def test_f03_the_established_volume_serial_is_required_and_carried(
     # the verification runs the WHOLE nested tree on the established serial
     result = staging._verify_nested_tree_after_worker(
         staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
-        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
         vol_serial=boundary.volume_serial)
     assert result["volume_serial_verified"] is True
     assert result["directory_identities_verified"] is True
@@ -2868,7 +3123,7 @@ def test_f03_the_established_volume_serial_is_required_and_carried(
     with pytest.raises(staging.ProtectedStagingError) as excinfo:
         staging._verify_nested_tree_after_worker(
             staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
-            custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+            custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
             vol_serial=wrong)
     assert excinfo.value.code == "unsafe_pinned_handle_type_or_reparse"
 
@@ -2881,7 +3136,7 @@ def test_f01_f03_directory_identity_changes_are_refused(tmp_path, monkeypatch):
         monkeypatch, tmp_path / "trusted_stage_parent" / "stage")
     verify = lambda: staging._verify_nested_tree_after_worker(  # noqa: E731
         staged_tree=staged, fixture_files=dict(TREE_FIXTURES),
-        custodian_sid="S-1-5-21-custodian", worker_sid="S-1-5-21-worker",
+        custodian_sid=TREE_CUSTODIAN_SID, worker_sid=TREE_WORKER_SID,
         vol_serial=boundary.volume_serial)
     verify()                                   # baseline: identical tree passes
 
