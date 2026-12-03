@@ -69,9 +69,10 @@ CLEANUP_KEYS = ("files_written", "persistent_files_remaining", "processes_left",
 
 
 class EvidenceRefusal(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, detail: str = ""):
         super().__init__(code)
         self.code = code
+        self.detail = detail
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,6 +431,36 @@ def cleanup_failures(cleanup: Mapping) -> tuple[str, ...]:
 
 def cleanup_verified(cleanup: Mapping) -> bool:
     return not cleanup_failures(cleanup)
+
+
+#: V13/F07/F14: the refusal a consumer raises when a STRUCTURAL claim is presented as a
+#: measurement. The code lives on the evidence contract, not in the campaign, so the
+#: campaign's N14 can be a real consumer call rather than a hand-raised stand-in.
+REFUSAL_STRUCTURAL_AS_MEASURED = "structural_claim_as_measurement"
+REFUSAL_CONTROL_UNOBSERVED = "control_has_no_observation"
+
+
+def require_measured_only(*, cleanup: Mapping, demanded) -> dict:
+    """Refuse to treat a structural claim as a measured observation.
+
+    A structural claim (``database_opened``: "this code path imports no database") is a
+    statement about the code, not an observation of the host. It is allowed to be
+    reported -- it is just not allowed to *satisfy* a requirement that asks for a
+    measurement, and that is what this function enforces.
+    """
+    measured = set(cleanup.get("measured_observations") or ())
+    structural = set(cleanup.get("structural_claims") or ())
+    offences = sorted(name for name in demanded
+                      if name in structural and name not in measured)
+    if offences:
+        raise EvidenceRefusal(REFUSAL_STRUCTURAL_AS_MEASURED,
+                              ",".join(offences))
+    unobserved = sorted(name for name in demanded
+                        if name not in measured and name not in structural)
+    if unobserved:
+        raise EvidenceRefusal(REFUSAL_CONTROL_UNOBSERVED, ",".join(unobserved))
+    return {"measured_only": True, "demanded": sorted(demanded),
+            "satisfied_by_measurement": sorted(measured & set(demanded))}
 
 
 def collect_controls(*, worker_report: Mapping, cleanup: Mapping) -> dict:

@@ -1,0 +1,330 @@
+{
+  "campaign": "TERM1-A2-EMPIRICAL-CAMPAIGN-V13",
+  "claim": "TECHNICAL_ONLY_FABRICATED",
+  "classifications": {
+    "EXECUTED_PASS": 3,
+    "EXECUTED_REFUSAL": 11,
+    "REQUIRES_NATIVE_WINDOWS": 1
+  },
+  "completion": {
+    "authorization_id": "3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+    "committed": true,
+    "decision": "COMMITTED",
+    "executed": true,
+    "now_utc": "2026-12-02T12:00:00Z",
+    "phase": "record_built",
+    "phase_index": 11,
+    "reason": ""
+  },
+  "controls": [
+    {
+      "classification": "EXECUTED_PASS",
+      "control": "N0",
+      "detail": {
+        "decision": "COMMITTED",
+        "host_native": false,
+        "mode": "portable",
+        "phase": "record_built"
+      },
+      "meaning": "execution leg ran in the declared mode",
+      "observed": "observed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_PASS",
+      "control": "N1",
+      "detail": {
+        "refusal_raised_by": "the staged worker program",
+        "tamper": "staged manifest commitment replaced",
+        "worker_exit_code": 3,
+        "worker_refusal": "anchor_manifest_digest_mismatch"
+      },
+      "meaning": "anchor-manifest tampering",
+      "observed": "observed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N2",
+      "detail": {
+        "expected": [
+          "issuance_sibling_set_wrong"
+        ],
+        "observed_code": "issuance_sibling_set_wrong"
+      },
+      "meaning": "sibling-set substitution",
+      "observed": "issuance_sibling_set_wrong",
+      "passed": true
+    },
+    {
+      "classification": "REQUIRES_NATIVE_WINDOWS",
+      "control": "N3",
+      "detail": {
+        "why": "the Job Object is a Windows kernel facility; this host cannot create one, and a portable run's containment values are labelled simulations"
+      },
+      "meaning": "direct Job-Object kill-on-close",
+      "observed": "not_claimed",
+      "passed": false
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N4",
+      "detail": {
+        "expected": [
+          "empirical_malformed",
+          "quarantine_sentinel_present"
+        ],
+        "observed_code": "empirical_malformed"
+      },
+      "meaning": "quarantine refusal",
+      "observed": "empirical_malformed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N5",
+      "detail": {
+        "expected": [
+          "issuance_controls_incomplete",
+          "duplicate_deserialization"
+        ],
+        "observed_code": "issuance_controls_incomplete"
+      },
+      "meaning": "second deserialization refusal",
+      "observed": "issuance_controls_incomplete",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N6",
+      "detail": {
+        "expected": [
+          "UserWarning"
+        ],
+        "observed_code": "UserWarning"
+      },
+      "meaning": "unexpected warning refusal",
+      "observed": "UserWarning",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N7",
+      "detail": {
+        "expected": [
+          "empirical_authorization_already_consumed"
+        ],
+        "observed_code": "empirical_authorization_already_consumed"
+      },
+      "meaning": "authorization replay",
+      "observed": "empirical_authorization_already_consumed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N8",
+      "detail": {
+        "expected": [
+          "empirical_authorization_revoked"
+        ],
+        "observed_code": "empirical_authorization_revoked"
+      },
+      "meaning": "revocation between reservation and issuance",
+      "observed": "empirical_authorization_revoked",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N9",
+      "detail": {
+        "expected": [
+          "empirical_high_water_regressed"
+        ],
+        "observed_code": "empirical_high_water_regressed"
+      },
+      "meaning": "high-water regression",
+      "observed": "empirical_high_water_regressed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N10",
+      "detail": {
+        "expected": [
+          "issuance_domain_mismatch",
+          "issuance_domain_is_fabricated"
+        ],
+        "observed_code": "issuance_domain_is_fabricated"
+      },
+      "meaning": "fabricated evidence refused for genuine use",
+      "observed": "issuance_domain_is_fabricated",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_PASS",
+      "control": "N11",
+      "detail": {
+        "host_pinned": false,
+        "observed": "OFF_PIN_DOWNGRADED",
+        "ticket_runtime_pinned": false,
+        "worker_qualification": "OFF_PIN_TECHNICAL_ONLY"
+      },
+      "meaning": "off-pin runtime refusal",
+      "observed": "observed",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N12",
+      "detail": {
+        "expected": [
+          "simulated_custody_insufficient"
+        ],
+        "observed_code": "simulated_custody_insufficient"
+      },
+      "meaning": "simulated custody refused as native",
+      "observed": "simulated_custody_insufficient",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N13",
+      "detail": {
+        "expected": [
+          "issuance_cleanup_incomplete"
+        ],
+        "observed_code": "issuance_cleanup_incomplete"
+      },
+      "meaning": "surviving process / incomplete cleanup",
+      "observed": "issuance_cleanup_incomplete",
+      "passed": true
+    },
+    {
+      "classification": "EXECUTED_REFUSAL",
+      "control": "N14",
+      "detail": {
+        "expected": [
+          "structural_claim_as_measurement"
+        ],
+        "observed_code": "structural_claim_as_measurement"
+      },
+      "meaning": "structural claim refused as measured evidence",
+      "observed": "structural_claim_as_measurement",
+      "passed": true
+    }
+  ],
+  "counts": {
+    "controls": 15,
+    "failed": 0,
+    "not_claimed": 1,
+    "passed": 14
+  },
+  "execution": {
+    "child_pid": 7972,
+    "child_pid_observed_by": "parent_popen_handle",
+    "cleanup_verified": true,
+    "custody": "SIMULATED_CAPTURE_BYTES",
+    "custody_native": false,
+    "cwd_outside_repository": true,
+    "leg": "portable_staged_subprocess",
+    "python_flags": [
+      "-I",
+      "-P",
+      "-B"
+    ],
+    "report_bytes_len": 4465,
+    "report_bytes_sha256": "47cb7fe47b107dda71efc948211b6d8b2b0ecac94e9b7a8e97cb8bddc003da52",
+    "simulated_observations": [
+      "active_job_processes_remaining",
+      "cleanup_ok",
+      "created_suspended",
+      "descendants_terminated_verified",
+      "job_bound_before_resume",
+      "job_kill_on_close_configured",
+      "open_handles_remaining",
+      "run_root_removed_verified"
+    ],
+    "staged_program": "candidate_source/a2_test_only_entry.py",
+    "subprocess_returncode": 0
+  },
+  "failures": [],
+  "governance": {
+    "A3": "NOT_AUTHORIZED",
+    "B": "NOT_AUTHORIZED",
+    "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+    "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+    "HISTORICAL_ADMISSION": "CLOSED",
+    "MERGE": "HOLD",
+    "REAL_A2": "NOT_RUN",
+    "clinical_use_authorized": false,
+    "serving_eligibility": "RESEARCH_ONLY"
+  },
+  "host": {
+    "custody": "SIMULATED_CAPTURE_BYTES",
+    "native_session_available": false,
+    "platform": "linux"
+  },
+  "mode": "portable",
+  "modes_executed": [
+    "portable"
+  ],
+  "mutually_exclusive_modes": true,
+  "not_claimed": [
+    "native Windows execution",
+    "genuine authority provisioning",
+    "genuine evidence issuance",
+    "any observation of the owner's original artifact",
+    "clinical validity or serving eligibility"
+  ],
+  "not_claimed_controls": [
+    {
+      "classification": "REQUIRES_NATIVE_WINDOWS",
+      "control": "N3",
+      "detail": {
+        "why": "the Job Object is a Windows kernel facility; this host cannot create one, and a portable run's containment values are labelled simulations"
+      },
+      "meaning": "direct Job-Object kill-on-close",
+      "observed": "not_claimed",
+      "passed": false
+    }
+  ],
+  "operational_prerequisites": [
+    {
+      "key": "O1",
+      "requirement": "genuine Ed25519 execution-authorization key",
+      "state": "does not exist in this tree and may not be created here"
+    },
+    {
+      "key": "O2",
+      "requirement": "evidence-issuance key and independent review anchor",
+      "state": "operational provisioning, NOT_AUTHORIZED"
+    },
+    {
+      "key": "O3",
+      "requirement": "the owner's real producer HMAC key",
+      "state": "exists in the accepted bundle and was not read, copied or regenerated"
+    },
+    {
+      "key": "O4",
+      "requirement": "native Windows Job Object + restricted logon observations (N3)",
+      "state": "requires the owner's Windows host and the qualified runtime"
+    },
+    {
+      "key": "O5",
+      "requirement": "the single original-artifact execution",
+      "state": "REAL_A2=NOT_RUN; the owner's artifact was never accessed"
+    },
+    {
+      "key": "O6",
+      "requirement": "genuine evidence issuance and audit",
+      "state": "GENUINE_EVIDENCE_ISSUANCE=NOT_AUTHORIZED"
+    }
+  ],
+  "prerequisites": {
+    "checks": {
+      "portable_mode_requested": true
+    },
+    "missing": [],
+    "prerequisites_satisfied": true
+  }
+}

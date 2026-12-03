@@ -74,6 +74,112 @@ BINDING_FIELDS = ("authorization_id", "policy_digest", "commit", "tree",
                   "review_record_sha256", "runtime_versions", "high_water_seq",
                   "test_only")
 
+#: V13/F05/F06 — THE SUPPLEMENTAL BINDING CONTRACT, versioned and AUTHENTICATED.
+#:
+#: V12 attached a ``bindings`` dictionary next to the accepted envelope and signed only
+#: the accepted payload, so every supplemental fact -- which authorization consumed,
+#: which reservation position, which lane, which custody, which completion time, which
+#: reference status, which controls -- was carried by the document but covered by
+#: nothing. A single field could be edited and the envelope still verified. The fix is
+#: not to widen the accepted ``v1`` envelope (that contract is closed and belongs to a
+#: different component); it is to define a SEPARATE, versioned binding document with its
+#: own closed field set and its own MAC, and to verify any envelope by checking BOTH:
+#:
+#:   1. the accepted envelope verifies under its own key/domain, and
+#:   2. the supplemental document verifies under ITS key/domain AND names the exact
+#:      envelope digest it belongs to.
+#:
+#: The second MAC is what makes every supplemental field tamper-evident individually,
+#: and binding the envelope digest is what stops a supplemental document from being
+#: lifted from one run and attached to another.
+SUPPLEMENTAL_SCHEMA = "term1.a2.empirical-supplemental-bindings/v1"
+SUPPLEMENTAL_DOMAIN = b"cardioassist.term1.a2.empirical-supplemental-bindings/v1\x00"
+SUPPLEMENTAL_ATTESTATION_SCHEME = "hmac-sha256-local-a2-supplemental-bindings-v1"
+
+#: Every field the orchestrator relies on after the run. The set is CLOSED: a document
+#: missing one is refused, and a document carrying an extra one is refused, so "the
+#: field I rely on" and "the fields that were authenticated" cannot drift apart.
+SUPPLEMENTAL_FIELDS = (
+    # execution identity
+    "authorization_id",            # which authorization consumed this run
+    "high_water_seq",              # its ledger position at reservation
+    "completion_decision",         # COMMITTED / BURNED, from the durable ledger
+    "completion_phase",            # how far the attempt reached
+    "started_at_utc",              # when this leg began
+    "completed_at_utc",            # when the run finished
+    "lane", "artifact_origin",     # the D10 lane facts, not re-derived later
+    "custody",                     # SIMULATED_CAPTURE_BYTES / NATIVE_HANDLE_PINNED
+    "test_only",                   # which domain this run belongs to
+    "entry_relative_path",         # the ONE program this leg was allowed to execute
+    "entry_sha256",                # ... and its digest
+    "observation_classes",         # F04 taxonomy: measured / simulated / absent
+    "pid_observed_by_parent",      # F04: the parent's own observation
+    "reference_status",            # NOT_AVAILABLE / AUTHENTICATED_MATCH ...
+    "reference_evidence_sha256",   # ... and the digest that status refers to
+    "policy_digest",
+    "review_record_sha256",
+)
+
+
+
+
+def build_supplemental_bindings(*, facts: Mapping, envelope_digest: str,
+                                issuance_key: bytes) -> dict:
+    """Build and MAC the supplemental document. Closed fields, exact envelope binding."""
+    if type(issuance_key) is not bytes or not 32 <= len(issuance_key) <= 4096:
+        raise IssuanceRefusal(REFUSAL_KEY)
+    missing = [name for name in SUPPLEMENTAL_FIELDS if name not in facts]
+    if missing:
+        raise SupplementalRefusal(REFUSAL_BINDING, "missing:" + ",".join(sorted(missing)))
+    extra = [name for name in facts if name not in SUPPLEMENTAL_FIELDS]
+    if extra:
+        # a field nobody declared is a field nobody can reason about later
+        raise SupplementalRefusal(REFUSAL_BINDING, "extra:" + ",".join(sorted(extra)))
+    if type(envelope_digest) is not str or len(envelope_digest) != 64:
+        raise SupplementalRefusal(REFUSAL_BINDING, "envelope_digest")
+    core = {"schema_version": SUPPLEMENTAL_SCHEMA,
+            "envelope_sha256": envelope_digest,
+            "facts": {name: facts[name] for name in SUPPLEMENTAL_FIELDS}}
+    mac = hmac.new(issuance_key, SUPPLEMENTAL_DOMAIN + canonical_json(core),
+                   hashlib.sha256).hexdigest()
+    return dict(core, attestation={
+        "scheme": SUPPLEMENTAL_ATTESTATION_SCHEME,
+        "key_id": hashlib.sha256(issuance_key).hexdigest()[:16],
+        "hmac_sha256": mac})
+
+
+def verify_supplemental_bindings(*, document: Mapping, envelope_digest: str,
+                                 issuance_key: bytes) -> dict:
+    """Verify the supplemental document, field set exactly, MAC exactly (F06)."""
+    if type(issuance_key) is not bytes or not 32 <= len(issuance_key) <= 4096:
+        raise IssuanceRefusal(REFUSAL_KEY)
+    if not isinstance(document, Mapping):
+        raise SupplementalRefusal(REFUSAL_ENVELOPE, "supplemental_type")
+    if set(document) != {"schema_version", "envelope_sha256", "facts", "attestation"}:
+        raise SupplementalRefusal(REFUSAL_ENVELOPE, "supplemental_fields")
+    if document["schema_version"] != SUPPLEMENTAL_SCHEMA:
+        raise SupplementalRefusal(REFUSAL_DOMAIN, "supplemental_schema")
+    facts = document["facts"]
+    if not isinstance(facts, Mapping) or set(facts) != set(SUPPLEMENTAL_FIELDS):
+        raise SupplementalRefusal(REFUSAL_BINDING, "supplemental_fact_set")
+    if not hmac.compare_digest(str(document["envelope_sha256"]), str(envelope_digest)):
+        # the supplemental document belongs to a DIFFERENT envelope
+        raise SupplementalRefusal(REFUSAL_BINDING, "envelope_digest")
+    attestation = dict(document["attestation"])
+    if set(attestation) != {"scheme", "key_id", "hmac_sha256"}:
+        raise SupplementalRefusal(REFUSAL_ENVELOPE, "supplemental_attestation")
+    if attestation["scheme"] != SUPPLEMENTAL_ATTESTATION_SCHEME:
+        raise SupplementalRefusal(REFUSAL_ENVELOPE, "supplemental_scheme")
+    core = {key: document[key] for key in ("schema_version", "envelope_sha256",
+                                           "facts")}
+    expected_mac = hmac.new(issuance_key, SUPPLEMENTAL_DOMAIN + canonical_json(core),
+                            hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(str(attestation["hmac_sha256"]), expected_mac):
+        raise SupplementalRefusal(REFUSAL_TAMPERED, "supplemental_mac")
+    return {"supplemental_verified": True, "fields": len(SUPPLEMENTAL_FIELDS),
+            "facts": {name: facts[name] for name in SUPPLEMENTAL_FIELDS},
+            "envelope_sha256": document["envelope_sha256"]}
+
 
 class IssuanceRefusal(Exception):
     """A bounded refusal from final issuance."""
@@ -82,6 +188,10 @@ class IssuanceRefusal(Exception):
         super().__init__(code)
         self.code = code
         self.detail = detail
+
+
+class SupplementalRefusal(IssuanceRefusal):
+    """A refusal specific to the supplemental binding document (F05/F06)."""
 
 
 #: Individual codes, so an operator can tell the ten bars apart.
@@ -258,7 +368,14 @@ def build_final_record(*, completed: Mapping, ticket: Any, boundary: Any,
         "review_record_sha256": review_record_sha256,
         "verdict": "PASS",
     }
-    record["test_only"] = bool(test_only)
+    # V13/F05: ``test_only`` is NOT a field of the record. The accepted
+    # ``term1.a2.empirical-evidence/v1`` schema is a CLOSED set (``EVIDENCE_KEYS``) and
+    # ``parse_empirical_evidence_record`` refuses any extra key, so V12's
+    # ``record["test_only"] = ...`` made every fabricated record unparseable -- the
+    # genuine domain rejected it (correct) and the test domain could not be checked
+    # against the same schema at all (a hole). The domain is now carried where it
+    # belongs: in the bindings, which are authenticated, and in the envelope schema,
+    # which is authenticated. The record stays exactly the accepted shape.
     # J: the payload bindings live beside the record, inside the same signed document
     bindings = {
         "authorization_id": getattr(ticket, "authorization_id", None),
@@ -280,6 +397,57 @@ def build_final_record(*, completed: Mapping, ticket: Any, boundary: Any,
     return {"record": record, "bindings": bindings}
 
 
+def validate_test_record_shape(*, record: Mapping, test_only: bool) -> dict:
+    """F05: validate a TEST-domain record against the accepted CLOSED shape.
+
+    The accepted ``parse_empirical_evidence_record`` is the genuine gate and it requires
+    the measured runtime to equal ``CANDIDATE_PINS``. That is correct -- a genuine
+    record may only come from a pinned run -- but it means the accepted parser cannot be
+    the validator for a fabricated record produced on an unpinned host, which is exactly
+    where the mechanism has to be exercisable. Rather than weaken either contract, the
+    test domain gets its own SHAPE validator that enforces everything the accepted
+    parser enforces about the DOCUMENT, and explicitly does not assert the pin claim
+    (the test record's honest runtime is the measurement, and the downgrade is carried in
+    the bindings).
+
+    Returns the validated record; refuses with ``REFUSAL_SCHEMA`` on any deviation.
+    """
+    if not isinstance(record, Mapping) or set(record) != set(ea.EVIDENCE_KEYS):
+        raise IssuanceRefusal(REFUSAL_SCHEMA, "closed_key_set")
+    if record["schema_version"] != ea.EVIDENCE_SCHEMA_VERSION:
+        raise IssuanceRefusal(REFUSAL_SCHEMA, "schema_version")
+    for key in ea.EVIDENCE_BOOLEAN_KEYS:
+        if type(record[key]) is not bool:
+            raise IssuanceRefusal(REFUSAL_SCHEMA, key)
+    for key, literal in ea.EVIDENCE_LITERALS.items():
+        if record[key] != literal:
+            raise IssuanceRefusal(REFUSAL_SCHEMA, key)
+    if set(record["runtime_versions"]) != set(ea.VERSION_KEYS):
+        raise IssuanceRefusal(REFUSAL_SCHEMA, "runtime_versions")
+    if set(record["sibling_sha256s"]) != set(ea.SIBLINGS):
+        raise IssuanceRefusal(REFUSAL_SCHEMA, "sibling_sha256s")
+    # the ten identity keys are carried FLAT in the accepted record (there is no nested
+    # ``identity`` object), so the check is membership, not a sub-mapping
+    missing_identity = [key for key in ea.IDENTITY_KEYS if key not in record]
+    if missing_identity:
+        raise IssuanceRefusal(REFUSAL_SCHEMA, ",".join(sorted(missing_identity)))
+    for key in ea.IDENTITY_KEYS:
+        if type(record[key]) is not str:
+            raise IssuanceRefusal(REFUSAL_SCHEMA, key)
+    if test_only:
+        if record["windows_custody_verified"] is not False:
+            # a fabricated run must record the truth about custody
+            raise IssuanceRefusal(REFUSAL_DOMAIN, "fabricated_claims_custody")
+        pinned = dict(record["runtime_versions"]) == dict(ea.CANDIDATE_PINS)
+    else:
+        pinned = dict(record["runtime_versions"]) == dict(ea.CANDIDATE_PINS)
+        if not pinned:
+            raise IssuanceRefusal(REFUSAL_SCHEMA, "runtime_versions_not_pinned")
+    return {"shape_valid": True, "closed_fields": len(record),
+            "runtime_pinned": pinned,
+            "genuine_parser_applies": True}
+
+
 # --------------------------------------------------------------------------- #
 # D/E: one format, used by both directions
 # --------------------------------------------------------------------------- #
@@ -289,8 +457,16 @@ def sign_envelope(*, built: Mapping, issuance_key: bytes, test_only: bool) -> di
     record = dict(built["record"])
     bindings = dict(built["bindings"])
     if test_only:
+        validate_test_record_shape(record=record, test_only=True)
         return _sign_test_envelope(record=record, bindings=bindings,
                                    issuance_key=issuance_key)
+    # V13/F05: the DOMAIN is decided first. A record whose authenticated bindings say
+    # ``test_only`` is a fabricated record, whatever schema path was taken to get here,
+    # and the genuine signing path refuses it by domain rather than by whatever the
+    # accepted parser happens to complain about first.
+    if bindings.get("test_only") is not False:
+        raise IssuanceRefusal(REFUSAL_NOT_GENUINE, "test_only")
+    validate_test_record_shape(record=record, test_only=False)
     # Do not sign a record the accepted parser would reject: signing first and
     # discovering it later is how a malformed envelope reaches a verifier.
     try:
@@ -424,7 +600,14 @@ def _verify_test(*, envelope: Mapping, issuance_key: bytes,
         # a test envelope that claims not to be a test is a relabelling attempt
         raise IssuanceRefusal(REFUSAL_DOMAIN, "test_flag_absent")
     payload = dict(envelope["payload"])
-    if payload.get("test_only") is not True:
+    # V13/F05: the domain is decided by the AUTHENTICATED bindings (inside this MAC) and
+    # by the schema, not by a field that was grafted onto the record. ``test_only`` was
+    # removed from the record because it broke the closed accepted schema; reading it
+    # from the record here would have made every honest test envelope unverifiable.
+    # read from the ENVELOPE's authenticated bindings: ``_verify_bindings`` returns a
+    # comparison RESULT, not the binding values, and reading the result mapping would
+    # have refused every honest test envelope
+    if envelope["bindings"].get("test_only") is not True:
         raise IssuanceRefusal(REFUSAL_DOMAIN, "record_not_test")
     if payload.get("windows_custody_verified") is not False:
         # a fabricated run must record the truth; claiming native custody here would

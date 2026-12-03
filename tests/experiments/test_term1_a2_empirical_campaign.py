@@ -41,25 +41,36 @@ def report(tmp_path_factory):
 
 
 def test_f06_the_v9_identities_and_meanings_are_restored():
-    assert campaign.MEANINGS == EXPECTED_MEANINGS
-    assert set(campaign.MEANINGS) == {f"N{i}" for i in range(1, 15)}
+    # V13 added N0 (the campaign's own execution pre-condition) and nothing else moved:
+    # every V9 identity still means exactly what it meant
+    assert {k: v for k, v in campaign.MEANINGS.items() if k != "N0"} == \
+        EXPECTED_MEANINGS
+    assert set(campaign.MEANINGS) == {"N0"} | {f"N{i}" for i in range(1, 15)}
 
 
 def test_f06_every_control_runs_even_after_a_refusal(report):
-    """14 controls: none is skipped, and none stops the campaign."""
-    assert report["counts"]["controls"] == 14
+    """N0 plus the 14 V9 controls: none is skipped, none stops the campaign."""
+    assert report["counts"]["controls"] == 15
     assert [control["control"] for control in report["controls"]] == [
-        f"N{i}" for i in range(1, 15)]
+        "N0"] + [f"N{i}" for i in range(1, 15)]
     assert report["failures"] == []
 
 
 def test_f06_an_expected_refusal_is_a_success(report):
-    """The thirteen executable controls each ENDED in their expected refusal."""
+    """Each executable refusal control ENDED in its DECLARED refusal code.
+
+    V13/F07: the code is part of the contract, so "something was raised" no longer
+    counts. N1 is a positive observation (the worker refusing), which is why it is
+    excluded from this list rather than counted as a raised refusal.
+    """
     executed = [control for control in report["controls"]
                 if control["classification"] == campaign.EXECUTED_REFUSAL]
-    assert len(executed) == 13
+    # 11 raised-refusal controls (N1 is a positive observation, N3 not claimed)
+    assert len(executed) == 11
     assert all(control["passed"] for control in executed)
-    assert all(control["observed"] not in ("not_refused", "") for control in executed)
+    for control in executed:
+        assert control["observed"] in campaign.EXPECTED_CODES[control["control"]]
+        assert control["observed"] not in ("not_refused", "")
 
 
 def test_f06_an_unexecuted_control_is_never_reported_as_passed(report):
@@ -85,15 +96,20 @@ def test_f06_operational_prerequisites_are_named_not_claimed(report):
 
 def test_f06_the_campaign_carries_the_connected_execution_evidence(report):
     """The campaign is not a list of assertions: it ran the real staged subprocess."""
-    connected = report["connected_execution"]
+    connected = report["execution"]
+    assert connected["leg"] == "portable_staged_subprocess"
     assert connected["subprocess_returncode"] == 0
     assert connected["staged_program"] == "candidate_source/a2_test_only_entry.py"
     assert connected["python_flags"] == ["-I", "-P", "-B"]
     assert connected["cwd_outside_repository"] is True
     assert connected["report_bytes_len"] > 1000
     assert connected["cleanup_verified"] is True
+    # V13/F04: the PID is the one the PARENT observed, and it is recorded
+    assert isinstance(connected["child_pid"], int)
+    assert connected["child_pid_observed_by"] == "parent_popen_handle"
     # and it is honestly NOT native
     assert connected["custody_native"] is False
+    assert connected["simulated_observations"]
 
 
 def test_f06_the_campaign_claims_nothing_it_did_not_do(report):

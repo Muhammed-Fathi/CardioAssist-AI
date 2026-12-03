@@ -136,15 +136,20 @@ def _expected(built, ticket, boundary, *, test_only=True):
 def test_f04_the_record_is_the_complete_accepted_schema():
     built, _, _ = _build()
     record = built["record"]
-    # 37 fields is the accepted record size (V11 packet); the fabricated domain adds
-    # exactly one honest flag, ``test_only``
-    assert len(record) == 38
+    # V13/F05: the record is EXACTLY the accepted closed schema -- 37 fields, no
+    # fabricated-only field grafted on. V12 appended ``test_only`` here, which made every
+    # fabricated record fail the accepted parser's exact-key check, so the test domain
+    # was never actually validated against the schema it claims to use.
+    assert len(record) == len(evidence.ea.EVIDENCE_KEYS)
+    assert set(record) == set(evidence.ea.EVIDENCE_KEYS)
+    assert "test_only" not in record
     assert record["verdict"] == "PASS"
     assert record["historical_producer_versions"] == "UNPROVEN"
     assert record["historical_reproducibility"] == "UNPROVEN"
     assert record["clinical_validity"] == "NOT_ASSESSED"
     assert record["runtime_persistence"] == "NONE"
-    assert record["test_only"] is True
+    # the domain travels in the AUTHENTICATED bindings instead
+    assert built["bindings"]["test_only"] is True
     assert record["windows_custody_verified"] is False
     # the ten identity keys are carried verbatim from the report
     for key in evidence.ea.IDENTITY_KEYS:

@@ -72,6 +72,78 @@ A2_TEST_ONLY_ENTRY_RELATIVE_PATH = f"{A2_SOURCE_DIR}/{A2_TEST_ONLY_ENTRY_NAME}"
 #: accepted synthetic contract is neither widened nor reinterpreted.
 SPEC_SCHEMA = "term1.a2.native-worker-spec/v1"
 SPEC_SCHEMA_EMPIRICAL = "term1.a2.native-worker-spec/v2"
+
+#: V13/F02 — THE CLOSED ENTRY TABLE. One row per transport version, and nothing else
+#: may name a program. V12's defect was that ``build_a2_launcher`` hard-coded the
+#: OPERATIONAL entry while its own orchestrator built a fabricated manifest, so the
+#: spec, the staged inventory and the program actually executed could disagree while
+#: every individual digest still checked out. Here the entry is chosen from
+#: ``(schema_version, manifest mode)``, and that choice is bound into the spec, into the
+#: manifest and into the source inventory, so a substitution in either direction is a
+#: refusal rather than a silent success.
+#:
+#: * v1 (accepted fabricated contract, unchanged) -> the operational entry, exactly as
+#:   V8 accepted it. No new field, no new file, no new selection step.
+#: * v2 operational                              -> ``A2_ENTRY_RELATIVE_PATH``
+#: * v2 fabricated / test-only                  -> ``A2_TEST_ONLY_ENTRY_RELATIVE_PATH``
+ENTRY_MODE_OPERATIONAL = "OPERATIONAL"
+ENTRY_MODE_FABRICATED = "FABRICATED_TEST_ONLY"
+ENTRY_MODES = (ENTRY_MODE_OPERATIONAL, ENTRY_MODE_FABRICATED)
+
+ENTRY_BY_SCHEMA_AND_MODE: Final[dict[tuple[str, str], str]] = {
+    (SPEC_SCHEMA, ENTRY_MODE_OPERATIONAL): A2_ENTRY_RELATIVE_PATH,
+    (SPEC_SCHEMA_EMPIRICAL, ENTRY_MODE_OPERATIONAL): A2_ENTRY_RELATIVE_PATH,
+    (SPEC_SCHEMA_EMPIRICAL, ENTRY_MODE_FABRICATED): A2_TEST_ONLY_ENTRY_RELATIVE_PATH,
+}
+
+#: The only programs a leg may execute. Used to refuse an entry that is "staged" but is
+#: not one of the two reviewed programs (a path traversing out of the tree, a name that
+#: merely looks like an entry, a variant left behind by an earlier run).
+REVIEWED_ENTRY_PROGRAMS: Final[tuple[str, ...]] = (
+    A2_ENTRY_RELATIVE_PATH, A2_TEST_ONLY_ENTRY_RELATIVE_PATH)
+
+
+def entry_mode_for(manifest: Mapping) -> str:
+    """The mode an authenticated manifest declares. Never inferred from a filename."""
+    mode = manifest.get("mode")
+    if mode == ANCHOR_MANIFEST_MODE_TEST:
+        return ENTRY_MODE_FABRICATED
+    if mode == ANCHOR_MANIFEST_MODE_OPERATIONAL:
+        return ENTRY_MODE_OPERATIONAL
+    raise NativeRunnerRefusal("anchor_manifest_malformed", "mode")
+
+
+def select_entry(*, schema_version: str, entry_mode: str) -> str:
+    """The ONE selection step (F02). Unreachable combinations are refused, not guessed."""
+    key = (schema_version, entry_mode)
+    if key not in ENTRY_BY_SCHEMA_AND_MODE:
+        raise NativeRunnerRefusal("candidate_source_entry_not_permitted",
+                                  f"{schema_version}/{entry_mode}")
+    entry = ENTRY_BY_SCHEMA_AND_MODE[key]
+    if entry not in REVIEWED_ENTRY_PROGRAMS:
+        raise NativeRunnerRefusal("candidate_source_entry_not_permitted", entry)
+    return entry
+
+
+def require_bound_entry(*, entry: str, schema_version: str, inventory: Mapping,
+                        declared_entry_sha256: str | None = None) -> dict:
+    """F02: the entry must be the selected one AND the staged one.
+
+    Two independent facts, both required: the closed table picks the program for this
+    transport, and the packed inventory actually contains it with the digest the spec
+    declares as ``candidate_source_sha256``. A package that stages only one of the two
+    entries therefore cannot be launched at all, which is what makes the substitution
+    testable in both directions.
+    """
+    if entry not in REVIEWED_ENTRY_PROGRAMS:
+        raise NativeRunnerRefusal("candidate_source_entry_not_permitted", str(entry))
+    if entry not in inventory:
+        raise NativeRunnerRefusal("candidate_source_entry_absent", entry)
+    if declared_entry_sha256 is not None:
+        if declared_entry_sha256 != inventory[entry]:
+            raise NativeRunnerRefusal("candidate_source_entry_mismatch", entry)
+    return {"entry": entry, "entry_sha256": inventory[entry],
+            "selection_basis": "closed_table(schema_version,manifest_mode)"}
 SPEC_MAX_BYTES = 192 * 1024 * 1024
 
 #: The empirical trust anchors that may cross into the worker. PUBLIC material and
@@ -114,7 +186,12 @@ ANCHOR_MANIFEST_MODE_TEST = "TEST_ONLY_FABRICATED"
 ANCHOR_MANIFEST_MAX_BYTES = 8 * 1024
 ANCHOR_MANIFEST_FIELDS = ("schema_version", "domain", "anchor_commitment_sha256",
                           "deployment_id", "commit", "tree", "owner_id",
-                          "reviewer_id", "test_only", "mode")
+                          "reviewer_id", "test_only", "mode",
+                          # V13/F02: the manifest names the ONE program this leg may
+                          # execute, so entry selection is authenticated in the same
+                          # document that carries the anchor commitment. Without it the
+                          # launcher had to guess, and it guessed wrong.
+                          "candidate_source_entry")
 
 PINNED_PYTHON = "3.12.9"
 PINNED_RUNTIME = {"python": "3.12.9", "numpy": "1.26.4", "scipy": "1.15.3",
@@ -344,6 +421,15 @@ def serialize_anchor_manifest(manifest: Mapping) -> bytes:
         raise NativeRunnerRefusal("anchor_manifest_malformed", "test_only")
     if manifest["mode"] not in ("OPERATIONAL", "TEST_ONLY_FABRICATED"):
         raise NativeRunnerRefusal("anchor_manifest_malformed", "mode")
+    # V13/F02: the manifest declares the program for its own domain, and only that one.
+    expected_entry = (A2_TEST_ONLY_ENTRY_RELATIVE_PATH
+                      if manifest["mode"] == ANCHOR_MANIFEST_MODE_TEST
+                      else A2_ENTRY_RELATIVE_PATH)
+    if manifest["candidate_source_entry"] != expected_entry:
+        # a manifest that names the other domain's program is a substitution attempt,
+        # and it is caught here -- before any staging -- rather than at launch time
+        raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                  "manifest_domain_entry")
     encoded = json.dumps(dict(manifest), sort_keys=True, ensure_ascii=True,
                          allow_nan=False).encode("utf-8")
     if len(encoded) > ANCHOR_MANIFEST_MAX_BYTES:
@@ -402,7 +488,21 @@ def verify_anchor_manifest(*, manifest: Mapping, spec: Mapping) -> dict:
     if domain_test_only is not (anchors.get("test_only") is True):
         raise NativeRunnerRefusal("anchor_manifest_domain_mismatch",
                                   "test_only" if domain_test_only else "operational")
+    # V13/F02: the program is part of the domain, and it is bound to the spec that
+    # accompanies this manifest. A spec that selects one program while carrying a
+    # manifest that names the other has two documents that disagree, which is exactly
+    # the state V12 launched from.
+    expected_entry = (A2_TEST_ONLY_ENTRY_RELATIVE_PATH if domain_test_only
+                      else A2_ENTRY_RELATIVE_PATH)
+    if manifest.get("candidate_source_entry") != expected_entry:
+        raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                  "manifest_domain_entry")
+    declared_entry = spec.get("candidate_source_entry")
+    if declared_entry is not None and declared_entry != expected_entry:
+        raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                  "spec_manifest_disagree")
     return {"anchor_manifest_verified": True,
+            "candidate_source_entry": expected_entry,
             "anchor_commitment_sha256": manifest["anchor_commitment_sha256"],
             "mode": manifest["mode"],
             "source": "protected_staged_fixture"}
@@ -450,6 +550,15 @@ def serialize_spec(spec: Mapping) -> bytes:
         if type(anchor_manifest_sha256) is not str:
             raise NativeRunnerRefusal("anchor_manifest_digest_absent")
         payload["anchor_manifest_sha256"] = anchor_manifest_sha256
+        # V13/F02: the entry the leg is permitted to execute travels IN the spec, so the
+        # program the worker authenticates against the inventory is the program the
+        # custodian selected, not one the worker picks for itself. Absent in v1, whose
+        # accepted contract is unchanged.
+        entry_relative_path = spec.get("candidate_source_entry")
+        if entry_relative_path not in REVIEWED_ENTRY_PROGRAMS:
+            raise NativeRunnerRefusal("candidate_source_entry_not_permitted",
+                                      str(entry_relative_path))
+        payload["candidate_source_entry"] = entry_relative_path
         payload["empirical_anchors"] = _empirical_anchors(empirical)
     encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True,
                          allow_nan=False).encode("utf-8")
@@ -483,7 +592,8 @@ def deserialize_spec(raw: bytes) -> dict:
     # rather than "close enough". V1 itself is UNCHANGED from the accepted contract.
     if schema == SPEC_SCHEMA_EMPIRICAL:
         expected_keys = expected_keys | {"empirical_anchors",
-                                         "anchor_manifest_sha256"}
+                                         "anchor_manifest_sha256",
+                                         "candidate_source_entry"}
     if set(doc) != expected_keys:
         # the schema and the payload must agree; the diagnosis names which side broke
         raise NativeRunnerRefusal(
@@ -503,6 +613,13 @@ def deserialize_spec(raw: bytes) -> dict:
         manifest_sha256 = doc["anchor_manifest_sha256"]
         if type(manifest_sha256) is not str or not _SHA256_RE.fullmatch(manifest_sha256):
             raise NativeRunnerRefusal("spec_malformed", "anchor_manifest_sha256")
+        # F02: the declared entry must be one of the two reviewed programs. The closed
+        # table is applied by the worker and the launcher; this only rejects a document
+        # that names something outside it at all.
+        entry_relative_path = doc["candidate_source_entry"]
+        if entry_relative_path not in REVIEWED_ENTRY_PROGRAMS:
+            raise NativeRunnerRefusal("candidate_source_entry_not_permitted",
+                                      str(entry_relative_path))
         # F02: the empirical documents and public fields are restored EXACTLY, and the
         # same secret-field refusal is applied on the way in as on the way out, so a
         # hand-crafted spec cannot introduce key material the encoder would reject.
@@ -881,7 +998,15 @@ def _install_staged_candidate_source(*, running_program: Path | None = None) -> 
     FROM THAT COPY. Nothing outside the stage is added to the import path.
     """
     import importlib
-    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    # V13/F02: the digest that matters is the digest of the program that is RUNNING --
+    # the entry the specification selected and the custodian staged -- not of this
+    # module's own file. For the v1 fabricated contract the two are the same file and
+    # nothing changes; for the test-only entry they are different programs, and V12
+    # compared the spec's declared entry digest (always the operational one) against this
+    # module's digest, so a fabricated leg could only ever "match" by executing the
+    # operational program. That is precisely the substitution F02 closes.
+    digest = hashlib.sha256(
+        Path(running_program or __file__).read_bytes()).hexdigest()
     # the staged tree sits beside this file: <A2_SOURCE_DIR>/...
     staged = staged_source_root(running_program)
     if not (staged / "term1_ai_worker" / "__init__.py").is_file():
@@ -1035,14 +1160,26 @@ def worker_entry(spec_path: Path, report_path: Path, *,
                 raise NativeRunnerRefusal("anchor_manifest_digest_mismatch")
             anchor_manifest = deserialize_anchor_manifest(manifest_raw)
             verify_anchor_manifest(manifest=anchor_manifest, spec=brief_doc)
-        # F05: a fabricated leg executes the TEST-ONLY entry, and that entry is what must
-        # be staged -- not the operational one. A spec that names one program and stages
-        # another cannot authenticate either. The choice is made from the AUTHENTICATED
-        # manifest, never from a file that merely happens to be on disk.
-        entry_name = A2_ENTRY_RELATIVE_PATH
-        if (anchor_manifest is not None
-                and anchor_manifest["mode"] == ANCHOR_MANIFEST_MODE_TEST):
-            entry_name = A2_TEST_ONLY_ENTRY_RELATIVE_PATH
+        # V13/F02: the entry is selected by the CLOSED TABLE from two authenticated
+        # facts -- the spec's schema version and the AUTHENTICATED manifest's mode -- and
+        # then it must also be the program the spec declared and the program actually
+        # running. V12 chose from the manifest alone and never compared the result with
+        # the spec, so a spec that named the operational entry while the manifest was
+        # fabricated launched a program the spec had not selected. All three now agree
+        # or nothing executes.
+        entry_mode = (ENTRY_MODE_OPERATIONAL if anchor_manifest is None
+                      else entry_mode_for(anchor_manifest))
+        entry_name = select_entry(schema_version=brief_doc["schema_version"],
+                                  entry_mode=entry_mode)
+        declared_entry = brief_doc.get("candidate_source_entry")
+        if declared_entry is not None and declared_entry != entry_name:
+            # the custodian's own selection and the authenticated documents disagree
+            raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                      "spec_manifest_disagree")
+        if anchor_manifest is not None and anchor_manifest.get(
+                "candidate_source_entry") not in (None, entry_name):
+            raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                      "manifest_disagree")
         _verify_staged_source(staged_sha256s, entry_name=entry_name,
                               running_program=running_program)
         staged_sha256 = _install_staged_candidate_source(
@@ -1170,7 +1307,8 @@ def _a2_report_validator(raw_report: bytes, context: Mapping[str, Any]) -> dict:
 
 def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
                       spec_bytes: bytes, report_path: Path,
-                      runner: Any = None, stage_dir_name: str = "") -> Any:
+                      runner: Any = None, stage_dir_name: str = "",
+                      expected_entry: str | None = None) -> Any:
     """Wrap the ACCEPTED launcher so the A2 leg runs after it, same account (N03/B02).
 
     The accepted probe runs **first and unchanged**. Only if it reports success does
@@ -1240,14 +1378,65 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
         # protected-file path wrote, inside the staged packaged-source tree.
         # ``-P`` keeps the entry's own directory off the path so nothing staged can
         # shadow a stdlib or third-party module.
+        # V13/F02: the launcher executes the entry the SPECIFICATION selected, verified
+        # against the staged inventory -- not a hard-coded operational program. V12 ran
+        # ``A2_ENTRY_RELATIVE_PATH`` unconditionally, so a fabricated empirical leg was
+        # launched as the operational program (which refuses a test domain) while the
+        # spec, the manifest and the inventory all said the fabricated entry. The
+        # closed table, the spec's own declaration and the staged digests must now name
+        # ONE program before a process is created.
+        staged_entries = spec_document.get("candidate_source_sha256s") or {}
+        if not isinstance(staged_entries, dict):
+            raise NativeRunnerRefusal("candidate_source_inventory_absent")
+        if spec_document.get("schema_version") == SPEC_SCHEMA_EMPIRICAL:
+            entry_mode = (ENTRY_MODE_OPERATIONAL if anchor_manifest is None
+                          else entry_mode_for(anchor_manifest))
+            declared_entry = spec_document.get("candidate_source_entry")
+            if declared_entry is None:
+                raise NativeRunnerRefusal("candidate_source_entry_absent", "spec")
+            selected_entry = select_entry(
+                schema_version=spec_document["schema_version"],
+                entry_mode=entry_mode)
+            if declared_entry != selected_entry:
+                raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                          "spec_manifest_disagree")
+            if expected_entry is not None and expected_entry != declared_entry:
+                # V13/F02: the caller that assembled the leg and the specification it
+                # handed over must agree about which program runs. Two callers, one
+                # program -- or nothing is launched.
+                raise NativeRunnerRefusal("candidate_source_entry_mismatch",
+                                          "caller_spec_disagree")
+            bound = require_bound_entry(
+                entry=declared_entry,
+                schema_version=spec_document["schema_version"],
+                inventory=staged_entries,
+                declared_entry_sha256=spec_document.get(
+                    "candidate_source_sha256"))
+            entry_relative_path = bound["entry"]
+        else:
+            # v1: the accepted fabricated contract, byte for byte. Its program is the
+            # accepted operational entry and no selection step is introduced.
+            entry_relative_path = A2_ENTRY_RELATIVE_PATH
+        entry_name = Path(entry_relative_path).name
         a2_entry = (run_root / "trusted_stage_parent" / stage_dir_name
-                    / WORKER_STAGE_SUBDIR_NAME / A2_ENTRY_RELATIVE_PATH)
+                    / WORKER_STAGE_SUBDIR_NAME / entry_relative_path)
         if not a2_entry.is_file():
-            raise NativeRunnerRefusal("candidate_source_not_staged", A2_ENTRY_NAME)
+            raise NativeRunnerRefusal("candidate_source_not_staged", entry_name)
+        observed.update({"entry_relative_path": entry_relative_path,
+                         "entry_sha256": hashlib.sha256(
+                             a2_entry.read_bytes()).hexdigest()})
+        # the test-only entry demands to be invoked AS the test-only entry; that flag is
+        # part of its own closed argument contract, not a weakening of the operational
+        # one (whose ``--worker`` contract is unchanged).
+        entry_arguments = ([str(python_exe), "-I", "-P", "-B", str(a2_entry),
+                            "--worker", "--spec-file", str(a2_spec),
+                            "--report-file", str(a2_report)]
+                           if entry_relative_path == A2_ENTRY_RELATIVE_PATH else
+                           [str(python_exe), "-I", "-P", "-B", str(a2_entry),
+                            "--test-only", "--spec-file", str(a2_spec),
+                            "--report-file", str(a2_report)])
         completed = runner(
-            [str(python_exe), "-I", "-P", "-B", str(a2_entry),
-             "--worker", "--spec-file", str(a2_spec),
-             "--report-file", str(a2_report)],
+            entry_arguments,
             capture_output=True, text=True)
         # T02: the launcher's runner returns the accepted WorkerExecutionResult.
         containment = completed
@@ -1277,7 +1466,8 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
 def build_empirical_launcher(*, accepted_launcher: Any, python_exe: Path,
                             spec_bytes: bytes, report_path: Path,
                             runner: Any = None,
-                            stage_dir_name: str = A2_STAGE_DIR_NAME) -> Any:
+                            stage_dir_name: str = A2_STAGE_DIR_NAME,
+                            expected_entry: str | None = None) -> Any:
     """The accepted launcher, marked as an EMPIRICAL leg. No second staging path.
 
     The session lifecycle, the staging directory, the DACL, the pinned handles, the
@@ -1291,7 +1481,8 @@ def build_empirical_launcher(*, accepted_launcher: Any, python_exe: Path,
     inner = build_a2_launcher(accepted_launcher=accepted_launcher,
                               python_exe=python_exe, spec_bytes=spec_bytes,
                               report_path=report_path, runner=runner,
-                              stage_dir_name=stage_dir_name)
+                              stage_dir_name=stage_dir_name,
+                              expected_entry=expected_entry)
 
     def _launcher(py_exe: Path, probe_script: Path, spec_file: Path,
                   probe_report: Path):
@@ -1309,6 +1500,7 @@ def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
                                  stage_dir_name: str = A2_STAGE_DIR_NAME,
                                  report_filename: str = A2_REPORT_FILENAME,
                                  anchor_manifest: bytes | None = None,
+                                 entry_relative_path: str | None = None,
                                  workflow_id: str = "a2_seam_empirical_native"
                                  ) -> dict:
     """Run ONE empirical worker leg inside the accepted protected session (F01).
@@ -1331,7 +1523,8 @@ def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
             python_exe=tokens.worker_python, spec_bytes=spec_bytes,
             report_path=Path(report_filename),
             runner=_contained_runner(pair=pair, password_buffer=password_buffer),
-            stage_dir_name=stage_dir_name)
+            stage_dir_name=stage_dir_name,
+            expected_entry=entry_relative_path)
         session = staging.execute_protected_stage_session(
             workspace_parent=Path(workspace_parent),
             stage_dir_name=stage_dir_name,
@@ -1378,6 +1571,66 @@ def _containment_object(published: Mapping) -> Any:
     return SimpleNamespace(**{name: published.get(name)
                               for name in (*CONTAINMENT_EVIDENCE_KEYS,
                                            *CONTAINMENT_OPTIONAL_KEYS)})
+
+
+#: V13/F04 — THE OBSERVATION TAXONOMY. Every reported fact carries which of these it
+#: is, because "the session's cleanup block had a zero in it" and "this host cannot
+#: observe Job Objects" are not the same kind of statement, and V12 reported them
+#: identically.
+OBSERVED_HERE = "OBSERVED_HERE"                  # measured on this host, this run
+OBSERVED_BY_PARENT = "OBSERVED_BY_PARENT"        # the parent watched the child it made
+STRUCTURAL = "STRUCTURAL"                        # a property of the code, not a measure
+NOT_OBSERVABLE_ON_HOST = "NOT_OBSERVABLE_ON_HOST"  # genuinely unavailable here
+SIMULATED_SUBSTITUTE = "SIMULATED_SUBSTITUTE"    # a labelled stand-in; never evidence
+ABSENT = "ABSENT"                                # nobody observed it
+OBSERVATION_CLASSES = (OBSERVED_HERE, OBSERVED_BY_PARENT, STRUCTURAL,
+                       NOT_OBSERVABLE_ON_HOST, SIMULATED_SUBSTITUTE, ABSENT)
+
+#: facts only a Windows kernel can produce, so a portable host must SAY it cannot see
+#: them rather than reporting the value a Windows host would have produced.
+WINDOWS_ONLY_OBSERVATIONS = ("created_suspended", "job_bound_before_resume",
+                             "job_kill_on_close_configured",
+                             "descendants_terminated_verified",
+                             "active_job_processes_remaining",
+                             "open_handles_remaining")
+
+#: which channel produced each fact, by construction (not by inference at read time)
+_OBSERVATION_CHANNEL = {
+    "worker_pid": OBSERVED_BY_PARENT,
+    "worker_creation_filetime": OBSERVED_BY_PARENT,
+    "exit_code": OBSERVED_BY_PARENT,
+    "exit_code_is_int": STRUCTURAL,
+    "created_suspended": OBSERVED_HERE,
+    "job_bound_before_resume": OBSERVED_HERE,
+    "job_kill_on_close_configured": OBSERVED_HERE,
+    "job_kill_on_close_folded_into_job_bound": STRUCTURAL,
+    "descendants_terminated_verified": OBSERVED_HERE,
+    "total_job_processes_observed": OBSERVED_HERE,
+    "active_job_processes_remaining": OBSERVED_HERE,
+    "open_handles_remaining": OBSERVED_HERE,
+    "run_root_removed_verified": OBSERVED_HERE,
+    "cleanup_ok": OBSERVED_HERE,
+    "report_transport_source": STRUCTURAL,
+    "report_bytes_present": OBSERVED_BY_PARENT,
+    "observation_conflicts": STRUCTURAL,
+}
+
+
+def observed_pid(*, session: Mapping) -> dict:
+    """F04: what the PARENT observed about the child it created.
+
+    ``worker_execution.worker_pid`` is written by the launching code from the handle it
+    holds. ``declared_pid`` is what the child says about itself. Keeping the two apart is
+    the whole point: the consumer compares them and refuses a report whose self-report
+    names a process the parent never launched.
+    """
+    execution = session.get("worker_execution") or {}
+    launched = execution.get("worker_pid")
+    return {"pid_observed_by_parent": launched if type(launched) is int else None,
+            "pid_declared_by_worker": execution.get("declared_pid"),
+            "pid_observed_by": execution.get("pid_observed_by", OBSERVED_BY_PARENT),
+            "pid_binding_class": (OBSERVED_BY_PARENT
+                                  if type(launched) is int and launched > 0 else ABSENT)}
 
 
 def native_observations_from_session(*, session: Mapping,
@@ -1438,7 +1691,81 @@ def native_observations_from_session(*, session: Mapping,
         "report_bytes_present": type(
             session.get("caller_program_report_raw")) is bytes,
         "observation_conflicts": conflict,
+        # V13/F04: the honest taxonomy. Each fact says who observed it and how; a
+        # simulated stand-in is labelled as one and is NEVER counted as evidence, and a
+        # Windows-only fact on a host that cannot see it is reported as unavailable
+        # rather than as the value a Windows host would have produced.
+        "pid_binding": observed_pid(session=session),
+        "observation_classes": _observation_classes(
+            session=session, containment=containment),
     }
+
+
+def _observation_classes(*, session: Mapping, containment: Mapping) -> dict:
+    """Classify every observation by its source, from the session's own labels.
+
+    The labels the session carries (``simulated_labels``) are the producer's statement
+    about its own values; the classification here is the consumer's reading of them. A
+    value the producer labelled simulated is ``SIMULATED_SUBSTITUTE`` -- whatever it
+    happens to equal -- and a Windows-only fact this host did not measure is
+    ``NOT_OBSERVABLE_ON_HOST``, not ``False``.
+    """
+    simulated = dict(session.get("simulated_labels") or {})
+    classes: dict[str, str] = {}
+    for field, channel in _OBSERVATION_CHANNEL.items():
+        if field in simulated:
+            classes[field] = SIMULATED_SUBSTITUTE
+            continue
+        classes[field] = channel
+    for field in WINDOWS_ONLY_OBSERVATIONS:
+        value = (containment.get(field) if containment.get(field) is not None
+                 else (session.get("resource_and_cleanup") or {}).get(field))
+        if field in simulated:
+            classes[field] = SIMULATED_SUBSTITUTE
+        elif value is None:
+            classes[field] = NOT_OBSERVABLE_ON_HOST
+        else:
+            classes[field] = OBSERVED_HERE
+    return classes
+
+
+def require_no_simulation_in_evidence(*, observed: Mapping) -> dict:
+    """F04/F05: a genuine-eligible observation set may contain NO stand-in.
+
+    The gate that decides whether a run may be treated as native evidence is separate
+    from the gate that decides whether the mechanism ran correctly.
+    """
+    classes = dict(observed.get("observation_classes") or {})
+    substituted = sorted(field for field, kind in classes.items()
+                         if kind == SIMULATED_SUBSTITUTE)
+    if substituted:
+        raise NativeRunnerRefusal("native_observation_simulated",
+                                  ",".join(substituted))
+    return {"simulation_absent": True, "classified": len(classes)}
+
+
+def report_pid_binding(*, session: Mapping, worker_report: Mapping) -> dict:
+    """F04: the report's PID must be the PID the parent launched, not merely an int.
+
+    ``read_worker_report_from_session`` already refuses a mismatch between the transport
+    commitment and the launched process. This is the other half: the report's OWN
+    ``worker_pid`` and containment self-report are compared with the parent's
+    observation, so a child that names a different process is refused here even if the
+    transport bytes are internally consistent.
+    """
+    binding = observed_pid(session=session)
+    launched = binding["pid_observed_by_parent"]
+    if type(launched) is not int or launched <= 0:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "no_parent_pid")
+    declared = worker_report.get("worker_pid")
+    if declared is not None and declared != launched:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch", "report_pid")
+    containment_self = worker_report.get("containment_self") or {}
+    own = containment_self.get("reporting_process_id")
+    if own is not None and own != launched:
+        raise NativeRunnerRefusal("a2_report_process_binding_mismatch",
+                                  "containment_self_pid")
+    return {"pid_bound": True, "pid": launched, "basis": binding["pid_observed_by"]}
 
 
 def require_native_observations(observed: Mapping[str, Any]) -> None:

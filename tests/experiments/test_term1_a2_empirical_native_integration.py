@@ -59,7 +59,7 @@ def test_f01_the_empirical_launcher_is_the_accepted_launcher(monkeypatch):
     calls = {}
 
     def fake_accepted(*, accepted_launcher, python_exe, spec_bytes, report_path,
-                      runner=None, stage_dir_name=None):
+                      runner=None, stage_dir_name=None, expected_entry=None):
         calls["accepted_launcher"] = accepted_launcher
         calls["spec_bytes"] = spec_bytes
         calls["runner"] = runner
@@ -179,9 +179,16 @@ def test_f01_the_spec_is_built_and_serialised_without_secrets(route, tmp_path):
 # --------------------------------------------------------------------------- #
 
 def _minimal_package():
-    """A smallest-possible STAGED package: the entry must be present by staged name."""
+    """A smallest-possible STAGED package: both reviewed entries must be present.
+
+    V13/F02: the package carries BOTH programs, because the closed table selects between
+    them and the selection is only meaningful if the staged tree can satisfy it either
+    way. A package that carried one program could never be launched as the other, which
+    is how V12's unconditional operational entry stayed invisible.
+    """
     from term1_ai_worker import a2_seam_native_runner as native
     return {native.A2_ENTRY_RELATIVE_PATH: b"print(1)",
+            native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH: b"print(3)",
             f"{native.A2_SOURCE_DIR}/x.py": b"print(2)"}
 
 
@@ -262,6 +269,8 @@ def test_f02_v1_refuses_an_empirical_block_and_v2_requires_one():
     with_anchors = dict(_minimal_v1())
     with_anchors["empirical_anchors"] = _anchors()
     with_anchors["anchor_manifest_sha256"] = "e" * 64
+    # V13/F02: a v2 document also names the ONE program it may execute
+    with_anchors["candidate_source_entry"] = native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH
     document = json.loads(native.serialize_spec(with_anchors))
     assert document["schema_version"] == native.SPEC_SCHEMA_EMPIRICAL
     # a v2 document stripped of its block is refused
@@ -336,7 +345,8 @@ def test_f02_a_tampered_v2_schema_is_refused_on_decode():
     """The decoder agrees the schema with the payload; neither shape is tolerated."""
     document = json.loads(native.serialize_spec(
         dict(_minimal_v1(), empirical_anchors=_anchors(),
-             anchor_manifest_sha256="e" * 64)))
+             anchor_manifest_sha256="e" * 64,
+             candidate_source_entry=native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH)))
     document["schema_version"] = native.SPEC_SCHEMA
     with pytest.raises(native.NativeRunnerRefusal):
         native.deserialize_spec(json.dumps(document).encode())
@@ -347,6 +357,7 @@ def test_f02_the_worker_refuses_an_identity_conflict_in_the_transport():
     spec = dict(_minimal_v1())
     spec["empirical_anchors"] = _anchors(commit="e" * 40)
     spec["anchor_manifest_sha256"] = "e" * 64
+    spec["candidate_source_entry"] = native.A2_TEST_ONLY_ENTRY_RELATIVE_PATH
     raw = native.serialize_spec(spec)
     # the transport itself is valid; the conflict is caught when the brief is built
     assert native.deserialize_spec(raw)["empirical_anchors"]["commit"] == "e" * 40
@@ -893,8 +904,12 @@ def test_f02_the_production_spec_is_built_from_one_package_and_serializes(tmp_pa
 
         routed = _Routed()
         package = runner.build_candidate_source_package()
-        entry_sha256, inventory = runner.candidate_source_identity(package)
         manifest = runner.build_anchor_manifest(route=routed, test_only=True)
+        # V13/F02: the entry is the one the MANIFEST selected -- for a fabricated
+        # manifest that is the test-only program, so the digest under test is that
+        # program's digest and not the operational entry's
+        entry_sha256, inventory = runner.candidate_source_identity(
+            package, entry=manifest["candidate_source_entry"])
         spec = runner.build_operative_spec(
             route=routed, now_utc=route.now_utc, workdir=tmp_path / "work",
             package=package, anchor_manifest=manifest)
@@ -917,7 +932,9 @@ def test_f02_the_production_spec_is_built_from_one_package_and_serializes(tmp_pa
             "now_utc", "high_water", "expected_commit", "expected_tree",
             "expected_deployment_id", "scientific", "candidate_source_sha256",
             "candidate_source_sha256s", "empirical_anchors",
-            "anchor_manifest_sha256"}
+            "anchor_manifest_sha256",
+            # V13/F02: the ONE program this leg may execute
+            "candidate_source_entry"}
         assert document["anchor_manifest_sha256"] == hashlib.sha256(
             native.serialize_anchor_manifest(manifest)).hexdigest()
         restored = native.deserialize_spec(raw)

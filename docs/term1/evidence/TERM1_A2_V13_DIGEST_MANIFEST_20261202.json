@@ -1,0 +1,53 @@
+{
+  "base_commit": "af275592465c4453b99e81de525618e05c37b3c8",
+  "base_tree": "8b8771d983a748f4672089f10eddeca12b096557",
+  "claims": {
+    "A3": "NOT_AUTHORIZED",
+    "B": "NOT_AUTHORIZED",
+    "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+    "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+    "HISTORICAL_ADMISSION": "CLOSED",
+    "MERGE": "HOLD",
+    "NATIVE_CAMPAIGN": "NOT_RUN",
+    "PORTABLE_CAMPAIGN": "EXECUTED",
+    "REAL_A2": "NOT_RUN"
+  },
+  "evidence_digests": {
+    "docs/term1/evidence/TERM1_A2_V13_CAMPAIGN_PORTABLE_20261202.json": "61f0bd0e105c32846de3283942d89fd957f80600ea6f26c7d4766d92ea6c5f38"
+  },
+  "native_modules_unchanged_from_v8_evidence": {
+    "term1_ai_worker/windows_protected_staging.py": "855f251ba7bf492df501250a6f2938b8d66a2442d2a5c29a43bdb104ec163816",
+    "term1_ai_worker/windows_stage_security.py": "f20551e5a7b248bc7414993fd2419412234d7d0c1437b6bd6bb9ede39347c32a",
+    "term1_ai_worker/windows_stage_worker_probe.py": "21b15c9b6b49f7351fde7ad33b56c95f84b1b5f8a4da41f9efca7ff73e171026"
+  },
+  "protected_branches_untouched": {
+    "arena_1_981fbf98": "not fetched, not modified",
+    "arena_2_1e5ada7e": "session base, not modified",
+    "main_c6a6bdee": "not fetched, not modified"
+  },
+  "redaction": {
+    "absolute_paths": "absent",
+    "key_material": "absent",
+    "owner_artifact": "never accessed",
+    "passwords": "absent"
+  },
+  "schema_version": "term1.a2.v13-evidence-digest-manifest/v1",
+  "source_digests": {
+    "term1_ai_worker/a2_seam_evidence.py": "1f5137c0b03045822e035317490234f0e3b570e9fb05564857873df53df3369e",
+    "term1_ai_worker/a2_seam_native_runner.py": "9b5939e2328ad96b6cd408aa431200ec2c11d0a53fb5a279b3c9ca99d0a11631",
+    "term1_ai_worker/a2_test_only_entry.py": "c8d658cf02ef2276da782f766d77b5db8d89e07cdb2e28c173e040fb1afb4729",
+    "term1_ai_worker/empirical_campaign.py": "6c8c8c0cf74dc873098c3b0525eaa04a3e6804591fc3fa4ebafcd2c8c9809365",
+    "term1_ai_worker/empirical_connected.py": "f50567396f7362863e12bc01b95325fcecc0b076b1b329c44d5c6def2ab8c901",
+    "term1_ai_worker/empirical_issuance.py": "1311db783bf84c6534c09cfd47edc0ff9c843f6286e7da22f69aace7f2bda2af",
+    "term1_ai_worker/empirical_ledger.py": "4738281a89b964293e44aed8effbd176d3875f56ce47e2abcf1bf25b3325df40",
+    "term1_ai_worker/empirical_runner.py": "95b19611c73714ba04b7ba861310f87ebd689987c1ec9502f617c2f35114e51e"
+  },
+  "test_digests": {
+    "tests/experiments/test_term1_a2_empirical_campaign.py": "65a332d5d98f5bca3f0c95855644cc637c2106cefbb6e077bda2042c75e65918",
+    "tests/experiments/test_term1_a2_empirical_connected_execution.py": "8ce98eda04d2731a3f54af3e17eb855000bc026a7a794227e48e42b60c7ca2e4",
+    "tests/experiments/test_term1_a2_empirical_issuance.py": "f3c274196b10a7ec60b101cd634470bd03cb210bcc4ec1e6a33faf606c6c3c35",
+    "tests/experiments/test_term1_a2_empirical_native_integration.py": "e2c7a8be2299e0d00844130815c9320628204d2e815bf828d09a6847a0429f61",
+    "tests/experiments/test_term1_a2_v13_corrective.py": "c4a09456a4f77698013748eaf350cd483f50971ce0c709d5ee054baae332e5f3"
+  },
+  "v8_accepted_commit": "10d7ca45216aea83255ef381a1deac5b6463965d"
+}

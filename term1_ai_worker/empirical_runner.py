@@ -567,11 +567,22 @@ def build_candidate_source_package() -> dict[str, bytes]:
         native.pack_candidate_source(repo_root))
 
 
-def candidate_source_identity(package: Mapping[str, bytes]) -> tuple[str, dict[str, str]]:
-    """(entry digest, complete inventory) over the STAGED package layout (F02)."""
+def candidate_source_identity(package: Mapping[str, bytes],
+                              *, entry: str | None = None
+                              ) -> tuple[str, dict[str, str]]:
+    """(entry digest, complete inventory) over the STAGED package layout (F02).
+
+    V13/F02: the caller names the entry it selected -- the closed table's answer, from
+    the manifest's mode -- so "the entry digest" is the digest of the program that will
+    actually run. V12 always hashed the OPERATIONAL entry here, which meant a fabricated
+    leg declared a fabricated manifest and carried the operational program's digest, and
+    nothing noticed until the program refused to start.
+    """
     from term1_ai_worker import a2_seam_native_runner as native
 
-    entry_name = native.A2_ENTRY_RELATIVE_PATH
+    entry_name = entry or native.A2_ENTRY_RELATIVE_PATH
+    if entry_name not in native.REVIEWED_ENTRY_PROGRAMS:
+        raise EmpiricalRunRefusal("candidate_source_entry_not_permitted", entry_name)
     if entry_name not in package:
         raise EmpiricalRunRefusal("candidate_source_entry_absent", entry_name)
     inventory = {name: hashlib.sha256(data).hexdigest()
@@ -601,6 +612,13 @@ def build_anchor_manifest(*, route: Any, test_only: bool) -> dict:
         "owner_id": boundary.owner_id, "reviewer_id": boundary.reviewer_id,
         "test_only": bool(test_only),
         "mode": "TEST_ONLY_FABRICATED" if test_only else "OPERATIONAL",
+        # V13/F02: the manifest names the ONE program this leg may execute. The choice
+        # is a closed function of the mode, so the manifest cannot claim one domain and
+        # hand over the other domain's program.
+        "candidate_source_entry": native.select_entry(
+            schema_version=native.SPEC_SCHEMA_EMPIRICAL,
+            entry_mode=(native.ENTRY_MODE_FABRICATED if test_only
+                        else native.ENTRY_MODE_OPERATIONAL)),
     }
     return manifest
 
@@ -667,8 +685,16 @@ def build_operative_spec(*, route: Any, now_utc: str, workdir: Path,
     # F03: the manifest's DIGEST crosses in the spec; the commitment does not.
     if anchor_manifest is not None:
         from term1_ai_worker import a2_seam_native_runner as native
+        manifest = dict(anchor_manifest)
         spec["anchor_manifest_sha256"] = hashlib.sha256(
-            native.serialize_anchor_manifest(dict(anchor_manifest))).hexdigest()
+            native.serialize_anchor_manifest(manifest)).hexdigest()
+        # V13/F02: the entry is taken from the manifest -- the same document the worker
+        # authenticates -- rather than chosen here from a mode flag. One source, one
+        # program, and the launcher, the spec and the worker all read the same value.
+        spec["candidate_source_entry"] = manifest["candidate_source_entry"]
+        spec["candidate_source_sha256"], spec["candidate_source_sha256s"] = (
+            candidate_source_identity(staged,
+                                      entry=spec["candidate_source_entry"]))
     return spec
 
 
@@ -732,7 +758,11 @@ def native_worker_leg(*, route: Any, now_utc: str, workdir: Path,
         staging=native._staging_module(), workspace_parent=Path(workdir),
         pair=route.pair, password_buffer=route.password_buffer,
         spec=operative, spec_bytes=spec_bytes, candidate_package=staged,
-        anchor_manifest=manifest_bytes)
+        anchor_manifest=manifest_bytes,
+        # V13/F02: the leg tells the launcher which program the specification selected,
+        # so the launcher's own selection has something to disagree with when a caller
+        # assembles a leg and a spec that name different programs.
+        entry_relative_path=operative["candidate_source_entry"])
     containment = dict(session["containment"])
     # F01: the ACCEPTED consumer, over the exact protected bytes
     worker_report, transport = consume_worker_report(session=session["session"])
@@ -780,6 +810,7 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     from term1_ai_worker import a2_seam_evidence as ev
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_candidate as candidate
+    from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_verification as verification
 
     now = now_utc or route.now_utc
@@ -806,41 +837,77 @@ def run_native_empirical_verification(*, route: Any, state: Any,
     state.assert_not_revoked(authorization_id=ticket.authorization_id)
     reservation = state.reserve(authorization_id=ticket.authorization_id,
                                high_water_seq=ticket.high_water_seq, now_utc=now)
+    # V13/F03: re-read the reservation from disk before it is turned into a proof, so a
+    # receipt minted elsewhere (or against a state file that has since moved) is refused
+    # rather than carried into a spec.
+    ledger.require_live_reservation(state=state,
+                                    authorization_id=ticket.authorization_id,
+                                    high_water_seq=ticket.high_water_seq)
 
+    # ---- V13/F08: ONE durable completion point, enclosing every later step ----
+    site = ledger.CompletionSite(
+        state=state, authorization_id=ticket.authorization_id,
+        high_water_seq=ticket.high_water_seq, now_utc=now,
+        state_dir=Path(getattr(state, "state_dir",
+                               Path(boundary.state_dir) / "consumption")))
+    site.reached_phase("authenticated")
+    site.reached_phase("reserve_durable")
+    site.reached_phase("recheck_liveness")
     executed = False
+    reason = ""
     try:
+        # the reservation receipt and the custodian's binding to it (F03): the spec
+        # carries both, and the worker re-checks them structurally
+        proof = state.proof(authorization_id=ticket.authorization_id,
+                            high_water_seq=ticket.high_water_seq)
+        binding = state.binding(proof=proof,
+                                authorization_id=ticket.authorization_id,
+                                high_water_seq=ticket.high_water_seq)
+        site.reached_phase("reservation_proof")
+        site.reached_phase("reservation_binding")
+        routed = _ReservationRoute(route, proof=proof, binding=binding)
         # ---- D. native execution through the accepted protected session ----
         staged = build_candidate_source_package()
-        manifest = build_anchor_manifest(route=route, test_only=test_only)
-        operative = build_operative_spec(route=route, now_utc=now, workdir=work,
+        manifest = build_anchor_manifest(route=routed, test_only=test_only)
+        operative = build_operative_spec(route=routed, now_utc=now, workdir=work,
                                         package=staged, anchor_manifest=manifest)
-        leg = native_worker_leg(route=route, now_utc=now, workdir=work,
+        site.reached_phase("spec_built")
+        leg = native_worker_leg(route=routed, now_utc=now, workdir=work,
                                spec=operative, package=staged,
                                anchor_manifest=manifest,
                                allow_test_only=test_only)
-        executed = True
+        site.reached_phase("leg_executed")
+        worker_report = dict(leg["report"])
+        site.reached_phase("report_consumed")
+        continuity = native.verify_capture_continuity(
+            snapshot=_snapshot_view(route, marker_sha256, sibling_sha256s),
+            worker_report=worker_report)
+        site.reached_phase("continuity_verified")
+        view = _session_view(report=worker_report, scratch=None, executed=True,
+                             native_session=leg["session"])
+        cleanup = ev.measure_cleanup_from_session(session=view,
+                                                  worker_report=worker_report)
+        failures = ev.cleanup_failures(cleanup)
+        site.reached_phase("cleanup_verified")
+        record = _build_intermediate_record(route=_record_route(route, ticket),
+                                            ticket=ticket, report=worker_report,
+                                            cleanup=cleanup, now=now)
+        record["native_observations"] = dict(leg["native_observations"])
+        record["test_only_run"] = test_only
+        record["qualification"] = ("TEST_ONLY_FABRICATED" if test_only
+                                   else record["qualification"])
+        site.reached_phase("record_built")
+        executed = not failures
+        if failures:
+            reason = "cleanup_incomplete:" + ",".join(failures)
     finally:
-        # ONE completion point, whatever happened: success commits, failure burns.
-        state.complete(authorization_id=ticket.authorization_id,
-                       high_water_seq=ticket.high_water_seq, executed=executed)
+        # ONE decision, whatever happened: success commits, failure burns. It is taken
+        # AFTER continuity, cleanup and the record -- V12 completed before them, so a
+        # failed continuity check left a committed authorization behind.
+        completion = site.finish(executed=executed, reason=reason)
 
-    # ---- E. bound report -> continuity -> cleanup -> intermediate record ----
-    worker_report = dict(leg["report"])
-    continuity = native.verify_capture_continuity(
-        snapshot=_snapshot_view(route, marker_sha256, sibling_sha256s),
-        worker_report=worker_report)
-    view = _session_view(report=worker_report, scratch=None, executed=True,
-                         native_session=leg["session"])
-    cleanup = ev.measure_cleanup_from_session(session=view,
-                                              worker_report=worker_report)
-    failures = ev.cleanup_failures(cleanup)
-    record = _build_intermediate_record(route=_record_route(route, ticket),
-                                       ticket=ticket, report=worker_report,
-                                       cleanup=cleanup, now=now)
-    record["native_observations"] = dict(leg["native_observations"])
-    record["test_only_run"] = test_only
-    record["qualification"] = ("TEST_ONLY_FABRICATED" if test_only
-                               else record["qualification"])
+    # ---- E. the completed result (continuity, cleanup and the record were built
+    # INSIDE the completion site, so the decision covers them -- V13/F08) ----
     digest = hashlib.sha256(ev.ea.canonical_json(record)).hexdigest()
     return {
         "authorization_id": ticket.authorization_id,
@@ -855,12 +922,37 @@ def run_native_empirical_verification(*, route: Any, state: Any,
         "intermediate_record": record,
         "intermediate_record_digest": digest,
         "reservation": reservation,
-        "authorization_completed": True,
+        "authorization_completed": bool(completion.get("committed")) is True,
+        "completion": dict(completion),
+        "completion_ledger": ledger.ledger_digest(site.ledger),
         "spec_sha256": leg["spec_sha256"],
         "candidate_source_entry_sha256": leg["candidate_source_entry_sha256"],
         "test_only_run": test_only,
         "technical_only": True if test_only else None,
     }
+
+
+class _ReservationRoute:
+    """The route with the LIVE reservation's receipt and binding attached (F03).
+
+    ``build_operative_spec`` reads ``route.reservation_proof`` and
+    ``route.reservation_binding``, and the worker refuses a spec without them. V12's
+    native orchestrator passed the raw route, so the spec it built carried no receipt at
+    all and the staged worker refused every native leg with ``reservation_proof_missing``
+    before executing a single byte. The receipt must also be the one this process just
+    minted from the state it reserved -- not one a caller supplied.
+    """
+
+    def __init__(self, route: Any, *, proof: Any, binding: Any):
+        self._route = route
+        self.reservation_proof = proof
+        self.reservation_binding = binding
+
+    def empirical_anchors(self):
+        return route_anchor_documents(self._route)
+
+    def __getattr__(self, name):
+        return getattr(self._route, name)
 
 
 def _snapshot_view(route: Any, marker_sha256: str,
@@ -1317,15 +1409,83 @@ def issue_genuine_evidence(*, completed: Mapping[str, Any], review: Mapping[str,
             "now_utc": now_utc}
 
 
+def bind_supplemental_bindings(*, facts: Mapping[str, Any], issuance_key: bytes,
+                               envelope: Mapping[str, Any]) -> dict:
+    """V13/F05/F06: MAC the supplemental facts and bind them to ONE envelope.
+
+    The envelope must first verify under its own contract -- so a supplemental document
+    can never be attached to an envelope that does not authenticate -- and the document
+    then names that envelope's digest, so the reverse substitution is refused too.
+
+    Returns the document plus the verification of it, so a caller never has to trust an
+    unverified binding merely because it built it.
+    """
+    from term1_ai_worker import empirical_issuance as issuance
+
+    schema = envelope.get("schema_version")
+    if schema == issuance.TEST_ENVELOPE_SCHEMA:
+        expected = _test_expected_bindings(envelope=envelope)
+        verification = issuance.verify_envelope(
+            envelope=envelope, issuance_key=bytes(issuance_key),
+            expected_bindings=expected)
+    else:
+        # the genuine contract needs an independently established expectation set, which
+        # this phase must not invent: signing is the caller's phase 3, and it verifies
+        raise EmpiricalRunRefusal("supplemental_envelope_domain_unsupported",
+                                  str(schema))
+    if verification.get("verified") is not True:
+        raise EmpiricalRunRefusal(issuance.REFUSAL_ENVELOPE,
+                                  "envelope_did_not_verify")
+    envelope_digest = hashlib.sha256(
+        ev_canonical(envelope)).hexdigest()
+    document = issuance.build_supplemental_bindings(
+        facts=dict(facts), envelope_digest=envelope_digest,
+        issuance_key=bytes(issuance_key))
+    verified = issuance.verify_supplemental_bindings(
+        document=document, envelope_digest=envelope_digest,
+        issuance_key=bytes(issuance_key))
+    return {"document": document, "verification": verified,
+            "envelope_sha256": envelope_digest,
+            "fields": len(issuance.SUPPLEMENTAL_FIELDS)}
+
+
+def _test_expected_bindings(*, envelope: Mapping[str, Any]) -> dict:
+    """The expectation set for a TEST envelope: its own authenticated bindings.
+
+    Safe only because a test envelope cannot be genuine (that is checked twice: by the
+    test verifier's ``test_only`` clauses and by the genuine verifier's schema refusal).
+    A genuine envelope is never verified against itself -- see
+    ``issue_genuine_evidence``, which builds its expectations from the boundary and the
+    ticket.
+    """
+    from term1_ai_worker import empirical_issuance as issuance
+
+    bindings = dict(envelope.get("bindings") or {})
+    return {field: bindings.get(field) for field in issuance.BINDING_FIELDS}
+
+
+def ev_canonical(value: Any) -> bytes:
+    """The accepted canonical JSON encoder, used for envelope digests."""
+    from term1_ai_worker import a2_seam_evidence as ev
+    return ev.ea.canonical_json(dict(value) if isinstance(value, Mapping) else value)
+
+
 def issue_test_evidence(*, completed: Mapping[str, Any],
-                        issuance_key: bytes) -> dict:
+                        issuance_key: bytes, state: Any = None,
+                        authorization_id: str | None = None) -> dict:
     """The FABRICATED TEST domain counterpart (F04 last sentence, F05 enabler).
 
     Structurally incapable of producing genuine evidence: the boundary must be
     test-only, the envelope schema and MAC domain are the test ones, the record records
-    ``windows_custody_verified=False`` and ``test_only=True``, and the verifier refuses
-    any test envelope that claims native custody. It creates no operational authority
-    and never consults the operational gate.
+    ``windows_custody_verified=False`` and the domain flag is carried in the
+    authenticated bindings, and the verifier refuses any test envelope that claims
+    native custody. It creates no operational authority and never consults the
+    operational gate.
+
+    V13/F07 (N8): when a consumption ``state`` is supplied, revocation is re-read HERE,
+    at issue time, exactly as the genuine phase does. V12's test entry never consulted
+    the state at all, so a revocation applied between the run and issuance was invisible
+    to the only entry that could have noticed it.
     """
     from term1_ai_worker import empirical_issuance as issuance
 
@@ -1334,6 +1494,12 @@ def issue_test_evidence(*, completed: Mapping[str, Any],
     if boundary is None or getattr(boundary, "test_only", False) is not True:
         raise EmpiricalRunRefusal(issuance.REFUSAL_DOMAIN,
                                   "test_issuance_requires_test_boundary")
+    if state is not None:
+        target = authorization_id or str(getattr(ticket, "authorization_id", "") or "")
+        if not target:
+            raise EmpiricalRunRefusal(issuance.REFUSAL_REVOCATION_STATE,
+                                      "authorization_id_absent")
+        state.assert_not_revoked(authorization_id=target)
     built = issuance.build_final_record(
         completed=completed, ticket=ticket, boundary=boundary,
         policy_digest=str(completed.get("policy_digest") or ""),

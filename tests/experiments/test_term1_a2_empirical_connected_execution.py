@@ -198,7 +198,11 @@ def test_f05_review_is_a_separate_phase_and_the_envelope_is_test_domain(tmp_path
     assert phases["issuance"]["genuine_domain"] is False
     # the record itself tells the truth about custody
     assert phases["issuance"]["record"]["windows_custody_verified"] is False
-    assert phases["issuance"]["record"]["test_only"] is True
+    # V13/F05: the record is the ACCEPTED closed schema, so the domain is NOT a record
+    # field; it lives in the authenticated bindings (and in the envelope schema).
+    assert "test_only" not in phases["issuance"]["record"]
+    assert set(phases["issuance"]["record"]) == set(evidence.ea.EVIDENCE_KEYS)
+    assert phases["issuance"]["bindings"]["test_only"] is True
     # every binding was compared against something established outside the envelope
     assert len(verified["bindings"]["compared"]) == 11
 
@@ -277,8 +281,14 @@ def test_f05_the_test_only_entry_refuses_an_operational_manifest(tmp_path):
     stage_dir = Path(outcome["session"]["stage_dir"])
     manifest_path = stage_dir / native.ANCHOR_MANIFEST_FILENAME
     manifest = native.deserialize_anchor_manifest(manifest_path.read_bytes())
+    # V13/F02: a substituted operational manifest is a COHERENT document -- it names the
+    # operational program too. A manifest that claimed the operational domain while
+    # still naming the test-only entry is refused earlier, at serialisation (see
+    # ``test_v13_an_incoherent_manifest_is_refused_before_staging``), which would hide
+    # the entry's own domain check that this test exists to prove.
     manifest.update({"mode": native.ANCHOR_MANIFEST_MODE_OPERATIONAL,
-                     "domain": "OPERATIONAL", "test_only": False})
+                     "domain": "OPERATIONAL", "test_only": False,
+                     "candidate_source_entry": native.A2_ENTRY_RELATIVE_PATH})
     manifest_path.write_bytes(native.serialize_anchor_manifest(manifest))
     report = stage_dir / native.WORKER_IO_DIR_NAME / "refused_report.json"
     entry = (stage_dir / native.WORKER_STAGE_SUBDIR_NAME
