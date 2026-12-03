@@ -2465,6 +2465,146 @@ def _last_winerror() -> int:
     return int(getter()) if callable(getter) else 0
 
 
+# --------------------------------------------------------------------------- #
+# N3 (V13-R1/R05): the DIRECT kernel-backed kill-on-close control
+# --------------------------------------------------------------------------- #
+#
+# Four primitives, each one kernel call, so the control in
+# ``term1_ai_worker.n3_kill_on_close`` owns the ORDER and the MEASUREMENT while this
+# module owns the Win32 surface. Every handle created here is closed by the caller on
+# both the success and the failure path.
+#
+# Why the control cannot be "configured and then observed clean": a worker that exits on
+# its own leaves zero processes in the job whether or not kill-on-close would have fired.
+# The only observation that distinguishes the two is closing the LAST job handle while a
+# live child is inside the job and then requiring the child to exit. That is what these
+# primitives make possible, and what ``run_direct_kill_on_close`` requires.
+
+
+def create_kill_on_close_job() -> Any:
+    """``CreateJobObjectW`` + ``SetInformationJobObject(KILL_ON_JOB_CLOSE)``.
+
+    Configured BEFORE any process is created, and with zero breakaway flags, exactly as
+    the accepted containment path does. Returns the raw job handle.
+    """
+    api = _win32()
+    kernel32 = api["kernel32"]
+    job_handle = kernel32.CreateJobObjectW(None, None)
+    if not job_handle or job_handle == api["INVALID_HANDLE_VALUE"]:
+        err = _last_winerror()
+        raise ProtectedStagingError(
+            "job_object_create_failed",
+            f"CreateJobObjectW failed (winerr={err}).", winerrors=(err,))
+    ext = api["JOBOBJECT_EXTENDED_LIMIT_INFORMATION"]()
+    ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(
+            job_handle, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(ext), ctypes.sizeof(ext)):
+        err = _last_winerror()
+        close_win32_handle(job_handle)
+        raise ProtectedStagingError(
+            "job_object_config_failed",
+            f"SetInformationJobObject(KILL_ON_JOB_CLOSE) failed (winerr={err}).",
+            winerrors=(err,))
+    return job_handle
+
+
+def spawn_suspended_in_job(job_handle: Any, *,
+                           executable: Path | None = None) -> dict:
+    """Launch a long-lived child SUSPENDED, assign it to ``job_handle``, then resume.
+
+    The child is the current interpreter running a ``sleep`` loop: it must still be
+    running when the job handle closes, or the control has nothing to observe. Suspended
+    creation plus assignment before resume is the same protocol the accepted launcher
+    uses, so the child never executes an instruction outside the job.
+    """
+    api = _win32()
+    kernel32 = api["kernel32"]
+    exe = Path(executable or sys.executable)
+    child_code = "import time; time.sleep(600)"
+    cmd_str = " ".join(_quote_win32_arg(x) for x in
+                       [str(exe), "-I", "-c", child_code])
+    si = api["STARTUPINFOW"]()
+    si.cb = ctypes.sizeof(api["STARTUPINFOW"])
+    pi = api["PROCESS_INFORMATION"]()
+    cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+    if not kernel32.CreateProcessW(
+            ctypes.c_wchar_p(str(exe)), cmd_buf, None, None, False,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            None, None, ctypes.byref(si), ctypes.byref(pi)):
+        err = _last_winerror()
+        raise ProtectedStagingError(
+            "n3_child_create_failed", f"CreateProcessW failed (winerr={err}).",
+            winerrors=(err,))
+    try:
+        if not kernel32.AssignProcessToJobObject(job_handle, pi.hProcess):
+            err = _last_winerror()
+            kernel32.TerminateProcess(pi.hProcess, 126)
+            raise ProtectedStagingError(
+                "n3_child_job_assign_failed",
+                f"AssignProcessToJobObject failed (winerr={err}).", winerrors=(err,))
+        if int(kernel32.ResumeThread(pi.hThread)) == RESUME_THREAD_FAILED_DWORD:
+            err = _last_winerror()
+            kernel32.TerminateProcess(pi.hProcess, 126)
+            raise ProtectedStagingError(
+                "n3_child_resume_failed", f"ResumeThread failed (winerr={err}).",
+                winerrors=(err,))
+    except BaseException:
+        close_win32_handle(pi.hThread)
+        close_win32_handle(pi.hProcess)
+        raise
+    return {"process": pi.hProcess, "thread": pi.hThread,
+            "pid": int(pi.dwProcessId)}
+
+
+def job_child_is_active(process: Mapping[str, Any]) -> bool:
+    """``WAIT_TIMEOUT`` on the child handle means it is STILL RUNNING. A real check."""
+    api = _win32()
+    kernel32 = api["kernel32"]
+    waited = int(kernel32.WaitForSingleObject(process["process"], 0))
+    return waited == WAIT_TIMEOUT
+
+
+def close_kill_on_close_job(job_handle: Any) -> None:
+    """Close the LAST handle to the job. The kernel kills what is inside it."""
+    close_win32_handle(job_handle)
+
+
+def wait_child_exit(process: Mapping[str, Any], *,
+                    timeout: float) -> tuple[bool, int | None, float]:
+    """Wait, bounded, for the child to exit. Returns ``(exited, exit_code, waited)``."""
+    api = _win32()
+    wintypes = api["wintypes"]
+    kernel32 = api["kernel32"]
+    started = time.monotonic()
+    waited = int(kernel32.WaitForSingleObject(
+        process["process"], max(0, int(float(timeout) * 1000))))
+    elapsed = time.monotonic() - started
+    if waited != WAIT_OBJECT_0:
+        return False, None, elapsed
+    code = wintypes.DWORD(1)
+    if not kernel32.GetExitCodeProcess(process["process"], ctypes.byref(code)):
+        return True, None, elapsed
+    return True, int(code.value), elapsed
+
+
+def terminate_child_if_alive(process: Mapping[str, Any]) -> None:
+    """Cleanup on the failure path: kill the child, wait, close both handles."""
+    api = _win32()
+    kernel32 = api["kernel32"]
+    try:
+        if int(kernel32.WaitForSingleObject(process["process"], 0)) != WAIT_OBJECT_0:
+            kernel32.TerminateProcess(process["process"], 125)
+            kernel32.WaitForSingleObject(process["process"], 5000)
+    finally:
+        close_win32_handle(process.get("thread"))
+        close_win32_handle(process.get("process"))
+
+
+def child_pid(process: Mapping[str, Any]) -> int:
+    return int(process.get("pid", 0))
+
+
 def run_process_with_logon(
     *,
     domain: str,

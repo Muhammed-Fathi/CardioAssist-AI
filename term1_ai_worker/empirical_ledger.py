@@ -134,7 +134,7 @@ class CompletionLedger:
 
     def record_once(self, *, authorization_id: str, decision: str,
                     phase: str, executed: bool, reason: str = "",
-                    now_utc: str = "") -> dict:
+                    now_utc: str = "", high_water_seq: int | None = None) -> dict:
         """Write the FIRST terminal decision for ``authorization_id``. Once, only.
 
         A second call for the same authorization does not overwrite and does not
@@ -163,10 +163,78 @@ class CompletionLedger:
                 "phase_index": PHASES.index(phase),
                 "reason": str(reason),
                 "now_utc": str(now_utc),
+                # R07: the reservation position travels IN the terminal decision, so an
+                # interrupted transition can be finished from durable facts alone
+                # instead of a remembered value the dead process took with it.
+                "high_water_seq": (int(high_water_seq)
+                                   if high_water_seq is not None else None),
             }
             document["entries"][authorization_id] = entry
             self._write(document)
             return dict(entry)
+
+
+#: R07 — the reconciliation outcomes. One per distinguishable world.
+RECONCILED_COMMITTED = "RECONCILED_COMMITTED"
+RECONCILED_BURNED = "RECONCILED_BURNED"
+RECONCILED_REFUSED = "RECONCILED_REFUSED"
+
+REFUSAL_INCOMPLETE_TRANSITION = "empirical_terminal_transition_incomplete"
+REFUSAL_REPLAY_ATTEMPT = "empirical_terminal_replay_attempt"
+
+
+def reconcile_terminal_state(*, ledger: CompletionLedger, state: Any,
+                             authorization_id: str) -> dict:
+    """Deterministically finish an interrupted terminal transition — or refuse (R07).
+
+    ``CompletionSite.finish`` makes two durable writes: the ledger entry (first) and the
+    consumption state (second). R07 asks what happens if the process dies between them,
+    and the honest answer is: the ledger says COMMITTED and the state still says
+    RESERVED, so the authorization is neither usable nor visibly spent.
+
+    This function decides exactly that case, from durable facts:
+
+    * ledger COMMITTED, state still reserved -> apply the commit. The decision was made
+      durably before the interruption, and applying it finishes a write rather than
+      making a new one.
+    * ledger BURNED, state still reserved -> apply the burn (the fail-closed direction).
+    * ledger decision + state already terminal -> already consistent, nothing applied.
+    * ledger BURNED, state reports CONSUMED -> refuse. A burned authorization that
+      reports as spent is a contradiction, and no reconciliation may smooth it over.
+    * no ledger entry -> refuse. Nothing was decided, so nothing may be inferred; the
+      authorization stays reserved and unusable, which is the safe state.
+
+    It NEVER turns an uncertain result into a success: the only decisions it can apply
+    are the ones the ledger already holds, it never removes an entry, and it never
+    touches an authorization whose state is absent.
+    """
+    entry = ledger.decision_for(authorization_id)
+    if entry is None:
+        raise LedgerRefusal(REFUSAL_INCOMPLETE_TRANSITION, "no_ledger_decision")
+    decision = entry["decision"]
+    reserved = tuple(state.reserved())
+    consumed = tuple(state.consumed())
+    in_consumed = authorization_id in consumed
+    in_reserved = authorization_id in reserved
+    if decision == BURNED and in_consumed:
+        raise LedgerRefusal(REFUSAL_REPLAY_ATTEMPT, "burned_then_consumed")
+    if in_consumed and not in_reserved:
+        return {"outcome": "ALREADY_TERMINAL", "decision": decision,
+                "authorization_id": authorization_id,
+                "applied": False, "consistent": True, "ledger": dict(entry)}
+    if not in_reserved:
+        # neither reserved nor consumed: this ledger entry describes another state file
+        raise LedgerRefusal(REFUSAL_INCOMPLETE_TRANSITION, "state_entry_absent")
+    position = entry.get("high_water_seq")
+    if type(position) is not int or position <= 0:
+        # a terminal decision that did not record its position cannot be applied
+        raise LedgerRefusal(REFUSAL_INCOMPLETE_TRANSITION, "position_absent")
+    state.complete(authorization_id=authorization_id, high_water_seq=position,
+                   executed=(decision == COMMITTED))
+    return {"outcome": (RECONCILED_COMMITTED if decision == COMMITTED
+                        else RECONCILED_BURNED),
+            "decision": decision, "authorization_id": authorization_id,
+            "applied": True, "consistent": True, "ledger": dict(entry)}
 
 
 class _exclusive:
@@ -259,7 +327,8 @@ class CompletionSite:
         # ledger says what was decided and the state machine is reconciled against it
         entry = self.ledger.record_once(
             authorization_id=self.authorization_id, decision=decision,
-            phase=self.furthest, executed=commit, reason=reason, now_utc=self.now_utc)
+            phase=self.furthest, executed=commit, reason=reason,
+            now_utc=self.now_utc, high_water_seq=self.high_water_seq)
         self.state.complete(authorization_id=self.authorization_id,
                             high_water_seq=self.high_water_seq, executed=commit)
         self._finished = dict(entry, committed=commit)

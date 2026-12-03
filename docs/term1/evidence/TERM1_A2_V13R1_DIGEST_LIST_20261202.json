@@ -1,0 +1,20 @@
+{
+  "candidate_head_at_generation": "8fe4434c2ef0811a3017b36343e4918c4f34b781",
+  "candidate_tree_at_generation": "09225602a959ff217d3bbcbc36f793046bf29abe",
+  "files": {
+    "docs/term1/TERM1_A2_V13_R1_EXECUTABLE_HANDOFF_20261202.md": {
+      "bytes": 25652,
+      "sha256": "a3881891456b71d27ad6c658a1e7d9608a9e962484576a8d1cd0eb032d2046c1"
+    },
+    "docs/term1/evidence/TERM1_A2_V13R1_CAMPAIGN_NATIVE_SIMULATED_20261202.json": {
+      "bytes": 2949,
+      "sha256": "1135f2f1dd8b58d180565f784729a391e38fafd5159205ad1350b48c756313ba"
+    },
+    "docs/term1/evidence/TERM1_A2_V13R1_CAMPAIGN_PORTABLE_20261202.json": {
+      "bytes": 13420,
+      "sha256": "7d4f325db310c94e8fa2b485c3176cb090972732c95addac4949a49f6f8c669e"
+    }
+  },
+  "generated_utc": "2026-12-02",
+  "schema_version": "term1.a2.digest-manifest/v1"
+}

@@ -1389,8 +1389,15 @@ def build_a2_launcher(*, accepted_launcher: Any, python_exe: Path,
         if not isinstance(staged_entries, dict):
             raise NativeRunnerRefusal("candidate_source_inventory_absent")
         if spec_document.get("schema_version") == SPEC_SCHEMA_EMPIRICAL:
-            entry_mode = (ENTRY_MODE_OPERATIONAL if anchor_manifest is None
-                          else entry_mode_for(anchor_manifest))
+            # R1: the launcher parses the manifest it just proved by digest. V13 read a
+            # name (`anchor_manifest`) that is a PARAMETER of ``build_empirical_launcher``
+            # and never a local of this function, so the native launcher raised
+            # NameError on every v2 leg -- one of the reasons no native campaign could
+            # reach a worker. The manifest is authenticated here by the same parser the
+            # worker uses, so a caller cannot hand over a document that only looks like a
+            # manifest.
+            staged_manifest = deserialize_anchor_manifest(a2_manifest.read_bytes())
+            entry_mode = entry_mode_for(staged_manifest)
             declared_entry = spec_document.get("candidate_source_entry")
             if declared_entry is None:
                 raise NativeRunnerRefusal("candidate_source_entry_absent", "spec")
@@ -1488,8 +1495,15 @@ def build_empirical_launcher(*, accepted_launcher: Any, python_exe: Path,
                   probe_report: Path):
         # the accepted launcher runs the probe and then the A2 leg; nothing here
         # alters what it does or what it observes
-        return inner(py_exe, probe_script, spec_file, probe_report)
+        result = inner(py_exe, probe_script, spec_file, probe_report)
+        # R1: the A2 containment evidence is published by the INNER launcher when it
+        # runs. This wrapper used to return a bare function, so ``launcher.a2_evidence``
+        # did not exist and the native leg raised AttributeError after its session had
+        # already run -- invisible on the portable path, fatal on the owner's.
+        _launcher.a2_evidence = getattr(inner, "a2_evidence", {})
+        return result
 
+    _launcher.a2_evidence = {}
     return _launcher
 
 
@@ -1537,7 +1551,7 @@ def execute_empirical_native_leg(*, staging: Any, workspace_parent: Path,
             worker_python_exe=tokens.worker_python, workflow_id=workflow_id,
             untrusted_report_validator=_a2_report_validator,
             nested_stage_fixtures=dict(candidate_package))
-        containment = dict(launcher.a2_evidence)
+        containment = flatten_a2_evidence(launcher.a2_evidence)
         _require_a2_containment(
             containment=_containment_object(containment),
             returncode=containment.get("exit_code"),
@@ -1568,9 +1582,34 @@ def _containment_object(published: Mapping) -> Any:
     the same code that guards the fabricated leg.
     """
     from types import SimpleNamespace
-    return SimpleNamespace(**{name: published.get(name)
+    # R1: the launcher publishes the containment clauses in their own nested block
+    # (``a2_evidence["containment"]``), beside the probe/exit/report facts. Reading them
+    # from the TOP level found nothing and refused every native leg with
+    # ``a2_containment_unverified`` -- after the session had already run.
+    clauses = published.get("containment")
+    source = clauses if isinstance(clauses, Mapping) else published
+    return SimpleNamespace(**{name: source.get(name)
                               for name in (*CONTAINMENT_EVIDENCE_KEYS,
                                            *CONTAINMENT_OPTIONAL_KEYS)})
+
+
+def flatten_a2_evidence(published: Mapping) -> dict:
+    """One flat view of what the launcher published, for the observation readers.
+
+    ``native_observations_from_session`` reads the containment clauses from the TOP level
+    of the mapping it is given, while the launcher publishes them in their own nested
+    ``containment`` block (``test_term1_a2_native_runner_interface`` asserts that block
+    exists, so the nesting is the accepted shape). Rather than teach every reader about
+    both shapes, the leg hands over ONE flattened view: the top-level facts are kept
+    verbatim, the nested clauses are lifted beside them, and the nested block is retained
+    so ``_containment_summary`` still finds it. Nothing is added, dropped or recomputed.
+    """
+    flat = dict(published)
+    clauses = published.get("containment")
+    if isinstance(clauses, Mapping):
+        for key, value in clauses.items():
+            flat.setdefault(key, value)
+    return flat
 
 
 #: V13/F04 — THE OBSERVATION TAXONOMY. Every reported fact carries which of these it
@@ -1804,7 +1843,8 @@ def _containment_evidence(containment: Any) -> dict:
     if containment is None:
         return {}
     evidence = {key: getattr(containment, key, None)
-                for key in CONTAINMENT_EVIDENCE_KEYS + CONTAINMENT_OPTIONAL_KEYS}
+                for key in (CONTAINMENT_EVIDENCE_KEYS + CONTAINMENT_OPTIONAL_KEYS
+                            + CONTAINMENT_PROCESS_KEYS)}
     # the accepted contract folds kill-on-close into ``job_bound``; record that
     # explicitly instead of silently reporting a clause nobody measured
     evidence["job_kill_on_close_folded_into_job_bound"] = (
@@ -2465,6 +2505,14 @@ CONTAINMENT_EVIDENCE_KEYS = ("created_suspended", "job_bound",
 #: Reported only when a caller hands over the RAW containment object (which does
 #: expose it). Never required from the accepted type, and never invented.
 CONTAINMENT_OPTIONAL_KEYS = ("job_kill_on_close_configured",)
+
+#: R1: the PROCESS identity facts the accepted containment result also carries. They are
+#: published separately from the containment clauses because they are not Job Object
+#: clauses, but a consumer that reads only the clauses cannot bind the report to a
+#: process -- ``native_observations_from_session`` therefore saw ``worker_pid: None`` on
+#: every launcher-produced leg and refused it.
+CONTAINMENT_PROCESS_KEYS = ("worker_pid", "worker_creation_filetime",
+                            "total_job_processes_observed")
 
 
 def _containment_summary(observed: Mapping) -> dict:

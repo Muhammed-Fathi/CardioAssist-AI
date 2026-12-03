@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 CAMPAIGN_ID = "TERM1-A2-EMPIRICAL-CAMPAIGN-V13"
+CAMPAIGN_SCHEMA = "term1.a2.empirical-campaign-report/v13r1"
 
 MODE_PORTABLE = "portable"
 MODE_NATIVE = "native"
@@ -90,6 +91,10 @@ MEANINGS = {
     "N13": "surviving process / incomplete cleanup",
     "N14": "structural claim refused as measured evidence",
 }
+
+#: Every required control, in the order it is reported. N0 is the campaign's own
+#: precondition: the leg it reports really executed, in the mode it declares.
+ALL_CONTROLS = tuple(MEANINGS)
 
 #: The exact refusal each control must produce. F07's rule: no control passes because
 #: "something was raised" -- the code is part of the contract, and an unrelated
@@ -230,10 +235,12 @@ def _execute_portable_leg(*, route: Any, state: Any, work: Path,
     from term1_ai_worker import empirical_connected as connected
 
     return connected.run_connected_execution(
-        route=route, state=state, workdir=work, python_exe=python_exe)
+        route=route, state=state, workdir=work, python_exe=python_exe,
+        execution_mode="PORTABLE_STAGED")
 
 
-def _execute_native_leg(*, route: Any, state: Any, work: Path) -> dict:
+def _execute_native_leg(*, route: Any, state: Any, work: Path,
+                        context: Any) -> dict:
     """The native leg: the ACCEPTED protected session, through the one orchestrator.
 
     The orchestrator is the same function the owner's real run uses
@@ -243,73 +250,115 @@ def _execute_native_leg(*, route: Any, state: Any, work: Path) -> dict:
     """
     from term1_ai_worker import empirical_runner as runner
 
+    # R01: the accepted pair and the credential come from the owner's validated context
+    # and from nowhere else -- there is no global, no environment variable and no
+    # default that could supply a session the owner did not authorize.
     return runner.run_native_empirical_verification(
         route=route, state=state, workdir=work, custody=runner.CUSTODY_NATIVE,
-        test_only=True)
+        test_only=True, pair=context.pair,
+        password_buffer=context.password_buffer)
 
 
 # --------------------------------------------------------------------------- #
 # the campaign
 # --------------------------------------------------------------------------- #
 
-def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict:
-    """Run N1–N14 once, in ONE mode. Returns a sanitized, path-free report."""
+def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
+                 context: Any = None) -> dict:
+    """Run N1–N14 once, in ONE mode. Returns a sanitized, path-free report.
+
+    V13-R1/R01: ``context`` is the owner's :class:`NativeContext` — the restricted
+    account, the standalone runtime and the credential, acquired by the CLI and by
+    nothing else. It is REQUIRED for native mode and refused by portable mode, so the
+    two modes cannot be confused about who supplied what.
+    """
     if mode not in MODES:
         raise CampaignRefusal("campaign_mode_unknown", str(mode))
 
-    from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_connected as connected
     from term1_ai_worker import empirical_issuance as issuance
+    from term1_ai_worker import empirical_result as result_contract
     from term1_ai_worker import empirical_runner as runner
     from term1_ai_worker import empirical_verification as verification
 
     os.environ.setdefault("CARDIOASSIST_A2_ENGINEERING_HARNESS", "1")
+    if mode == MODE_PORTABLE and context is not None:
+        raise CampaignRefusal("campaign_portable_refuses_native_context")
+
+    # ---- R01: the prerequisite decision, BEFORE anything is created ---------- #
+    # A reservation is one-shot and a scratch tree is a side effect. Neither may happen
+    # until the context has been proved complete, so the probe runs first and the
+    # report is built from its result, not from an exception.
+    if mode == MODE_NATIVE:
+        from term1_ai_worker import empirical_native_context as native_context
+        if context is None:
+            prerequisites = native_context.probe_native_prerequisites(
+                subject=None, host_can_run_native=host_can_run_native(),
+                staging_available=_staging_available())
+            # R1: ONE contract-visible code for "cannot start natively", with the
+            # reason in the detail. V13-R1 introduced a second code here; the accepted
+            # corrective test pins the code the owner's documentation names, and a
+            # second spelling of the same refusal is exactly the kind of drift that
+            # makes an exit-code table untrue.
+            raise CampaignRefusal(
+                "native_mode_prerequisites_missing",
+                "context_absent:" + ",".join(prerequisites["missing"]))
+        prerequisites = native_context.probe_native_prerequisites(
+            subject=context, host_can_run_native=host_can_run_native(),
+            staging_available=_staging_available())
+        if not prerequisites["prerequisites_satisfied"]:
+            raise CampaignRefusal("native_mode_prerequisites_missing",
+                                  ",".join(prerequisites["missing"]))
+        native_context.validate_native_context(
+            context, host_can_run_native=host_can_run_native(),
+            staging_available=_staging_available())
+    else:
+        prerequisites = {"probe": "read_only", "mutations": "none",
+                         "prerequisites_satisfied": True,
+                         "checks": {"portable_mode_requested": True},
+                         "missing": []}
+
     base = Path(root) if root is not None else Path(tempfile.mkdtemp(
         prefix="cai-campaign-"))
     base.mkdir(parents=True, exist_ok=True)
     host_native = host_can_run_native()
 
-    # F01: the mode is a decision made ONCE, from the host, and it never falls back.
-    # A portable run on this host is honest; a native run that quietly executed the
-    # portable leg would not be, so the native mode refuses instead of substituting.
-    if mode == MODE_NATIVE:
-        prerequisites = require_native_mode()
-    else:
-        prerequisites = {"prerequisites_satisfied": True,
-                         "checks": {"portable_mode_requested": True},
-                         "missing": []}
-
     controls: list[Control] = []
     route = verification.build_fabricated_route(base / "route")
     state = _campaign_state(base)
 
+    # ---- the execution leg, through the ONE validated result contract --------- #
     if mode == MODE_PORTABLE:
         executed = _execute_portable_leg(route=route, state=state,
                                          work=base / "work",
                                          python_exe=Path(sys.executable))
-        stage_dir = Path(executed["session"]["stage_dir"])
     else:
-        executed = _execute_native_leg(route=route, state=state, work=base / "native")
-        stage_dir = None
+        executed = _execute_native_leg(route=route, state=state,
+                                       work=base / "native", context=context)
+    # R02: the campaign CONSUMES the contract instead of indexing into a dictionary it
+    # hoped was shaped a certain way. A leg that omits a field is refused here, named.
+    consumed = result_contract.validate_result(executed, mode=mode)
     ticket = executed["ticket"]
     completion = dict(executed["completion"])
 
     controls.append(_observed_pass("N0", lambda: _control_execution_is_real(
-        executed=executed, mode=mode, host_native=host_native)))
+        executed=executed, mode=mode, host_native=host_native, consumed=consumed)))
 
-    # ---- N1: the protected manifest is proved by the staged digest ---------------
-    # a POSITIVE observation: the worker is launched and its own refusal is required,
-    # because "the campaign can raise this code" proves nothing about the worker
-    controls.append(_observed_pass("N1", lambda: _n1_tamper_staged_manifest(
-        executed=executed, stage_dir=stage_dir)))
+    # ---- N1: an INDEPENDENT fabricated session, tampered, then executed ------- #
+    # R03: the positive run's stage has already been cleaned and its artifact must never
+    # be deserialized again. N1 therefore builds a FRESH fabricated authority, reserves
+    # its own authorization, runs its own protected session with a tampered manifest and
+    # records the production worker's refusal.
+    controls.append(_observed_pass("N1", lambda: _n1_tamper_manifest_fresh_session(
+        base=base, mode=mode, context=context)))
 
     # ---- N2: a substituted sibling digest cannot enter the envelope --------------
     controls.append(_expect_refusal("N2", lambda: _n2_sibling_substitution(
         ticket=ticket, issuance=issuance)))
 
-    # ---- N3: Job-Object kill-on-close is a NATIVE observation -------------------
-    controls.append(_n3_kill_on_close(executed=executed, native=native))
+    # ---- N3: the DIRECT kernel-backed control, on THIS execution ---------------
+    controls.append(_n3_kill_on_close(executed=executed, consumed=consumed))
 
     # ---- N4: quarantine must refuse ---------------------------------------------
     controls.append(_expect_refusal("N4", lambda: _n4_quarantine(route=route)))
@@ -341,7 +390,7 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
 
     # ---- N12: simulated custody cannot be presented as native -------------------
     controls.append(_expect_refusal("N12", lambda: _n12_simulated_custody(
-        executed=executed, evidence=evidence, runner=runner)))
+        executed=executed, evidence=evidence_ref(), runner=runner)))
 
     # ---- N13: a surviving process blocks issuance -------------------------------
     controls.append(_expect_refusal("N13", lambda: _n13_cleanup(
@@ -349,7 +398,7 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
 
     # ---- N14: a structural claim is not a measurement ---------------------------
     controls.append(_expect_refusal("N14", lambda: _n14_structural_claim(
-        executed=executed, evidence=evidence)))
+        executed=executed, evidence=evidence_ref())))
 
     # ---- operational-only controls: named, never claimed -----------------------
     operational = [
@@ -359,8 +408,9 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
          "operational provisioning, NOT_AUTHORIZED"),
         ("O3", "the owner's real producer HMAC key",
          "exists in the accepted bundle and was not read, copied or regenerated"),
-        ("O4", "native Windows Job Object + restricted logon observations (N3)",
-         "requires the owner's Windows host and the qualified runtime"),
+        ("O4", "genuine operational authority provisioning",
+         "GENUINE_AUTHORITY_PROVISIONING=NOT_AUTHORIZED; the fabricated native "
+         "campaign needs none, and N3 is a kernel observation, not an authority"),
         ("O5", "the single original-artifact execution",
          "REAL_A2=NOT_RUN; the owner's artifact was never accessed"),
         ("O6", "genuine evidence issuance and audit",
@@ -374,17 +424,23 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
     for control in controls:
         classifications[control.classification] = classifications.get(
             control.classification, 0) + 1
-    return {
+    report = {
         "campaign": CAMPAIGN_ID,
+        "schema_version": CAMPAIGN_SCHEMA,
         "mode": mode,
         "modes_executed": [mode],
         "mutually_exclusive_modes": True,
-        "claim": "TECHNICAL_ONLY_FABRICATED" if mode == MODE_PORTABLE
-                 else "NATIVE_SESSION_FABRICATED_AUTHORITY",
+        "declared_mode_matches_execution": (
+            consumed["mode"] == mode
+            and consumed["execution_mode"] == (
+                "NATIVE_PROTECTED_SESSION" if mode == MODE_NATIVE
+                else "PORTABLE_STAGED")),
+        "claim": "TECHNICAL_ONLY_FABRICATED",
         "prerequisites": prerequisites,
         "host": {"platform": sys.platform,
                  "custody": runner.custody_class(),
                  "native_session_available": host_native},
+        "context": (context.report() if context is not None else None),
         "counts": {"controls": len(controls), "passed": len(passed),
                    "failed": len(failed), "not_claimed": len(not_claimed)},
         "classifications": classifications,
@@ -395,7 +451,11 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
             {"key": key, "requirement": text, "state": why}
             for key, text, why in operational],
         "execution": _execution_evidence(executed=executed, mode=mode),
+        "leg_result": consumed,
+        "declaration": dict(executed["declaration"]),
         "completion": completion,
+        "terminal_state": _terminal_state(state=state, ticket=ticket,
+                                          base=base, executed=executed),
         "governance": {
             "REAL_A2": "NOT_RUN",
             "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
@@ -408,14 +468,59 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE) -> dict
             "serving_eligibility": "RESEARCH_ONLY",
         },
         "not_claimed": [
-            "native Windows execution" if mode == MODE_PORTABLE else
-            "genuine (operational) authority provisioning",
             "genuine authority provisioning",
             "genuine evidence issuance",
             "any observation of the owner's original artifact",
             "clinical validity or serving eligibility",
-        ],
+        ] + (["native Windows execution"] if mode == MODE_PORTABLE else []),
+        # R01/§11: "fully passed" means EVERY control executed and passed. A portable
+        # run therefore never reports it, because the native-only controls cannot be
+        # executed here and pretending otherwise is the defect this field exists for.
+        "fully_passed": bool(not failed and not not_claimed),
+        # What the MODE owes, stated separately from what the whole campaign could do, so
+        # the exit code never has to guess: portable is answerable for the controls it
+        # declares in scope, native is answerable for all fifteen.
+        "required_controls": [c.key for c in controls
+                              if c.key in _required_controls(mode)],
+        "required_controls_unexecuted": [c.key for c in not_claimed
+                                         if c.key in _required_controls(mode)],
+        "out_of_scope_controls": [
+            {"control": c.key,
+             "why": "requires the owner's Windows host; not in the scope this mode "
+                    "declares, so it is NOT CLAIMED and not counted as passed"}
+            for c in not_claimed if c.key not in _required_controls(mode)],
+        "no_required_control_failed": bool(
+            not failed and not [c for c in not_claimed
+                                if c.key in _required_controls(mode)]),
     }
+    return report
+
+
+def _required_controls(mode: str) -> tuple[str, ...]:
+    """Which controls THIS MODE is answerable for.
+
+    The portable mode is a real execution on a host with no kernel containment, and it
+    says so in its declaration; it is answerable for the controls that do not need that
+    facility. The native mode is answerable for every one of them, which is why a native
+    campaign with a single unexecuted control is not a passing campaign (§11).
+    """
+    native_only = {"N3"}
+    return tuple(key for key in ALL_CONTROLS if mode == MODE_NATIVE or key not in native_only)
+
+
+def evidence_ref() -> Any:
+    """The evidence module, imported once per call (it imports lazily in places)."""
+    from term1_ai_worker import a2_seam_evidence as evidence
+    return evidence
+
+
+def _staging_available() -> bool:
+    """Whether the accepted protected session is importable here. Non-mutating."""
+    try:
+        from term1_ai_worker import windows_protected_staging as staging
+    except Exception:                                   # noqa: BLE001 - not provable
+        return False
+    return callable(getattr(staging, "execute_protected_stage_session", None))
 
 
 def _campaign_state(base: Path) -> Any:
@@ -426,7 +531,12 @@ def _campaign_state(base: Path) -> Any:
 
 
 def _execution_evidence(*, executed: Mapping[str, Any], mode: str) -> dict:
-    """What actually ran, in the terms of the mode that ran it."""
+    """What actually ran, in the terms of the mode that ran it (R04).
+
+    The custody class is the DECLARATION's measured value, so a native fabricated run
+    reports the protected custody it really had and a portable run can never claim it.
+    """
+    declaration = dict(executed["declaration"])
     if mode == MODE_PORTABLE:
         subprocess_report = dict(executed["subprocess"])
         actual = dict(executed["actual"])
@@ -441,25 +551,75 @@ def _execution_evidence(*, executed: Mapping[str, Any], mode: str) -> dict:
             "python_flags": actual["python_flags"],
             "cwd_outside_repository": actual["cwd_outside_repository"],
             "cleanup_verified": executed["cleanup_verified"],
-            "custody": executed["continuity"]["custody"],
-            "custody_native": False,
-            "simulated_observations": sorted(executed["simulated"]),
+            "custody": declaration["measured_custody"],
+            "custody_native": declaration["measured_custody"] == "NATIVE_HANDLE_PINNED",
+            "execution_mode": declaration["execution_mode"],
+            "genuine_eligible": declaration["genuine_eligible"],
+            "simulated_observations": sorted(executed.get("simulated") or {}),
         }
     session = dict(executed["session"])
     observations = dict(executed["native_observations"])
+    containment = dict(executed.get("containment") or {})
     return {
         "leg": "accepted_protected_session",
-        "stage_dir_created": bool(session),
-        "report_bytes_present": observations.get("report_bytes_present"),
+        "report_bytes_sha256": executed["report_bytes_sha256"],
+        "report_bytes_len": executed["report_bytes_len"],
         "worker_pid": observations.get("worker_pid"),
+        "report_bytes_present": observations.get("report_bytes_present"),
+        "created_suspended": observations.get("created_suspended"),
+        "job_bound_before_resume": observations.get("job_bound_before_resume"),
         "job_kill_on_close_configured": observations.get("job_kill_on_close_configured"),
         "descendants_terminated_verified": observations.get(
             "descendants_terminated_verified"),
+        "active_job_processes_remaining": observations.get(
+            "active_job_processes_remaining"),
         "open_handles_remaining": observations.get("open_handles_remaining"),
-        "cleanup_verified": bool(executed.get("cleanup_verified")),
-        "custody": executed["worker_report"]["custody"],
-        "custody_native": executed["worker_report"]["custody"] == "NATIVE_HANDLE_PINNED",
-        "simulated_observations": [],
+        "run_root_removed_verified": observations.get("run_root_removed_verified"),
+        "cleanup_verified": bool(executed["cleanup_verified"]),
+        "custody": declaration["measured_custody"],
+        "custody_native": declaration["measured_custody"] == "NATIVE_HANDLE_PINNED",
+        "execution_mode": declaration["execution_mode"],
+        "genuine_eligible": declaration["genuine_eligible"],
+        "session_keys": sorted(session) if isinstance(session, Mapping) else [],
+        "simulated_observations": sorted(executed.get("simulated") or {}),
+        "observation_classes": dict(observations.get("observation_classes") or {}),
+        "containment_enforced": containment.get("enforced"),
+    }
+
+
+def _terminal_state(*, state: Any, ticket: Any, base: Path,
+                    executed: Mapping[str, Any]) -> dict:
+    """The durable terminal state of the execution authorization (R07).
+
+    Reported from the stores themselves, and reconciled if the two writes disagree --
+    which is what an interruption between them looks like. The reconciliation can only
+    APPLY a decision the ledger already holds; it never invents one.
+    """
+    from term1_ai_worker import empirical_ledger as ledger
+
+    authorization_id = str(executed["authorization_id"])
+    journal = ledger.CompletionLedger(Path(getattr(state, "state_dir", base / "state")))
+    try:
+        reconciled = ledger.reconcile_terminal_state(
+            ledger=journal, state=state, authorization_id=authorization_id)
+        consistent = True
+    except ledger.LedgerRefusal as refusal:
+        reconciled = {"outcome": "REFUSED", "code": refusal.code,
+                      "detail": refusal.detail}
+        consistent = False
+    return {
+        "authorization_id": authorization_id,
+        "ledger_decision": (journal.decision_for(authorization_id) or {}).get(
+            "decision"),
+        "consumed": authorization_id in tuple(state.consumed()),
+        "still_reserved": authorization_id in tuple(state.reserved()),
+        "reserved_before_execution": bool(
+            executed.get("reservation_authorization_id") == authorization_id),
+        "reconciliation": reconciled,
+        "consistent": consistent,
+        "ledger_digest": ledger.ledger_digest(journal),
+        "atomicity": "NOT_CLAIMED",
+        "two_writes": ["completion_ledger.json", "consumption_state.json"],
     }
 
 
@@ -468,7 +628,7 @@ def _execution_evidence(*, executed: Mapping[str, Any], mode: str) -> dict:
 # --------------------------------------------------------------------------- #
 
 def _control_execution_is_real(*, executed: Mapping[str, Any], mode: str,
-                               host_native: bool) -> dict:
+                               host_native: bool, consumed: Mapping[str, Any]) -> dict:
     """N0: the execution actually happened, and the mode claims only what it did."""
     completion = dict(executed["completion"])
     if completion.get("decision") != "COMMITTED":
@@ -476,51 +636,130 @@ def _control_execution_is_real(*, executed: Mapping[str, Any], mode: str,
                               str(completion.get("reason")))
     if mode == MODE_NATIVE and not host_native:
         raise CampaignRefusal("campaign_native_claim_on_non_native_host")
+    declaration = dict(executed["declaration"])
+    expected_mode = ("NATIVE_PROTECTED_SESSION" if mode == MODE_NATIVE
+                     else "PORTABLE_STAGED")
+    if declaration["execution_mode"] != expected_mode:
+        # R04: the declared mode and the executed mode are the same fact or the report
+        # is describing a run that did not happen
+        raise CampaignRefusal("campaign_declared_mode_mismatch",
+                              declaration["execution_mode"])
+    if declaration["authority_domain"] != "TEST_ONLY_FABRICATED":
+        raise CampaignRefusal("campaign_fabricated_run_claimed_operational_authority")
+    if declaration["genuine_eligible"] is not False:
+        # a fabricated run can NEVER be genuine-eligible, in any mode
+        raise CampaignRefusal("campaign_fabricated_run_genuine_eligible")
     if mode == MODE_PORTABLE:
-        if executed["worker_report"]["custody"] != "SIMULATED_CAPTURE_BYTES":
+        if declaration["measured_custody"] != "SIMULATED_CAPTURE_BYTES":
             raise CampaignRefusal("campaign_portable_custody_misreported")
         if not isinstance(executed["actual"]["child_pid"], int):
             raise CampaignRefusal("campaign_child_pid_not_observed")
     return {"decision": completion["decision"], "phase": completion["phase"],
-            "mode": mode, "host_native": host_native}
+            "mode": mode, "host_native": host_native,
+            "execution_mode": declaration["execution_mode"],
+            "measured_custody": declaration["measured_custody"],
+            "genuine_eligible": declaration["genuine_eligible"],
+            "contract_keys": consumed["keys_present"]}
 
 
-def _n1_tamper_staged_manifest(*, executed: Mapping[str, Any],
-                               stage_dir: Path | None) -> dict:
-    """N1: tamper with the STAGED manifest and execute the STAGED worker program.
+def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
+                                      context: Any) -> dict:
+    """N1: tamper the manifest of an INDEPENDENT fabricated session, and run it (R03).
 
-    V12 raised the refusal itself, which proved only that the campaign can raise. Here the
-    tampered manifest is written where the worker reads it, the worker is launched, and
-    the control passes only when the worker's own exit code and report carry
-    ``anchor_manifest_digest_mismatch``.
+    The V13 control edited the positive run's stage directory, which the accepted session
+    had already cleaned; and in native mode there was no stage directory at all, so the
+    control refused with ``campaign_n1_requires_staged_directory`` and N1 could never
+    execute where it mattered. Here:
+
+    * a FRESH fabricated authority and a FRESH consumption state are built;
+    * a FRESH authorization is reserved through the same durable state machine;
+    * the session is assembled by the same spec/manifest/launch machinery the positive
+      run used, in the same mode;
+    * the MANIFEST is tampered before launch, and the spec still names the untampered
+      digest;
+    * the production worker is launched and must refuse with its own code.
+
+    The positive run's artifact is never touched and never deserialized again.
     """
     from term1_ai_worker import a2_seam_native_runner as native
+    from term1_ai_worker import empirical_connected as connected
+    from term1_ai_worker import empirical_runner as runner
+    from term1_ai_worker import empirical_verification as verification
 
-    if stage_dir is None:
-        raise CampaignRefusal("campaign_n1_requires_staged_directory")
-    manifest_path = Path(stage_dir) / native.ANCHOR_MANIFEST_FILENAME
-    spec_path = Path(stage_dir) / native.A2_SPEC_FILENAME
-    original = manifest_path.read_bytes()
-    declared = native.deserialize_spec(spec_path.read_bytes())[
-        "anchor_manifest_sha256"]
-    tampered = dict(native.deserialize_anchor_manifest(original))
-    tampered["anchor_commitment_sha256"] = "0" * 64
+    root = Path(base) / "n1"
+    route = verification.build_fabricated_route(root / "route",
+                                                high_water_seq=1)
+    state = _campaign_state(root)
+    from term1_ai_worker import empirical_candidate as candidate
+    ticket = candidate.authorize_empirical_execution(
+        expected_identity=route.identity, captured=route.captured,
+        grant=route.authorization, registry_entry=route.registry,
+        policy=route.policy, now_utc=route.now_utc, boundary=route.boundary,
+        measured_runtime_versions=verification.measure_runtime(),
+        custody=runner.CUSTODY_SIMULATED)
+    state.reserve(authorization_id=ticket.authorization_id,
+                  high_water_seq=ticket.high_water_seq, now_utc=route.now_utc)
+    proof = state.proof(authorization_id=ticket.authorization_id,
+                       high_water_seq=ticket.high_water_seq)
+    binding = state.binding(proof=proof,
+                           authorization_id=ticket.authorization_id,
+                           high_water_seq=ticket.high_water_seq)
+    # the ticket must travel WITH the route: the declared lane and the authorized
+    # identity are read from the TICKET (the material phase A authenticated), not from a
+    # mutable attribute a caller could set between authorization and staging
+    routed = connected._TicketRoute(route, ticket, proof=proof, binding=binding)
+    package = runner.build_candidate_source_package()
+    manifest = runner.build_anchor_manifest(route=routed, test_only=True)
+    operative = runner.build_operative_spec(
+        route=routed, now_utc=route.now_utc, workdir=root / "work",
+        package=package, anchor_manifest=manifest)
+    # ---- the TAMPER: change the manifest, leave the spec's digest alone -------- #
+    tampered = dict(manifest, anchor_commitment_sha256="0" * 64)
     tampered_raw = native.serialize_anchor_manifest(tampered)
-    if hashlib.sha256(tampered_raw).hexdigest() == declared:
+    declared_digest = operative["anchor_manifest_sha256"]
+    if hashlib.sha256(tampered_raw).hexdigest() == declared_digest:
         raise CampaignRefusal("campaign_n1_tamper_did_not_change_digest")
-    manifest_path.write_bytes(tampered_raw)
-    try:
-        outcome = _run_staged_worker_once(stage_dir=Path(stage_dir))
-    finally:
-        manifest_path.write_bytes(original)
+    manifest_raw = tampered_raw
+
+    # R1: the ACCEPTED wording for "the staged program refused" is kept, because the
+    # accepted corrective test pins it; the native launcher gate names itself.
+    refused_by = "the staged worker program"
+    if mode == MODE_NATIVE:
+        # the SAME protected-session mechanism, with a tampered fixture map. Whichever
+        # production component refuses -- the launcher's staged-digest gate or the worker
+        # itself -- its own code is the observation, and ``refused_by`` says which.
+        try:
+            native.execute_empirical_native_leg(
+                staging=native._staging_module(), workspace_parent=root / "work",
+                pair=context.pair, password_buffer=context.password_buffer,
+                spec=operative, spec_bytes=native.serialize_spec(operative),
+                candidate_package=package, anchor_manifest=manifest_raw,
+                entry_relative_path=operative["candidate_source_entry"])
+        except native.NativeRunnerRefusal as refusal:
+            outcome = {"returncode": 1,
+                       "report": {"code": str(refusal.code)},
+                       "stderr": str(refusal.detail)[:200]}
+            refused_by = "the production launcher gate"
+        else:
+            raise CampaignRefusal("campaign_n1_native_was_not_refused")
+    else:
+        stage_layout = connected._materialize_stage(
+            stage_dir=Path(root) / "work" / "stage",
+            spec_bytes=native.serialize_spec(operative),
+            manifest_bytes=manifest_raw, package=package)
+        outcome = _run_staged_worker_once(stage_dir=stage_layout["stage"])
     _require_worker_refusal(outcome, "anchor_manifest_digest_mismatch")
     return {"worker_exit_code": outcome["returncode"],
             "worker_refusal": outcome["report"]["code"],
-            "tamper": "staged manifest commitment replaced",
-            "refusal_raised_by": "the staged worker program"}
+            "tamper": "anchor commitment replaced, spec digest untouched",
+            "refusal_raised_by": refused_by,
+            "independent_session": True,
+            "fresh_authorization": ticket.authorization_id,
+            "mode": mode}
 
 
-def _run_staged_worker_once(*, stage_dir: Path) -> dict[str, Any]:
+def _run_staged_worker_once(*, stage_dir: Path,
+                            python_exe: Path | None = None) -> dict[str, Any]:
     """Run the staged TEST-ONLY entry once and return its code/report.
 
     Deliberately the real program with the real flags: a control that reaches the
@@ -536,11 +775,12 @@ def _run_staged_worker_once(*, stage_dir: Path) -> dict[str, Any]:
     child_cwd = stage_dir.parent / "campaign_child_cwd"
     child_cwd.mkdir(parents=True, exist_ok=True)
     completed = subprocess.run(
-        [sys.executable, "-I", "-P", "-B", str(entry), "--test-only",
+        [str(python_exe or sys.executable), "-I", "-P", "-B", str(entry),
+         "--test-only",
          "--spec-file", str(stage_dir / connected.native.A2_SPEC_FILENAME),
          "--report-file", str(report)],
         cwd=str(child_cwd),
-        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+        env=dict(connected._CHILD_ENV),
         capture_output=True, check=False)
     document = {}
     if report.is_file():
@@ -568,30 +808,49 @@ def _n2_sibling_substitution(*, ticket: Any, issuance: Any) -> None:
     issuance.require_sibling_set(record_siblings=swapped, ticket=ticket)
 
 
-def _n3_kill_on_close(*, executed: Mapping[str, Any], native: Any) -> Control:
-    """N3: run only where a Job Object exists; otherwise recorded, never claimed."""
-    if not host_can_run_native():
+def _n3_kill_on_close(*, executed: Mapping[str, Any],
+                      consumed: Mapping[str, Any]) -> Control:
+    """N3: the DIRECT kernel-backed control, gated on the EXECUTION (R05).
+
+    Eligibility comes from the declaration and the observation provenance -- how this leg
+    ran and where its containment numbers came from -- never from what the host is
+    capable of. So a portable run on a Windows host stays ineligible, and a native run
+    that somehow carried simulated values stays ineligible too.
+
+    When eligible, the control is not read out of the run's own report at all: it is
+    EXECUTED as its own experiment (``n3_kill_on_close.run_direct_kill_on_close``), and
+    it passes only if a live child inside a kill-on-close job actually dies when the last
+    job handle is closed.
+    """
+    from term1_ai_worker import n3_kill_on_close as control
+
+    gate = control.eligibility(
+        execution_mode=str(consumed.get("execution_mode") or ""),
+        observation_source=str(
+            (executed.get("native_observations") or {}).get("source") or "unknown"),
+        simulated_values=dict(executed.get("simulated") or {}))
+    if not gate["eligible"]:
         return _not_claimed(
             "N3", REQUIRES_NATIVE_WINDOWS,
-            "the Job Object is a Windows kernel facility; this host cannot create one, "
-            "and a portable run's containment values are labelled simulations")
-    observations = dict(executed.get("native_observations") or {})
-    if observations.get("job_kill_on_close_configured") is not True:
-        return Control("N3", REQUIRES_NATIVE_WINDOWS, False,
-                       "job_object_kill_on_close_observed",
-                       {"expected": ["job_kill_on_close_configured"],
-                        "observed": observations.get("job_kill_on_close_configured")})
-    if observations.get("active_job_processes_remaining") != 0:
-        return Control("N3", REQUIRES_NATIVE_WINDOWS, False,
-                       "job_object_kill_on_close_observed",
-                       {"active_job_processes_remaining":
-                        observations.get("active_job_processes_remaining")})
-    # a genuine observation, taken in the accepted session and re-judged by the gate
-    native.require_native_observations(observations)
-    return Control("N3", EXECUTED_PASS, True, "kill_on_close_observed",
-                   {"job_kill_on_close_configured": True,
-                    "active_job_processes_remaining": 0,
-                    "observed_by": "accepted_protected_session"})
+            "not observable in this execution: " + ",".join(
+                gate["ineligibility_reasons"]))
+    try:
+        verdict = control.evaluate(execution=executed)
+    except control.N3Refusal as refusal:
+        # an eligible execution that could not produce direct termination evidence is a
+        # FAILED control, not an unclaimed one
+        return Control("N3", EXECUTED_REFUSAL, False, refusal.code,
+                       {"gate": gate, "detail": refusal.detail})
+    if not verdict.get("passed"):
+        return _not_claimed("N3", REQUIRES_NATIVE_WINDOWS,
+                            "control returned an unclaimed verdict")
+    observed = dict(verdict["control"])
+    return Control("N3", EXECUTED_PASS, True, observed["code"],
+                   {"gate": gate,
+                    "child_active_before_close": observed["child_active_before_close"],
+                    "child_exited_after_close": observed["child_exited_after_close"],
+                    "measured_by": observed["measured_by"],
+                    "direct_termination_evidence": True})
 
 
 def _n4_quarantine(*, route: Any) -> None:
@@ -824,6 +1083,37 @@ def _n14_structural_claim(*, executed: Mapping[str, Any], evidence: Any) -> None
 # --------------------------------------------------------------------------- #
 
 def main(argv: list[str] | None = None) -> int:
+    """The owner-facing command. Exit codes are part of the contract (§11).
+
+    0  every control FAILED none, and every control THIS MODE is answerable for was
+       EXECUTED (native: all fifteen; portable: N3 is out of scope and says so)
+    1  the campaign ran but a control failed, or a required control was not claimed
+    2  the campaign refused to start (bad mode, unsafe credential, incomplete context)
+    3  the credential could not be read at all
+
+    ``report["fully_passed"]`` is the STRICTER statement -- every one of the fifteen
+    controls executed and passed -- and therefore stays ``false`` for any portable run,
+    however clean. The exit code answers "did this mode's campaign fail", the report
+    answers "was the whole campaign closed", and they are deliberately not the same bit.
+    """
+    from term1_ai_worker import empirical_native_context as native_context
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    # ---- R01: the credential may never arrive through argv or the environment ---- #
+    offending = native_context.password_on_command_line(raw_argv)
+    if offending is not None:
+        print(json.dumps({"status": "REFUSED",
+                          "code": native_context.REFUSAL_PASSWORD_ON_ARGV,
+                          "argument": offending}, sort_keys=True))
+        return 2
+    offending_env = native_context.password_in_environment()
+    if offending_env is not None:
+        print(json.dumps({"status": "REFUSED",
+                          "code": native_context.REFUSAL_PASSWORD_IN_ENV,
+                          "variable": offending_env}, sort_keys=True))
+        return 2
+
     parser = argparse.ArgumentParser(
         description="Run the N1-N14 empirical campaign (owner-local, one mode).")
     parser.add_argument("--mode", choices=MODES, default=MODE_PORTABLE,
@@ -832,14 +1122,95 @@ def main(argv: list[str] | None = None) -> int:
                         help="Write the sanitized JSON report here.")
     parser.add_argument("--root", type=Path, default=None,
                         help="Scratch root (default: a fresh temporary directory).")
-    args = parser.parse_args(argv)
-    report = run_campaign(root=args.root, mode=args.mode)
+    native_context.add_native_arguments(parser)
+    args = parser.parse_args(raw_argv)
+
+    # ---- the READ-ONLY probe: no credential, no directory, no reservation ------- #
+    # ``--probe-only`` answers the NATIVE question whatever mode was written, because
+    # the native campaign is the only one whose prerequisites can be missing.
+    if args.probe_only:
+        subject = None
+        if args.worker_account or args.worker_python or args.workspace:
+            subject = native_context.NativeContext(
+                worker_account=str(args.worker_account or ""),
+                worker_python=Path(args.worker_python) if args.worker_python
+                else Path(""),
+                workspace=Path(args.workspace) if args.workspace else Path(""),
+                custodian_account=str(args.custodian or ""))
+        probe = native_context.probe_native_prerequisites(
+            subject=subject, host_can_run_native=host_can_run_native(),
+            staging_available=_staging_available())
+        probe["mode"] = MODE_NATIVE
+        probe["next"] = (
+            "supply the missing items, then re-run with --mode native (no "
+            "credentials are requested by this probe)"
+            if not probe["prerequisites_satisfied"]
+            else "ready: run the same command with --mode native")
+        # R1: a read-only probe must not create the directory it would write into.
+        # V13-R1 created it here, so ``--probe-only --report <missing dir>`` mutating the
+        # filesystem contradicted the probe's own ``"mutations": "none"`` claim.
+        written = None
+        if args.report is not None:
+            parent = args.report.parent
+            if parent and not parent.exists():
+                written = {"written": False, "reason": "parent_directory_absent"}
+            else:
+                args.report.write_text(
+                    json.dumps(dict(probe, report_written=True), indent=2,
+                               sort_keys=True) + "\n", encoding="utf-8")
+                written = {"written": True}
+        probe["report"] = written or {"written": None, "requested": False}
+        text = json.dumps(probe, indent=2, sort_keys=True)
+        print(text)
+        return 0 if probe["prerequisites_satisfied"] else 1
+
+    context = None
+    if args.mode == MODE_NATIVE:
+        if not _native_arguments(args):
+            print(json.dumps({"status": "REFUSED",
+                              "code": "native_context_arguments_missing",
+                              "required": ["--worker-account", "--worker-python",
+                                           "--workspace"]}, sort_keys=True))
+            return 2
+        try:
+            password = native_context.read_password(from_stdin=args.password_stdin)
+        except native_context.NativeContextRefusal as refusal:
+            print(json.dumps({"status": "REFUSED", "code": refusal.code,
+                              "detail": refusal.detail}, sort_keys=True))
+            return 3
+        context = native_context.acquire_native_context(
+            worker_account=str(args.worker_account),
+            worker_python=Path(args.worker_python),
+            workspace=Path(args.workspace),
+            custodian=str(args.custodian or ""), password=password)
+        del password
+
+    try:
+        report = run_campaign(root=args.root, mode=args.mode, context=context)
+    except CampaignRefusal as refusal:
+        print(json.dumps({"status": "REFUSED", "code": refusal.code,
+                          "detail": refusal.detail,
+                          "mode": args.mode}, sort_keys=True))
+        return 2
+    finally:
+        if context is not None:
+            context.release()
+
     text = json.dumps(report, indent=2, sort_keys=True, default=str)
     if args.report is not None:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(text + "\n", encoding="utf-8")
     print(text)
-    return 0 if not report["failures"] else 1
+    # §11: exit 0 only when no control failed AND every control this mode is answerable
+    # for was executed. ``fully_passed`` stays the stricter statement (all fifteen), so a
+    # portable run exits 0 while its report still says it is not fully passed.
+    return 0 if report.get("no_required_control_failed") else 1
+
+
+def _native_arguments(args: Any) -> bool:
+    """Whether the owner supplied the three arguments a native run needs."""
+    return all(getattr(args, name, None) for name in
+               ("worker_account", "worker_python", "workspace"))
 
 
 if __name__ == "__main__":                              # pragma: no cover

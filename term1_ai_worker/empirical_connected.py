@@ -166,7 +166,8 @@ def run_staged_worker_subprocess(*, stage_dir: Path, python_exe: Path,
 def run_connected_execution(*, route: Any, state: Any, workdir: Path,
                             python_exe: Path | None = None,
                             now_utc: str | None = None,
-                            simulation_overrides: Mapping[str, Any] | None = None
+                            simulation_overrides: Mapping[str, Any] | None = None,
+                            execution_mode: str = "PORTABLE_STAGED"
                             ) -> dict[str, Any]:
     """The complete connected path, exercised for real (F05), completed ONCE (F08).
 
@@ -224,25 +225,26 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
     state.assert_not_revoked(authorization_id=ticket.authorization_id)
     state.reserve(authorization_id=ticket.authorization_id,
                   high_water_seq=ticket.high_water_seq, now_utc=now)
-    # F03: the reservation is re-read from disk before it is turned into anything. A
-    # receipt minted by another process, for another state file, or against an
-    # authorization that has meanwhile been consumed or revoked, is refused here -- so a
-    # caller cannot hand this function a reservation artifact it found lying around.
-    ledger.require_live_reservation(state=state,
-                                    authorization_id=ticket.authorization_id,
-                                    high_water_seq=ticket.high_water_seq)
 
-    # ---- F08: THE one completion point, enclosing every later step ----------
+    # ---- F08 + R07: THE one completion point, enclosing EVERY later step -----
+    # R07: the reservation is re-read from disk before it is turned into anything (a
+    # receipt minted by another process, for another state file, or against an
+    # authorization that has meanwhile been consumed or revoked is refused here), and
+    # that re-read is now INSIDE the site, so a failure in it still reaches ``finish``
+    # and burns the reservation instead of leaving it reserved for ever.
     site = ledger.CompletionSite(
         state=state, authorization_id=ticket.authorization_id,
         high_water_seq=ticket.high_water_seq, now_utc=now,
         state_dir=Path(getattr(state, "state_dir", work / "consumption_state")))
     site.reached_phase("authenticated")
     site.reached_phase("reserve_durable")
-    site.reached_phase("recheck_liveness")
     executed_ok = False
     reason = ""
     try:
+        ledger.require_live_reservation(
+            state=state, authorization_id=ticket.authorization_id,
+            high_water_seq=ticket.high_water_seq)
+        site.reached_phase("recheck_liveness")
         proof = state.proof(authorization_id=ticket.authorization_id,
                             high_water_seq=ticket.high_water_seq)
         binding = state.binding(proof=proof,
@@ -312,12 +314,32 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
         # reached and the report/cleanup were sound, BURN otherwise.
         completion = site.finish(executed=executed_ok, reason=reason)
 
+    from term1_ai_worker import empirical_declaration as declaration_module
+
+    report_sha256 = hashlib.sha256(executed["report_bytes"]).hexdigest()
+    # R04: the six independent facts. The portable leg measured simulated custody and ran
+    # in a portable mode -- and the one equality that binds the two is checked here, not
+    # assumed by either side.
+    declaration = declaration_module.build_declaration(
+        authority_domain=declaration_module.AUTHORITY_TEST_ONLY,
+        artifact_origin=declaration_module.ORIGIN_SYNTHETIC,
+        execution_mode=execution_mode,
+        measured_custody=declaration_module.CUSTODY_SIMULATED,
+        staged_program=str(operative["candidate_source_entry"]),
+        staged_program_sha256=str(operative["candidate_source_sha256"]),
+        report_bytes=executed["report_bytes"],
+        simulated_observations=session["simulated_labels"])
+    declaration["pid_observed_by_parent"] = int(executed.get("child_pid") or 0)
+
     return {
         "label": CONNECTED_LABEL,
+        "leg": "portable_staged_subprocess",
+        "mode": "portable",
         "authorization_id": ticket.authorization_id,
         "lane": ticket.lane,
         "artifact_origin": ticket.artifact_origin,
         "ticket": ticket,
+        "declaration": declaration,
         "spec_bytes_sha256": hashlib.sha256(spec_bytes).hexdigest(),
         "spec": operative,
         "manifest": manifest,
@@ -344,6 +366,8 @@ def run_connected_execution(*, route: Any, state: Any, workdir: Path,
         # F08: the durable decision, and the phase the attempt reached
         "completion": dict(completion),
         "completion_ledger": ledger.ledger_digest(site.ledger),
+        "reservation_authorization_id": ticket.authorization_id,
+        "test_only_run": True,
         "simulated": dict(session["simulated_labels"]),
         "actual": {"subprocess_executed": True,
                    "staged_program": operative.get("candidate_source_entry"),
