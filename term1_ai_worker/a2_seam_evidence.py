@@ -210,6 +210,10 @@ def _cleanup_ok(cleanup: Mapping) -> bool:
             and cleanup.get("worker_exit_code_zero") is True)
 
 
+#: The no-database claim is a STRUCTURAL property of the code path, not a
+#: measurement of the host. Every report that includes it must label it as such.
+CLEANUP_DATABASE_BASIS = "STRUCTURAL_NO_DATABASE_IMPORT"
+
 CLEANUP_OBSERVED_KEYS = ("files_written", "persistent_files_remaining",
                          "processes_left", "buffers_released",
                          "worker_exit_code_zero")
@@ -306,7 +310,15 @@ def measure_cleanup_from_session(*, session: Mapping,
         "worker_exit_code": exit_code,
         "worker_exit_code_zero": exit_code_zero,
         "database_opened": False,
-        "database_basis": "STRUCTURAL_NO_DATABASE_IMPORT",
+        # V9 §5: the no-database claim is STRUCTURAL, not measured. It says this code
+        # path imports no database module; it does NOT say a database was observed to
+        # be untouched. It is labelled, kept separate from the measured observations,
+        # and never counted as a measurement when reporting what the run proved.
+        "database_basis": CLEANUP_DATABASE_BASIS,
+        "measured_observations": ["files_written", "persistent_files_remaining",
+                                  "processes_left", "buffers_released",
+                                  "worker_exit_code_zero"],
+        "structural_claims": ["database_opened"],
         "observed_from": ["session.resource_and_cleanup", "session.worker_execution",
                           "worker_report"],
         "observations": {

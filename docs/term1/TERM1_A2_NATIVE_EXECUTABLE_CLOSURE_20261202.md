@@ -1310,6 +1310,58 @@ owner's qualified host — which is also the only place the fabricated envelope 
 be issued. `A2` remains `NOT_RUN`; nothing here provisions authority.
 
 
+## Addendum VIII — V8 owner-local acceptance (sanitized)
+
+Central accepted the fabricated native positive path on the V7 correction:
+
+```
+FABRICATED_NATIVE_POSITIVE_PATH=ACCEPTED
+RESTRICTED_WORKER_RUNTIME=ACCEPTED
+V8_NATIVE_EXECUTION=PASS
+FABRICATED_EVIDENCE_VERIFICATION=PASS
+RUNNER_EXIT_CODE=0
+```
+
+| Fact | Value |
+| --- | --- |
+| Reviewed checkout / tree | exact, unmodified |
+| V4 runtime manifest | all 7163 files matched |
+| Interpreter | Python 3.12.9; all five research pins matched |
+| Custody | native handle-pinned |
+| Siblings | six identities and digests matched |
+| Report transport | protected bytes, commitment verified |
+| Scientific controls | 15 passed |
+| Deserialization | single, single loader invocation |
+| Coalitions | all 32 evaluated |
+| Fixtures | 4: 2 verified, 2 abstained |
+| `max_abs_discrepancy` | 1.1102230246251565e-16 |
+| LIME | CERTIFIED |
+| Repeatability | verified |
+| Job processes / pinned handles remaining | 0 / 0 |
+| Disposable root | verified removed |
+| Envelope | verified, refused for genuine use |
+| Historical gate | CLOSED |
+
+Owner evidence directory `C:\Users\wifi\AppData\Local\TERM1-A2-FABRICATED-V8-32ad97ab7058`
+and the fabricated workspaces are preserved unmodified. The positive campaign was **not**
+re-run for this record: the acceptance above is Central's, and re-running it would add no
+information.
+
+Two qualifications carried forward, unchanged:
+
+* **kill-on-close** is not a separately measured field of the accepted
+  `WorkerExecutionResult`; it is a conjunct of `job_bound` and is reported as *folded*,
+  never as measured. A direct measurement is a required native negative control before
+  genuine issuance.
+* **`database_opened`** is a STRUCTURAL claim (`STRUCTURAL_NO_DATABASE_IMPORT`), not a
+  measurement; the emitted cleanup block now labels measured and structural claims
+  separately so the difference cannot be blurred.
+
+The original-artifact preparation that follows is described in
+`TERM1_A2_EMPIRICAL_CANDIDATE_READINESS_20261203.md`, which also carries the consolidated
+D1–D10 decision packet. Nothing there is ratified.
+
+
 ## Next owner-local run
 
 Reuse the already qualified V4 standalone runtime

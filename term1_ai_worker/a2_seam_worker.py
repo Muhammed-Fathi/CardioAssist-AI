@@ -542,6 +542,20 @@ def run_worker(brief: WorkerBrief) -> dict:
     if brief.lane == LANE_HISTORICAL:
         # Unconditional, before authorization and before any byte interpretation.
         raise WorkerRefusal(REFUSAL_HISTORICAL)
+    if brief.lane == LANE_CONTEMPORARY_EMPIRICAL:
+        # V9: the contemporary empirical route is PREPARED, not open. Its gate runs
+        # here -- after the staged source authenticated and the identity was re-derived
+        # from the bytes, before any authorization is accepted and before anything is
+        # constructed. The worker needs no trust in the custodian to refuse: a patched
+        # or compromised parent still cannot get this process to deserialize, because
+        # the gate requires a RATIFIED policy and a GENUINE provenance, neither of
+        # which exists in this tree.
+        from term1_ai_worker.empirical_candidate import empirical_lane_gate
+        empirical_lane_gate(
+            lane=brief.lane,
+            policy=brief.trust_anchors.get("empirical_policy"),
+            authorization_verified=False,
+            provenance=None)
 
     seal = hashlib.sha256(
         b"cardioassist.term1.a2.worker-seal/v1\x00" + _canonical({
