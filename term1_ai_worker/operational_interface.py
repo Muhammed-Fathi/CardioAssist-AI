@@ -2034,6 +2034,25 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
         # the handoff names a decision the durable ledger does not hold
         raise InterfaceRefusal(REFUSAL_ALREADY_EXECUTED, "completion_decision_disagreement")
 
+    # ---- R5/F03: the MANDATORY disposition, not merely an agreeing one ---------- #
+    # Agreement between the handoff and the ledger is necessary and not sufficient. A
+    # genuine review request may only be prepared for an authorization that actually
+    # COMMITTED, is recorded as EXECUTED, and is CONSUMED -- and is no longer reserved.
+    # Two documents agreeing on "BURNED" is a consistent description of a run that must
+    # never be reviewed, so the decision VALUE is checked, not just its consistency.
+    if recorded_decision != ledger.COMMITTED:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "completion_decision_not_committed")
+    if decision.get("executed") is not True:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "completion_not_recorded_executed")
+    disposition = _terminal_state(state_dir=Path(state_dir),
+                                  authorization_id=str(package["authorization_id"]),
+                                  ledger_entry=decision)
+    if disposition["still_reserved"]:
+        # a reservation that never closed is not a completed consumed run
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "authorization_still_reserved")
+    if not disposition["consumed"]:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "authorization_not_consumed")
+
     review_package = {
         "schema_version": REVIEW_PACKAGE_SCHEMA,
         "commit": anchor["commit"], "tree": anchor["tree"],
@@ -2075,6 +2094,7 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
             "canonical": "a2_seam_evidence.ea.canonical_json",
             "package_path": str(output), "expectation_path": str(expectation_output),
             "handoff_authenticated": True, "terminal_state_reconciled": True,
+            "terminal_disposition": "COMMITTED_EXECUTED_CONSUMED",
             "reviewer_needs_producer_key": False, "signed": False}
 
 
