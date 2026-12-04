@@ -311,9 +311,67 @@ def _ticket(**overrides):
     return fields
 
 
-def _authorize_facts(**overrides):
+def _signed_documents(workspace):
+    """REAL signed policy, registry entry and grant over the RATIFIED identity.
+
+    Signed by the production signing helpers with the TEST keys the store pins, so the
+    documents a later phase hands back are authenticatable rather than placeholder
+    objects. They describe the ratified artifact; the BYTES under ``captured/`` are a
+    fabricated capture, so the gate refuses at the artifact comparison -- which is the
+    honest outcome and is asserted as such.
+    """
+    ticket_fields = _ticket()
+    core = candidate.identity_core(RATIFIED_IDENTITY)
+    policy = candidate.sign_policy({
+        "schema_version": candidate.POLICY_SCHEMA,
+        "policy_id": "opr01r1-test-policy-01",
+        "not_before_utc": "2026-12-01T00:00:00Z",
+        "expires_at_utc": "2026-12-03T23:59:59Z",
+        "consumption_state_custodian": "owner-local-custodian-test",
+        "revocation_procedure": "local-revocation-list-v1",
+        "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "review_anchor_sha256": candidate.public_key_digest(
+            workspace.review_key.public_key()),
+        "deployment_id": DEPLOYMENT, "reference_status": "NOT_AVAILABLE",
+        "reference_evidence_sha256": None,
+    }, private_key=workspace.review_key)
+    registry = candidate.sign_registry_entry({
+        "schema_version": candidate.REGISTRY_SCHEMA,
+        "registry_id": ticket_fields["registry_id"],
+        "artifact_identity": core,
+        "artifact_origin": candidate.ARTIFACT_ORIGIN_HISTORICAL,
+        "authorized_lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        "policy_digest": candidate.policy_digest_of(policy),
+        "deployment_id": DEPLOYMENT, "commit": workspace.commit,
+        "tree": workspace.tree,
+        "bundle_dir_name": core["bundle_dir_name"],
+        "manifest_sha256": core["manifest_sha256"],
+        "source_sha256": core["source_sha256"],
+        "panel_contract_sha256": core["panel_contract_sha256"],
+    }, private_key=workspace.review_key)
+    grant = candidate.sign_execution_authorization({
+        "schema_version": candidate.AUTHORIZATION_SCHEMA,
+        "authorization_id": AUTHORIZATION_ID,
+        "route": candidate.AUTHORIZATION_ROUTE,
+        "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        "deployment_id": DEPLOYMENT, "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "issued_at_utc": "2026-12-01T00:00:00Z",
+        "not_before_utc": "2026-12-01T00:00:00Z",
+        "expires_at_utc": "2026-12-03T23:59:59Z",
+        "high_water_seq": 1,
+        "policy_digest": candidate.policy_digest_of(policy),
+        "commit": workspace.commit, "tree": workspace.tree,
+        "runtime_versions": _pins(), "artifact_identity": core,
+        "marker_sha256": ticket_fields["marker_sha256"],
+        "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
+    }, private_key=workspace.execution_key)
+    return policy, registry, grant
+
+
+def _authorize_facts(workspace, **overrides):
     """The closed facts ``authorize`` records (no secrets in any of them)."""
     fields = _ticket(**overrides)
+    policy, registry, grant = _signed_documents(workspace)
     facts = {"authorization_id": AUTHORIZATION_ID,
              "ticket": fields, "ticket_sha256": interface._sha256(fields),
              "marker_sha256": fields["marker_sha256"],
@@ -323,9 +381,10 @@ def _authorize_facts(**overrides):
              "artifact_origin": fields["artifact_origin"],
              "decided_at_utc": NOW, "expires_at_utc": "2026-12-03T23:59:59Z",
              "reserved": False}
-    for name in ("policy", "registry", "grant"):
-        facts[name] = {"schema_version": f"test-{name}-01"}
-        facts[f"{name}_sha256"] = interface._sha256(facts[name])
+    for name, document in (("policy", policy), ("registry", registry),
+                           ("grant", grant)):
+        facts[name] = dict(document)
+        facts[f"{name}_sha256"] = interface._sha256(dict(document))
     return facts
 
 
@@ -385,7 +444,7 @@ def _run(workspace, phase, *, native=None, **extra):
 def _authorize_and_execute(workspace, *, record, result_path, completed_judgement=None):
     """The session a completed run leaves: authorize's facts + the execute handoff."""
     return _recorded_session(workspace, {
-        "authorize": _authorize_facts(),
+        "authorize": _authorize_facts(workspace),
         "execute": {"authorization_id": AUTHORIZATION_ID,
                     "result_path": str(result_path),
                     "result_sha256": hashlib.sha256(
@@ -657,7 +716,7 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     _recorded_session(workspace, {
         "authority": {"anchor_commitment_sha256": workspace.commitment_sha},
         "install": {"install_id": "install-1"},
-        "authorize": _authorize_facts()})
+        "authorize": _authorize_facts(workspace)})
     observed: dict = {}
 
     def fake(**kwargs):
@@ -703,7 +762,7 @@ def test_r04_the_interface_has_no_second_orchestrator(workspace):
 def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
     _recorded_session(workspace, {
         "install": {"install_id": "install-1"},
-        "authorize": _authorize_facts()})
+        "authorize": _authorize_facts(workspace)})
     assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir) == interface.EXIT_REFUSED
     # the durable gate passed and the ticket is authentic, so the refusal is the
@@ -717,7 +776,7 @@ def test_r04_the_credential_is_not_requested_before_the_durable_gates(workspace)
     """R09 ordering: a refused attempt never asks the operator for a password."""
     _recorded_session(workspace, {
         "install": {"install_id": "install-1"},
-        "authorize": _authorize_facts(),
+        "authorize": _authorize_facts(workspace),
         "execute": {"authorization_id": AUTHORIZATION_ID, "attempts": 1}})
     asked = []
     source = inspect.getsource(interface._DeferredNative)
