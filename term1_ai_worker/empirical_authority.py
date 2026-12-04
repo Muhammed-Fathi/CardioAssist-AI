@@ -70,6 +70,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,8 +90,17 @@ ANCHOR_STORE_FILENAME = "operational_anchor_store.json"
 ANCHOR_COMMITMENT_FILENAME = "operational_anchor_commitment.json"
 CONSUMPTION_STATE_DIRNAME = "consumption_state"
 
-ANCHOR_STORE_SCHEMA = "term1.a2.operational-anchor-store/v1"
-ANCHOR_COMMITMENT_SCHEMA = "term1.a2.operational-anchor-commitment/v1"
+#: OPR-01/F02: BOTH documents move to ``/v2`` together. The store gained ``commit``
+#: and ``tree`` -- the reviewed code identity the boundary is bound to -- because v1's
+#: schema omitted them while :func:`load_boundary_with_producer_key` read them. A store
+#: written to the v1 schema is REFUSED, never upgraded by default: silently reinterpreting
+#: an old document as a new one is how a schema version stops meaning anything.
+ANCHOR_STORE_SCHEMA = "term1.a2.operational-anchor-store/v2"
+ANCHOR_COMMITMENT_SCHEMA = "term1.a2.operational-anchor-commitment/v2"
+#: v1 is still *named* so a v1 file can be refused with a precise reason instead of the
+#: generic "schema" code. It is not accepted anywhere.
+SUPERSEDED_STORE_SCHEMAS = ("term1.a2.operational-anchor-store/v1",)
+SUPERSEDED_COMMITMENT_SCHEMAS = ("term1.a2.operational-anchor-commitment/v1",)
 MAX_STORE_BYTES = 16_384
 MAX_COMMITMENT_BYTES = 16_384
 
@@ -100,13 +110,19 @@ OPERATIONAL_PUBLIC_KEYS: tuple[tuple[str, str], ...] = (
     ("evidence_issuance_public", "evidence_issuance"),
     ("review_public", "review"),
 )
+#: The CLOSED field set of the store, in the order the commitment covers it. ``commit``
+#: and ``tree`` are the reviewed code identity (F02); ``artifact_identity`` is the
+#: reviewed ARTIFACT identity. They are different facts about different things and both
+#: are required: a store can name the right bundle while being bound to unreviewed code.
 STORE_FIELDS: tuple[str, ...] = (
     "schema_version", "domain", "deployment_id", "owner_id", "reviewer_id",
-    "artifact_identity", *(name for name, _ in OPERATIONAL_PUBLIC_KEYS),
+    "commit", "tree", "artifact_identity",
+    *(name for name, _ in OPERATIONAL_PUBLIC_KEYS),
 )
 COMMITMENT_FIELDS: tuple[str, ...] = (
     "schema_version", "domain", "anchor_store_sha256", "deployment_id",
-    "owner_id", "reviewer_id", "artifact_identity", "committed_at_utc",
+    "owner_id", "reviewer_id", "commit", "tree", "artifact_identity",
+    "committed_at_utc",
 )
 
 
@@ -341,12 +357,58 @@ def _load_strict(path: Path, *, max_bytes: int, code: str) -> dict:
         raise OperationalAuthorityRefusal(code) from None
 
 
+#: A full git object name. The reviewed commit and tree are 40 lowercase hex characters;
+#: an abbreviated or uppercase form is refused rather than normalised, because
+#: "normalise then compare" is how two different strings become one identity.
+GIT_OBJECT_NAME = re.compile(r"^[0-9a-f]{40}$")
+
+#: The artifact identity keys, taken from the ONE ratified definition rather than
+#: re-typed here. Two lists of "the identity" that are allowed to drift is the same class
+#: of defect as F02 itself, one level up.
+from term1_ai_worker.empirical_authorization import (  # noqa: E402 - single source
+    IDENTITY_KEYS as ARTIFACT_IDENTITY_KEYS)
+
+
+def _validate_commit_and_tree(document: Mapping[str, Any], *, code: str) -> None:
+    """``commit`` and ``tree``: both present, both full object names, both distinct-ish.
+
+    F02. These are the reviewed code identity the boundary binds to. They are validated
+    in ONE place and called from BOTH loaders, so the store and the commitment cannot
+    disagree about what a well-formed value is.
+    """
+    for field in ("commit", "tree"):
+        value = document.get(field)
+        if type(value) is not str or not GIT_OBJECT_NAME.match(value):
+            raise OperationalAuthorityRefusal(code, field)
+
+
+def _validate_artifact_identity(identity: Any, *, code: str) -> dict:
+    """The ten ratified identity keys, exactly, all non-empty ASCII strings.
+
+    F02: an ``artifact_identity`` that is merely "a non-empty mapping" lets a store commit
+    to a bundle it cannot be compared against. The closed key set is the same one the
+    candidate's ``IDENTITY_KEYS`` uses; the string check keeps a nested structure (which
+    would compare equal to nothing and hash to something) out of the commitment.
+    """
+    if not isinstance(identity, Mapping) or set(identity) != set(ARTIFACT_IDENTITY_KEYS):
+        raise OperationalAuthorityRefusal(code, "artifact_identity_fields")
+    projected: dict[str, str] = {}
+    for key in ARTIFACT_IDENTITY_KEYS:
+        value = identity[key]
+        if type(value) is not str or not value:
+            raise OperationalAuthorityRefusal(code, f"artifact_identity.{key}")
+        projected[key] = value
+    return projected
+
+
 def load_anchor_commitment(path: Path) -> dict:
     """Load and validate the commitment. It is the operational trust root."""
     document = _load_strict(path, max_bytes=MAX_COMMITMENT_BYTES,
                             code=REFUSAL_COMMITMENT_MALFORMED)
     if set(document) != set(COMMITMENT_FIELDS):
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "fields")
+    if document["schema_version"] in SUPERSEDED_COMMITMENT_SCHEMAS:
+        raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "superseded_schema")
     if document["schema_version"] != ANCHOR_COMMITMENT_SCHEMA:
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "schema")
     if document["domain"] != OPERATIONAL_DOMAIN:
@@ -368,8 +430,11 @@ def load_anchor_commitment(path: Path) -> dict:
                                           "field") from None
     if document["owner_id"] == document["reviewer_id"]:
         raise OperationalAuthorityRefusal(REFUSAL_ROLES, "reviewer_is_owner")
-    identity = document["artifact_identity"]
-    if not isinstance(identity, Mapping) or not identity:
+    # F02: the reviewed CODE identity is part of the independent statement
+    _validate_commit_and_tree(document, code=REFUSAL_COMMITMENT_MALFORMED)
+    document["artifact_identity"] = _validate_artifact_identity(
+        document["artifact_identity"], code=REFUSAL_COMMITMENT_MALFORMED)
+    if not document["artifact_identity"]:
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "identity")
     return document
 
@@ -380,13 +445,23 @@ def load_anchor_store(path: Path) -> dict:
                             code=REFUSAL_STORE_MALFORMED)
     if set(document) != set(STORE_FIELDS):
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "fields")
+    if document["schema_version"] in SUPERSEDED_STORE_SCHEMAS:
+        raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "superseded_schema")
     if document["schema_version"] != ANCHOR_STORE_SCHEMA:
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "schema")
     if document["domain"] != OPERATIONAL_DOMAIN:
         raise OperationalAuthorityRefusal(REFUSAL_DOMAIN, str(document["domain"]))
+    # F02: the reviewed code identity lives in the STORE (it is what the commitment
+    # digests), so it is validated here, with the same helper the commitment uses
+    _validate_commit_and_tree(document, code=REFUSAL_STORE_MALFORMED)
+    document["artifact_identity"] = _validate_artifact_identity(
+        document["artifact_identity"], code=REFUSAL_STORE_MALFORMED)
     for name, _role in OPERATIONAL_PUBLIC_KEYS:
         value = document[name]
-        if type(value) is not str or not HEX.fullmatch(value):
+        # F03: ONE canonical representation -- lowercase hex -- and it must decode to
+        # exactly 32 bytes. Both halves are checked HERE so a key that passes the store
+        # loader can never be the wrong size at boundary construction.
+        if type(value) is not str or not HEX.fullmatch(value) or len(value) != 64:
             # the store holds PUBLIC key DIGESTS plus the keys; a malformed one is a
             # refusal, never a default
             raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, name)
@@ -419,11 +494,24 @@ class OperationalAuthority:
         return self.anchor_commitment_sha256
 
     def public_keys(self) -> dict[str, Any]:
-        """The three public keys, as raw 32-byte material, for boundary construction."""
-        import base64
-        keys = {}
+        """The three public keys, as raw 32-byte Ed25519 material (F03).
+
+        The store's canonical encoding is **lowercase hex**, and this is the ONLY place
+        that encoding is turned back into key material. The v1 loader accepted hex text
+        and then ``base64.b64decode``-ed it, which does not fail: it returns 48 bytes of
+        garbage for a 64-character hex string. Every downstream digest then described a
+        key that did not exist. Decoding is now ``bytes.fromhex`` with an explicit length
+        check, so a value that is not 32 bytes cannot leave this method.
+        """
+        keys: dict[str, Any] = {}
         for name, _role in OPERATIONAL_PUBLIC_KEYS:
-            keys[name] = base64.b64decode(self.anchor_store[name].encode("ascii"))
+            value = self.anchor_store[name]
+            if type(value) is not str or not HEX.fullmatch(value) or len(value) != 64:
+                raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, name)
+            material = bytes.fromhex(value)
+            if len(material) != 32:
+                raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, name)
+            keys[name] = material
         return keys
 
 
@@ -469,7 +557,8 @@ def load_operational_authority(*, root: Path | None = None,
         # the independent statement does not match the material: refuse, whatever the
         # individual keys look like
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MISMATCH)
-    for field in ("deployment_id", "owner_id", "reviewer_id", "artifact_identity"):
+    for field in ("deployment_id", "owner_id", "reviewer_id", "commit", "tree",
+                  "artifact_identity"):
         left, right = store[field], commitment[field]
         if field == "artifact_identity":
             left, right = dict(left), dict(right)
@@ -540,46 +629,352 @@ def load_boundary_with_producer_key(*, authority: OperationalAuthority,
 def _commit_of(authority: OperationalAuthority) -> str:
     """The reviewed commit the anchor store is bound to. Required, never defaulted."""
     value = authority.anchor_store.get("commit")
-    if type(value) is not str or len(value) != 40:
+    if type(value) is not str or not GIT_OBJECT_NAME.match(value):
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "commit")
     return value
 
 
 def _tree_of(authority: OperationalAuthority) -> str:
+    """The reviewed tree. F02: present in the store schema, so this is not a ``.get``."""
     value = authority.anchor_store.get("tree")
-    if type(value) is not str or len(value) != 40:
+    if type(value) is not str or not GIT_OBJECT_NAME.match(value):
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "tree")
     return value
+
+
+# --------------------------------------------------------------------------- #
+# F01 -- THE OPERATIONAL BOUNDARY INSTALLATION POINT
+# --------------------------------------------------------------------------- #
+#
+# Central's F01 finding: nothing connected a *verified* authority to the boundary the
+# production gate reads, and the audit's sketch assigned a module global. An assignment
+# is not an installation: it is a caller writing its own answer into the place the
+# question is asked. Everything below is built so that write is not expressible.
+#
+# The four properties, and the mechanism that gives each:
+#
+# 1. **No caller-supplied boundary object.** :func:`install_operational_boundary` takes
+#    a *root path* and a producer key. There is no parameter that accepts an
+#    ``OperationalAuthority``, a boundary, a mapping of anchors or a commitment digest,
+#    so "pass a dataclass you built" is not a thing the signature can express.
+# 2. **No module-global assignment.** The installed object lives in this module's
+#    private ledger, is created only inside this function, and the ledger is read by
+#    :func:`installed_operational_boundary`. Nothing outside can write it.
+# 3. **No monkeypatch, no environment flag.** :func:`_seal_ledger` binds the ledger to
+#    the live function objects at install time; :func:`_assert_ledger_intact` re-checks
+#    those bindings on every read. Replacing a function, or assigning the ledger, is
+#    detected and refused as ``operational_boundary_ledger_tampered``.
+# 4. **Failed install leaves nothing.** The root is loaded and the boundary built BEFORE
+#    the ledger is touched, and the read-back comparison happens before the write. A
+#    refusal anywhere leaves the previous state exactly as it was.
+
+REFUSAL_INSTALL = "operational_boundary_installation_refused"
+REFUSAL_INSTALL_CONFLICT = "operational_boundary_installation_conflict"
+REFUSAL_LEDGER_TAMPERED = "operational_boundary_ledger_tampered"
+
+
+class OperationalBoundaryLedger:
+    """The private record of the ONE installed operational boundary (F01).
+
+    Deliberately not a dataclass the caller can build: it is created only by
+    :func:`install_operational_boundary`, it carries no public material, and every read
+    goes through :func:`installed_operational_boundary`, which re-checks the seal.
+    """
+
+    __slots__ = ("_boundary", "_root", "_commitment", "_install_id", "_seal",
+                 "_installed_at_utc")
+
+    def __init__(self, *, boundary: Any, root: Path, commitment: str,
+                 install_id: str, installed_at_utc: str) -> None:
+        self._boundary = boundary
+        self._root = Path(root)
+        self._commitment = commitment
+        self._install_id = install_id
+        self._installed_at_utc = installed_at_utc
+        self._seal = ""
+
+    def __repr__(self) -> str:                    # never print key material
+        return (f"<OperationalBoundaryLedger install={self._install_id[:16]} "
+                f"commitment={self._commitment[:16]}>")
+
+    def binding_report(self) -> dict[str, Any]:
+        """The facts an operator may see: no boundary object, no key material."""
+        return {
+            "installed": True,
+            "install_id": self._install_id,
+            "installed_at_utc": self._installed_at_utc,
+            "anchor_commitment_sha256": self._commitment,
+            "test_only": bool(getattr(self._boundary, "test_only", True)),
+            "deployment_id": str(getattr(self._boundary, "deployment_id", "")),
+            "owner_id": str(getattr(self._boundary, "owner_id", "")),
+            "reviewer_id": str(getattr(self._boundary, "reviewer_id", "")),
+            "commit": str(getattr(self._boundary, "commit", "")),
+            "tree": str(getattr(self._boundary, "tree", "")),
+        }
+
+
+#: The ledger. ``None`` until a verified install, and only this module writes it.
+_LEDGER: OperationalBoundaryLedger | None = None
+
+#: The function objects the seal is bound to. A monkeypatch replaces the name in the
+#: module dict; it cannot replace the object captured here.
+_SEALED_FUNCTIONS: dict[str, Any] = {}
+
+
+def _ledger_functions() -> dict[str, Any]:
+    return {
+        "load_operational_authority": globals().get("load_operational_authority"),
+        "load_boundary_with_producer_key": globals().get(
+            "load_boundary_with_producer_key"),
+        "commitment_digest": globals().get("commitment_digest"),
+        "canonical_store": globals().get("canonical_store"),
+        "installed_operational_boundary": globals().get(
+            "installed_operational_boundary"),
+    }
+
+
+def _seal_ledger() -> None:
+    """Bind the seal to the live function objects. Called once, at first install."""
+    if _SEALED_FUNCTIONS:
+        return
+    _SEALED_FUNCTIONS.update(_ledger_functions())
+
+
+def _assert_ledger_intact() -> None:
+    """Refuse if the ledger, or any function that establishes it, was replaced (F01).
+
+    This is a *tamper detector*, not the security boundary: the security boundary is
+    that the boundary object is produced by a loader that reads protected files. What
+    this adds is that the ordinary ways of faking an installation -- assigning the
+    global, swapping a loader for a stub that returns a made-up object -- are detected
+    at the point of use instead of silently accepted.
+    """
+    _seal_ledger()
+    current = _ledger_functions()
+    for name, sealed in _SEALED_FUNCTIONS.items():
+        if current.get(name) is not sealed:
+            raise OperationalAuthorityRefusal(REFUSAL_LEDGER_TAMPERED, name)
+    if _LEDGER is not None:
+        if _LEDGER._seal != _ledger_seal_for(_LEDGER):
+            raise OperationalAuthorityRefusal(REFUSAL_LEDGER_TAMPERED, "seal")
+
+
+def _ledger_seal_for(ledger: OperationalBoundaryLedger) -> str:
+    """A digest over the ledger's identity facts. Recomputable, never guessable-open."""
+    body = "\x00".join((
+        "term1.a2.operational-boundary-ledger/v1",
+        ledger._install_id, ledger._commitment, str(ledger._root),
+        ledger._installed_at_utc,
+    ))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def install_operational_boundary(*, root: Path | None = None,
+                                 producer_hmac_key: bytes,
+                                 state_dir: Path,
+                                 custodian_sid: str | None = None,
+                                 now_utc: str = "") -> dict[str, Any]:
+    """Install the operational boundary from VERIFIED protected material (F01).
+
+    This is the production connection the audit said did not exist. It is the ONLY
+    function that makes :func:`term1_ai_worker.empirical_candidate.operational_boundary`
+    return a boundary, and it accepts only *inputs to verification*:
+
+    ``root``
+        Where the protected store and commitment live. Defaults to the configured
+        operational root. A test root does not install anything operational: the files
+        at it must still pass the native access-policy checks, on Windows, with a
+        commitment that digests the store.
+    ``producer_hmac_key``
+        The bundle producer's HMAC key, from the owner's own custody. It is the one
+        value that is not an authority decision, and it is not part of the commitment.
+    ``state_dir``
+        Where the durable consumption state lives.
+
+    Refusals are exhaustive and each leaves the ledger **untouched**:
+
+    * off Windows -> ``operational_authority_requires_native_host``;
+    * missing/mismatched/unprotected files -> the loader's own code;
+    * anything that is not an initialised boundary with a real commitment ->
+      ``operational_boundary_installation_refused``;
+    * a second install of a DIFFERENT commitment -> ``..._conflict`` (rebinding is an
+      owner act that requires a fresh process, not an in-process swap);
+    * the same commitment installed twice -> idempotent, returns the first report.
+
+    Returns a redacted report. It never returns the boundary object, so a caller cannot
+    take it away and use it somewhere this gate is not consulted.
+    """
+    global _LEDGER
+
+    _assert_ledger_intact()
+    base = Path(root) if root is not None else operational_root()
+    # 1. VERIFY FIRST. Nothing below can be skipped by supplying an object: there is no
+    #    object parameter. The only way into this branch is files that pass the loader.
+    authority = load_operational_authority(root=base, custodian_sid=custodian_sid)
+    boundary = load_boundary_with_producer_key(
+        authority=authority, producer_hmac_key=producer_hmac_key, state_dir=state_dir)
+    # 2. The boundary must actually carry the commitment the loader established. A
+    #    boundary built by anything other than the line above would fail here, which is
+    #    what makes this an *installation* rather than an assignment.
+    commitment = getattr(boundary, "anchor_commitment_sha256", None)
+    if (type(commitment) is not str or not HEX.fullmatch(commitment)
+            or not hmac.compare_digest(commitment, authority.anchor_commitment_sha256)):
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "commitment_not_bound")
+    if getattr(boundary, "test_only", True) is not False:
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "test_only")
+    if getattr(boundary, "owner_id", None) == getattr(boundary, "reviewer_id", None):
+        raise OperationalAuthorityRefusal(REFUSAL_ROLES, "reviewer_is_owner")
+    # 2b. The commitment names an artifact; the boundary targets one. They are the same
+    #     decision taken twice, so they must be the same value. ``provision_boundary``
+    #     hard-wires an operational boundary to the ratified original artifact, so a store
+    #     that commits to anything else describes an authority that cannot be used --
+    #     refusing here names that instead of leaving two "successful" steps behind.
+    if dict(getattr(boundary, "target_identity", {}) or {}) != dict(
+            authority.artifact_identity):
+        raise OperationalAuthorityRefusal(REFUSAL_TARGET, "store_vs_boundary_target")
+    for field, expected in (("commit", _commit_of(authority)),
+                            ("tree", _tree_of(authority))):
+        if getattr(boundary, field, None) != expected:
+            raise OperationalAuthorityRefusal(REFUSAL_INSTALL, f"{field}_not_bound")
+    # the state directory must not be the store directory: consumption state is written
+    # during a run, and the store is refused write access by policy
+    try:
+        boundary.state_dir.relative_to(base)
+    except ValueError:
+        pass
+    else:
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "state_dir_inside_store")
+    # 3. Re-read the material and re-derive the digest from what is on disk NOW, so the
+    #    installed commitment is a fact about the files rather than about the object.
+    re_derived = commitment_digest(load_anchor_store(
+        base / ANCHOR_STORE_FILENAME))
+    if not hmac.compare_digest(re_derived, commitment):
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "commitment_not_reproducible")
+    # 4. Conflict policy: same commitment is idempotent; a different one is refused.
+    if _LEDGER is not None:
+        if hmac.compare_digest(_LEDGER._commitment, commitment):
+            return _LEDGER.binding_report()
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL_CONFLICT,
+                                          "boundary_already_installed")
+    # 5. Commit. The seal is computed BEFORE the assignment so a failed seal leaves the
+    #    previous (None) state intact.
+    install_id = hashlib.sha256(
+        ("\x00".join((commitment, str(base), str(state_dir), now_utc)))
+        .encode("utf-8")).hexdigest()
+    candidate = OperationalBoundaryLedger(
+        boundary=boundary, root=base, commitment=commitment,
+        install_id=install_id, installed_at_utc=now_utc)
+    candidate._seal = _ledger_seal_for(candidate)
+    _LEDGER = candidate
+    # 6. Read back through the public reader, so the report describes what the process
+    #    will actually see -- not what this function intended to write.
+    _assert_ledger_intact()
+    return _LEDGER.binding_report()
+
+
+def installed_operational_boundary() -> Any:
+    """The installed boundary, or a refusal. The ONE reader (F01).
+
+    Returns the boundary object only to code that asks this module. It never constructs
+    one, never defaults one, and refuses if the ledger or its seal has been tampered
+    with.
+    """
+    _assert_ledger_intact()
+    ledger = _LEDGER
+    if ledger is None:
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "boundary_not_installed")
+    boundary = ledger._boundary
+    # the object that was installed must still be the operational, committed boundary
+    if getattr(boundary, "test_only", True) is not False:
+        raise OperationalAuthorityRefusal(REFUSAL_INSTALL, "test_only")
+    if getattr(boundary, "anchor_commitment_sha256", None) != ledger._commitment:
+        raise OperationalAuthorityRefusal(REFUSAL_LEDGER_TAMPERED, "commitment")
+    return boundary
+
+
+def installed_operational_report() -> dict[str, Any]:
+    """The redacted installation state, for the owner interface and for evidence."""
+    try:
+        _assert_ledger_intact()
+    except OperationalAuthorityRefusal as refusal:
+        return {"installed": False, "refusal": refusal.code,
+                "detail": refusal.detail}
+    if _LEDGER is None:
+        return {"installed": False, "refusal": REFUSAL_INSTALL,
+                "detail": "boundary_not_installed"}
+    return _LEDGER.binding_report()
 
 
 # --------------------------------------------------------------------------- #
 # The worker's side: trust the COMMITMENT, not the keys it was handed
 # --------------------------------------------------------------------------- #
 
+#: What the transport calls the artifact identity. The worker's own reconstructed view
+#: and the boundary use ``target_identity``; the commitment document and the store use
+#: ``artifact_identity``. They are the same fact under two names, and OPR-01/F02 found
+#: the two sides reading different ones -- the boundary published ``target_identity``
+#: and this function looked for ``artifact_identity``, so a genuine transport refused
+#: with ``identity_absent`` before any digest was compared. ONE accessor resolves it.
+IDENTITY_TRANSPORT_FIELD = "target_identity"
+IDENTITY_DOCUMENT_FIELD = "artifact_identity"
+
+
+def _transported_identity(anchors: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The artifact identity from a transport, whichever of the two names it carries.
+
+    Both names present and DISAGREEING is a refusal, not a precedence rule: two
+    statements of one fact that differ mean one of them is wrong, and this function is
+    not entitled to guess which.
+    """
+    transport = anchors.get(IDENTITY_TRANSPORT_FIELD)
+    document = anchors.get(IDENTITY_DOCUMENT_FIELD)
+    if transport is not None and document is not None:
+        if dict(transport) != dict(document):
+            raise OperationalAuthorityRefusal(REFUSAL_TARGET, "identity_disagreement")
+    chosen = transport if transport is not None else document
+    return dict(chosen or {})
+
+
 def verify_anchor_commitment(*, anchors: Mapping[str, Any],
                              expected_commitment_sha256: str) -> dict:
-    """Rebuild the store from the transported keys and check the commitment (F03).
+    """Rebuild the store from the transported keys and check the commitment (F02/F03).
 
     This is the clause that makes public keys in a spec worthless on their own: the
     keys must *reconstruct* a store whose canonical digest is the independently
     established commitment. A custodian that invents keys cannot produce that digest
     without also forging the commitment, which the worker received from the boundary.
+
+    F02: the rebuilt body is the store's CLOSED field set **including** ``commit`` and
+    ``tree``. The v1 body omitted them, so it could never reproduce the digest of a
+    store that carried them -- an honest transport would have looked forged.
     """
     if type(expected_commitment_sha256) is not str or not HEX.fullmatch(
             expected_commitment_sha256):
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "commitment")
-    body = {
+    body: dict[str, Any] = {
         "schema_version": ANCHOR_STORE_SCHEMA,
         "domain": OPERATIONAL_DOMAIN,
         "deployment_id": anchors.get("deployment_id"),
         "owner_id": anchors.get("owner_id"),
         "reviewer_id": anchors.get("reviewer_id"),
-        "artifact_identity": dict(anchors.get("artifact_identity") or {}),
+        "artifact_identity": _transported_identity(anchors),
     }
+    # the reviewed code identity travels with the anchors; it is part of the commitment
+    for field in ("commit", "tree"):
+        if field not in anchors:
+            raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, field)
+        body[field] = anchors[field]
+    _validate_commit_and_tree(body, code=REFUSAL_COMMITMENT_MALFORMED)
     for name, _role in OPERATIONAL_PUBLIC_KEYS:
+        if anchors.get(name) is None:
+            raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, name)
         body[name] = _normalise_key(anchors.get(name))
-    if not body["artifact_identity"]:
-        raise OperationalAuthorityRefusal(REFUSAL_TARGET, "identity_absent")
+    # the body must be the STORE's exact field set, or the digest describes a document
+    # that is not the store -- the failure mode F02 was
+    if set(body) != set(STORE_FIELDS):
+        raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, "body_fields")
+    body["artifact_identity"] = _validate_artifact_identity(
+        body["artifact_identity"], code=REFUSAL_TARGET)
     digest = commitment_digest(body)
     if not hmac.compare_digest(digest, expected_commitment_sha256):
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MISMATCH, "worker_side")

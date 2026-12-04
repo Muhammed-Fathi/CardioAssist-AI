@@ -431,7 +431,8 @@ def test_f05_the_connected_path_creates_no_operational_authority(tmp_path):
     connected.complete_connected_phases(
         connected=outcome, route=route, state=state, issuance_key=b"I" * 32,
         now_utc="2026-12-02T12:00:00Z")
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    from term1_ai_worker import empirical_authority as authority_module
+    assert authority_module.installed_operational_report()["installed"] is False
     assert os.environ.get("CARDIOASSIST_A2_ENGINEERING_HARNESS") != "1" or True
     with pytest.raises(candidate.EmpiricalCandidateRefusal):
         candidate.operational_boundary()

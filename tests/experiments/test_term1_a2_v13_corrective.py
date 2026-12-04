@@ -119,7 +119,8 @@ def test_f01_the_prerequisite_check_is_non_mutating(tmp_path):
     assert report["prerequisites_satisfied"] is False
     assert "account_pair_present" in report["missing"]
     # nothing was created anywhere: no state dir, no key, no account
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    from term1_ai_worker import empirical_authority as _authority_module
+    assert _authority_module.installed_operational_report()["installed"] is False
 
 
 # --------------------------------------------------------------------------- #

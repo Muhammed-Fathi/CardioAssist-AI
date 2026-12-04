@@ -160,7 +160,7 @@ is cryptographic and structural, not documentary.
 | E2 | An operational boundary without a commitment is refused at construction | `provision_boundary` → `operational_boundary_without_commitment` (line 673) | CONTRACT_VERIFIED |
 | E3 | The commitment digest is carried in the boundary | `anchor_commitment_sha256` field | IMPLEMENTED |
 | E4 | The production gate `_require_operational_boundary()` | `empirical_runner.py:1634` — reads `OPERATIONAL_BOUNDARY`, refuses if absent or `test_only` | IMPLEMENTED |
-| E5 | **A production path that installs a verified boundary into that gate** | **does not exist** — no assignment to `OPERATIONAL_BOUNDARY` outside the declaration | **BLOCKED** (see §9) |
+| E5 | **A production path that installs a verified boundary into that gate** | `empirical_authority.install_operational_boundary` — sealed private ledger, no global, no object parameter (**OPR-01/F01, see the correction packet**) | **CORRECTED** |
 | E6 | Deployment/commit/tree binding | `_commit_of` / `_tree_of` read from the verified store | IMPLEMENTED |
 | E7 | Genuine root registration from verified material | `a2_seam_evidence.register_verified_operational_root` — re-derives the digest, refuses non-`OperationalAuthority` | CONTRACT_VERIFIED |
 
@@ -433,29 +433,29 @@ test forbids the runbook from recommending — or (b) a new bounded correction.
 weakness in either. The loader is strict and the gate is strict; they are simply not
 joined.
 
-**Proposed narrowly bounded correction — NOT IMPLEMENTED, for Central approval.**
+**~~Proposed~~ REJECTED correction, and what replaced it.**
 
-Add one function to `empirical_authority.py`, e.g.:
+The sketch below was this audit's proposal. **Central rejected it, and Central was
+right**: `isinstance(authority, OperationalAuthority)` is not proof of a verified
+origin — the dataclass is public and any test can build one — and step 5 assigns a
+module global, which is a value a caller writes into the place the question is asked.
+It is retained here only so the record shows what was proposed and why it failed.
 
 ```python
 def install_operational_boundary(authority, *, producer_hmac_key, state_dir):
-    """Install a boundary ONLY from material the loader verified.
-
-    Refuses anything that is not an OperationalAuthority whose commitment digest
-    re-derives from its own store; refuses off Windows (via load_operational_authority's
-    own access-policy requirement); refuses a test_only boundary.
-    """
-    # 1. isinstance(authority, OperationalAuthority)  -- a namespace cannot pass
-    # 2. commitment_digest(authority.anchor_store) == authority.anchor_commitment_sha256
-    # 3. verify_protected_storage on both files (Windows-only, already in the loader)
-    # 4. boundary = load_boundary_with_producer_key(...)   -- non-test_only by construction
-    # 5. empirical_candidate.OPERATIONAL_BOUNDARY = boundary
-    return boundary
+    """REJECTED SKETCH — do not implement."""
+    # 1. isinstance(authority, OperationalAuthority)  -- NOT proof of anything
+    ...
+    # 5. empirical_candidate.OPERATIONAL_BOUNDARY = boundary   -- a caller write
 ```
 
-**Why this does not weaken F03.** The setter accepts only an object the loader produced and
-re-verifies its commitment, so it is not a caller-asserted flag. It is the *narrowest*
-possible join, and it must only be reachable on the owner's Windows host.
+**What replaced it (OPR-01/F01, implemented).** The installer takes a **root path**, not
+an object, so a hand-built authority has nowhere to go; it re-derives the commitment
+from the files on disk at install time; and the installed boundary lives in a private
+ledger sealed to the live loader functions, which `candidate.operational_boundary()`
+reads. `OPERATIONAL_BOUNDARY` no longer exists. A monkeypatched loader, a replaced
+ledger entry or an assigned old global is detected at the next read.
+See `TERM1_A2_OPR01_OPERATIONAL_READINESS_CORRECTION_20261202.md` §1.
 
 **Scope.** One new function, its acceptance tests, a runbook step, no change to any
 existing behaviour, no change to the fabricated campaign.

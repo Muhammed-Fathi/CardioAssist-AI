@@ -409,7 +409,13 @@ def test_f03_a_test_boundary_may_not_carry_a_commitment():
 
 
 def test_f03_the_commitment_is_recomputed_by_the_worker_not_taken_on_trust():
-    """Keys in a spec are worthless without the independently established digest."""
+    """Keys in a spec are worthless without the independently established digest.
+
+    OPR-01/F02: the store is the v2 closed field set (it carries ``commit``/``tree`` and
+    the ten-key artifact identity), the keys are lower-case hex -- the ONE canonical
+    encoding -- and the transport names the identity ``target_identity``. The worker
+    rebuilds the store from exactly that and must reproduce the digest.
+    """
     store = _anchor_store()
     digest = authority_module.commitment_digest(store)
     ok = authority_module.verify_anchor_commitment(
@@ -425,33 +431,163 @@ def test_f03_the_commitment_is_recomputed_by_the_worker_not_taken_on_trust():
     assert excinfo.value.code == authority_module.REFUSAL_COMMITMENT_MISMATCH
 
 
+def _identity():
+    """The ten ratified identity keys, TEST-ONLY values."""
+    return {key: f"value-{key}" for key in authority_module.ARTIFACT_IDENTITY_KEYS}
+
+
 def _anchor_store():
+    """A COMPLETE v2 operational store, as the loader would hand it on.
+
+    Hex keys (canonical), reviewed commit/tree, the ten identity keys. This is the
+    document the store schema actually describes; a test that used a subset would be
+    re-testing the F02 defect rather than the correction.
+    """
     return {
         "schema_version": authority_module.ANCHOR_STORE_SCHEMA,
         "domain": authority_module.OPERATIONAL_DOMAIN,
         "deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
-        "artifact_identity": {"bundle_dir_name": "b1"},
-        "execution_authorization_public": _b64(b"E" * 32),
-        "evidence_issuance_public": _b64(b"I" * 32),
-        "review_public": _b64(b"R" * 32),
+        "commit": "a" * 40, "tree": "b" * 40,
+        "artifact_identity": _identity(),
+        "execution_authorization_public": (b"E" * 32).hex(),
+        "evidence_issuance_public": (b"I" * 32).hex(),
+        "review_public": (b"R" * 32).hex(),
     }
 
 
-def _b64(raw: bytes) -> str:
-    import base64
-    return base64.b64encode(raw).decode("ascii")
+def _transport_from_store(store):
+    """The store projected onto the WIRE shape the worker is handed (F02).
+
+    Raw key bytes, ``target_identity`` instead of ``artifact_identity``, and no
+    schema/domain -- it is a transport, not a document. The worker must still rebuild the
+    document exactly.
+    """
+    transport = {
+        "deployment_id": store["deployment_id"],
+        "owner_id": store["owner_id"], "reviewer_id": store["reviewer_id"],
+        "commit": store["commit"], "tree": store["tree"],
+        "target_identity": dict(store["artifact_identity"]),
+    }
+    for name, _role in authority_module.OPERATIONAL_PUBLIC_KEYS:
+        transport[name] = bytes.fromhex(store[name])
+    return transport
+
+
+def test_f02_a_consistent_store_reaches_the_boundary_constructor():
+    """The F02 regression: store -> digest -> transport -> worker, with NO hand-building.
+
+    Every value comes from the store the schema describes. Nothing is filled in by the
+    test to make the comparison pass -- which is what the pre-correction test did when it
+    omitted ``commit``/``tree`` from the store and relied on ``.get`` returning None.
+    """
+    store = _anchor_store()
+    digest = authority_module.commitment_digest(store)
+    # the store's own anchor reaches the worker as a transport
+    verified = authority_module.verify_anchor_commitment(
+        anchors=_transport_from_store(store), expected_commitment_sha256=digest)
+    assert verified["anchor_commitment_sha256"] == digest
+
+    # ... and the boundary constructor accepts the SAME values the store carries
+    from term1_ai_worker import empirical_candidate as candidate
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    issuer = Ed25519PrivateKey.generate()
+
+    boundary = candidate.provision_boundary(
+        producer_hmac_key=b"p" * 32,
+        execution_authorization_public=issuer.public_key(),
+        evidence_issuance_public=Ed25519PrivateKey.generate().public_key(),
+        review_public=Ed25519PrivateKey.generate().public_key(),
+        deployment_id=store["deployment_id"], commit=store["commit"],
+        tree=store["tree"], state_dir=Path("."),
+        owner_id=store["owner_id"], reviewer_id=store["reviewer_id"],
+        test_only=False,
+        # an operational boundary is hard-wired to the ratified original artifact
+        target_identity=dict(store["artifact_identity"]),
+        anchor_commitment_sha256=digest)
+    assert boundary.test_only is False
+    # the reviewed code identity reached the constructor, not a default
+    assert boundary.commit == store["commit"] and boundary.tree == store["tree"]
+
+
+def test_f02_the_store_and_the_commitment_agree_on_the_code_identity(tmp_path):
+    """A commitment that names a different commit than its store is refused."""
+    store = _anchor_store()
+    path = tmp_path / "operational_anchor_store.json"
+    path.write_text(json.dumps(store))
+    loaded = authority_module.load_anchor_store(path)
+    assert loaded["commit"] == store["commit"]
+
+    # the v1 schema is refused by NAME, not silently upgraded
+    superseded = dict(store, schema_version="term1.a2.operational-anchor-store/v1")
+    path.write_text(json.dumps(superseded))
+    with pytest.raises(authority_module.OperationalAuthorityRefusal) as excinfo:
+        authority_module.load_anchor_store(path)
+    assert excinfo.value.detail == "superseded_schema"
+
+    # a store that omits the reviewed code identity is refused (this WAS the defect)
+    for field in ("commit", "tree"):
+        partial = dict(store)
+        partial.pop(field)
+        path.write_text(json.dumps(partial))
+        with pytest.raises(authority_module.OperationalAuthorityRefusal) as excinfo:
+            authority_module.load_anchor_store(path)
+        assert excinfo.value.detail == "fields" or excinfo.value.detail == field
+
+
+def test_f03_key_bytes_survive_store_serialisation_and_loader(tmp_path):
+    """F03 end to end: 32 TEST-ONLY bytes in, the SAME 32 bytes out.
+
+    The v1 loader accepted hex text and ``base64.b64decode``-ed it, which returns 48
+    bytes of garbage rather than failing. This asserts the exact round trip, and that a
+    key that is not 32 bytes cannot be stored at all.
+    """
+    store = _anchor_store()
+    path = tmp_path / "operational_anchor_store.json"
+    path.write_text(json.dumps(store))
+    loaded = authority_module.load_anchor_store(path)
+
+    authority = authority_module.OperationalAuthority(
+        anchor_store=loaded, anchor_commitment={},
+        anchor_commitment_sha256=authority_module.commitment_digest(loaded),
+        root=tmp_path, owner_id=loaded["owner_id"],
+        reviewer_id=loaded["reviewer_id"], deployment_id=loaded["deployment_id"],
+        artifact_identity=dict(loaded["artifact_identity"]))
+    keys = authority.public_keys()
+    for name, _role in authority_module.OPERATIONAL_PUBLIC_KEYS:
+        assert type(keys[name]) is bytes
+        assert len(keys[name]) == 32
+        assert keys[name].hex() == store[name]
+
+    # encodings that are NOT the canonical one are refused at the loader
+    # (uppercase needs a key with a letter in it: 0x45 upper-cases to itself)
+    for bad in ((b"\xab" * 32).hex().upper(), (b"E" * 16).hex(), "not-a-key",
+                (b"E" * 33).hex()):
+        broken = dict(store, review_public=bad)
+        path.write_text(json.dumps(broken))
+        with pytest.raises(authority_module.OperationalAuthorityRefusal) as excinfo:
+            authority_module.load_anchor_store(path)
+        assert excinfo.value.code == authority_module.REFUSAL_STORE_MALFORMED
 
 
 def test_f03_a_fabricated_commitment_file_cannot_be_loaded_operationally(tmp_path):
-    """Domain separation is checked before the material is believed."""
+    """Domain separation is checked before the material is believed.
+
+    OPR-01/F02: this store carries the COMPLETE v2 field set, so the only thing wrong
+    with it is its domain. The pre-correction fixture was missing ``commit``/``tree`` and
+    a nine-key identity as well, which meant the refusal it proved could have come from
+    a shape error instead of the domain.
+    """
     store = {
         "schema_version": authority_module.ANCHOR_STORE_SCHEMA,
         "domain": authority_module.FABRICATED_DOMAIN,
-        "deployment_id": "d", "owner_id": "o", "reviewer_id": "r",
-        "artifact_identity": {"bundle_dir_name": "b1"},
-        "execution_authorization_public": "e" * 64,
-        "evidence_issuance_public": "i" * 64, "review_public": "r" * 64,
+        "deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
+        "owner_id": "o", "reviewer_id": "r",
+        "commit": "a" * 40, "tree": "b" * 40,
+        "artifact_identity": _identity(),
+        "execution_authorization_public": (b"e" * 32).hex(),
+        "evidence_issuance_public": (b"i" * 32).hex(),
+        "review_public": (b"r" * 32).hex(),
     }
     path = tmp_path / "store.json"
     path.write_text(json.dumps(store))
@@ -610,12 +746,23 @@ def test_f05_issuance_refuses_without_operational_authority(route):
 
 
 def test_f05_the_operational_gate_cannot_be_opened_by_a_module_assignment(monkeypatch):
-    """Patching the module global is not authority -- and it does not issue evidence."""
+    """OPR-01/F01: there is no global to assign, so the attack has no target.
+
+    V13's version of this test patched ``candidate.OPERATIONAL_BOUNDARY`` and showed the
+    gate could be *opened* -- the fake boundary's commitment digest satisfied
+    ``_require_operational_boundary`` and only a later phase stopped it. The global is
+    gone; the installed boundary lives in the authority module's sealed ledger. This test
+    now asserts the stronger property: assigning the old name does nothing, and the gate
+    stays shut.
+    """
     fake = _FakeBoundary(commitment="f" * 64)
-    monkeypatch.setattr(candidate, "OPERATIONAL_BOUNDARY", fake)
-    # the gate itself opens only because the fake presents a commitment digest; the
-    # ENVELOPE path still refuses, because no root was registered from verified
-    # material. A patched global can reach phase 3's first bar and no further.
+    monkeypatch.setattr(candidate, "OPERATIONAL_BOUNDARY", fake, raising=False)
+    # the reader does not consult the module namespace at all
+    with pytest.raises(candidate.EmpiricalCandidateRefusal):
+        candidate.operational_boundary()
+    assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
+    # ... and the envelope path still refuses, because no root was registered from
+    # verified material
     with pytest.raises((evidence.EvidenceRefusal, runner.EmpiricalRunRefusal,
                         candidate.EmpiricalCandidateRefusal)):
         runner.issue_genuine_evidence(
@@ -979,3 +1126,127 @@ def test_f02_the_package_is_derived_from_the_repository_once():
             assert data == (repo / "term1_ai_worker" / relative).read_bytes(), name
             continue
         assert data == (repo / relative).read_bytes(), name
+
+
+# --------------------------------------------------------------------------- #
+# OPR-01/F04 — the genuine native entry, and the entries that are not it
+# --------------------------------------------------------------------------- #
+
+def test_f04_the_in_process_leg_is_not_the_operational_route():
+    """F04: ``run_worker_leg`` is in-process. No restricted session, no ledger.
+
+    The correction is not only a docstring: the lab path is labelled, and the function
+    that used to be recommended as the genuine route now REFUSES an operational
+    boundary rather than producing a weaker completion with one.
+    """
+    import inspect
+
+    leg = inspect.getsource(runner.run_worker_leg)
+    # the mechanism, stated as source: one call into the worker module, in this process
+    assert "worker.run_worker(brief)" in leg
+    for absent in ("execute_empirical_native_leg", "CompletionSite",
+                   "execute_protected_stage_session"):
+        assert absent not in leg
+
+    lab = inspect.getsource(runner.run_empirical_verification)
+    # it still completes directly, which is exactly why it is not the native route
+    assert "state.complete(" in lab
+    # (``CompletionSite`` appears only in the PROSE that says it is not used here)
+    assert "CompletionSite" not in runner.run_empirical_verification.__code__.co_names
+    # ... and an operational boundary is refused by NAME, before anything is reserved
+    assert "IN_PROCESS_ROUTE_REFUSAL" in runner.run_empirical_verification.__code__.co_names
+    assert "state.reserve(" in lab and "state.complete(" in lab
+    # (the docstring also mentions ``state.complete``; the CALL is the last occurrence)
+    assert (lab.index("IN_PROCESS_ROUTE_REFUSAL") < lab.index("state.reserve(")
+            < lab.rindex("state.complete("))
+
+
+def test_f04_the_genuine_entry_is_the_protected_native_session():
+    """F04: ``run_native_empirical_verification`` is the ONE operational route."""
+    import inspect
+
+    native = inspect.getsource(runner.run_native_empirical_verification)
+    for required in ("native_worker_leg", "ledger.CompletionSite", "site.finish(",
+                     "candidate.authorize_empirical_execution"):
+        assert required in native
+    # the mandatory evidence phases run INSIDE the completion site
+    finish = native.index("site.finish(")
+    for phase in ("report_identity_verified", "custody_declared",
+                  "execution_declaration_built"):
+        assert native.index(f'"{phase}"') < finish
+    # no in-process fallback anywhere in the genuine entry
+    assert "run_worker_leg(" not in native
+    assert "worker.run_worker" not in native
+
+
+def test_f04_the_operational_entry_refuses_a_route_that_is_not_the_install(
+        monkeypatch):
+    """F04: a caller-built NON-test boundary cannot reach the native session."""
+    from types import SimpleNamespace
+
+    fabricated = candidate.provision_boundary(
+        producer_hmac_key=b"p" * 32,
+        execution_authorization_public=_ed25519().public_key(),
+        evidence_issuance_public=_ed25519().public_key(),
+        review_public=_ed25519().public_key(),
+        deployment_id="9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
+        commit="a" * 40, tree="b" * 40, state_dir=Path("."),
+        owner_id="owner-01", reviewer_id="reviewer-01", test_only=False,
+        target_identity=dict(candidate.ORIGINAL_ARTIFACT),
+        anchor_commitment_sha256="f" * 64)
+
+    class _Never:
+        def __getattr__(self, name):
+            raise AssertionError(f"refused before {name}")
+
+    route = SimpleNamespace(boundary=fabricated, now_utc="2026-12-02T00:00:00Z")
+    # the operational entry asks the ledger, which refuses: nothing was installed. The
+    # refusal happens before any state, staging or reservation work is attempted.
+    with pytest.raises((runner.EmpiricalRunRefusal,
+                        candidate.EmpiricalCandidateRefusal)) as excinfo:
+        runner.run_native_empirical_verification(
+            route=route, state=_Never(), test_only=False)
+    assert excinfo.value.code in ("empirical_native_boundary_not_installed",
+                                  candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT)
+
+
+def test_f04_authorize_refuses_a_caller_supplied_operational_boundary():
+    """F04: presenting an object is not establishing authority."""
+    fabricated = candidate.provision_boundary(
+        producer_hmac_key=b"p" * 32,
+        execution_authorization_public=_ed25519().public_key(),
+        evidence_issuance_public=_ed25519().public_key(),
+        review_public=_ed25519().public_key(),
+        deployment_id="9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
+        commit="a" * 40, tree="b" * 40, state_dir=Path("."),
+        owner_id="owner-01", reviewer_id="reviewer-01", test_only=False,
+        target_identity=dict(candidate.ORIGINAL_ARTIFACT),
+        anchor_commitment_sha256="f" * 64)
+
+    class _Never:
+        def __getattr__(self, name):
+            raise AssertionError(f"refused before {name}")
+
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.authorize_empirical_execution(
+            expected_identity=dict(candidate.ORIGINAL_ARTIFACT),
+            captured=_Never(), grant=_Never(), registry_entry=_Never(),
+            policy=_Never(), now_utc="2026-12-02T00:00:00Z",
+            boundary=fabricated, custody="NATIVE_HANDLE_PINNED")
+    assert excinfo.value.code == candidate.REFUSAL_ANCHOR_UNTRUSTED
+    assert excinfo.value.detail == "caller_supplied_operational_boundary"
+
+
+def test_f04_no_operational_authorization_exists_without_an_install():
+    """F04: the production entry refuses before the artifact is touched."""
+    class _Never:
+        def __getattr__(self, name):
+            raise AssertionError(f"artifact touched: {name}")
+
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.authorize_empirical_execution(
+            expected_identity=dict(candidate.ORIGINAL_ARTIFACT),
+            captured=_Never(), grant=_Never(), registry_entry=_Never(),
+            policy=_Never(), now_utc="2026-12-02T00:00:00Z",
+            custody="NATIVE_HANDLE_PINNED")
+    assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT

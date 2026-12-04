@@ -203,12 +203,34 @@ def run_worker_leg(*, route_anchors: Mapping[str, Any], captured: Mapping[str, b
 # The full run
 # --------------------------------------------------------------------------- #
 
+#: OPR-01/F04: the refusal a caller gets if it tries to drive the in-process leg as
+#: though it were the operational route.
+IN_PROCESS_ROUTE_REFUSAL = "empirical_in_process_leg_is_not_the_operational_route"
+IN_PROCESS_ROUTE_DETAIL = "use run_native_empirical_verification"
+
+
 def run_empirical_verification(*, route: Any, state: Any, custody: str,
                                now_utc: str | None = None,
                                scratch_root: Path | None = None,
                                reviewed_record_digest: str | None = None,
                                compute_evidence: bool = True) -> EmpiricalRunResult:
-    """Drive one complete, authorized verification attempt.
+    """Drive one complete, authorized verification attempt — **IN PROCESS, NOT NATIVE**.
+
+    OPR-01/F04. This function is retained because the engineering harness and the
+    accepted unit tests exercise the authorization, reservation, completion and evidence
+    logic through it, and that logic is worth testing. It is **not** an operational
+    entry, and it never was:
+
+    * it calls :func:`run_worker_leg`, which calls ``worker.run_worker(brief)`` in this
+      process -- no restricted account, no Job Object, no protected report transport;
+    * it completes with ``state.complete(...)`` directly instead of through
+      ``empirical_ledger.CompletionSite``, so there is no phase-by-phase ledger and no
+      mandatory-evidence-before-terminal-decision ordering.
+
+    V13's readiness packet recommended this function as the genuine route. That was
+    wrong, and Central rejected it. The genuine route is
+    :func:`run_native_empirical_verification`, and an operational boundary passed here
+    is now refused by NAME rather than silently producing a weaker completion.
 
     Phases, in order, each of which can only refuse:
 
@@ -223,11 +245,16 @@ def run_empirical_verification(*, route: Any, state: Any, custody: str,
        session; evidence is built only from measured observations; the review is over
        the completed record.
 
-    Takes a ``FabricatedRoute`` (or anything with the same attributes), so this same
-    function is the genuine path once an operational boundary exists.
+    Takes a ``FabricatedRoute`` (or anything with the same attributes). It runs against
+    TEST-ONLY material only; see the F04 paragraph above.
     """
     from term1_ai_worker import empirical_candidate as candidate
 
+    # F04: an operational boundary has exactly ONE authorized entry. Refusing here means
+    # a caller cannot reach a weaker completion path by holding operational authority,
+    # and it cannot discover that only after the authorization was reserved.
+    if getattr(route.boundary, "test_only", True) is False:
+        raise EmpiricalRunRefusal(IN_PROCESS_ROUTE_REFUSAL, IN_PROCESS_ROUTE_DETAIL)
     now = now_utc or route.now_utc
     scratch = Path(scratch_root or (Path(route.boundary.state_dir) / "scratch"))
     scratch.mkdir(parents=True, exist_ok=True)
@@ -892,6 +919,19 @@ def run_native_empirical_verification(*, route: Any, state: Any,
         # the entry and the authority must agree; a test flag over operational
         # authority (or the reverse) is a refusal, never a downgrade
         raise EmpiricalRunRefusal("empirical_native_entry_mode_mismatch")
+    if test_only is False:
+        # OPR-01/F04: the OPERATIONAL entry uses the INSTALLED boundary and no other.
+        # ``test_only is bool(...)`` above only proved the entry agrees with whatever
+        # the route carries; it did not prove the route's boundary was ever verified.
+        # A caller could construct a non-test ``EmpiricalTrustBoundary`` with a
+        # syntactically valid commitment and satisfy every check downstream. The
+        # identity comparison below closes that: the object must be the one the ledger
+        # returns, which only ``install_operational_boundary`` can produce.
+        from term1_ai_worker import empirical_candidate as candidate_module
+        installed = candidate_module.operational_boundary()
+        if boundary is not installed:
+            raise EmpiricalRunRefusal("empirical_native_boundary_not_installed",
+                                      "route_boundary_is_not_the_verified_install")
 
     # ---- A. authenticated capture (real producer HMAC, marker, six siblings) ----
     marker_sha256, sibling_sha256s = candidate.authenticate_capture(

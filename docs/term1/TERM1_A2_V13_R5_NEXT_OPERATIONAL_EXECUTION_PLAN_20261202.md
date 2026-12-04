@@ -151,8 +151,16 @@ $AuthorityRoot = "$env:LOCALAPPDATA\CAI-A2-OperationalAuthority"   # example; ow
 # G1.6 -- load and verify (native ACL check happens here; refuses off Windows)
 & $Runtime -I -B -c "import sys;sys.path.insert(0,sys.argv.pop(1));from term1_ai_worker import empirical_authority as a;from pathlib import Path;auth=a.load_operational_authority(root=Path(sys.argv[1]));print(auth.anchor_commitment_sha256);print(auth.deployment_id,auth.owner_id,auth.reviewer_id)" (Get-Location).Path $AuthorityRoot
 
-# G1.7 -- build the boundary from the verified authority (producer key from custody)
-#         >>> BLOCKED: no production installer for OPERATIONAL_BOUNDARY. See audit §9.
+# G1.7 -- install the boundary from the verified authority (producer key from custody)
+#         >>> SUPERSEDED (OPR-01/F01). The installer exists now, it takes a ROOT PATH
+#         >>> (never an authority object), and it assigns no module global:
+#
+#   & $Runtime -I -B -m term1_ai_worker.operational_interface install `
+#       --root $AuthorityRoot --producer-key $ProducerKeyFile `
+#       --state-dir $ConsumptionState --session $SessionFile
+#
+#   ... after `... operational_interface authority --root $AuthorityRoot`, which is
+#   G1.6's load-and-verify expressed as the F06 phase. See the OPR-01 packet §6.
 ```
 
 ### Outputs
@@ -287,10 +295,20 @@ until E5 is resolved and Central authorizes the attempt.
 #         (i.e. a boundary IS installed), and the high-water must be the expected value.
 
 # G4.1 -- ONE invocation of the one genuine orchestrator.
-#         run_empirical_verification is documented as the genuine path once an
-#         operational boundary exists. The route object carries the authorized boundary,
-#         the authenticated captured bytes, the verified grant, the registry entry, the
-#         policy, the runtime measurement and the now_utc.
+#
+#         *** SUPERSEDED BY OPR-01/F04 — DO NOT RUN THIS STEP AS WRITTEN. ***
+#
+#         This plan named `run_empirical_verification` as the genuine path. It is NOT:
+#         it calls `run_worker_leg`, which runs the worker IN PROCESS (no restricted
+#         logon, no Job Object, no protected report transport), and it completes with
+#         `state.complete(...)` instead of the ledger's CompletionSite, so there is no
+#         mandatory-evidence-before-terminal-decision ordering.
+#
+#         The genuine entry is `run_native_empirical_verification` (empirical_runner.py),
+#         which `run_empirical_verification` now REFUSES to stand in for when an
+#         operational boundary is present. The owner does not call either directly any
+#         more: the F06 interface's `execute` phase does, exactly once per authorization.
+#         See TERM1_A2_OPR01_OPERATIONAL_READINESS_CORRECTION_20261202.md sections 4-6.
 ```
 
 ### The one-attempt discipline
@@ -529,9 +547,9 @@ KEYS_GENERATED=NONE
 PRIVATE_MATERIAL_ACCESSED=NONE
 OPERATIONAL_ENTRY_POINTS_INVOKED=NONE
 
-BLOCKER_BEFORE_G1_INSTALL=E5  (no production installer for the verified boundary;
-                               bounded correction proposed in the readiness audit §9,
-                               awaiting Central approval)
+BLOCKER_BEFORE_G1_INSTALL=NONE   (OPR-01/F01 implemented the installer: sealed ledger,
+                                 root-path input, no module global, no object parameter.
+                                 What remains is the owner's act, not a code gap.)
 
 REAL_A2=NOT_RUN
 OPERATIONAL_AUTHORITY_PROVISIONING=NOT_AUTHORIZED

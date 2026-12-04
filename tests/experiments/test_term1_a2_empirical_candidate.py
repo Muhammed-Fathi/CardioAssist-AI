@@ -85,7 +85,8 @@ def test_v9_the_custodian_gate_refuses_today():
     assert candidate.policy_ratified() is False
     assert candidate.policy_digest() is None
     assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    from term1_ai_worker import empirical_authority as _authority_module
+    assert _authority_module.installed_operational_report()["installed"] is False
 
 
 def test_v9_the_policy_and_authority_cannot_be_created_from_inside_the_candidate():
@@ -101,7 +102,8 @@ def test_v9_the_policy_and_authority_cannot_be_created_from_inside_the_candidate
         assert excinfo.value.code == candidate.REFUSAL_GENUINE_AUTHORITY_ABSENT
     # V10: there is no module-level registry of authorities at all — trust lives in a
     # boundary OBJECT, and the operational one is None. Nothing can be registered here.
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    from term1_ai_worker import empirical_authority as _authority_module
+    assert _authority_module.installed_operational_report()["installed"] is False
     assert not hasattr(candidate, "GENUINE_EXECUTION_AUTHORITIES")
     assert not hasattr(candidate, "GENUINE_EVIDENCE_AUTHORITIES")
     assert not hasattr(candidate, "GENUINE_REVIEW_ANCHORS")

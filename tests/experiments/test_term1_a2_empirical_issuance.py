@@ -364,7 +364,8 @@ def test_f04_no_fabricated_path_can_issue_genuine_evidence(tmp_path):
     from term1_ai_worker import empirical_verification as verification
     route = verification.build_fabricated_route(tmp_path / "route")
     # the operational gate is closed, and no amount of fabricated material opens it
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    from term1_ai_worker import empirical_authority as _authority_module
+    assert _authority_module.installed_operational_report()["installed"] is False
     with pytest.raises(candidate.EmpiricalCandidateRefusal):
         candidate.operational_boundary()
     with pytest.raises((runner.EmpiricalRunRefusal,

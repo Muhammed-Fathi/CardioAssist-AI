@@ -226,7 +226,9 @@ def test_f02_role_reuse_is_refused_at_provisioning():
 
 
 def test_f02_no_operational_authority_exists_and_none_can_be_created():
-    assert candidate.OPERATIONAL_BOUNDARY is None
+    # OPR-01/F01: the global is gone; the question is now asked of the ledger.
+    from term1_ai_worker import empirical_authority as authority_module
+    assert authority_module.installed_operational_report()["installed"] is False
     assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
     for attempt in (candidate.provision_genuine_authority,
                     candidate.register_genuine_authority,

@@ -34,11 +34,13 @@ The *authorization and eligibility* half of the route, implemented for real:
 WHAT THIS MODULE IS NOT
 -----------------------
 It holds **no operational key material** and cannot obtain any. There is no
-module-level mutable registry of authorities: trust lives in an
-:class:`EmpiricalTrustBoundary` object that the caller must be handed, and
-``OPERATIONAL_BOUNDARY`` is ``None``. Every operational entry point therefore
-refuses with ``genuine_authority_not_provisioned`` until the owner performs the
-offline provisioning procedure. A test-only boundary can drive every code path in
+module-level mutable registry of authorities and, since OPR-01/F01, no
+``OPERATIONAL_BOUNDARY`` global either: the installed boundary lives in
+:mod:`term1_ai_worker.empirical_authority`'s private ledger and is written only by
+``install_operational_boundary``, which verifies protected store files. Every
+operational entry point therefore refuses with
+``genuine_authority_not_provisioned`` until the owner performs the offline
+provisioning procedure **and** installs the result. A test-only boundary can drive every code path in
 the engineering harness and can never authorize the original artifact, because the
 production entry does not consult the harness marker at all.
 
@@ -694,20 +696,44 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
     return boundary
 
 
-#: The OPERATIONAL boundary. Deliberately ``None``: no genuine key material exists in
-#: this tree and none can be created here. Everything that could issue real evidence
-#: requires a non-``None``, non-test-only boundary.
-OPERATIONAL_BOUNDARY: EmpiricalTrustBoundary | None = None
+#: OPR-01/F01: there is **no** ``OPERATIONAL_BOUNDARY`` module global any more.
+#:
+#: Central rejected an installer that assigned one, and correctly: a module attribute is
+#: a value any caller -- or any ``monkeypatch.setattr`` -- can write, so "the boundary is
+#: installed" would have been a statement the process makes about itself. The installed
+#: boundary now lives in ``empirical_authority``'s private ledger, which only
+#: ``install_operational_boundary`` writes, and this module can only *read* it through
+#: the loader below. Deleting the global is what makes the old route unexpressible
+#: rather than merely discouraged.
+INSTALLED_BOUNDARY_SOURCE = "empirical_authority.install_operational_boundary"
 
 
 def operational_boundary() -> EmpiricalTrustBoundary:
-    """Return the provisioned operational boundary, or refuse. F02's absolute gate."""
-    boundary = OPERATIONAL_BOUNDARY
-    if boundary is None:
-        raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT, "absent")
+    """The installed operational boundary, or a refusal. F01/F02's absolute gate.
+
+    The reader refuses in three distinct cases, and each is a fact about verified
+    material rather than about an argument:
+
+    * nothing was installed -> ``genuine_authority_not_provisioned`` / ``absent``;
+    * the installed object is not an ``EmpiricalTrustBoundary`` (a stand-in that returns
+      a namespace from the loader) -> ``..._/anchor_untrusted``;
+    * a test-only boundary reached the ledger -> ``..._/test_only``.
+    """
+    from term1_ai_worker import empirical_authority as authority_module
+
+    try:
+        boundary = authority_module.installed_operational_boundary()
+    except authority_module.OperationalAuthorityRefusal as refusal:
+        raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT,
+                                        refusal.code) from None
+    if not isinstance(boundary, EmpiricalTrustBoundary):
+        raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, "boundary_type")
     if boundary.test_only:
         # a test-only boundary is a test fixture; it is not operational authority
         raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT, "test_only")
+    if getattr(boundary, "anchor_commitment_sha256", None) is None:
+        raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT,
+                                        "anchor_commitment_absent")
     return boundary
 
 
@@ -726,8 +752,15 @@ def register_genuine_authority(*_args: Any, **_kwargs: Any) -> None:  # pragma: 
 
 
 def genuine_authorities_absent() -> dict[str, bool]:
-    """Report, without exposing material, that no operational authority exists."""
-    return {"operational_boundary": OPERATIONAL_BOUNDARY is None}
+    """Report whether NO operational authority is installed (F01).
+
+    Reads the same gate the production entry reads, so a process cannot report
+    "authority absent" while another code path sees an installed boundary.
+    """
+    from term1_ai_worker import empirical_authority as authority_module
+
+    return {"operational_boundary":
+            not authority_module.installed_operational_report()["installed"]}
 
 
 def engineering_harness_active() -> bool:
@@ -1342,23 +1375,51 @@ def authorize_empirical_execution(*, expected_identity: Any, captured: Any,
     """The single custodian decision point before any byte is staged (F04, D5, D10).
 
     Accepts a caller-supplied ``boundary`` ONLY so the engineering harness can exercise
-    this real code path with fabricated anchors. When ``boundary`` is omitted the
-    OPERATIONAL boundary is used, and because that does not exist the production entry
-    refuses here with ``genuine_authority_not_provisioned`` — it never reaches the
-    artifact, never stages a byte and never deserializes.
+    this real code path with fabricated anchors, and only if it is **test-only**
+    (OPR-01/F04). When ``boundary`` is omitted the INSTALLED operational boundary is
+    used, and if none was installed the production entry refuses here with
+    ``genuine_authority_not_provisioned`` — it never reaches the artifact, never stages
+    a byte and never deserializes. A caller-supplied non-test boundary is refused by
+    name: presenting an object is not establishing authority.
 
     Order is deliberate: artifact → boundary → policy → runtime → custody → capture →
     authorization → registry. A foreign artifact therefore learns nothing about
     authority, and an off-pin or non-native run learns nothing about the artifact.
     """
-    # 1. the boundary: operational by default, and it must not be test-only
+    # 1. the boundary (OPR-01/F04). Two cases, and no third:
+    #
+    #    (a) ``boundary is None`` -> the INSTALLED operational boundary. This is the
+    #        production path, and it refuses before touching the artifact if nothing
+    #        was installed.
+    #    (b) a TEST-ONLY boundary, supplied by the engineering harness. A caller may
+    #        hand this function a fixture; it may not hand it authority. V13 accepted
+    #        any ``EmpiricalTrustBoundary`` here, so ``isinstance`` plus
+    #        ``test_only=False`` was all that stood between a caller and operational
+    #        authorization -- the caller asserted its own trust and the check agreed.
+    #
+    #    A non-test-only boundary passed by a caller is now refused BY NAME, whatever it
+    #    looks like. The existence of a function here that accepts an object is not
+    #    evidence that the object was verified, so the only operational boundary this
+    #    function will use is the one the ledger returns.
     if boundary is None:
         boundary = operational_boundary()
     elif not isinstance(boundary, EmpiricalTrustBoundary):
         raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, "boundary_type")
-    elif boundary.test_only and not engineering_harness_active():
+    elif not boundary.test_only:
+        raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                        "caller_supplied_operational_boundary")
+    elif not engineering_harness_active():
         raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT,
                                         "test_boundary")
+    if not boundary.test_only:
+        # ... and the object returned by the ledger is re-checked here, so a regression
+        # in ``operational_boundary`` cannot quietly widen this gate
+        if boundary is not operational_boundary():
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                            "unverified_boundary_substitution")
+        if getattr(boundary, "anchor_commitment_sha256", None) is None:
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                            "anchor_commitment_absent")
     # 2. the artifact, against the boundary's TARGET (never against the caller's claim)
     verify_target_artifact(expected_identity=expected_identity,
                            target_identity=boundary.target_identity)
@@ -1624,11 +1685,11 @@ def assert_fabricated_material_cannot_authorize(*, route: str,
 
     Named so the property is testable in one line. The caller's
     ``authorization_verified=True`` and a ``provenance`` object are both deliberately
-    ignored as authority: authority comes from a provisioned operational boundary,
-    which does not exist, so this refuses unconditionally.
+    ignored as authority: authority comes from an INSTALLED operational boundary, and
+    the installation can only be produced by verifying protected files.
     """
     del route, authorization_verified, provenance        # never authority
-    operational_boundary()                              # always raises today
+    operational_boundary()        # refuses unless a verified install happened
     raise EmpiricalCandidateRefusal(REFUSAL_GENUINE_AUTHORITY_ABSENT, "unreachable")
 
 def empirical_lane_gate(*, lane: str, policy: Any, boundary: Any, grant: Any,

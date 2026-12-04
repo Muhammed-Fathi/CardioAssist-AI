@@ -374,10 +374,14 @@ stays on the owner's machine.
    find yourself editing source or assigning `OPERATIONAL_BOUNDARY`, stop — that is not
    provisioning, and it establishes nothing.
 
-16. Build the boundary from the verified authority with
-   `empirical_authority.load_boundary_with_producer_key(...)`. The only value you pass
-   from your own custody is the existing producer HMAC key; everything that decides
-   *permission* comes from the verified store.
+16. Install the boundary with `term1_ai_worker.operational_interface install`, or with
+   `empirical_authority.install_operational_boundary(root=..., producer_hmac_key=...,
+   state_dir=...)` (**OPR-01/F01**). Note the signature: it takes a **root path**, not an
+   authority object, so a hand-built authority has nowhere to go; and it assigns no
+   module global — the installed boundary lives in a private sealed ledger that
+   `operational_boundary()` reads. The only value you pass from your own custody is the
+   existing producer HMAC key; everything that decides *permission* comes from the
+   verified store. There is **no `OPERATIONAL_BOUNDARY` to assign any more**.
 
 15. Prepare the protected consumption-state directory and the revocation list, and give
    the reviewer their own independent procedure document. State the threat model as

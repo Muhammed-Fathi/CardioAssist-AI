@@ -318,13 +318,20 @@ def test_f03_simulation_a_pinned_handle_that_cannot_be_opened_is_refused(
 # 4. key AND matching-commitment substitution (F03's explicit requirement)
 # --------------------------------------------------------------------------- #
 
+def _identity() -> dict:
+    """The ten ratified identity keys, TEST-ONLY values (OPR-01/F02)."""
+    return {key: f"value-{key}" for key in authority.ARTIFACT_IDENTITY_KEYS}
+
+
 def _store(commit="a" * 40, tree="b" * 40):
+    """A COMPLETE v2 store: reviewed commit/tree plus the ten-key identity."""
     return {
         "schema_version": authority.ANCHOR_STORE_SCHEMA,
         "domain": authority.OPERATIONAL_DOMAIN,
         "deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
-        "artifact_identity": {"bundle_dir_name": "b", "source_sha256": "c" * 64},
+        "commit": commit, "tree": tree,
+        "artifact_identity": _identity(),
     }
 
 
