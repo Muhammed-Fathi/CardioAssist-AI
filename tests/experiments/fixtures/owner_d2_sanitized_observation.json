@@ -1,0 +1,469 @@
+{
+  "bundle": {
+    "bundle_dir_name": "cai_real_cleveland_d047_20261027T070610Z_deffa577",
+    "execution_profile": "CLEVELAND_D047_FROZEN_V1",
+    "manifest_sha256": "089f931be27be67606b9d2622beea54208976f1743a70909029619f50a6e5d4a",
+    "ordered_feature_names": [
+      "age",
+      "sex",
+      "cp",
+      "trestbps",
+      "restecg"
+    ],
+    "panel_contract_sha256": "c18ad4cd2cf08f6fefb2e340573760da7000bc1d8eb4ad38783b873c018e57b8",
+    "panel_id": "da_a2_resting_v1",
+    "post_run_acceptance_verified": true,
+    "producer_authenticated": true,
+    "quarantine_marker_absent": true,
+    "selected_c": 10.0,
+    "selected_model_family": "l2_logistic_regression",
+    "verified_artifact_hashes": {
+      "calibration.json": "77150bbab8af4f453c359cb806baa3349f781e887641783be7227a49e953fd12",
+      "evaluation_summary.json": "0f064d028bf637a17bfd706ac78c6f97eb77362d2acd9e7a521ab12eca7a70b0",
+      "model.joblib": "4edab8a9c1cb143d4923ed4a315f377e2774cc357b73b243782ad2ce4bcedfd8",
+      "preprocessing.json": "8eeb5563502b675424f107a704bf085ee4a32301a7c15ef0b030f82a843eca69",
+      "protocol.md": "ce2a6a76d59d02e8592badd12576ce478f54205c7ea2e968829537b20a5ddb72",
+      "shap_background.json": "51d4a8dbf386eea9517ddaeefc5f2840743fdf703748568e3074753fd012a532"
+    }
+  },
+  "command": "offline-diagnostics",
+  "governance": {
+    "approved_for_serving": false,
+    "clinical_use_authorized": false,
+    "gate_pt_p1": "PENDING",
+    "gate_pt_p3": "CLOSED",
+    "governance_document": "docs/research/gate-pt/18_bounded_offline_diagnostic_inference_scope.md",
+    "serving_eligibility": "RESEARCH_ONLY",
+    "supervisor_signoff_claimed": false
+  },
+  "input": {
+    "contains_patient_data": false,
+    "panel_id": "da_a2_resting_v1",
+    "record_count": 1,
+    "records_are_synthetic": true,
+    "schema_version": "cardioassist.ai.diagnostic_synthetic_input/v1"
+  },
+  "interface_version": "cardioassist.ai.bounded_offline_diagnostic_inference/v1.1",
+  "limitations": [
+    "RESEARCH_ONLY offline diagnostic output. Not a clinical diagnosis, triage, treatment recommendation, or patient self-assessment.",
+    "Scores are descriptive research outputs from a single internal Cleveland development cohort; they are NOT clinically validated individual CAD risk.",
+    "SHAP attributions are exact additive decompositions on their declared scale (calibrated log-odds for this accepted l2_logistic_regression bundle), NEVER additive in calibrated probability units.",
+    "LIME feature weights are local weighted-surrogate approximations, not exact Shapley values; they are emitted ONLY when the registered quality verdict is ACCEPTABLE_LOCAL_APPROXIMATION, otherwise they are suppressed entirely.",
+    "Gate PT P-1 remains PENDING and P-3 remains CLOSED; no supervisor, ethics, institutional, or clinical approval is claimed.",
+    "No real patient record was used as an input. All inference inputs in this interface are explicitly fabricated synthetic records.",
+    "No API serving, telemetry, upload, external evaluation, retraining, tuning, or bundle modification is performed."
+  ],
+  "records": [
+    {
+      "all_exact_checks_passed": true,
+      "lime": {
+        "comparability": {
+          "comparable": true,
+          "lime_method": "tabular_lime_weighted_ridge_local_surrogate",
+          "note": "Both explanations target the same declared model-output quantity, but SHAP is an exact additive Shapley method while LIME is a local weighted surrogate approximation. Equal scale does not imply equal or interchangeable attributions.",
+          "shap_method": "linear_shap_interventional",
+          "shared_explained_quantity": "calibrated_log_odds",
+          "shared_linked_probability_quantity": "calibrated_research_score",
+          "shared_scale": "calibrated_log_odds"
+        },
+        "config_sha256": "c0969fa55b2ef8fd3a02619f66279f0ff61c294cefa49227a85a6f3065336c0f",
+        "explained_quantity": "calibrated_log_odds",
+        "feature_weights": {
+          "age": -0.07606544216166114,
+          "cp": -2.204467247200853,
+          "restecg": -0.4190769441769455,
+          "sex": 0.0010650808697603154,
+          "trestbps": 0.03378614417118373
+        },
+        "feature_weights_trusted": true,
+        "fidelity": {
+          "design_condition_number": 34.637603487269594,
+          "holdout_weighted_r2": 0.9993416793030762,
+          "local_fidelity_abs_error": 0.020247499221368592,
+          "local_fidelity_error_in_neighborhood_sigma": 0.01793471102807736,
+          "local_fidelity_relative_error": 0.017390708117569164,
+          "model_call_count": 2.0,
+          "model_rows_scored": 513.0,
+          "n_effective_samples": 436.0344965719922,
+          "neighborhood_output_weighted_sd": 1.1289559775828275,
+          "surrogate_intercept": 1.5207347875052153,
+          "surrogate_prediction_at_instance": -1.1440236209933006,
+          "unweighted_r2": 0.999685438007679,
+          "unweighted_rmse": 0.020297140904894814,
+          "weighted_r2": 0.9996994855193992,
+          "weighted_rmse": 0.019570850945314668
+        },
+        "passed": true,
+        "per_seed_fidelity_statuses": [
+          "UNVERIFIED_STABILITY",
+          "UNVERIFIED_STABILITY",
+          "UNVERIFIED_STABILITY"
+        ],
+        "quality": {
+          "criteria": [
+            {
+              "comparison": ">=",
+              "dimension": "numerical_validity",
+              "name": "effective_samples",
+              "observed": 436.0344965719922,
+              "outcome": "PASS",
+              "rationale": "Weighted regression precision collapses when the kernel-weighted effective sample size is small.",
+              "threshold": 20.0,
+              "unit": "kish_effective_samples"
+            },
+            {
+              "comparison": "<=",
+              "dimension": "numerical_validity",
+              "name": "design_condition_number",
+              "observed": 34.637603487269594,
+              "outcome": "PASS",
+              "rationale": "Ill-conditioned weighted normal equations destroy coefficient precision regardless of the fitted values.",
+              "threshold": 1000000.0,
+              "unit": "condition_number"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "numerical_validity",
+              "name": "surrogate_weights_finite_and_nonzero",
+              "observed": 1.0,
+              "outcome": "PASS",
+              "rationale": "Non-finite or all-zero coefficient vectors carry no local information (1.0 = every weight finite with a non-zero maximum).",
+              "threshold": 1.0,
+              "unit": "boolean"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "numerical_validity",
+              "name": "instance_target_value_finite",
+              "observed": 1.0,
+              "outcome": "PASS",
+              "rationale": "Both the actual model output and the surrogate value at the instance must be finite to report any fidelity measure.",
+              "threshold": 1.0,
+              "unit": "boolean"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "numerical_validity",
+              "name": "attribution_count_matches_feature_count",
+              "observed": 5.0,
+              "outcome": "PASS",
+              "rationale": "Every registered panel field must receive exactly one attribution or the feature lineage is incomplete.",
+              "threshold": 5.0,
+              "unit": "features"
+            },
+            {
+              "comparison": "<=",
+              "dimension": "instance_fidelity",
+              "name": "local_fidelity_relative_error",
+              "observed": 0.017390708117569164,
+              "outcome": "PASS",
+              "rationale": "Absolute instance-level guard for targets close to zero; the primary instance criterion is the sigma-scaled error below.",
+              "threshold": 0.25,
+              "unit": "relative_error_vs_max_1_abs_target"
+            },
+            {
+              "comparison": "<=",
+              "dimension": "instance_fidelity",
+              "name": "local_fidelity_error_in_neighborhood_sigma",
+              "observed": 0.01793471102807736,
+              "outcome": "PASS",
+              "rationale": "Scale-free instance error: the surrogate must reproduce the model's own output at the explained point to within a fraction of the neighborhood's output spread.",
+              "threshold": 0.25,
+              "unit": "model_output_sd_units"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "neighborhood_fidelity",
+              "name": "weighted_r2",
+              "observed": 0.9996994855193992,
+              "outcome": "PASS",
+              "rationale": "Share of the kernel-weighted model-output variance the surrogate explains across the sampled neighborhood.",
+              "threshold": 0.5,
+              "unit": "weighted_variance_explained"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "neighborhood_fidelity",
+              "name": "holdout_weighted_r2",
+              "observed": 0.9993416793030762,
+              "outcome": "PASS",
+              "rationale": "Variance explained on a seeded disjoint split of the same neighborhood; prevents in-sample-only acceptance.",
+              "threshold": 0.5,
+              "unit": "heldout_weighted_variance_explained"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "stability",
+              "name": "stability_assessed",
+              "observed": 3.0,
+              "outcome": "PASS",
+              "rationale": "A verdict without repeated perturbation draws cannot distinguish a reproducible weight from sampling noise.",
+              "threshold": 3.0,
+              "unit": "registered_seeds"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "stability",
+              "name": "stability_min_pairwise_spearman",
+              "observed": 0.9999999999999999,
+              "outcome": "PASS",
+              "rationale": "Rank agreement of the full weight vector across seeds.",
+              "threshold": 0.5,
+              "unit": "spearman_rho"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "stability",
+              "name": "stability_sign_agreement_fraction",
+              "observed": 0.9333333333333333,
+              "outcome": "PASS",
+              "rationale": "Fraction of seed-pairs whose coefficient signs agree; near-zero weights may legitimately flip sign, hence < 1.",
+              "threshold": 0.75,
+              "unit": "fraction"
+            },
+            {
+              "comparison": ">=",
+              "dimension": "stability",
+              "name": "stability_top_k_overlap_fraction",
+              "observed": 1.0,
+              "outcome": "PASS",
+              "rationale": "Agreement of the highest-|weight| fields across seeds, the part of the explanation a reader actually ranks.",
+              "threshold": 0.6,
+              "unit": "fraction"
+            }
+          ],
+          "dimensions": {
+            "instance_fidelity": "PASS",
+            "neighborhood_fidelity": "PASS",
+            "numerical_validity": "PASS",
+            "stability": "PASS"
+          },
+          "failed_criteria": [],
+          "interpretation_guard": "This explanation passed every registered numerical-validity, local-fidelity and seed-stability criterion. It remains a local weighted-linear approximation: not an exact Shapley decomposition, not additive in probability units, and never causal or clinical advice.",
+          "is_diagnostic_only": false,
+          "is_reliable_for_interpretation": true,
+          "policy": {
+            "max_design_condition_number": 1000000.0,
+            "max_local_fidelity_error_in_neighborhood_sigma": 0.25,
+            "max_local_fidelity_relative_error": 0.25,
+            "min_effective_samples": 20.0,
+            "min_holdout_weighted_r2": 0.5,
+            "min_pairwise_spearman": 0.5,
+            "min_stability_seeds": 3,
+            "min_weighted_r2": 0.5,
+            "policy_version": "cardioassist.ai.lime_quality_policy/v1",
+            "require_holdout_diagnostic": true,
+            "require_stability_assessment": true,
+            "sign_agreement_fraction": 0.75,
+            "top_k": 3,
+            "top_k_overlap_fraction": 0.6
+          },
+          "policy_sha256": "910e574f0a5a2abc68d0c5ccd37ff011d088ad787ba55bc2e00a4894d41f6e61",
+          "recommended_action": "Report the weights as a local approximation alongside the exact SHAP explanation; never equate the two numerically or causally.",
+          "schema_version": "cardioassist.ai.lime_quality/v1",
+          "stability_seeds": [
+            20261026,
+            20261027,
+            20261028
+          ],
+          "stability_summary": {
+            "assessment": "STABLE_WITHIN_REGISTERED_TOLERANCE",
+            "max_abs_weight_deviation_from_reference_seed": 0.003513428712871867,
+            "max_feature_weight_std": 0.0017576676899438445,
+            "max_local_prediction_abs_deviation": 0.001768544466210109,
+            "mean_pairwise_spearman": 0.9999999999999999,
+            "min_pairwise_spearman": 0.9999999999999999,
+            "per_seed_fidelity_statuses": [
+              "UNVERIFIED_STABILITY",
+              "UNVERIFIED_STABILITY",
+              "UNVERIFIED_STABILITY"
+            ],
+            "runtime_seconds": 0.016047799999796553,
+            "seeds": [
+              20261026,
+              20261027,
+              20261028
+            ],
+            "sign_agreement_fraction": 0.9333333333333333,
+            "top_k": 3,
+            "top_k_overlap_fraction": 1.0
+          },
+          "stable_explanation": true,
+          "status": "ACCEPTABLE_LOCAL_APPROXIMATION",
+          "unassessed_criteria": [],
+          "warnings": [
+            "Accepted as a local approximation only: weights remain conditional on the perturbation distribution, kernel width, ridge penalty, reference scheme and seed, and are not Shapley values."
+          ]
+        },
+        "requested": true,
+        "scale": "calibrated_log_odds",
+        "seeds": [
+          20261026,
+          20261027,
+          20261028
+        ],
+        "stability_assessment": "STABLE_WITHIN_REGISTERED_TOLERANCE",
+        "stability_metrics": {
+          "max_abs_weight_deviation_from_reference_seed": 0.003513428712871867,
+          "max_feature_weight_std": 0.0017576676899438445,
+          "max_local_fidelity_relative_error": 0.017390708117569164,
+          "max_local_prediction_abs_deviation": 0.001768544466210109,
+          "mean_feature_weight_std": 0.0008699181732872199,
+          "mean_pairwise_spearman": 0.9999999999999999,
+          "min_pairwise_spearman": 0.9999999999999999,
+          "sign_agreement_fraction": 0.9333333333333333,
+          "top_k_overlap_fraction": 1.0
+        },
+        "status": "ACCEPTABLE_LOCAL_APPROXIMATION",
+        "weights_suppression_reason": null
+      },
+      "lime_weights_trusted": true,
+      "limitations": [
+        "RESEARCH_ONLY offline diagnostic output. Not a clinical diagnosis, triage, treatment recommendation, or patient self-assessment.",
+        "Scores are descriptive research outputs from a single internal Cleveland development cohort; they are NOT clinically validated individual CAD risk.",
+        "SHAP attributions are exact additive decompositions on their declared scale (calibrated log-odds for this accepted l2_logistic_regression bundle), NEVER additive in calibrated probability units.",
+        "LIME feature weights are local weighted-surrogate approximations, not exact Shapley values; they are emitted ONLY when the registered quality verdict is ACCEPTABLE_LOCAL_APPROXIMATION, otherwise they are suppressed entirely.",
+        "Gate PT P-1 remains PENDING and P-3 remains CLOSED; no supervisor, ethics, institutional, or clinical approval is claimed.",
+        "No real patient record was used as an input. All inference inputs in this interface are explicitly fabricated synthetic records.",
+        "No API serving, telemetry, upload, external evaluation, retraining, tuning, or bundle modification is performed."
+      ],
+      "record_index": 0,
+      "scores": {
+        "calibrated_log_odds": -1.1642711202146692,
+        "calibrated_research_score": 0.2378920668167186,
+        "deterministic_on_repeat": true,
+        "exploratory_above_threshold_flag": false,
+        "exploratory_threshold": 0.5,
+        "passed": true,
+        "raw_model_log_odds": -1.2236666219804302,
+        "raw_model_score": 0.2272918369710833,
+        "recomputed_calibrated_log_odds": -1.1642711202146692,
+        "score_interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK"
+      },
+      "shap": {
+        "additive_on_calibrated_probability": false,
+        "attributions": [
+          {
+            "feature_name": "age",
+            "shap_value": -0.031182858212610114
+          },
+          {
+            "feature_name": "sex",
+            "shap_value": 0.5843706387323129
+          },
+          {
+            "feature_name": "cp",
+            "shap_value": -0.9574029951073582
+          },
+          {
+            "feature_name": "trestbps",
+            "shap_value": 0.010118754557321257
+          },
+          {
+            "feature_name": "restecg",
+            "shap_value": -0.25121900247953577
+          }
+        ],
+        "base_value": -0.5189556577047992,
+        "explained_quantity": "calibrated_log_odds",
+        "linked_probability_value": 0.2378920668167186,
+        "max_abs_discrepancy": 0.0,
+        "method": "linear_shap_interventional",
+        "passed": true,
+        "scale": "calibrated_log_odds",
+        "sum_check_passed": true,
+        "sum_of_attributions": -0.6453154625098699,
+        "target_prediction_on_scale": -1.1642711202146692
+      },
+      "synthetic_input_confirmed": true,
+      "uncertainty": {
+        "action_threshold_validated": false,
+        "each_fold_calibrated_by_own_training_fold_calibrator": true,
+        "fold_calibrated_score_dispersion": {
+          "iqr": 0.04724566004109321,
+          "max": 0.29271319550345565,
+          "mean": 0.2359218107456868,
+          "min": 0.19887632241877476,
+          "range": 0.09383687308468089,
+          "std": 0.03499085453955262
+        },
+        "fold_ensemble_count": 5,
+        "fold_model_families": [
+          "l2_logistic_regression",
+          "l2_logistic_regression",
+          "l2_logistic_regression",
+          "l2_logistic_regression",
+          "l2_logistic_regression"
+        ],
+        "fold_raw_score_dispersion": {
+          "iqr": 0.023205900285420772,
+          "max": 0.2742284409048834,
+          "mean": 0.22860538671479266,
+          "min": 0.17909624828222856,
+          "range": 0.09513219262265485,
+          "std": 0.03105587944132774
+        },
+        "homogeneous_model_family": true,
+        "input_completeness": {
+          "missing_optional_features": [],
+          "present_feature_count": 5,
+          "stage_completeness_fraction": 1.0,
+          "total_panel_features": 5
+        },
+        "limitations": [
+          "Descriptive dispersion across outer-fold models trained on overlapping CV partitions; NOT a validated epistemic uncertainty estimate, posterior credible interval, or patient-specific coverage guarantee.",
+          "Calibrated against a development cohort with 45.9% CAD prevalence; scores do NOT transfer without recalibration to lower-prevalence outpatient populations.",
+          "No clinical action threshold or uncertainty cutoff has been validated (Gate P-4 pending)."
+        ],
+        "uncertainty_semantics": "DESCRIPTIVE_OUTER_FOLD_DISPERSION_NOT_VALIDATED_UNCERTAINTY",
+        "validated_epistemic_uncertainty": false,
+        "validated_patient_specific_interval": false
+      }
+    }
+  ],
+  "scope": {
+    "activation_merge_commit_sha": "82822076397ffc186a2313755f4b7a3f19b56e23",
+    "activation_registry_relative_path": "ai/diagnostic_scope.py",
+    "approved_implementation_commit_sha": "87bccd6d3ef2331f1e2b2ba8905f34366734538d",
+    "approved_operations": [
+      "offline_synthetic_input_diagnostic_inference"
+    ],
+    "expected_bundle_dir_name": "cai_real_cleveland_d047_20261027T070610Z_deffa577",
+    "expected_dataset_id": "DA-A2",
+    "expected_execution_profile": "CLEVELAND_D047_FROZEN_V1",
+    "expected_manifest_sha256": "089f931be27be67606b9d2622beea54208976f1743a70909029619f50a6e5d4a",
+    "expected_model_family": "l2_logistic_regression",
+    "expected_panel_id": "da_a2_resting_v1",
+    "expected_selected_c": 10.0,
+    "governance_baseline_commit_sha": "ad30acc7b05705bf45436d4be95aa1d6a616f8ed",
+    "governance_pr_number": 63,
+    "scope_id": "CAI-SCOPE-BOUNDED-OFFLINE-DIAGNOSTIC-INFERENCE-CLEVELAND-D047-V1"
+  },
+  "scope_id": "CAI-SCOPE-BOUNDED-OFFLINE-DIAGNOSTIC-INFERENCE-CLEVELAND-D047-V1",
+  "status": "OK",
+  "verification": {
+    "checks_applied": [
+      "explicit_local_operator_authorization",
+      "independent_ratified_diagnostic_scope",
+      "governance_commit_ancestry_and_frozen_document_hash",
+      "clean_approved_execution_revision",
+      "synthetic_input_declaration_and_five_field_schema",
+      "trusted_local_root_containment",
+      "platform_access_control_including_ntfs_dacl",
+      "sha256_integrity",
+      "hmac_sha256_producer_attestation",
+      "post_run_acceptance_marker",
+      "quarantine_marker_absence",
+      "exact_accepted_bundle_identity_and_manifest_digest",
+      "score_and_calibration_consistency",
+      "exact_shap_additive_decomposition",
+      "lime_fidelity_stability_and_quality"
+    ],
+    "no_api_serving": true,
+    "no_bundle_writes": true,
+    "no_real_patient_inputs": true,
+    "no_retraining_or_tuning": true,
+    "no_telemetry": true,
+    "no_uploads": true
+  }
+}
