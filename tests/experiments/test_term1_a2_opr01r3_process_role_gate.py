@@ -511,6 +511,7 @@ def test_r3_f05_custodian_prepares_and_the_reviewer_verifies_and_signs(workspace
     assert accepted["review_accepted"] is True
     assert accepted["signature_verified"] is True
     session = interface.Session(path=workspace.session, root=workspace.root)
+    session.load()
     facts = session.facts("review")
     assert facts["review_digest"] == interface.canonical_review_digest(review)
     assert facts["_authentication"] == "KEYED_OPERATIONAL_MAC"
