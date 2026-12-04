@@ -291,6 +291,44 @@ def _install(workspace):
     return candidate.operational_boundary()
 
 
+def _ticket(**overrides):
+    """A TEST-ONLY ticket in the exact shape ``authorize`` records."""
+    fields = {
+        "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        "artifact_origin": candidate.ARTIFACT_ORIGIN_HISTORICAL,
+        "artifact_identity": dict(RATIFIED_IDENTITY),
+        "marker_sha256": "1" * 64,
+        "sibling_sha256s": {name: "2" * 64 for name in
+                            ("model.joblib", "preprocessing.json",
+                             "calibration.json", "shap_background.json",
+                             "evaluation_summary.json", "protocol.md")},
+        "policy_digest": "c" * 64, "authorization_id": AUTHORIZATION_ID,
+        "high_water_seq": 1, "runtime": _pins(), "registry_id": "registry-01",
+        "test_boundary": False, "runtime_pinned": True,
+        "custody": declaration.CUSTODY_NATIVE,
+    }
+    fields.update(overrides)
+    return fields
+
+
+def _authorize_facts(**overrides):
+    """The closed facts ``authorize`` records (no secrets in any of them)."""
+    fields = _ticket(**overrides)
+    facts = {"authorization_id": AUTHORIZATION_ID,
+             "ticket": fields, "ticket_sha256": interface._sha256(fields),
+             "marker_sha256": fields["marker_sha256"],
+             "sibling_sha256s": dict(fields["sibling_sha256s"]),
+             "policy_digest": fields["policy_digest"],
+             "registry_id": fields["registry_id"], "lane": fields["lane"],
+             "artifact_origin": fields["artifact_origin"],
+             "decided_at_utc": NOW, "expires_at_utc": "2026-12-03T23:59:59Z",
+             "reserved": False}
+    for name in ("policy", "registry", "grant"):
+        facts[name] = {"schema_version": f"test-{name}-01"}
+        facts[f"{name}_sha256"] = interface._sha256(facts[name])
+    return facts
+
+
 def operational(workspace):
     """The installed operational boundary, installing it once per test."""
     try:
@@ -319,6 +357,16 @@ def _run(workspace, phase, **extra):
     if phase in ("authorize", "execute", "review", "issue", "verify"):
         operational(workspace)
     return interface.main(_argv(workspace, phase, **extra))
+
+
+def _authorize_and_execute(workspace, *, record, result_path, completed_judgement=None):
+    """The session a completed run leaves: authorize's facts + the execute handoff."""
+    return _recorded_session(workspace, {
+        "authorize": _authorize_facts(),
+        "execute": {"authorization_id": AUTHORIZATION_ID,
+                    "result_path": str(result_path),
+                    "result_sha256": hashlib.sha256(
+                        Path(result_path).read_bytes()).hexdigest()}})
 
 
 def _recorded_session(workspace, facts_by_phase):
@@ -575,8 +623,7 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     _recorded_session(workspace, {
         "authority": {"anchor_commitment_sha256": workspace.commitment_sha},
         "install": {"install_id": "install-1"},
-        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False,
-                      "ticket": {}, "ticket_sha256": "0" * 64}})
+        "authorize": _authorize_facts()})
     observed: dict = {}
 
     def fake(**kwargs):
@@ -618,8 +665,7 @@ def test_r04_the_interface_has_no_second_orchestrator(workspace):
 def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
     _recorded_session(workspace, {
         "install": {"install_id": "install-1"},
-        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False,
-                      "ticket": {}, "ticket_sha256": "0" * 64}})
+        "authorize": _authorize_facts()})
     assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir) == interface.EXIT_REFUSED
     # the durable gate passed and the ticket is authentic, so the refusal is the context
@@ -632,7 +678,7 @@ def test_r04_the_credential_is_not_requested_before_the_durable_gates(workspace)
     """R09 ordering: a refused attempt never asks the operator for a password."""
     _recorded_session(workspace, {
         "install": {"install_id": "install-1"},
-        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False},
+        "authorize": _authorize_facts(),
         "execute": {"authorization_id": AUTHORIZATION_ID, "attempts": 1}})
     asked = []
     source = inspect.getsource(interface._DeferredNative)
@@ -666,6 +712,11 @@ def _declaration(**overrides):
     return fields
 
 
+def _ticket_object(fields):
+    from term1_ai_worker import empirical_candidate as candidate_module
+    return candidate_module.EmpiricalExecutionTicket(**fields)
+
+
 def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None,
                declare=None, ticket=None):
     """A completed run in the TEST-ONLY domain, produced by the accepted ledger."""
@@ -677,33 +728,25 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
     for phase in ledger.PHASES[1:]:
         site.reached_phase(phase)
     completion = site.finish(executed=executed)
-    if decision != "COMMITTED":
-        state.burn(authorization_id=AUTHORIZATION_ID, reason="test")
+    assert completion["decision"] == decision, completion.get("reason")
+    ticket_fields = _ticket()
     record = {
         "schema_version": "term1.a2.empirical-evidence-intermediate/v1",
         "authorization_id": AUTHORIZATION_ID, "registry_id": "registry-01",
         "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
-        "artifact_origin": "HISTORICAL_ORIGIN", "identity": dict(workspace.identity),
-        "marker_sha256": workspace.marker_sha256,
-        "sibling_sha256s": dict(workspace.siblings),
+        "artifact_origin": "HISTORICAL_ORIGIN",
+        "identity": dict(ticket_fields["artifact_identity"]),
+        "marker_sha256": ticket_fields["marker_sha256"],
+        "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
         "custody": declaration.CUSTODY_NATIVE, "qualification": "PINS_MATCH",
         "runtime": _pins(), "cleanup": {}, "completed_at_utc": NOW,
         "native_observations": {}, "test_only_run": False,
     }
-    built = ticket or candidate.EmpiricalExecutionTicket(
-        lane=candidate.LANE_CONTEMPORARY_EMPIRICAL,
-        artifact_origin=candidate.ARTIFACT_ORIGIN_HISTORICAL,
-        artifact_identity=dict(workspace.identity),
-        marker_sha256=workspace.marker_sha256,
-        sibling_sha256s=dict(workspace.siblings),
-        policy_digest="c" * 64, authorization_id=AUTHORIZATION_ID,
-        high_water_seq=1, runtime=_pins(), registry_id="registry-01",
-        test_boundary=False, runtime_pinned=True,
-        custody=declaration.CUSTODY_NATIVE)
+    built = ticket or _ticket_object(ticket_fields)
     return {
         "ticket": built, "report_bytes_sha256": "6" * 64, "report_bytes_len": 10,
-        "worker_report": {"identity": dict(workspace.identity),
-                          "sibling_sha256s": dict(workspace.siblings)},
+        "worker_report": {"identity": dict(ticket_fields["artifact_identity"]),
+                          "sibling_sha256s": dict(ticket_fields["sibling_sha256s"])},
         "native_observations": {"source": "accepted_native_session",
                                 "observation_classes": {"pid_binding": "NATIVE"},
                                 "pid_binding": {"pid_observed_by_parent": 4242}},
@@ -770,10 +813,7 @@ def test_r05_a_round_trip_reopens_and_every_binding_refuses_edits(workspace):
         launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
-    session = _recorded_session(workspace, {
-        "install": {"install_id": "install-1"},
-        "execute": {"result_path": str(path),
-                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    session = _authorize_and_execute(workspace, record=_record, result_path=path)
     reopened = interface.load_result_package(session, anchor=workspace.anchor)
     assert reopened["authorization_id"] == AUTHORIZATION_ID
 
@@ -834,10 +874,7 @@ def _review_ready(workspace):
         launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
-    session = _recorded_session(workspace, {
-        "install": {"install_id": "install-1"},
-        "execute": {"result_path": str(path),
-                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    session = _authorize_and_execute(workspace, record=record, result_path=path)
     record_file = workspace.tmp / "record.json"
     prepared = interface.phase_review_prepare(
         session=session, anchor_path=workspace.anchor_path, output=record_file)
@@ -916,7 +953,7 @@ def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(worksp
 
 def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     """The production reviewer refuses a non-``PINS_MATCH`` record by name."""
-    result, _record = _completed(workspace)
+    result, record = _completed(workspace)
     result["intermediate_record"] = dict(result["intermediate_record"],
                                          qualification="OFF_PIN_TECHNICAL_ONLY")
     package = interface._build_result_package(
@@ -924,10 +961,7 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
         launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
-    session = _recorded_session(workspace, {
-        "install": {"install_id": "install-1"},
-        "execute": {"result_path": str(path),
-                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    session = _authorize_and_execute(workspace, record=record, result_path=path)
     record_file = workspace.tmp / "record.json"
     interface.phase_review_prepare(session=session,
                                    anchor_path=workspace.anchor_path,
@@ -1013,12 +1047,9 @@ def test_r07_a_burned_authorization_cannot_be_issued(workspace):
         launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
-    session = _recorded_session(workspace, {
-        "install": {"install_id": "install-1"},
-        "execute": {"result_path": str(path),
-                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
-        "review": {"review_digest": "0" * 64, "reviewed_at_utc": NOW,
-                   "record_digest": interface._sha256(record)}})
+    session = _authorize_and_execute(workspace, record=record, result_path=path)
+    session.record("review", {"review_digest": "0" * 64, "reviewed_at_utc": NOW,
+                              "record_digest": interface._sha256(record)})
     review_file = workspace.tmp / "review.json"
     review_file.write_text(json.dumps({}))
     with pytest.raises((runner.EmpiricalRunRefusal, interface.InterfaceRefusal)):
