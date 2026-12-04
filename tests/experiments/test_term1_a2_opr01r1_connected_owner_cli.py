@@ -1309,15 +1309,29 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
 # --------------------------------------------------------------------------- #
 
 def _issued_ready(workspace):
-    session, record, record_file, _prepared = _review_ready(workspace)
+    """A review the CUSTODIAN has accepted, which is the only review issuance may consume.
+
+    R4/F03: the reviewer never writes the custodian's session, so the ``review`` phase
+    entry is created by ``review-accept`` -- after the custodian re-authenticates the
+    preparation and the completed execution and verifies the signature against the
+    APPROVED review public key.
+    """
+    session, record, package_file, _prepared = _review_ready(workspace)
     review_file = workspace.tmp / "review.json"
     interface.phase_review(
         anchor_path=workspace.anchor_path,
-        package_file=record_file,
+        package_file=package_file,
         expectation_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
         reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
         root=workspace.root, source_root=REPO)
+    accept_session = interface.Session(path=workspace.session, root=workspace.root)
+    interface.phase_review_accept(
+        root=workspace.root, session=accept_session,
+        anchor_path=workspace.anchor_path,
+        producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
+        review_file=review_file, package_file=package_file,
+        expectation_file=_verification_for(workspace), source_root=REPO)
     return session, record, review_file
 
 
