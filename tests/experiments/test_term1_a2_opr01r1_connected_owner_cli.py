@@ -1294,7 +1294,6 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_review(
             anchor_path=workspace.anchor_path,
-            anchor_path=workspace.anchor_path,
             package_file=record_file,
             expectation_file=expectation_file,
             reviewer_key_file=workspace.reviewer_file,
