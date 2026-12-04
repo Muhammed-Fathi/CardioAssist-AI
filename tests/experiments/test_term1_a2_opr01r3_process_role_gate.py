@@ -77,7 +77,9 @@ def _arguments(workspace, **extra) -> dict:
             "state_dir": workspace.state_dir,
             "producer_key": workspace.producer_file}
     base.update({k: v for k, v in extra.items() if v is not None})
-    return base
+    # the child receives a JSON document, so every value travels as text
+    return {name: (str(value) if isinstance(value, Path) else value)
+            for name, value in base.items()}
 
 
 # --------------------------------------------------------------------------- #
@@ -98,7 +100,8 @@ def test_r3_f01_a_fresh_process_authenticates_authorization_facts_after_the_cont
     body = source[source.index("def phase_execute("):]
     body = body[:body.index("\ndef ")]
     established = body.index("establish_operational_boundary(")
-    authenticated = body.index('session.facts("authorize")')
+    # past the docstring, which QUOTES the defect it documents
+    authenticated = body.index('session.facts("authorize")', body.index("session.load()"))
     measured = body.index("verify_running_source(")
     approved = body.index("_approved_or_refuse(")
     assert measured < approved < established < authenticated, (
@@ -134,6 +137,7 @@ def test_r3_f01_the_same_process_order_is_observable_at_runtime(workspace, monke
     monkeypatch.setattr(interface, "establish_operational_boundary",
                         spy("boundary", interface.establish_operational_boundary))
     _recorded_session(workspace, {"authorize": _authorize_facts(workspace)})
+    calls.clear()                     # only the PHASE is being measured, not the fixture
     session = interface.Session(path=workspace.session, root=workspace.root)
     with pytest.raises(interface.InterfaceRefusal):
         interface.phase_execute(
@@ -247,7 +251,8 @@ def test_r3_f02_the_reviewer_verifies_without_the_producer_secret_and_signs(work
         provenance=evidence.AuthorityProvenance.fabricated(
             review_anchor=public["public_keys"]["review_public"]),
         context=evidence.IssuanceContext(
-            commit=workspace.commit, tree=workspace.tree, deployment_id="d",
+            commit=workspace.commit, tree=workspace.tree,
+            deployment_id=str(workspace.anchor["deployment_id"]),
             completed_at_utc=NOW,
             provenance=evidence.AuthorityProvenance.fabricated(
                 review_anchor=public["public_keys"]["review_public"]),
@@ -282,8 +287,8 @@ def test_r3_f02_a_public_role_view_is_not_an_authority(workspace):
     """The reviewer's route is a VIEW: it cannot execute and carries no key."""
     view = interface._PublicRoleView(owner_id="o", reviewer_id="r", commit="c" * 40,
                                      tree="t" * 40, deployment_id="d")
-    assert set(vars(view)) == {"owner_id", "reviewer_id", "commit", "tree",
-                              "deployment_id"}
+    assert set(interface._PublicRoleView.__slots__) == {
+        "owner_id", "reviewer_id", "commit", "tree", "deployment_id"}
     assert not hasattr(view, "producer_hmac_key")
     assert not hasattr(view, "producer_key")
     assert not hasattr(interface._PublicRoleView, "provision")
