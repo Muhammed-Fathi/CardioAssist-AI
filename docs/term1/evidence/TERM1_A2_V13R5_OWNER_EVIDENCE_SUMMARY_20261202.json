@@ -1,0 +1,162 @@
+{
+  "accepted_executable_identity": {
+    "branch": "arena/b7a7d9ec-cardioassist-ai",
+    "candidate_checkout_owner_host": "E:\\CardioAssist-A2-V13R5-3f14152",
+    "candidate_identity_at_execution": "EXACT_MATCH",
+    "head": "3f141524935dfa8d321b21e7d32acdb9ded0d029",
+    "parent": "99480971306079bd3c5624da8d07a2f39b98b3fd",
+    "tree": "9988487cc869244d5c32dc926168ed0eb87453b0",
+    "worktree_at_execution": "CLEAN"
+  },
+  "campaign_result": {
+    "campaign_exit_code": 0,
+    "controls": 15,
+    "executed_pass": 4,
+    "executed_refusal": 11,
+    "failed": 0,
+    "fully_passed": true,
+    "historical_n1_state": "PRESERVED",
+    "location_report": "E:\\CAI-A2-Native-Work\\native-v13r5-dadb07c53300.json",
+    "location_root": "E:\\CAI-A2-Native-Work\\run-v13r5-dadb07c53300",
+    "not_claimed": 0,
+    "passed": 15,
+    "previous_evidence": "7_OF_7_PASS",
+    "report_exists": true
+  },
+  "declaration": {
+    "artifact_origin": "SYNTHETIC_ORIGIN",
+    "authority_domain": "TEST_ONLY_FABRICATED",
+    "genuine_disqualifiers": [
+      "fabricated_authority_domain",
+      "synthetic_artifact_origin"
+    ],
+    "genuine_eligible": false
+  },
+  "document": "TERM1_A2_V13R5_OWNER_EVIDENCE_SUMMARY",
+  "governance": {
+    "A3": "HOLD",
+    "B": "HOLD",
+    "C3": "HOLD",
+    "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+    "HISTORICAL_ADMISSION": "CLOSED",
+    "MERGE": "HOLD",
+    "OPERATIONAL_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+    "ORIGINAL_ARTIFACT_ACCESS": "NOT_AUTHORIZED",
+    "ORIGINAL_ARTIFACT_EXECUTION": "NOT_AUTHORIZED",
+    "REAL_A2": "NOT_RUN",
+    "clinical_use_authorized": false,
+    "serving_eligibility": "RESEARCH_ONLY"
+  },
+  "hashes": {
+    "campaign_report_sha256": "A58A34FEF95AE0674C8960304149FA516AFC1E66C8E9BCFFB14EEC9D316F4AFC",
+    "n1_completion_ledger_sha256": "EC3629054E2B01720EB74AB06D3BFBE66571663AF101DC2AB7466BD051D9B3F7",
+    "n1_consumption_state_sha256": "E7549EE4632C1C3F6A543DAE0A715D272C264024557EBD3E73BD5C945434554E",
+    "worker_report_bytes": 4451,
+    "worker_report_sha256": "6c6817e66ebf02a8f42c2f120f5cc0c42edf5a9f474ea90ef979d9a648ca2db9"
+  },
+  "n1_actual": {
+    "consumed_count": 1,
+    "decision": "BURNED",
+    "evidence_validated": false,
+    "executed": false,
+    "executor_ran": false,
+    "expected_refusal": "anchor_manifest_digest_mismatch",
+    "high_water": 0,
+    "launcher_refused_before_worker_execution": true,
+    "ledger_entries": 1,
+    "ledger_exists": true,
+    "ledger_location": "<campaign_root>/n1/state/completion_ledger.json",
+    "n1_passed": true,
+    "phase": "spec_built",
+    "positive_leg_unchanged_verified": true,
+    "refusal_accepted": true,
+    "refusal_raised_by": "the production launcher gate",
+    "refusal_transport": "expected_refusal_observed",
+    "reserved_count": 0,
+    "state_exists": true,
+    "state_location": "<campaign_root>/n1/state/consumption_state.json",
+    "terminal_state_consistent": true,
+    "work_exists": true
+  },
+  "n1_producer_provenance": {
+    "authoritative_provenance": "launcher_gate_before_worker_execution",
+    "code_source_label_is_not_a_worker_report": true,
+    "note": "The compatibility fields worker_exit_code=1 and code_source=worker_report are NOT an observed worker process exit and NOT a worker-generated refusal report. They are produced from the launcher gate's own NativeRunnerRefusal, whose 'returncode' is a source literal and whose 'report' dict is constructed from the refusal code.",
+    "report_dict_is_constructed": true,
+    "worker_exit_code_is_literal": true
+  },
+  "n3_actual": {
+    "child_active_before_close": true,
+    "child_exited_after_close": true,
+    "classification": "EXECUTED_PASS",
+    "direct_termination_evidence": true,
+    "measured_by": "kernel_wait_after_job_handle_close",
+    "observed": "job_object_kill_on_close_observed",
+    "simulated_kernel_evidence_substituted": false
+  },
+  "original_report_publication": {
+    "instruction": "See TERM1_A2_V13_R5_FINAL_CAMPAIGN_CLOSEOUT_20261202.md section 12 for the exact owner-local command sequence that copies the original report into docs/term1/evidence/ and proves byte identity.",
+    "original_bytes_present_in_repository": false,
+    "status": "PENDING_OWNER_TRANSFER"
+  },
+  "positive_leg_actual": {
+    "active_job_processes_remaining": 0,
+    "atomicity": "NOT_CLAIMED",
+    "cleanup_verified": true,
+    "consumed": true,
+    "contract_validated": true,
+    "created_suspended": true,
+    "descendants_terminated_verified": true,
+    "execution_mode": "NATIVE_PROTECTED_SESSION",
+    "job_bound_before_resume": true,
+    "mandatory_execution_leg_evidence_validated": true,
+    "measured_custody": "NATIVE_HANDLE_PINNED",
+    "open_handles_remaining": 0,
+    "run_root_removed_verified": true,
+    "simulated_observations": [],
+    "still_reserved": false,
+    "terminal_decision": "COMMITTED",
+    "terminal_phase": "execution_declaration_built",
+    "terminal_state_consistent": true
+  },
+  "preserved_owner_evidence": {
+    "conversion_of_failures_to_passes": "NONE",
+    "historical_authorizations_touched": "NONE",
+    "v13r2_attempt1_ledger_sha256": "FE2B4A50093F2AED0CC8F00F62A16260814D1E7EA5E254B0AE7765E5ADA1E455",
+    "v13r2_attempt1_state_sha256": "5B2D20485160C55B9A770186517E0603FBA57E0E2D51290700B1C6730A3B905A",
+    "v13r2_attempt2_ledger_sha256": "F7425A10593AE563DE2D21390E754461BC7EB44E7479FB05F8F0280FB291A7D9",
+    "v13r2_attempt2_state_sha256": "2D4881638461ACDDBE3D79319AEBCE8B10136A62A0D687A0B1AECBC564F2E959",
+    "v13r3_campaign_report_sha256": "E6431A0A871FD468C125B36BB46461A88C5591BC2A44E59DAD2865FC0444F572",
+    "v13r4_campaign_report_sha256": "A5D171D9264B742A30274EB7C7F48CA791BD8AA9E5214D89AAE74F6B9FB42BD2",
+    "v13r4_failed_n1_state_sha256": "6390C1DCAEB5EB0CC353B83DE5FC29D57041F679534BD228343D59FC7135F082"
+  },
+  "provenance": {
+    "arena_filesystem_access_to_owner_host": false,
+    "captured_by": "the repository owner, on the owner's Windows host",
+    "captured_in_arena": false,
+    "kind": "OWNER_SUPPLIED_AND_OWNER_OBSERVED",
+    "not_reconstructed": "This file is NOT the campaign report and is NOT a reconstruction of it. It carries selected owner-reported fields under an explicit provenance statement. It makes no byte-identity claim about the original report.",
+    "statement": "These values were supplied by the owner after the V13-R5 campaign and are reproduced here as anchors. The session that produced this file ran on Linux and did not read the owner's disk. No value here is a measurement made by Arena."
+  },
+  "residual_qualifications": {
+    "completion_decision_is_not_campaign_acceptance": true,
+    "e5_blocker": "no production installer for the verified operational boundary; bounded correction proposed in the readiness audit and NOT implemented",
+    "n11": "PINNED_HOST_DOWNGRADE_NOT_EXERCISABLE -- no off-pin execution was performed",
+    "n1_lifecycle_closed_not_universally_guaranteed": true,
+    "n3_distinct_from_nulls": true,
+    "positive_leg_nulls": {
+      "containment_enforced": null,
+      "interpretation": "unavailable measurements; not zeros, not successes",
+      "job_kill_on_close_configured": null
+    }
+  },
+  "runtime_pins": {
+    "joblib": "1.4.2",
+    "numpy": "1.26.4",
+    "python": "3.12.9",
+    "scikit_learn": "1.6.1",
+    "scipy": "1.15.3",
+    "threadpoolctl": "3.6.0"
+  },
+  "schema_version": "term1.a2.v13r5.owner-evidence-summary/v1"
+}
