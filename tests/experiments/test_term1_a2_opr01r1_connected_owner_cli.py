@@ -1290,12 +1290,21 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     # R3/F02, kept in R4: the refusal is EARLIER and stricter than R2's. The custodian
     # side -- the only side that holds the producer key -- refuses a technical-only
     # handoff, so a non-genuine record never reaches an independent reviewer at all.
-    interface.phase_review_prepare(
-        root=workspace.root, session=session, anchor_path=workspace.anchor_path,
-        producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=record_file, expectation_output=expectation_file,
-        source_root=REPO)
-    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+    # R4/F03: with the custodian side corrected, the technical-only handoff is refused
+    # at PREPARATION -- the custodian authenticates the actual result and will not emit a
+    # review package for a non-genuine one. The reviewer is never involved, which is
+    # stronger than R3 (where a package existed and the reviewer refused it).
+    with pytest.raises((runner.EmpiricalRunRefusal, interface.InterfaceRefusal)) as \
+            prep_excinfo:
+        interface.phase_review_prepare(
+            root=workspace.root, session=session, anchor_path=workspace.anchor_path,
+            producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
+            output=record_file, expectation_output=expectation_file,
+            source_root=REPO)
+    assert getattr(prep_excinfo.value, "code", "") in (
+        runner.NOT_ISSUED_TECHNICAL_ONLY, interface.REFUSAL_REVIEW,
+        interface.REFUSAL_PREREQUISITE)
+    with pytest.raises((runner.EmpiricalRunRefusal, interface.InterfaceRefusal)) as excinfo:
         interface.phase_review(
             anchor_path=workspace.anchor_path,
             package_file=record_file,
