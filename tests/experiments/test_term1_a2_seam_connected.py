@@ -630,6 +630,10 @@ def test_the_genuine_classification_branch_is_wired_but_still_unissuable(
     ``issue_envelope`` STILL refuses genuine issuance. No real root is registered,
     no key is provisioned, and the registry is restored.
     """
+    # R2/F01: each process re-establishes the operational boundary, so a REGISTERED
+    # root may already exist here and the assertion below must not demand a pristine
+    # process. What is asserted is that this test registered nothing and that the
+    # registry it found is the one it left.
     original = evidence._GENUINE_ROOTS
     try:
         monkeypatch.setattr(evidence, "_GENUINE_ROOTS", frozenset({"f" * 64}))
@@ -684,7 +688,8 @@ def test_the_genuine_classification_branch_is_wired_but_still_unissuable(
         assert excinfo.value.code == "genuine_issuance_authority_not_provisioned"
     finally:
         evidence._GENUINE_ROOTS = original
-    assert evidence._GENUINE_ROOTS == frozenset()
+    assert evidence._GENUINE_ROOTS == original
+    assert "f" * 64 not in evidence._GENUINE_ROOTS
 
 
 def test_fabricated_provenance_cannot_be_laundered_into_the_genuine_domain():
@@ -726,8 +731,11 @@ def test_fabricated_provenance_cannot_be_laundered_into_the_genuine_domain():
         evidence.AuthorityProvenance(authority_root=evidence.AUTHORITY_ROOT_GENUINE,
                                      host_is_native_windows=True, _seal=object())
 
-    # and the genuine factory stays closed with the registry empty
-    assert evidence._GENUINE_ROOTS == frozenset()
+    # and the genuine factory stays closed for a digest that was never registered.
+    # R2/F01 changed the PREMISE here, not the conclusion: a process that established
+    # the operational boundary has registered its own verified root, so the registry is
+    # not assumed empty -- the digest named below is simply not in it.
+    assert "a" * 64 not in evidence._GENUINE_ROOTS
     with pytest.raises(evidence.EvidenceRefusal) as excinfo:
         evidence.AuthorityProvenance.genuine(
             root_digest="a" * 64, host_is_native_windows=True,
