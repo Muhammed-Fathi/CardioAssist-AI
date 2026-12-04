@@ -48,7 +48,7 @@ def main(argv: list[str]) -> int:
 
     built = r1_workspace.__wrapped__(tmp, MonkeyPatch())
     outcome: dict = {
-        "checkpoint": "OPR_01_R4",
+        "checkpoint": "OPR_01_R5",
         "role_processes": [],
         "substitutions": sorted(set(monkeypatch_pairs)) + sorted(
             {"security.verify_ntfs_volume_and_ancestors",
@@ -111,7 +111,7 @@ def main(argv: list[str]) -> int:
         "exit": code, "status": prepared.get("status"),
         "report": {key: prepared.get("report", {}).get(key) for key in (
             "record_digest", "handoff_authenticated", "terminal_state_reconciled",
-            "reviewer_needs_producer_key", "signed")}}
+            "terminal_disposition", "reviewer_needs_producer_key", "signed")}}
     digest = prepared["report"]["record_digest"]
 
     # R5/F03: the reference binds the whole reviewer-relevant EVIDENCE SET, and its digest
@@ -149,6 +149,13 @@ def main(argv: list[str]) -> int:
             interface._sha256(dict(package["record"])) == digest,
         "package_bytes": len(package_file.read_bytes()),
         "expectation_bytes": len(expectation_file.read_bytes()),
+    }
+    outcome["reference"] = {
+        "fields": sorted(reference),
+        "binds_evidence_not_just_digest": len(interface.REVIEW_EVIDENCE_FIELDS) >= 12,
+        "evidence_digest_re_derives": interface.review_evidence_digest(reference)
+        == reference["evidence_sha256"],
+        "transfer_route": reference["transfer"],
     }
     code, reviewed = child("reviewer", {
         "root": built.root, "anchor": built.anchor_path,
