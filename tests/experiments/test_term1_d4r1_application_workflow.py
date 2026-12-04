@@ -466,6 +466,46 @@ def test_dispatch_configuration_refuses_a_non_loopback_worker(monkeypatch):
     assert excinfo.value.code == "worker_configuration_invalid"
 
 
+def test_a_dead_worker_degrades_to_the_default_refusal_not_a_500(
+    client, app, monkeypatch,
+):
+    """A configured but unreachable worker must never fault the application.
+
+    Regression: an unhandled connection error used to surface as
+    ``500 internal_error``. The correct behaviour is the pre-existing SAFE_SCOPE
+    termination — 201 with ``INFERENCE_UNAVAILABLE`` and no result row.
+    """
+    database = app.state.term1.database
+    ids = _seed_patient(database, email_suffix="deadworker")
+
+    import secrets as _secrets
+
+    # a port with nothing listening on it
+    monkeypatch.setenv(
+        "CARDIOASSIST_EDUCATIONAL_WORKER_URL", "http://127.0.0.1:59999"
+    )
+    monkeypatch.setenv(
+        "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN", _secrets.token_hex(32)
+    )
+    assessment_id = _submit_via_application(client, app, ids)
+
+    with read_transaction(database) as session:
+        status = session.execute(
+            text("SELECT status FROM assessment WHERE assessment_id=:i"),
+            {"i": assessment_id},
+        ).scalar_one()
+        attempt = session.execute(
+            text("SELECT state FROM inference_attempt WHERE assessment_id=:i"),
+            {"i": assessment_id},
+        ).scalar_one()
+        results = session.execute(
+            text("SELECT COUNT(*) FROM inference_result")
+        ).scalar_one()
+    assert status != C.ASSESSMENT_PENDING_REVIEW
+    assert attempt == "INFERENCE_UNAVAILABLE"
+    assert results == 0
+
+
 def test_dispatch_configuration_refuses_a_malformed_token(monkeypatch):
     from backend.app.term1 import educational_dispatch as dispatch
 

@@ -122,6 +122,16 @@ def _post(url: str, token: str, payload: bytes) -> tuple[int, bytes]:
         if len(body) > RESPONSE_CAP:
             raise EducationalDispatchUnavailable("worker_response_too_large")
         return response.status, body
+    except EducationalDispatchUnavailable:
+        raise
+    except (http.client.HTTPException, OSError, ValueError) as error:
+        # A worker that is not listening, refuses the connection, hangs up
+        # mid-body or times out is a REFUSAL, not an application fault. The
+        # caller must fall back to the pre-existing SAFE_SCOPE termination, so
+        # this never becomes a 500 and never becomes a partial result.
+        raise EducationalDispatchUnavailable(
+            f"educational_worker_unreachable:{type(error).__name__}"
+        ) from error
     finally:
         connection.close()
 
