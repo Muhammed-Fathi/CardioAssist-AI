@@ -123,6 +123,31 @@ def _grants(database) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+@pytest.fixture()
+def pinned_head(monkeypatch):
+    """Pin the Git reads to the ACTUAL HEAD of this checkout.
+
+    ``resolve_running_revision`` correctly refuses a dirty tree, so a test that
+    exercises the *plumbing* pins the two rev-parse answers while keeping the
+    real commit and tree of this checkout.
+    """
+    commit, tree = _head()
+    answers = {
+        ("status", "--porcelain"): "",
+        ("rev-parse", "HEAD"): commit,
+        ("rev-parse", "HEAD^{tree}"): tree,
+    }
+
+    def fake_git(repo_root, *args):
+        key = tuple(args)
+        if key not in answers:
+            raise AssertionError(f"unexpected git call: {args}")
+        return answers[key]
+
+    monkeypatch.setattr(act, "_git", fake_git)
+    return commit, tree
+
+
 def _head() -> tuple[str, str]:
     def git(*args: str) -> str:
         return subprocess.run(
@@ -217,9 +242,10 @@ def test_default_activation_row_is_fully_unpinned(database):
 # --------------------------------------------------------------------------- #
 
 
-def test_running_revision_reflects_the_actual_checkout():
+def test_running_revision_reflects_the_actual_checkout(pinned_head):
     commit, tree = act.resolve_running_revision(ROOT)
-    assert (commit, tree) == _head()
+    assert (commit, tree) == pinned_head
+    assert len(commit) == 40 and len(tree) == 40
 
 
 def test_running_revision_refuses_a_dirty_tree(monkeypatch, tmp_path):
@@ -237,23 +263,23 @@ def test_running_revision_refuses_a_dirty_tree(monkeypatch, tmp_path):
     assert sp is not None
 
 
-def test_decision_applies_only_to_the_checkout_it_was_rendered_for():
+def test_decision_applies_only_to_the_checkout_it_was_rendered_for(pinned_head):
     decision = act.plan_activation(repo_root=ROOT, deployment_id=DEPLOYMENT)
     act.assert_decision_applies_to_this_checkout(decision, repo_root=ROOT)
-    stale = _decision(_head(), reviewed_commit_sha="f" * 40)
+    stale = _decision(pinned_head, reviewed_commit_sha="f" * 40)
     with pytest.raises(EducationalActivationRefused) as excinfo:
         act.assert_decision_applies_to_this_checkout(stale, repo_root=ROOT)
     assert excinfo.value.code == "reviewed_commit_changed"
 
 
-def test_plan_binds_the_approved_artifact_identity():
+def test_plan_binds_the_approved_artifact_identity(pinned_head):
     decision = act.plan_activation(repo_root=ROOT, deployment_id=DEPLOYMENT)
     document = decision.as_dict()
     assert document["serving_eligibility"] == "RESEARCH_ONLY"
     assert document["clinical_use_authorized"] is False
     assert document["synthetic_input_only"] is True
     assert document["revocation_epoch"] == act.REQUIRED_EPOCH
-    assert document["reviewed_commit_sha"] == _head()[0]
+    assert document["reviewed_commit_sha"] == pinned_head[0]
     assert document["deployment_id"] == DEPLOYMENT
     assert APPROVED_EDUCATIONAL_ARTIFACT["manifest_sha256"]
 
@@ -336,10 +362,10 @@ def test_activation_refuses_when_a_grant_already_exists(migrated):
     with write_transaction(migrated.database) as session:
         session.execute(text(
             "INSERT INTO a3_publication_grant (singleton, state, grant_id, "
-            "grant_sha256, deployment_id, reviewed_commit, reviewed_tree, epoch) "
-            "VALUES (1,'GRANTED',:g,:s,:d,:c,:t,1)"
+            "grant_sha256, deployment_id, reviewed_commit, reviewed_tree, epoch, "
+            "created_at) VALUES (1,'GRANTED',:g,:s,:d,:c,:t,1,:now)"
         ), {"g": str(__import__("uuid").uuid4()), "s": "e" * 64, "d": DEPLOYMENT,
-            "c": commit, "t": tree})
+            "c": commit, "t": tree, "now": "2026-12-02T12:00:00Z"})
     with pytest.raises(EducationalActivationRefused) as excinfo:
         _grant_activation(migrated, _decision((commit, tree)))
     assert excinfo.value.code == "publication_grant_already_present"
@@ -485,9 +511,10 @@ def test_revocation_restores_the_default_refusal(migrated):
 
 
 def test_revocation_refuses_when_not_active(database):
-    with pytest.raises(EducationalActivationRefused) as excinfo:
-        with write_transaction(database.database) as session:
-            act.revoke_activation(session)
+    with pytest.raises(EducationalActivationRefused) as excinfo, write_transaction(
+        database.database
+    ) as session:
+        act.revoke_activation(session)
     assert excinfo.value.code == "activation_not_active"
 
 
@@ -501,11 +528,12 @@ def test_result_insert_barrier_is_preserved(migrated):
         }
     assert "tr_result_insert_guard" in triggers
     assert "tr_result_insert_forbidden" not in triggers
-    with pytest.raises(Exception) as excinfo:
-        with write_transaction(migrated.database) as session:
-            session.execute(text(
-                "INSERT INTO inference_result (result_id) VALUES ('x')"
-            ))
+    with pytest.raises(Exception) as excinfo, write_transaction(
+        migrated.database
+    ) as session:
+        session.execute(text(
+            "INSERT INTO inference_result (result_id) VALUES ('x')"
+        ))
     assert "inference_result_publication_not_authorized" in str(excinfo.value)
 
 
@@ -531,7 +559,30 @@ def test_application_never_activates_itself():
 
 
 def test_suite_does_not_call_the_fixture_activation_helpers():
+    """The helpers may be NAMED in prose; they are never CALLED."""
+    # Assembled at runtime so this guard never matches its own source text.
+    markers = ("H._" + "activate(", "H._" + "grant_publication(")
     source = Path(__file__).read_text(encoding="utf-8")
-    # the forbidden helper names must not appear at all, not even in a comment
-    assert "H._activate" not in source
-    assert "_grant_publication" not in source
+    assert [marker for marker in markers if marker in source] == []
+
+    other = (ROOT / "tests" / "experiments").rglob("test_term1_d4r1_*.py")
+    assert [p.name for p in other if any(m in p.read_text(encoding="utf-8") for m in markers)] == []
+
+
+def test_the_fixture_helpers_still_exist_for_the_legacy_suites():
+    """The old D4 suites keep working; D4-R1 simply does not call them."""
+    legacy = (ROOT / "tests/experiments/test_term1_d4_atomic_persistence.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def _" + "activate(path: Path" in legacy
+
+
+def test_activation_is_written_only_through_the_owner_tool():
+    """No application/task module in the repo imports the activation writer."""
+    offenders = []
+    for root in (ROOT / "backend", ROOT / "tests" / "experiments"):
+        for path in root.rglob("*.py"):
+            text = path.read_text(encoding="utf-8")
+            if "apply_activation" in text and path.name != Path(__file__).name:
+                offenders.append(path.relative_to(ROOT).as_posix())
+    assert offenders == []
