@@ -14,4 +14,6 @@ def test_dbg(workspace):
         "now_utc": NOW, "output": workspace.tmp / "r.json", "source_root": REPO,
         "traceback": True})
     print("\n=== CODE", out.get("code"), "DETAIL", out.get("detail"))
-    print(out.get("traceback", "")[-2000:])
+    import json as _j
+    print("=== KEYS", sorted(out))
+    print(out.get("traceback") or "NO-TRACEBACK")
