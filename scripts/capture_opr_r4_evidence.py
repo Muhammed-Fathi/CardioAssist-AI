@@ -114,13 +114,25 @@ def main(argv: list[str]) -> int:
             "reviewer_needs_producer_key", "signed")}}
     digest = prepared["report"]["record_digest"]
 
+    # R5/F03: the reference binds the whole reviewer-relevant EVIDENCE SET, and its digest
+    # is derived by the accepted function rather than transcribed
+    document = json.loads(package_file.read_text())
     reference = {
         "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
         "record_digest": digest,
         "anchor_commitment_sha256": built.anchor["expected_anchor_commitment_sha256"],
         "reviewer_id": REVIEWER, "authorization_id": AUTHORIZATION_ID,
         "established_at_utc": NOW, "transfer": interface.REVIEW_TRUST_TRANSFER,
+        "artifact_identity": dict(document["artifact_identity"]),
+        "deployment_id": str(document["deployment_id"]),
+        "reference_status": str(document["reference_status"]),
+        "custody": str(document["custody"]),
+        "completion_decision": str(document["completion_decision"]),
+        "observation_classes": dict(document["observation_classes"]),
+        "sibling_sha256s": dict(document["sibling_sha256s"]),
+        "marker_sha256": str(document["marker_sha256"]),
     }
+    reference["evidence_sha256"] = interface.review_evidence_digest(reference)
     (built.root / interface.REVIEW_TRUST_REFERENCE_FILENAME).write_text(
         json.dumps(reference, indent=2, sort_keys=True))
 
