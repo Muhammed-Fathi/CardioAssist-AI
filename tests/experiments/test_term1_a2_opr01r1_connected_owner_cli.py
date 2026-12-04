@@ -744,7 +744,8 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         "authorization_id": AUTHORIZATION_ID, "registry_id": "registry-01",
         "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
         "artifact_origin": "HISTORICAL_ORIGIN",
-        "identity": dict(ticket_fields["artifact_identity"]),
+        "identity": dict(ticket_fields["artifact_identity"],
+                         marker_sha256=ticket_fields["marker_sha256"]),
         "marker_sha256": ticket_fields["marker_sha256"],
         "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
         "custody": declaration.CUSTODY_NATIVE, "qualification": "PINS_MATCH",
@@ -754,8 +755,12 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
     built = ticket or _ticket_object(ticket_fields)
     return {
         "ticket": built, "report_bytes_sha256": "6" * 64, "report_bytes_len": 10,
-        "worker_report": {"identity": dict(ticket_fields["artifact_identity"]),
-                          "sibling_sha256s": dict(ticket_fields["sibling_sha256s"])},
+        # the accepted WORKER identity carries ``marker_sha256`` as a bound key; the
+        # ticket's projected identity deliberately does not, so they are two shapes
+        "worker_report": {
+            "identity": dict(ticket_fields["artifact_identity"],
+                             marker_sha256=ticket_fields["marker_sha256"]),
+            "sibling_sha256s": dict(ticket_fields["sibling_sha256s"])},
         "native_observations": {"source": "accepted_native_session",
                                 "observation_classes": {"pid_binding": "NATIVE"},
                                 "pid_binding": {"pid_observed_by_parent": 4242}},
@@ -935,7 +940,7 @@ def test_r06_a_key_that_is_not_the_approved_role_key_is_refused(workspace):
 
 def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspace):
     session, _record, record_file, _prepared = _review_ready(workspace)
-    for reviewer, detail in ((OWNER, "reviewer_is_owner"),
+    for reviewer, detail in ((OWNER, "reviewer_id_not_approved"),
                              ("someone-else", "reviewer_id_not_approved")):
         with pytest.raises(interface.InterfaceRefusal) as excinfo:
             interface.phase_review(
