@@ -191,14 +191,16 @@ def test_r3_f02_review_prepare_is_custodian_side_and_checks_the_handoff(workspac
     assert prepared["handoff_authenticated"] is True
     assert prepared["reviewer_needs_producer_key"] is False
     assert len(prepared["handoff_identity"]) == 64
-    request = json.loads(Path(prepared["request_path"]).read_text())
-    verification = json.loads(Path(prepared["verification_path"]).read_text())
-    assert set(request) == set(interface.REVIEW_REQUEST_FIELDS)
-    assert set(verification) == set(interface.REVIEW_VERIFICATION_FIELDS)
-    # the reviewer's input carries NO producer-keyed identity: the request has the record
-    # and its public facts, and the verification binds it with a SESSION-domain receipt
-    assert "result_mac" not in json.dumps(request)
-    assert verification["outcome"] == "HANDOFF_AUTHENTICATED_CUSTODIAN_SIDE"
+    package = json.loads(Path(prepared["package_path"]).read_text())
+    expectation = json.loads(Path(prepared["expectation_path"]).read_text())
+    assert set(package) == set(interface.REVIEW_PACKAGE_FIELDS)
+    assert set(expectation) == set(interface.REVIEW_EXPECTATION_FIELDS)
+    # the reviewer's input carries NO producer-keyed identity, and NO session-domain
+    # receipt either: the package names the record and its public facts, and the
+    # EXPECTATION binds the one digest the reviewer must already know (R4/F03)
+    assert "result_mac" not in json.dumps(package)
+    assert "mac" not in json.dumps(expectation).lower()
+    assert expectation["record_digest"] == package["record_digest"]
 
     # the handoff integrity check is NOT skipped to make review reachable: a package
     # whose keyed identity does not match is refused, by name
@@ -240,10 +242,9 @@ def test_r3_f02_the_reviewer_verifies_without_the_producer_secret_and_signs(work
     prepared = _review_ready(workspace)
     review_file = workspace.tmp / "review.json"
     report = interface.phase_review(
-        session=interface.Session(path=workspace.session, root=workspace.root),
         anchor_path=workspace.anchor_path, root=workspace.root,
-        request_file=Path(prepared["request_path"]),
-        verification_file=Path(prepared["verification_path"]),
+        package_file=Path(prepared["package_path"]),
+        expectation_file=Path(prepared["expectation_path"]),
         reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
         reviewed_at_utc=NOW, output=review_file, source_root=REPO)
     assert report["signature_verified"] is True
@@ -273,20 +274,24 @@ def test_r3_f02_a_substituted_verification_is_refused(workspace):
     """A reviewer handed a verification the custodian did not record refuses it."""
     operational(workspace)
     prepared = _review_ready(workspace)
-    verification = json.loads(Path(prepared["verification_path"]).read_text())
-    verification["handoff_identity"] = "1" * 64
-    forged = workspace.tmp / "forged_verification.json"
-    forged.write_text(json.dumps(verification))
+    # R4/F03: the substituted document is now the EXPECTATION -- the one digest the
+    # reviewer must establish independently. Pointing it at another record is refused.
+    expectation = json.loads(Path(prepared["expectation_path"]).read_text())
+    expectation["record_digest"] = "1" * 64
+    forged = workspace.tmp / "forged_expectation.json"
+    forged.write_text(json.dumps(expectation))
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_review(
-            session=interface.Session(path=workspace.session, root=workspace.root),
             anchor_path=workspace.anchor_path, root=workspace.root,
-            request_file=Path(prepared["request_path"]),
-            verification_file=forged,
+            package_file=Path(prepared["package_path"]),
+            expectation_file=forged,
             reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
             reviewed_at_utc=NOW, output=workspace.tmp / "review.json",
             source_root=REPO)
-    assert excinfo.value.detail == "verification_not_the_recorded_one"
+    # the independent reference still names the real digest, so a forged expectation
+    # cannot redirect the reviewer onto a record the custodian never approved
+    assert excinfo.value.detail in ("expectation_not_the_reference",
+                                    "expectation_digest_disagreement")
 
 
 def test_r3_f02_a_public_role_view_is_not_an_authority(workspace):
@@ -569,14 +574,33 @@ def _review_ready(workspace, *, with_session: bool = False):
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
     session = _session_with(workspace, record=record, result_path=path)
-    request_file = workspace.tmp / "review_request.json"
-    verification_file = workspace.tmp / "review_verification.json"
+    package_file = workspace.tmp / "review_package.json"
+    expectation_file = workspace.tmp / "review_expectation.json"
     prepared = interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=request_file, verification_output=verification_file,
+        output=package_file, expectation_output=expectation_file,
         source_root=REPO)
+    # R4/F03: the INDEPENDENT trust reference, established by the authorized transfer
+    _establish_reference(workspace, record_digest=prepared["record_digest"])
     return (prepared, session) if with_session else prepared
+
+
+def _establish_reference(workspace, *, record_digest, transfer=None):
+    """Write the independent review trust reference beside the authority (R4/F03)."""
+    reference = {
+        "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
+        "record_digest": record_digest,
+        "anchor_commitment_sha256":
+            workspace.anchor["expected_anchor_commitment_sha256"],
+        "reviewer_id": REVIEWER,
+        "authorization_id": AUTHORIZATION_ID,
+        "established_at_utc": NOW,
+        "transfer": interface.REVIEW_TRUST_TRANSFER if transfer is None else transfer,
+    }
+    path = workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME
+    path.write_text(json.dumps(reference, indent=2, sort_keys=True))
+    return path
 
 
 def _session_with(workspace, *, record, result_path) -> interface.Session:
