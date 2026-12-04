@@ -1909,7 +1909,14 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
     if not hmac_compare(digest, package["intermediate_record_digest"]):
         raise InterfaceRefusal(REFUSAL_RESULT, "record_digest_disagreement")
 
-    identity = dict(package["review_inputs"]["identity"])
+    # ``review_inputs`` is already the FLAT view the package publishes: the marker and
+    # the recorded identity live beside ``record_keys``/``reviewer_id``, not under an
+    # ``identity`` key. The review request is built from the RECORD's own identity, which
+    # is the one the reviewer is about to sign.
+    identity = dict(record["identity"])
+    if not hmac_compare(str(package["review_inputs"]["marker_sha256"]),
+                        str(identity["marker_sha256"])):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_marker_disagreement")
     request = {
         "schema_version": REVIEW_REQUEST_SCHEMA,
         "commit": anchor["commit"], "tree": anchor["tree"],
