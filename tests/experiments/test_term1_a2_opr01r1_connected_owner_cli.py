@@ -388,6 +388,43 @@ def _authorize_facts(workspace, **overrides):
     return facts
 
 
+def _produced_record(ticket_fields):
+    """The intermediate record exactly as ``empirical_runner`` builds it (R2/F05)."""
+    from term1_ai_worker import empirical_runner as runner
+
+    # R2/F05: the worker report's identity block is the BOUND identity (ten keys plus the
+    # marker digest), which is what the reviewer signs and what the interface projects
+    report = {
+        "identity": dict(ticket_fields["artifact_identity"],
+                         marker_sha256=ticket_fields["marker_sha256"]),
+        "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
+        "runtime": _pins(), "custody": declaration.CUSTODY_NATIVE,
+        "trace": {"deserializations": 1, "loader_invocations": 1},
+        "science": {"fixture_count": 4, "verified_fixture_count": 4,
+                    "abstained_fixture_count": 0, "repeatable": True,
+                    "all_coalitions_evaluated": True, "lime_status": "COMPUTED",
+                    "lime_withheld": False, "max_abs_discrepancy": 1e-12,
+                    "additivity_passed": True, "score_calibration_passed": True,
+                    "shap_sum_check_passed": True},
+        "controls": {"single_deserialization": True, "single_loader_invocation": True},
+    }
+    route = SimpleNamespace(policy={"reference_status": "NOT_AVAILABLE",
+                                    "reference_evidence_sha256": None})
+    ticket = SimpleNamespace(authorization_id=AUTHORIZATION_ID,
+                             registry_id="registry-01",
+                             lane=candidate.LANE_CONTEMPORARY_EMPIRICAL,
+                             artifact_origin="HISTORICAL_ORIGIN")
+    record = runner._build_intermediate_record(
+        route=route, ticket=ticket, report=report,
+        cleanup={"processes": [], "verified": True}, now=NOW)
+    # the two fields the NATIVE orchestrator adds to the produced record (it publishes
+    # the observed classes and the domain flag); both are producer-written, not invented
+    record["native_observations"] = {}
+    record["test_only_run"] = False
+    record["qualification"] = "PINS_MATCH"
+    return record
+
+
 def operational(workspace):
     """The installed operational boundary, installing it once per test."""
     try:
@@ -399,7 +436,11 @@ def operational(workspace):
 def _argv(workspace, phase, **extra):
     base = [phase, "--root", str(workspace.root),
             "--session", str(workspace.session),
-            "--trust-anchor", str(workspace.anchor_path)]
+            "--trust-anchor", str(workspace.anchor_path),
+            # R2/F03: the durable state directory is an APPROVED value, not an invocation
+            # detail, so every invocation names the approved one and no phase supplies a
+            # second directory of its own
+            "--state-dir", str(workspace.state_dir)]
     for name, value in extra.items():
         if value is not None:
             base += [f"--{name.replace('_', '-')}", str(value)]
@@ -442,13 +483,22 @@ def _run(workspace, phase, *, native=None, **extra):
 
 
 def _authorize_and_execute(workspace, *, record, result_path, completed_judgement=None):
-    """The session a completed run leaves: authorize's facts + the execute handoff."""
+    """The session a completed run leaves: authorize's facts + the execute handoff.
+
+    R2/F06: the handoff carries the KEYED identity the execution phase writes, computed
+    here with the same production function and the same ledger key. The test can do that
+    only because this process installed the operational boundary from the owner's own
+    material; that is the property, not a convenience.
+    """
+    material = Path(result_path).read_bytes()
     return _recorded_session(workspace, {
         "authorize": _authorize_facts(workspace),
         "execute": {"authorization_id": AUTHORIZATION_ID,
                     "result_path": str(result_path),
-                    "result_sha256": hashlib.sha256(
-                        Path(result_path).read_bytes()).hexdigest()}})
+                    "result_sha256": hashlib.sha256(material).hexdigest(),
+                    "result_mac": interface.record_mac(
+                        key=interface.operational_mac_key(), domain="result",
+                        value=json.loads(material.decode("utf-8")))}})
 
 
 def _recorded_session(workspace, facts_by_phase):
@@ -461,7 +511,7 @@ def _recorded_session(workspace, facts_by_phase):
     not read) are recorded here, from the shapes those phases produce.
     """
     operational(workspace)                     # real authority + real install records
-    session = interface.Session(path=workspace.session)
+    session = interface.Session(path=workspace.session, root=workspace.root)
     session.load()
     for phase, facts in facts_by_phase.items():
         if phase in ("authority", "install") or session.has(phase):
@@ -577,7 +627,7 @@ def test_r02_install_reaches_the_production_gate(workspace, capsys):
     # bound to the APPROVED commitment, so an approval naming another one is stale
     workspace.anchor_path.write_text(json.dumps(dict(
         workspace.anchor, expected_anchor_commitment_sha256="0" * 64)))
-    session = interface.Session(path=workspace.session)
+    session = interface.Session(path=workspace.session, root=workspace.root)
     session.load()
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_install(
@@ -588,15 +638,33 @@ def test_r02_install_reaches_the_production_gate(workspace, capsys):
     assert excinfo.value.code == interface.REFUSAL_SESSION_STALE
 
 
-def test_r02_the_documented_substitution_refuses_to_describe_the_original_artifact(
-        workspace):
-    """The substitute helper is bounded: it cannot stand in for authority over the
-    owner's artifact, and it says so."""
+def test_r02_f02_the_substitute_lives_only_in_test_infrastructure(workspace):
+    """F02: the fabricated boundary is bounded AND unreachable from production.
+
+    Two separate claims, both checked here. (1) The helper cannot stand in for authority
+    over the owner's artifact: naming the ratified identity refuses. (2) It no longer
+    exists in the production module at all, so no phase and no command line can fall back
+    to it -- the source is scanned because a module that *does not* contain a name is the
+    only proof that the fallback is gone.
+    """
+    from tests.experiments import opr_test_boundary as test_boundary
+
+    source = Path(interface.__file__).read_text()
+    assert "SUBSTITUTION:" not in source
+    assert "provision_boundary(" not in source
+    assert not hasattr(interface, "_substitute_test_boundary")
+    assert not hasattr(interface, "_substitute_boundary")
+    # the CLI cannot request the fabricated domain: there is no argument for it
+    options = {option for action in interface.build_parser()._actions
+               for option in action.option_strings}
+    assert not any("test" in option and "boundary" in option for option in options)
+
+    # and the test-only helper still refuses to describe the owner's artifact
     original = dict(candidate.ORIGINAL_ARTIFACT)
     workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor,
                                                      artifact_identity=original)))
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
-        interface._substitute_test_boundary(
+        test_boundary.fabricated_boundary(
             root=workspace.root, producer_hmac_key=workspace.producer_hmac,
             anchor=json.loads(workspace.anchor_path.read_text()))
     # the store refuses the identity change first, and the substitution refuses next:
@@ -725,8 +793,11 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
 
     monkeypatch.setattr(runner, "run_native_empirical_verification", fake)
     native = SUBSTITUTED_OS_SESSION()
+    # F01: a fresh `execute` process RE-ESTABLISHES the boundary, which is why the owner's
+    # producer key file is named here exactly as an operator would name it
     code = _run(workspace, "execute", native=native,
                 captured_dir=workspace.captured_dir,
+                producer_key=workspace.producer_file,
                 state_dir=workspace.state_dir)
     printed = _printed(capsys)
 
@@ -764,6 +835,7 @@ def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
         "install": {"install_id": "install-1"},
         "authorize": _authorize_facts(workspace)})
     assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
+                producer_key=workspace.producer_file,
                 state_dir=workspace.state_dir) == interface.EXIT_REFUSED
     # the durable gate passed and the ticket is authentic, so the refusal is the
     # missing native context -- asked for only after the single-use checks
@@ -821,6 +893,10 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
     directory = Path(state_dir or workspace.state_dir)
     state = candidate.LocalConsumptionState(state_dir=directory)
     state.reserve(authorization_id=AUTHORIZATION_ID, high_water_seq=1, now_utc=NOW)
+    # R2/F05: the keyed receipt is minted while the reservation is LIVE, exactly where the
+    # orchestrator mints it -- after completion the store refuses to re-mint one, which is
+    # the durable single-use property, not an inconvenience to work around
+    receipt = state.proof(authorization_id=AUTHORIZATION_ID, high_water_seq=1)
     site = ledger.CompletionSite(state=state, authorization_id=AUTHORIZATION_ID,
                                  high_water_seq=1, now_utc=NOW, state_dir=directory)
     for phase in ledger.PHASES[1:]:
@@ -833,20 +909,10 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         queue = ledger.CompletionLedger(directory)
         assert queue.decision_for(AUTHORIZATION_ID)["executed"] is True
     ticket_fields = _ticket()
-    record = {
-        "schema_version": "term1.a2.empirical-evidence-intermediate/v1",
-        "authorization_id": AUTHORIZATION_ID, "registry_id": "registry-01",
-        "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
-        "artifact_origin": "HISTORICAL_ORIGIN",
-        "identity": dict(ticket_fields["artifact_identity"],
-                         marker_sha256=ticket_fields["marker_sha256"]),
-        "marker_sha256": ticket_fields["marker_sha256"],
-        "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
-        "custody": declaration.CUSTODY_NATIVE, "qualification": "PINS_MATCH",
-        "runtime": _pins(), "cleanup": {"processes": [], "verified": True},
-        "completed_at_utc": NOW,
-        "native_observations": {}, "test_only_run": False,
-    }
+    # R2/F05: the record is the PRODUCER's document. The R1 fixture hand-wrote fifteen
+    # keys that no producer emits, so "the review leg is connected" was proved against a
+    # document the production builder cannot produce. This calls that builder.
+    record = _produced_record(ticket_fields)
     built = ticket or _ticket_object(ticket_fields)
     return {
         "ticket": built, "report_bytes_sha256": "6" * 64, "report_bytes_len": 10,
@@ -864,7 +930,11 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         "completion": completion,
         "completion_ledger_entry": ledger.CompletionLedger(
             directory).decision_for(AUTHORIZATION_ID) or {},
-        "reservation": {"high_water_seq": 1},
+        # R2/F05: the reservation is the KEYED receipt the durable store mints, read back
+        # from the store rather than asserted, so the handoff's proof identity is about a
+        # real reservation and not about the existence of a placeholder
+        "reservation": receipt,
+        "reservation_authorization_id": AUTHORIZATION_ID,
         "reservation_proof_present": True,
         "cleanup": {"processes": [], "verified": True}, "cleanup_verified": True,
         "test_only_run": False,
@@ -933,10 +1003,7 @@ def test_r05_a_round_trip_reopens_and_every_binding_refuses_edits(workspace):
     # an edited RECORD no longer digests to the value the handoff carries
     edited = dict(package, intermediate_record=dict(
         package["intermediate_record"], completed_at_utc="2026-12-02T13:00:00Z"))
-    path.write_text(json.dumps(edited, indent=2, sort_keys=True))
-    session.state["phases"]["execute"]["result_sha256"] = hashlib.sha256(
-        path.read_bytes()).hexdigest()
-    _resign(session, "execute")
+    _rewrite(session, path, edited)
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.load_result_package(session, anchor=workspace.anchor)
     assert excinfo.value.detail == "result_record"
@@ -945,10 +1012,7 @@ def test_r05_a_round_trip_reopens_and_every_binding_refuses_edits(workspace):
     edited = dict(package,
                   completion_ledger_entry=dict(package["completion_ledger_entry"],
                                                decision="BURNED"))
-    path.write_text(json.dumps(edited, indent=2, sort_keys=True))
-    session.state["phases"]["execute"]["result_sha256"] = hashlib.sha256(
-        path.read_bytes()).hexdigest()
-    _resign(session, "execute")
+    _rewrite(session, path, edited)
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.load_result_package(session, anchor=workspace.anchor)
     assert excinfo.value.detail == "result_ledger"
@@ -960,19 +1024,48 @@ def test_r05_a_round_trip_reopens_and_every_binding_refuses_edits(workspace):
     assert excinfo.value.code == interface.REFUSAL_BINDING
 
 
-def _resign(session, phase):
-    """Recompute a phase binding after the test edited the session BY HAND.
+def _rewrite(session, path, package):
+    """Replace the handoff file AND the session's binding to it, as a key holder would.
 
-    This is the test acting as an editor, which is exactly what the binding is designed
-    to detect; recomputing it keeps the *next* assertion about the RESULT's own digests
-    rather than about the session.
+    Both layers are updated so the following assertion is about the RESULT's own content
+    digests. The un-keyed file digest and the KEYED identity are recomputed with the
+    production functions, which is exactly what an editor holding the ledger key could do;
+    an editor without it cannot, and that is asserted separately.
+    """
+    text = json.dumps(package, indent=2, sort_keys=True)
+    path.write_text(text)
+    entry = session.state["phases"]["execute"]
+    entry["result_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    entry["result_mac"] = interface.record_mac(
+        key=interface.operational_mac_key(), domain="result", value=package)
+    _resign(session, "execute")
+
+
+def _resign(session, phase):
+    """Re-mint a phase record after the test edited it, using the LEDGER KEY.
+
+    R2/F06: this is the test acting as a *key holder*, not as an arbitrary editor, and the
+    distinction is the whole point. Under R1 an unkeyed SHA256 made this helper trivial:
+    any writer could recompute it. Now it requires ``operational_mac_key()``, which exists
+    only because this process installed the operational boundary from the owner's material.
+    A test that could not read the producer key could not do this -- which is asserted
+    separately in ``test_r2_f06_an_editor_without_the_key_cannot_forge_a_record``.
+
+    Re-minting here keeps the NEXT assertion about the result's own content digests rather
+    than about the session, so both layers are exercised.
     """
     entry = session.state["phases"][phase]
-    entry.pop("_binding_sha256", None)
-    entry["_binding_sha256"] = interface._sha256({
-        "phase": phase, "session_id": session.state["session_id"],
-        "anchor_commitment_sha256": session.state["anchor_commitment_sha256"],
-        "facts": dict(entry)})
+    entry.pop("_binding_mac", None)
+    # ``facts()`` pops the contract marker before it recomputes, so the mac must be taken
+    # over exactly that body: the marker is metadata ABOUT the mac, not part of it
+    body = {name: value for name, value in entry.items()
+            if name != "_authentication"}
+    entry["_authentication"] = "KEYED_OPERATIONAL_MAC"
+    entry["_binding_mac"] = interface.record_mac(
+        key=interface.operational_mac_key(), domain="session",
+        value={"phase": phase, "session_id": session.state["session_id"],
+               "anchor_commitment_sha256": session.state["anchor_commitment_sha256"],
+               "facts": body})
     session.path.write_text(json.dumps(session.state, indent=2, sort_keys=True))
 
 
@@ -1015,8 +1108,13 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
     assert report["record_digest"] == interface._sha256(record)
     # the ORDINARY path: the installed operational boundary, so no substitution is used
     assert report["test_boundary_substitution"] == ""
-    # ... and the fallback is a labelled, bounded helper, not an invisible one
-    assert interface.TEST_ONLY_BOUNDARY_SOURCE.startswith("SUBSTITUTION")
+    # R2/F02: and there is NO fallback left in production. The module carries no
+    # test-boundary builder and no substitution label, because an unavailable operational
+    # boundary must refuse rather than be replaced by a fabricated one.
+    assert not hasattr(interface, "TEST_ONLY_BOUNDARY_SOURCE")
+    assert not hasattr(interface, "_substitute_test_boundary")
+    assert not hasattr(interface, "_substitute_boundary")
+    assert "TEST_ONLY_BOUNDARY_SOURCE" not in Path(interface.__file__).read_text()
     review = json.loads(review_file.read_text())
     assert set(review) == set(evidence.REVIEW_FIELDS)
     # the ACCEPTED verifier performs the Ed25519 check itself (key_id + signature over
@@ -1267,14 +1365,44 @@ def test_r08_the_issuance_chain_stops_before_verify_without_an_envelope(workspac
 # --------------------------------------------------------------------------- #
 
 def test_r09_a_hand_written_phase_record_is_detected(workspace):
+    """R2/F06: an edited record is refused, by the mechanism each phase actually has.
+
+    Two contracts, and the R1 version tested neither honestly: it rewrote a record and
+    expected an unkeyed digest to notice. Records written AFTER the boundary is installed
+    carry a KEYED mac under the operational ledger key, so an edit is ``tampered``. The
+    ``authority`` record is written BEFORE any boundary exists in its process (that is
+    what the phase is for), so it cannot be keyed without inventing a key; it is written
+    into protected storage and its content is RE-DERIVED from the protected material by
+    every later phase, so an edit is refused as ``authority_changed``.
+    """
     session = _recorded_session(workspace, {"authority": {"owner_id": OWNER}})
     document = json.loads(workspace.session.read_text())
     document["phases"]["authority"]["owner_id"] = "someone-else"
     workspace.session.write_text(json.dumps(document))
     session.load()
+    # the pre-boundary record declares its own contract rather than implying a key
+    entry = session.state["phases"]["authority"]
+    assert entry["_authentication"] == "PROTECTED_STORAGE_ONLY"
+    assert entry["_binding_mac"] == ""
+    # ... and its content is not believed: the phase re-derives it and refuses a difference
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
-        session.facts("authority")
-    assert "tampered" in excinfo.value.detail
+        interface.phase_authority(
+            root=workspace.root,
+            session=interface.Session(path=workspace.session, root=workspace.root),
+            anchor_path=workspace.anchor_path)
+    assert excinfo.value.code == interface.REFUSAL_SESSION_STALE
+    assert excinfo.value.detail == "authority_changed"
+
+    # a record written under the installed boundary IS keyed, and an edit is detected
+    installed = _recorded_session(workspace, {"install": {"install_id": "install-1"}})
+    document = json.loads(workspace.session.read_text())
+    assert document["phases"]["install"]["_authentication"] == "KEYED_OPERATIONAL_MAC"
+    document["phases"]["install"]["install_id"] = "install-2"
+    workspace.session.write_text(json.dumps(document))
+    installed.load()
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        installed.facts("install")
+    assert excinfo.value.detail == "tampered:install"
 
 
 def test_r09_a_phase_is_recorded_once_and_reads_back(workspace):
@@ -1288,7 +1416,7 @@ def test_r09_a_phase_is_recorded_once_and_reads_back(workspace):
 def test_r09_a_session_bound_to_another_authority_is_stale(workspace):
     _recorded_session(workspace, {"authority": {"owner_id": OWNER}})
     approval = dict(workspace.anchor, expected_anchor_commitment_sha256="e" * 64)
-    session = interface.Session(path=workspace.session)
+    session = interface.Session(path=workspace.session, root=workspace.root)
     session.load()
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         session.require_binding(anchor=approval)
@@ -1305,7 +1433,8 @@ def test_r09_a_v1_or_open_session_document_is_refused(workspace):
               "approved_by_caller": True}, "fields")):
         workspace.session.write_text(json.dumps(document))
         with pytest.raises(interface.InterfaceRefusal) as excinfo:
-            interface.Session(path=workspace.session).load()
+            interface.Session(path=workspace.session,
+                              root=workspace.root).load()
         assert excinfo.value.detail == detail
 
 
@@ -1315,7 +1444,8 @@ def test_r09_an_unknown_phase_or_oversized_session_is_refused(workspace):
         "tree": "", "deployment_id": "", "state_dir": "",
         "anchor_commitment_sha256": "", "phases": {"provision-everything": {}}}))
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
-        interface.Session(path=workspace.session).load()
+        interface.Session(path=workspace.session,
+                          root=workspace.root).load()
     assert excinfo.value.detail == "phase"
 
 

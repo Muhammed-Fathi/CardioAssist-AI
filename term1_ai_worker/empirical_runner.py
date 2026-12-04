@@ -1413,8 +1413,15 @@ def _build_intermediate_record(*, route: Any, ticket: Any, report: Mapping[str, 
     science = dict(report.get("science") or {})
     controls = dict(report.get("controls") or {})
     runtime = dict(report.get("runtime") or {})
+    # F05/OPR-01-R2: the reviewer signs THIS block, and the accepted verifier
+    # (``a2_seam_evidence.verify_review_record``) compares it to the worker report's
+    # identity and reads ``marker_sha256`` out of it. Projecting only the ten ticket keys
+    # dropped the marker, so the block the reviewer signed could never equal the block it
+    # is checked against: every correctly signed review refused with
+    # ``review_record_conflict``. The BOUND identity -- the worker's own key set
+    # (``a2_seam_worker.BOUND_IDENTITY_KEYS``) -- is what both sides actually carry.
     identity = {key: report["identity"][key]
-                for key in _identity_keys()}
+                for key in _bound_identity_keys()}
     return {
         "schema_version": "term1.a2.empirical-evidence-intermediate/v1",
         "authorization_id": ticket.authorization_id,
@@ -1460,6 +1467,12 @@ def _build_intermediate_record(*, route: Any, ticket: Any, report: Mapping[str, 
 def _identity_keys() -> tuple[str, ...]:
     from term1_ai_worker.empirical_authorization import IDENTITY_KEYS
     return IDENTITY_KEYS
+
+
+def _bound_identity_keys() -> tuple[str, ...]:
+    """The worker report's identity key set, which is what the reviewer signs (R2/F05)."""
+    from term1_ai_worker.a2_seam_worker import BOUND_IDENTITY_KEYS
+    return tuple(BOUND_IDENTITY_KEYS)
 
 
 def _runtime_keys() -> tuple[str, ...]:

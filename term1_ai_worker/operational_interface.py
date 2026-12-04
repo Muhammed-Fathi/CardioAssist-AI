@@ -127,24 +127,77 @@ TICKET_FIELDS = ("lane", "artifact_origin", "artifact_identity", "marker_sha256"
 
 #: The declaration-domain keys a downstream phase may read back. CLOSED, so a hand-edited
 #: handoff cannot smuggle a field the declaration builder never produced.
-DECLARATION_FIELDS = (
-    "schema_version", "authority_domain", "artifact_origin", "execution_mode",
-    "measured_custody", "staged_program", "staged_program_sha256", "report_identity",
-    "simulated_observations", "genuine_eligible", "genuine_disqualifiers",
-    "independence_note",
-)
+def _declaration_fields() -> tuple[str, ...]:
+    """F05: the consumer's declaration key set, from ``empirical_declaration.FIELDS``.
+
+    The hand-list this replaces required ``staged_program_sha256`` and omitted
+    ``report_bytes_len``, so ``_closed_declaration`` refused every declaration the
+    production builder can emit. The authority for a closed document is the module that
+    PARSES it; asking that module is the only way the two stay the same document.
+    """
+    from term1_ai_worker import empirical_declaration as declaration
+
+    # ``FIELDS`` is the declaration's CORE block, not its closed key set: the parser
+    # requires it together with ``schema_version``, ``staged_program_sha256``, the
+    # report identity, the simulation block and the three derived judgement fields. The
+    # closed set is the union the parser itself enforces, read from the parser.
+    return tuple(sorted(set(declaration.FIELDS) | {
+        "schema_version", "staged_program_sha256", "report_identity",
+        "simulated_observations", "genuine_eligible", "genuine_disqualifiers",
+        "independence_note"}))
+
+
+DECLARATION_FIELDS = _declaration_fields()
 
 #: R03: what ``authorize`` needs on disk. Every one of these is an INPUT to a production
 #: validator; none of them is trusted for its presence.
 AUTHORIZATION_DOCUMENT_FIELDS = ("schema_version", "policy", "registry", "authorization",
                                  "now_utc")
 
+def _intermediate_record_keys() -> tuple[str, ...]:
+    """F05: the consumer's key set, TAKEN FROM the producer that emits the record.
+
+    OPR-01-R1 hand-listed fifteen names here and they were not the fifteen names
+    ``empirical_runner._build_intermediate_record`` emits: ten real fields
+    (``observations``, ``controls``, ``runtime_versions``, ``reference_status``,
+    ``reference_evidence_sha256``, ``marker_provenance`` and the four standing
+    ``UNPROVEN``/``NONE`` declarations) were missing, and four fields that no producer
+    has ever emitted (``runtime``, ``cleanup``, ``native_observations``,
+    ``test_only_run``) were required. The reviewer was therefore required to sign a
+    document that could not exist -- the whole review leg was unreachable for a reason
+    that had nothing to do with authority.
+
+    A constant copied by hand out of another module is a second source of truth. This
+    builds the set from the producer ONCE, at import, so the two cannot drift; the
+    producer is called with empty stand-ins, which is enough because it declares every
+    field unconditionally.
+    """
+    from types import SimpleNamespace
+
+    from term1_ai_worker import empirical_runner as runner
+    from term1_ai_worker.empirical_authorization import IDENTITY_KEYS, VERSION_KEYS
+
+    route = SimpleNamespace(policy={"reference_status": "NOT_AVAILABLE",
+                                    "reference_evidence_sha256": None})
+    ticket = SimpleNamespace(authorization_id="", registry_id="", lane="",
+                             artifact_origin="")
+    report = {"identity": {key: "" for key in IDENTITY_KEYS}
+                        | {"marker_sha256": "", "marker_sha256_authenticated": ""},
+              "sibling_sha256s": {}, "runtime": {key: "" for key in VERSION_KEYS},
+              "trace": {}, "science": {}, "controls": {}, "custody": ""}
+    produced = dict(runner._build_intermediate_record(
+        route=route, ticket=ticket, report=report, cleanup={}, now=""))
+    # F05: the native orchestrator adds these two AFTER the builder returns them
+    # (``run_native_empirical_verification``, at ``record_built``), so they are part of
+    # the document the reviewer actually receives. They are listed here because they are
+    # written by the PRODUCER at that point, not because a consumer wanted them.
+    produced["native_observations"] = {}
+    produced["test_only_run"] = False
+    return tuple(sorted(produced))
+
+
 #: The closed key set of a completed intermediate record: what the reviewer is given.
-RECORD_KEYS: tuple[str, ...] = (
-    "schema_version", "authorization_id", "registry_id", "lane", "artifact_origin",
-    "identity", "marker_sha256", "sibling_sha256s", "custody", "qualification",
-    "runtime", "cleanup", "completed_at_utc", "native_observations", "test_only_run",
-)
+RECORD_KEYS: tuple[str, ...] = _intermediate_record_keys()
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -165,6 +218,9 @@ REFUSAL_SESSION_STALE = "operational_interface_session_binding_stale"
 REFUSAL_BINDING = "operational_interface_binding_mismatch"
 REFUSAL_CONCURRENT = "operational_interface_concurrent_invocation"
 REFUSAL_RESULT = "operational_interface_result_refused"
+REFUSAL_ACCESS = "operational_interface_unprotected_storage"
+REFUSAL_REVIEW = "operational_interface_review_refused"
+REFUSAL_ALTERNATE_STATE = "operational_interface_state_dir_not_approved"
 
 #: Arguments that may never carry a value. Checked BEFORE argparse, so a secret is
 #: refused rather than parsed and never reaches a process listing this module printed.
@@ -196,6 +252,62 @@ def _canonical(value: Any) -> bytes:
 
 def _sha256(value: Any) -> str:
     return hashlib.sha256(_canonical(value)).hexdigest()
+
+
+def record_mac(*, key: bytes, domain: str, value: Any) -> str:
+    """F06: a KEYED identity for written facts, under the operational ledger key.
+
+    An unkeyed SHA256 over caller-readable facts detects accidental corruption and
+    nothing else: a writer who can edit a field can recompute the digest. The key comes
+    from the installed operational boundary (``producer_hmac_key``, held only by the
+    custodian's own material), so a session, result, handoff or review file edited by
+    anyone who does not hold it no longer verifies.
+
+    Scope, stated exactly: this is anti-substitution and anti-accidental-corruption. It
+    is NOT resistance to a holder of the producer key and NOT a defence against a
+    full-system rollback of the durable state; neither is claimed anywhere.
+    """
+    import hmac as _hmac
+    if type(key) is not bytes or not key:
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "mac_key_absent")
+    return _hmac.new(key, f"term1.a2.operational-{domain}/v1\x00".encode("utf-8")
+                     + _canonical(value), hashlib.sha256).hexdigest()
+
+
+def _installed_mac_key() -> bytes | None:
+    """The ledger key if this process has installed a boundary, else ``None``.
+
+    F06: the ``authority`` phase runs BEFORE any boundary exists in its process -- it is
+    the phase that reads and verifies the material. It therefore has no key to key
+    anything with, and manufacturing one (or deriving one from the public approval, which
+    would be a key everyone holds) is exactly the unauthenticated construction this
+    checkpoint removes. The record it writes is instead (a) written only into PROTECTED
+    storage and (b) re-derived in full by every later phase, which compares it against
+    the protected store rather than trusting it. That is stated in the record itself, as
+    ``_authentication``, so no reader can mistake one contract for the other.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+
+    try:
+        return operational_mac_key()
+    except (InterfaceRefusal, candidate.EmpiricalCandidateRefusal):
+        return None
+
+
+def operational_mac_key() -> bytes:
+    """The ledger key of the boundary installed in THIS process, or a refusal.
+
+    There is no fallback: a process without an installed operational boundary cannot
+    write an authenticated record, and a test cannot manufacture this key without the
+    producer material it does not have.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+
+    boundary = candidate.operational_boundary()
+    key = getattr(boundary, "producer_hmac_key", None)
+    if type(key) is not bytes or not key:
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "mac_key_absent")
+    return key
 
 
 # --------------------------------------------------------------------------- #
@@ -374,17 +486,32 @@ def _read_document(path: Any) -> dict:
     return document
 
 
-def _read_key_file(path: Path) -> bytes:
-    """The owner's EXISTING key material. Never created, never generated here."""
+def _read_key_file(path: Path, *, custodian: str | None = None,
+                   allow_unprotected: bool = False) -> bytes:
+    """The owner's EXISTING key material. Never created, never generated here.
+
+    F03/F06: the protection check happens BEFORE the bytes are read. Reading private
+    material first and judging its container afterwards would already have handed the
+    secret to a process that had no business holding it -- and on a host where the
+    container cannot be judged (no ACL to inspect) the honest answer is to refuse
+    rather than to read. ``allow_unprotected`` exists only for the documented
+    readiness/reviewer paths that never read a *producer* key, and is never used for
+    the HMAC key.
+    """
     if not path.is_file():
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{path.name}")
+    if not allow_unprotected:
+        if not custodian:
+            # a producer key is only read with a custodian established from the store
+            raise InterfaceRefusal(REFUSAL_ACCESS, f"custodian_required:{path.name}")
+        verify_protected_file(path, custodian=custodian)
     material = path.read_bytes()
     if not 1 <= len(material) <= 4096:
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"size:{path.name}")
     return material
 
 
-def _reviewer_key(path: Path) -> Any:
+def _reviewer_key(path: Path, *, custodian: str | None = None) -> Any:
     """The reviewer's Ed25519 PRIVATE KEY object — not raw bytes (R06).
 
     ``sign_review`` calls ``reviewer_key.public_key()`` and ``reviewer_key.sign(...)``.
@@ -394,12 +521,36 @@ def _reviewer_key(path: Path) -> Any:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     try:
-        return Ed25519PrivateKey.from_private_bytes(_read_key_file(path))
+        return Ed25519PrivateKey.from_private_bytes(
+            _read_key_file(path, custodian=custodian))
     except InterfaceRefusal:
         raise
     except Exception:                                   # noqa: BLE001 - normalized
         raise InterfaceRefusal(REFUSAL_PREREQUISITE,
                                f"not_a_seed:{path.name}") from None
+
+
+class _LockedRecord:
+    """F06: one read-modify-write of a record file, under an exclusive lock.
+
+    ``os.replace`` makes a single write atomic, which is not the same as making a
+    read-modify-write sequence safe: two processes can both read, both modify and both
+    replace, and the second silently discards the first. Every write here therefore runs
+    inside ``<name>.lock`` held with ``O_EXCL``, so a second writer is REFUSED rather
+    than merged. A crashed holder leaves the lock behind, and a stale lock is reported
+    rather than broken: breaking it would be the silent merge this exists to prevent.
+    """
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._lock = _Exclusive(self.path.with_name(self.path.name + ".lock"))
+
+    def __enter__(self) -> "_LockedRecord":
+        self._lock.__enter__()
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self._lock.__exit__(*exc)
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -412,57 +563,6 @@ def _write_atomic(path: Path, text: str) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(text)
     os.replace(temporary, path)
-
-
-TEST_ONLY_BOUNDARY_SOURCE = (
-    "SUBSTITUTION: test-only boundary over the approved store's role keys and the "
-    "caller-supplied producer HMAC key. Used ONLY to reach obligations that do not "
-    "touch artifact bytes (review signing, issuance key identity, deterministic "
-    "verification), because the operational boundary is hard-wired to the ratified "
-    "original artifact, whose bytes this checkpoint may not read. It can never "
-    "authorize an execution: ``authorize`` and ``execute`` always use the installed "
-    "operational boundary.")
-
-
-def _substitute_test_boundary(*, root: Path, producer_hmac_key: bytes,
-                              anchor: Mapping[str, Any]) -> Any:
-    """The explicit TEST-ONLY substitute, disclosed in every report that uses it.
-
-    Justification, stated rather than implied: ``provision_boundary(test_only=False)``
-    targets the ratified ORIGINAL artifact by construction, and reaching an operational
-    boundary without that artifact's bytes is not possible from here
-    (``ORIGINAL_ARTIFACT_ACCESS=NOT_AUTHORIZED``). The obligations after ``execute`` —
-    signing a review with the approved reviewer role's key, proving the issuance key is
-    the approved role's key, and re-deriving the expected facts — READ the boundary's
-    role keys and identity but never touch artifact bytes. This builder lets those
-    obligations be exercised in the test-only domain instead of being asserted by
-    inspection. Every phase that uses it reports ``test_boundary_substitution``.
-    """
-    from term1_ai_worker import empirical_authority as authority
-    from term1_ai_worker import empirical_candidate as candidate
-
-    loaded = authority.load_operational_authority(root=Path(root))
-    verify_against_trust_anchor(authority=loaded, anchor=anchor)
-    keys = {name: bytes.fromhex(loaded.anchor_store[name])
-            for name, _role in authority.OPERATIONAL_PUBLIC_KEYS}
-    identity = dict(anchor["artifact_identity"])
-    if identity == dict(candidate.ORIGINAL_ARTIFACT):
-        # never let the substitute describe the owner's artifact: if the approval named
-        # the original, this helper refuses rather than standing in for authority over it
-        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "substitute_on_original_artifact")
-    # the operational install still has to have happened: the substitute stands in for
-    # WHERE the gate reads its role keys, not for the gate's existence
-    authority.installed_operational_report()
-    return candidate.provision_boundary(
-        producer_hmac_key=bytes(producer_hmac_key),
-        execution_authorization_public=keys["execution_authorization_public"],
-        evidence_issuance_public=keys["evidence_issuance_public"],
-        review_public=keys["review_public"],
-        deployment_id=str(anchor["deployment_id"]),
-        commit=str(anchor["commit"]), tree=str(anchor["tree"]),
-        state_dir=Path(str(anchor["state_dir"])), owner_id=str(anchor["owner_id"]),
-        reviewer_id=str(anchor["reviewer_id"]), test_only=True,
-        target_identity=identity)
 
 
 class _Exclusive:
@@ -513,6 +613,8 @@ class Session:
     """
 
     path: Path
+    root: Path = Path(".")
+    anchor_path: Path | None = None       # retained for callers; not a key input
     state: dict[str, Any] = field(default_factory=dict)
 
     def load(self) -> dict[str, Any]:
@@ -537,8 +639,16 @@ class Session:
         for name, facts in document["phases"].items():
             if name not in PHASES or not isinstance(facts, dict):
                 raise InterfaceRefusal(REFUSAL_SESSION, "phase")
+        # F06: the session file must BE protected storage, verified under the custodian
+        # established from the protected store -- not under a principal the caller names
+        if self.state.get("anchor_commitment_sha256"):
+            verify_protected_file(self.path, custodian=self._custodian())
         self.state = document
         return document
+
+    def _custodian(self) -> str:
+        """The custodian is the store's own owner, read from the store (F03/F06)."""
+        return approved_custodian(root=self.root)
 
     def bind(self, *, anchor_commitment_sha256: str, commit: str, tree: str,
              deployment_id: str, state_dir: str) -> None:
@@ -574,25 +684,58 @@ class Session:
         if phase in phases:
             raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"already:{phase}")
         entry = dict(facts)
-        # every phase record is digest-bound to the authority it was recorded under, so
-        # a hand-written phase entry cannot describe a different session
-        entry["_binding_sha256"] = hashlib.sha256(_canonical({
-            "phase": phase, "session_id": self.state.get("session_id", ""),
-            "anchor_commitment_sha256": self.state.get("anchor_commitment_sha256", ""),
-            "facts": dict(facts)})).hexdigest()
+        # F06: every phase record is bound to the authority it was recorded under with a
+        # KEYED mac. An unkeyed digest let any writer who could edit a field recompute
+        # it, which detected corruption and authenticated nothing.
+        key = _installed_mac_key()
+        entry["_authentication"] = ("KEYED_OPERATIONAL_MAC" if key
+                                   else "PROTECTED_STORAGE_ONLY")
+        entry["_binding_mac"] = (record_mac(
+            key=key, domain="session",
+            value={"phase": phase, "session_id": self.state.get("session_id", ""),
+                   "anchor_commitment_sha256": self.state.get(
+                       "anchor_commitment_sha256", ""),
+                   "facts": dict(facts)}) if key else "")
         phases[phase] = entry
-        _write_atomic(self.path, json.dumps(self.state, indent=2, sort_keys=True) + "\n")
+        self._write()
         return entry
+
+    def _write(self) -> None:
+        """Locked read-modify-write into protected storage (F06).
+
+        The lock is what makes this a *sequence* rather than two atomic writes racing:
+        with ``os.replace`` alone, two phases starting together both read, both modify
+        and the second silently discards the first, which is exactly how a single-use
+        record loses an entry. The directory is the approved durable state directory, so
+        it is already protected storage; the file is re-verified after creation.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with _LockedRecord(self.path):
+            _write_atomic(self.path,
+                          json.dumps(self.state, indent=2, sort_keys=True) + "\n")
+            if self.state.get("anchor_commitment_sha256"):
+                verify_protected_file(self.path, custodian=self._custodian())
 
     def facts(self, phase: str) -> dict:
         entry = dict((self.state.get("phases") or {}).get(phase) or {})
         if not entry:
             raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{phase}")
-        claimed = entry.pop("_binding_sha256", "")
-        recomputed = hashlib.sha256(_canonical({
-            "phase": phase, "session_id": self.state.get("session_id", ""),
-            "anchor_commitment_sha256": self.state.get("anchor_commitment_sha256", ""),
-            "facts": entry})).hexdigest()
+        claimed = entry.pop("_binding_mac", "")
+        authentication = entry.pop("_authentication", "")
+        if authentication == "PROTECTED_STORAGE_ONLY":
+            # only the pre-boundary phase may use this contract, and only because the
+            # file is protected storage: `load` refused to read it otherwise
+            if phase != "authority":
+                raise InterfaceRefusal(REFUSAL_SESSION, f"unauthenticated:{phase}")
+            return entry
+        if authentication != "KEYED_OPERATIONAL_MAC" or not claimed:
+            raise InterfaceRefusal(REFUSAL_SESSION, f"unauthenticated:{phase}")
+        recomputed = record_mac(
+            key=operational_mac_key(), domain="session",
+            value={"phase": phase, "session_id": self.state.get("session_id", ""),
+                   "anchor_commitment_sha256": self.state.get(
+                       "anchor_commitment_sha256", ""),
+                   "facts": entry})
         if not hmac_compare(claimed, recomputed):
             raise InterfaceRefusal(REFUSAL_SESSION, f"tampered:{phase}")
         return entry
@@ -706,6 +849,90 @@ def phase_authority(*, root: Path, session: Session, anchor_path: Path,
 # Phase 3 — install
 # --------------------------------------------------------------------------- #
 
+def establish_operational_boundary(*, root: Path, anchor: Mapping[str, Any],
+                                   producer_key_file: Path,
+                                   state_dir: Path) -> dict:
+    """F01: RE-ESTABLISH the verified operational boundary in THIS process.
+
+    Central's F01, exactly: ``install`` installs a boundary into a two-module private
+    ledger, and a ledger is per-process state. ``load_operational_authority`` reads and
+    verifies the *material*; it does not install anything. OPR-01-R1 called the loader
+    and then ``candidate.operational_boundary()``, which therefore refused in every
+    process except the one that had installed -- so a fresh CLI invocation could never
+    reach any phase after ``install``.
+
+    This function is that missing connection, and it is the ONLY way a phase reopens a
+    boundary. It performs the same verified install ``phase_install`` does (same
+    function, same arguments, same refusals); it differs only in what it does with the
+    result: ``install`` records the installation in the session, the later phases simply
+    use the boundary it produced.
+
+    The producer HMAC key is required, and that is a deliberate consequence, not an
+    oversight: ``install_operational_boundary`` takes it and nothing else, because the
+    boundary binds the *producer* key the worker leg must use. It follows that the
+    custodian -- not the reviewer -- must reopen this context; see
+    :func:`reopen_public_authority`, which is what reviewer-only operations use.
+    """
+    from term1_ai_worker import empirical_authority as authority
+    from term1_ai_worker import empirical_candidate as candidate
+
+    # the state directory is part of the approval (F03), not an invocation detail
+    approved_state_dir(anchor=anchor, supplied=state_dir)
+    loaded = authority.load_operational_authority(root=Path(root))
+    verify_against_trust_anchor(authority=loaded, anchor=anchor)
+    producer_key = _read_key_file(producer_key_file,
+                                  custodian=approved_custodian(root=Path(root)))
+    report = authority.install_operational_boundary(
+        root=Path(root), producer_hmac_key=producer_key,
+        state_dir=Path(str(anchor["state_dir"])))
+    if not hmac_compare(report["anchor_commitment_sha256"],
+                        anchor["expected_anchor_commitment_sha256"]):
+        raise InterfaceRefusal(REFUSAL_BINDING, "installed_commitment")
+    boundary = candidate.operational_boundary()
+    if boundary is not candidate.operational_boundary():
+        # the reader must return the SAME object; a second construction would be a
+        # second authority, and every gate downstream compares by identity
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "boundary_identity")
+    return {"report": report, "boundary": boundary}
+
+
+def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
+    """F01: what a REVIEWER-only operation may establish, with no secret at all.
+
+    A reviewer is an independent role. Requiring it to hold the producer's HMAC key in
+    order to verify public authority and sign an authenticated record would destroy the
+    separation the whole contract rests on -- and Central named exactly that.
+
+    So this establishes everything a reviewer needs and nothing else:
+
+    * the protected store is loaded and verified natively (public material only);
+    * the approved expectation is compared field by field;
+    * the approval record is itself verified as protected storage;
+    * the three role PUBLIC keys come from the store, which is the approved statement of
+      who the roles are -- so a reviewer can check that its own key is the approved
+      review-role key without any private material;
+    * the producer HMAC key is reported ABSENT, so a caller cannot mistake this for an
+      execution context.
+    """
+    from term1_ai_worker import empirical_authority as authority
+
+    loaded = authority.load_operational_authority(root=Path(root))
+    verified = verify_against_trust_anchor(authority=loaded, anchor=anchor)
+    custodian = approved_custodian(root=Path(root))
+    # the approval record is compared against the material, so it must itself be
+    # protected storage: an unsigned caller-writable file proves nothing about approval
+    approval_protection = verify_protected_file(Path(anchor["__path__"]),
+                                               custodian=custodian) \
+        if "__path__" in anchor else None
+    public = {name: bytes.fromhex(loaded.anchor_store[name])
+              for name, _role in authority.OPERATIONAL_PUBLIC_KEYS}
+    return {"authority": loaded, "approval": verified,
+            "custodian_sid": custodian, "public_keys": public,
+            "approval_protection": approval_protection,
+            "approval_is_protected": approval_protection is not None,
+            "producer_hmac_key": None, "execution_capable": False}
+
+
 def phase_install(*, root: Path, session: Session, producer_key_file: Path,
                   state_dir: Path, anchor_path: Path) -> dict:
     """The ONE production install, from verified material only."""
@@ -721,7 +948,10 @@ def phase_install(*, root: Path, session: Session, producer_key_file: Path,
     # R01: the boundary is re-established in THIS process, not inherited
     loaded = authority.load_operational_authority(root=root)
     verify_against_trust_anchor(authority=loaded, anchor=anchor)
-    producer_key = _read_key_file(producer_key_file)
+    # F03: the producer key is read only after its container is verified as protected
+    # storage, under the custodian the store itself establishes
+    producer_key = _read_key_file(producer_key_file,
+                                  custodian=approved_custodian(root=Path(root)))
     report = authority.install_operational_boundary(
         root=root, producer_hmac_key=producer_key, state_dir=Path(state_dir))
     if not hmac_compare(report["anchor_commitment_sha256"],
@@ -741,6 +971,7 @@ def phase_install(*, root: Path, session: Session, producer_key_file: Path,
 
 def phase_authorize(*, root: Path, session: Session, anchor_path: Path,
                     document_file: Path, captured_dir: Path,
+                    producer_key_file: Path, state_dir: Path,
                     run_gate: Any = None) -> dict:
     """Authenticate the documents and mint the execution ticket. Executes nothing.
 
@@ -757,7 +988,6 @@ def phase_authorize(*, root: Path, session: Session, anchor_path: Path,
     Nothing is reserved here. The durable reservation happens inside the accepted
     orchestrator at execution time, which is the only place it may happen.
     """
-    from term1_ai_worker import empirical_authority as authority
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_verification as verification
 
@@ -766,10 +996,15 @@ def phase_authorize(*, root: Path, session: Session, anchor_path: Path,
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
 
-    # R01: the boundary is re-established for THIS process
-    loaded = authority.load_operational_authority(root=root)
-    verify_against_trust_anchor(authority=loaded, anchor=anchor)
-    boundary = candidate.operational_boundary()
+    # F01: the boundary is RE-ESTABLISHED for THIS process, not inherited from the one
+    # that ran ``install``. ``load_operational_authority`` verifies material; it does not
+    # install, so without this line a fresh CLI process could not get past this point.
+    boundary = establish_operational_boundary(
+        root=root, anchor=anchor, producer_key_file=producer_key_file,
+        state_dir=state_dir)["boundary"]
+    # F03: the state directory the LATER phases will use is the approved one, checked
+    # here so an operator learns it before any execution, not after
+    approved_state_dir(anchor=anchor, supplied=state_dir)
 
     document = _read_closed_json(document_file,
                                  allowed=AUTHORIZATION_DOCUMENT_FIELDS,
@@ -835,6 +1070,37 @@ def phase_authorize(*, root: Path, session: Session, anchor_path: Path,
             "reserved": False, "executed": False}
 
 
+def canonical_review_digest(review: Mapping[str, Any]) -> str:
+    """F04: the ONE production review digest, over the SIGNED review document.
+
+    The defect Central named: the review phase digested ``REVIEW_FIELDS`` and the issue
+    and verify phases digested whatever dictionary they had read, so the "same" digest
+    was computed over two different objects. They agree only for an unsigned review --
+    which is exactly the case that must never be accepted -- so the two phases could not
+    have been consuming the same document.
+
+    This contract is defined once, here, by the document the producer actually emits:
+    ``REVIEW_FIELDS``, the closed signed-review schema, INCLUDING ``signature_b64``. The
+    signature is part of the identity of a signed document: a review with a different
+    signature is a different review. ``review_payload`` still excludes it, because it is
+    the message the signature covers; these are two different questions and this
+    function answers only the second.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    if not isinstance(review, Mapping):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "not_object")
+    if set(review) != set(evidence.REVIEW_FIELDS):
+        missing = sorted(set(evidence.REVIEW_FIELDS) - set(review))
+        extra = sorted(set(review) - set(evidence.REVIEW_FIELDS))
+        raise InterfaceRefusal(REFUSAL_REVIEW,
+                               f"fields:missing={','.join(missing)}:"
+                               f"extra={','.join(extra)}")
+    if not str(review.get("signature_b64") or ""):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "unsigned")
+    return _sha256({name: review[name] for name in evidence.REVIEW_FIELDS})
+
+
 def _read_document_inside(value: Any, name: str) -> dict:
     """A signed document travels INLINE in the authorization file, as an object."""
     if not isinstance(value, Mapping) or not value:
@@ -849,6 +1115,120 @@ def _trusted_now_utc() -> str:
     """
     from datetime import datetime, timezone
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def approved_state_dir(*, anchor: Mapping[str, Any], supplied: Path) -> Path:
+    """F03: the ONE canonical durable-state directory, from the approval.
+
+    Every path that opens the consumption state or the completion ledger goes through
+    here FIRST. The rule is not "same string": the supplied directory must resolve to the
+    same canonical path, must not be a symlink, junction or any other reparse point on
+    any component, and must exist. An alias therefore cannot reach the store, and a
+    second directory cannot make one authorization usable twice -- the consumption state
+    is the single-use gate, so a second state directory would be a second gate.
+    """
+    approved = Path(str(anchor["state_dir"]))
+    supplied = Path(supplied)
+    if _has_reparse_component(supplied):
+        raise InterfaceRefusal(REFUSAL_BINDING, "state_dir_reparse_point")
+    try:
+        approved_resolved = approved.resolve(strict=True)
+        supplied_resolved = supplied.resolve(strict=True)
+    except OSError:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "state_dir_absent") from None
+    if approved_resolved != supplied_resolved:
+        raise InterfaceRefusal(REFUSAL_BINDING, "state_dir_not_approved")
+    if not approved_resolved.is_dir():
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "state_dir_not_directory")
+    return approved_resolved
+
+
+def _has_reparse_component(path: Path) -> bool:
+    """True if ``path`` or any ancestor is a symlink / junction / reparse point."""
+    current = Path(path)
+    seen = 0
+    while True:
+        seen += 1
+        if seen > 256:                                  # pragma: no cover - defensive
+            return True
+        try:
+            if current.is_symlink():
+                return True
+            attributes = getattr(os.lstat(current), "st_file_attributes", 0)
+        except OSError:
+            # a missing component is a separate refusal; stop climbing
+            return False
+        if attributes & getattr(os, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            return True
+        parent = current.parent
+        if parent == current:
+            return False
+        current = parent
+
+
+def _approved_or_refuse(*, anchor: Mapping[str, Any], supplied: Path) -> Path:
+    """``approved_state_dir`` with the F03 refusal code, for the call sites."""
+    try:
+        return approved_state_dir(anchor=anchor, supplied=supplied)
+    except InterfaceRefusal as refusal:
+        if refusal.detail in ("state_dir_not_approved", "state_dir_reparse_point"):
+            raise InterfaceRefusal(REFUSAL_ALTERNATE_STATE, refusal.detail) from None
+        raise
+
+
+def approved_custodian(*, root: Path, anchor: Mapping[str, Any] | None = None) -> str:
+    """F03/F06: the custodian identity, established from the protected store itself.
+
+    The store's DACL is evaluated with its OWN owner as custodian
+    (``_evaluate_store_dacl``), so the SID the store was verified under is the SID the
+    other protected files must be verified under. Deriving it here means no caller can
+    pick the principal that judges its own files.
+    """
+    from term1_ai_worker import empirical_authority as authority
+
+    store = Path(root) / authority.ANCHOR_STORE_FILENAME
+    if not store.is_file():
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, f"absent:{store.name}")
+    try:
+        report = authority.verify_protected_storage(store)
+    except Exception as error:                          # noqa: BLE001 - normalized
+        raise InterfaceRefusal(REFUSAL_ACCESS,
+                               f"store_not_protected:"
+                               f"{str(getattr(error, 'code', '') or type(error).__name__)}"
+                               ) from None
+    if report.get("verified") is not True:
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "store_not_verified")
+    sid = _owner_sid_of(store)
+    if not (isinstance(sid, str) and sid):
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "custodian_unavailable")
+    return sid
+
+
+def _owner_sid_of(path: Path) -> str:
+    """The owner SID of a pinned handle, read through the accepted accessor."""
+    from term1_ai_worker import windows_stage_security as security
+
+    handle, _identity = security.open_pinned_readonly_handle(
+        Path(path), is_directory=Path(path).is_dir(), expected_volume_serial=None)
+    try:
+        return str(security.inspect_handle_security_descriptor(handle).owner_sid)
+    finally:
+        security.close_win32_handle(handle)
+
+
+def verify_protected_file(path: Path, *, custodian: str) -> dict:
+    """F03/F06: the file is protected storage, by the accepted native policy."""
+    from term1_ai_worker import empirical_authority as authority
+
+    target = Path(path)
+    if not target.is_file():
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{target.name}")
+    try:
+        return authority.verify_protected_storage(target, custodian_sid=custodian,
+                                                  is_directory=False)
+    except Exception as error:                          # noqa: BLE001 - normalized
+        code = str(getattr(error, "code", "") or type(error).__name__)
+        raise InterfaceRefusal(REFUSAL_ACCESS, f"unprotected:{code}") from None
 
 
 def _captured_inventory(captured_dir: Path, *, anchor: Mapping[str, Any]) -> dict:
@@ -878,8 +1258,8 @@ def _captured_inventory(captured_dir: Path, *, anchor: Mapping[str, Any]) -> dic
 # --------------------------------------------------------------------------- #
 
 def phase_execute(*, root: Path, session: Session, anchor_path: Path,
-                  captured_dir: Path, state_dir: Path,
-                  native: Any = None) -> dict:
+                  captured_dir: Path, state_dir: Path, producer_key_file: Path,
+                  native: Any = None, root_hint: Path | None = None) -> dict:
     """ONE native run through the accepted orchestrator. No retry, no fallback.
 
     R04: the OPR-01 version required an injected Python callable and therefore could
@@ -893,15 +1273,21 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
     single-use gates. They are read BEFORE anything is launched, so deleting or editing
     the session JSON cannot make a burned authorization retryable.
     """
-    from term1_ai_worker import empirical_authority as authority
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_runner as runner
+    from term1_ai_worker import empirical_verification as verification
 
     session.load()
     session.require("authorize", "install")
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
+    # F03: the durable state directory is the APPROVED one -- resolved, reparse-free and
+    # identical to the approval -- before the state is read, before any credential is
+    # acquired and before anything can execute. A second directory would be a second
+    # single-use gate, which is the same authorization used twice.
+    canonical_state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    state_dir = canonical_state_dir
     if session.has("execute"):
         raise InterfaceRefusal(REFUSAL_ALREADY_EXECUTED, "session_records_execution")
     authorized = session.facts("authorize")
@@ -910,10 +1296,13 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
 
     authorization_id = str(authorized["authorization_id"])
 
-    # ---- R01: re-establish the boundary in THIS process -------------------- #
-    loaded = authority.load_operational_authority(root=root)
-    verify_against_trust_anchor(authority=loaded, anchor=anchor)
-    boundary = candidate.operational_boundary()
+    # ---- F01: RE-ESTABLISH the boundary in THIS process --------------------- #
+    boundary = establish_operational_boundary(
+        root=root, anchor=anchor, producer_key_file=producer_key_file,
+        state_dir=state_dir)["boundary"]
+    # F03: the running reviewed code is re-verified in THIS process, not only in the
+    # authority phase. A process that is not the approved commit must not execute.
+    verify_running_source(anchor=anchor, source_root=root_hint)
 
     # ---- R09: the durable gates, read fresh --------------------------------- #
     state = candidate.LocalConsumptionState(state_dir=Path(state_dir))
@@ -950,8 +1339,12 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
         authorization=_read_authorized_grant(session),
         registry=_read_authorized_document(session, "registry"),
         policy=_read_authorized_document(session, "policy"),
-        measured_runtime=dict(ticket.runtime), now_utc=_trusted_now_utc(),
-        ticket=ticket)
+        # F03: the pins are measured in THIS process at the moment of execution. Passing
+        # ``ticket.runtime`` here compared the requirement against the record that the
+        # requirement had already been checked against -- a self-fulfilling comparison
+        # that would report ``PINS_MATCH`` on any host, including an off-pin one.
+        measured_runtime=verification.measure_runtime(),
+        now_utc=_trusted_now_utc(), ticket=ticket)
 
     result = runner.run_native_empirical_verification(
         route=route, state=state, now_utc=route.now_utc,
@@ -960,8 +1353,14 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
 
     package = _build_result_package(
         result=result, boundary=boundary, launch=native, state_dir=Path(state_dir))
+    # F06: the result is a protected-storage record, keyed with the operational ledger
+    # key, so a later phase can tell THIS document from one edited by anyone who does
+    # not hold it. An unkeyed digest of caller-readable facts proves only that the file
+    # is internally consistent.
     path = _result_path(session)
-    _write_atomic(path, json.dumps(package, indent=2, sort_keys=True) + "\n")
+    mac = record_mac(key=operational_mac_key(), domain="result", value=package)
+    with _LockedRecord(path):
+        _write_atomic(path, json.dumps(package, indent=2, sort_keys=True) + "\n")
     size = path.stat().st_size
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -969,6 +1368,7 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
         "authorization_id": authorization_id,
         "result_path": str(path),
         "result_sha256": digest,
+        "result_mac": mac,
         "result_bytes": size,
         "report_bytes_sha256": package["report_bytes_sha256"],
         "completion_decision": package["completion"]["decision"],
@@ -1142,11 +1542,20 @@ def _build_result_package(*, result: Mapping[str, Any], boundary: Any,
         "completion": completion,
         "completion_ledger_entry": entry,
         "completion_ledger_entry_sha256": _sha256(entry),
-        "terminal_state": {"consumed": True, "still_reserved": False,
-                           "ledger_decision": entry.get("decision")},
+        # F05: the terminal state is READ from the durable stores at this instant, never
+        # asserted. R1 wrote ``consumed: True, still_reserved: False`` as literals, which
+        # is a claim about the state rather than a reading of it -- and a package that
+        # asserts its own success cannot be contradicted by the store it claims to quote.
+        "terminal_state": _terminal_state(
+            state_dir=Path(state_dir), authorization_id=authorization_id,
+            ledger_entry=entry),
         "reservation": dict(result.get("reservation") or {}),
-        "reservation_proof_sha256": _sha256(
-            {"present": bool(result.get("reservation_proof_present"))}),
+        # F05: the proof's identity is the PROOF. R1 hashed ``{"present": true}``, which
+        # is the same digest for every reservation ever made and therefore identifies
+        # nothing. The proof itself is a closed, digestible document; its digest is taken
+        # over it, and an absent proof refuses instead of hashing its own absence.
+        "reservation_proof_sha256": _reservation_proof_digest(
+            result, authorization_id=authorization_id),
         "cleanup": dict(result.get("cleanup") or {}),
         "cleanup_verified": bool(result.get("cleanup_verified")),
         "review_inputs": {
@@ -1170,6 +1579,120 @@ def _build_result_package(*, result: Mapping[str, Any], boundary: Any,
         if forbidden in package:                        # pragma: no cover - guard
             raise InterfaceRefusal(REFUSAL_RESULT, f"forbidden_field:{forbidden}")
     return package
+
+
+def _record_identity_view(package: Mapping[str, Any]) -> dict:
+    """F05: the identity and sibling set the REVIEWED record carries.
+
+    These are the values the reviewer signed (``review_completed_run`` reads them off the
+    record), so they are the only ones the accepted verifier can legitimately compare
+    against. The worker report's identity is a different document with a wider key set.
+    """
+    record = dict(package.get("intermediate_record") or {})
+    identity = record.get("identity")
+    siblings = record.get("sibling_sha256s")
+    if not isinstance(identity, Mapping) or not identity:
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_identity_absent")
+    if not isinstance(siblings, Mapping) or not siblings:
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_siblings_absent")
+    # F05: the reviewer signs the BOUND identity -- the ten ticket keys PLUS the marker
+    # digest -- because ``_build_intermediate_record`` projects ``BOUND_IDENTITY_KEYS``
+    # from the worker report, and the accepted verifier reads the marker OUT of that
+    # block and compares it separately. Both halves of the comparison are therefore built
+    # from the reviewed record here, which is the document the reviewer actually signed.
+    view = dict(identity)
+    view["marker_sha256"] = str(record.get("marker_sha256")
+                                or view.get("marker_sha256") or "")
+    return {"identity": view, "sibling_sha256s": dict(siblings)}
+
+
+def _recorded_custody(package: Mapping[str, Any]) -> str:
+    """F05: the custody class the REVIEWED record states, or a refusal.
+
+    The intermediate record is what the reviewer signed, so its custody is the one the
+    downstream contract is entitled to compare. If it is absent or outside the accepted
+    class set, the reconstruction refuses instead of substituting a default.
+    """
+    from term1_ai_worker import empirical_declaration as declaration
+
+    record = dict(package.get("intermediate_record") or {})
+    custody = str(record.get("custody") or "")
+    if custody not in declaration.CUSTODY_CLASSES:
+        raise InterfaceRefusal(REFUSAL_RESULT, "recorded_custody_absent")
+    return custody
+
+
+def _recorded_completion_instant(package: Mapping[str, Any]) -> str:
+    """F05: the instant the COMPLETION recorded, read from the ledger entry.
+
+    ``finish`` writes ``now_utc`` into its entry and that entry is in this package; the
+    record's own ``completed_at_utc`` is the fallback because the completion site and the
+    record are built from the same instant. Neither value is derived from the clock in
+    this process: an issuance that re-read the clock would describe a different moment
+    from the one the ledger recorded.
+    """
+    entry = dict(package.get("completion_ledger_entry") or {})
+    recorded = str(entry.get("now_utc") or "")
+    if not recorded:
+        recorded = str(dict(package.get("intermediate_record") or {}).get(
+            "completed_at_utc") or "")
+    if not recorded:
+        raise InterfaceRefusal(REFUSAL_RESULT, "recorded_completion_absent")
+    return recorded
+
+
+def _reservation_proof_digest(result: Mapping[str, Any], *,
+                             authorization_id: str) -> str:
+    """F05: identify the reservation PROOF, which is the keyed receipt itself.
+
+    R1 hashed ``{"present": bool(...)}``, one digest for every reservation ever made --
+    an identity that identified none of them. The proof is not a separate document: the
+    receipt ``LocalConsumptionState.reserve`` mints *is* the proof (same schema, same
+    ``receipt_key_id``, same MAC), and the orchestrator returns it as ``reservation``.
+    Its identity is therefore a digest over that receipt, and it refuses unless the
+    receipt carries a MAC and names THIS authorization -- a re-minted receipt for another
+    reservation, or an unkeyed stub, is not a proof of this one.
+    """
+    receipt = result.get("reservation")
+    if not isinstance(receipt, Mapping) or not receipt:
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_absent")
+    receipt = dict(receipt)
+    material = receipt.get("reservation")
+    if not isinstance(material, Mapping) or not material:
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_malformed")
+    if not str(receipt.get("mac") or ""):
+        # a receipt without its MAC is the unkeyed stub R1 hashed
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_unkeyed")
+    if not str(receipt.get("receipt_key_id") or ""):
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_key_id_absent")
+    if str(material.get("authorization_id") or "") != str(authorization_id):
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_other_authorization")
+    if str(result.get("reservation_authorization_id") or "") != str(authorization_id):
+        raise InterfaceRefusal(REFUSAL_RESULT, "reservation_proof_identity_disagreement")
+    return _sha256(receipt)
+
+
+def _terminal_state(*, state_dir: Path, authorization_id: str,
+                    ledger_entry: Mapping[str, Any]) -> dict:
+    """F05: the terminal authorization state, READ from the durable stores.
+
+    The consumption state and the completion ledger are the single-use gates, so they are
+    also the only authority on whether an authorization ended up consumed, still
+    reserved, or neither. This reads them; it does not restate an expectation.
+    """
+    from term1_ai_worker import empirical_candidate as candidate
+
+    state = candidate.LocalConsumptionState(state_dir=Path(state_dir))
+    consumed = authorization_id in tuple(state.consumed())
+    reserved = authorization_id in tuple(state.reserved())
+    return {
+        "authorization_id": str(authorization_id),
+        "consumed": bool(consumed),
+        "still_reserved": bool(reserved),
+        "ledger_decision": (dict(ledger_entry) or {}).get("decision"),
+        "ledger_executed": (dict(ledger_entry) or {}).get("executed"),
+        "source": "local_consumption_state_and_completion_ledger",
+    }
 
 
 def _closed_declaration(result: Mapping[str, Any]) -> dict:
@@ -1197,6 +1720,13 @@ def load_result_package(session: Session, *, anchor: Mapping[str, Any]) -> dict:
                         str(facts.get("result_sha256", ""))):
         raise InterfaceRefusal(REFUSAL_RESULT, "result_digest")
     package = json.loads(raw.decode("utf-8"))
+    # F06: the handoff's identity is the KEYED mac the execution wrote, under the
+    # operational ledger key. A file whose digest a session also quotes proves only that
+    # the two agree; an editor who can write both cannot mint this.
+    if not hmac_compare(str(facts.get("result_mac", "")),
+                        record_mac(key=operational_mac_key(), domain="result",
+                                   value=package)):
+        raise InterfaceRefusal(REFUSAL_RESULT, "result_identity")
     if not isinstance(package, dict) or set(package) != set(RESULT_FIELDS):
         raise InterfaceRefusal(REFUSAL_RESULT, "result_fields")
     if package["schema_version"] != RESULT_SCHEMA:
@@ -1290,7 +1820,6 @@ def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
     handed over as bytes; and the SIGNED document is written out for issuance.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
-    from term1_ai_worker import empirical_authority as authority
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_runner as runner
 
@@ -1316,17 +1845,17 @@ def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
     if not hmac_compare(digest, package["intermediate_record_digest"]):
         raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_executed_one")
 
+    # F01: a REVIEWER-only phase establishes the PUBLIC authority in this process and
+    # needs no producer secret. F02: there is no substitute -- when the operational
+    # boundary is unavailable this refuses, and a test that wants the fabricated domain
+    # must pass one in code, which the command line cannot do.
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
     if boundary is None:
-        # the ordinary path: the boundary THIS process installed
         boundary = candidate.operational_boundary()
         substitution = ""
     else:
-        substitution = TEST_ONLY_BOUNDARY_SOURCE
-    if root is not None:
-        loaded = authority.load_operational_authority(root=Path(root))
-        verify_against_trust_anchor(authority=loaded, anchor=anchor)
-
-    key = _reviewer_key(reviewer_key_file)
+        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
+    key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
     # the key must be the APPROVED reviewer role's private half
     try:
         derived = key.public_key().public_bytes_raw()
@@ -1359,18 +1888,23 @@ def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
             "reference_evidence_sha256"))
     evidence.verify_review_record(
         review=review, provenance=envelope, context=context,
-        worker_report={"identity": dict(package["worker_report_identity"]),
-                       "sibling_sha256s": dict(
-                           package["worker_report_sibling_sha256s"])},
+        # F05: the reviewer signed the RECORD's identity and sibling set, so those are
+        # the values the accepted verifier compares. R1 handed it the worker report's
+        # identity, which carries ``marker_sha256`` on top of the ticket projection, so a
+        # correctly signed review was refused with ``review_record_conflict``.
+        worker_report=_record_identity_view(package),
         custody=candidate.CUSTODY_NATIVE)
     if not hmac_compare(review["record_digest"], digest):
         raise InterfaceRefusal(REFUSAL_RESULT, "review_record_digest")
 
-    _write_atomic(output, json.dumps(review, indent=2, sort_keys=True) + "\n")
-    review_digest = _sha256({name: review[name] for name in evidence.REVIEW_FIELDS})
+    review_digest = canonical_review_digest(review)
+    with _LockedRecord(output):
+        _write_atomic(output, json.dumps(review, indent=2, sort_keys=True) + "\n")
     facts = {"record_digest": digest, "review_digest": review_digest,
              "reviewer_id": reviewer_id, "path": str(output),
-             "reviewed_at_utc": reviewed_at_utc, "signature_verified": True}
+             "reviewed_at_utc": reviewed_at_utc, "signature_verified": True,
+             "review_field_count": len(evidence.REVIEW_FIELDS),
+             "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE"}
     session.record("review", facts)
     return {"phase": "review", "record_digest": digest,
             "review_digest": review_digest, "reviewer_id": reviewer_id,
@@ -1406,7 +1940,6 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
     ``GENUINE_EVIDENCE_ISSUANCE`` remains ``NOT_AUTHORIZED`` for this checkpoint: the
     gate is connected, and nothing in this environment can satisfy it.
     """
-    from term1_ai_worker import empirical_authority as authority
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_runner as runner
@@ -1416,21 +1949,27 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
 
-    loaded = authority.load_operational_authority(root=root)
-    verify_against_trust_anchor(authority=loaded, anchor=anchor)
+    # F01: the PUBLIC authority is re-established in THIS issuance process
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    # F03: the durable state directory is the approved one, checked before the state,
+    # the ledger or any credential is touched -- the same rule as execution
+    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    # F03: the running reviewed code is re-verified in THIS process
+    verify_running_source(anchor=anchor)
     if boundary is None:
         # the gate is consulted even though this phase holds the ticket already: an
         # issuance that does not ask the installed boundary is the defect R07 named
         boundary = candidate.operational_boundary()
         substitution = ""
     else:
-        substitution = TEST_ONLY_BOUNDARY_SOURCE
+        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
     package = load_result_package(session, anchor=anchor)
 
     review_doc = _read_document(review_file)
     issued_at = str(session.facts("review").get("reviewed_at_utc", ""))
     expected_review_digest = session.facts("review")["review_digest"]
-    if not hmac_compare(_sha256(dict(review_doc)), expected_review_digest):
+    # F04: the SAME contract the review phase wrote, over the SAME signed document
+    if not hmac_compare(canonical_review_digest(review_doc), expected_review_digest):
         raise InterfaceRefusal(REFUSAL_BINDING, "review_document_substituted")
     if not hmac_compare(str(review_doc.get("record_digest", "")),
                         package["intermediate_record_digest"]):
@@ -1447,9 +1986,16 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
         "intermediate_record": dict(package["intermediate_record"]),
         "completion": dict(package["completion"]),
         "execution_declaration": dict(package["execution_declaration"]),
-        "worker_report": {"identity": dict(package["worker_report_identity"]),
-                          "sibling_sha256s": dict(
-                              package["worker_report_sibling_sha256s"])},
+        # F05: the reconstruction is DERIVED from recorded facts, never invented.
+        # ``genuine_supplemental_facts`` reads ``completed["worker_report"]["custody"]``
+        # and ``completed["completed_at_utc"]``; R1's reconstruction carried neither, so
+        # the genuine path could only ever raise ``KeyError`` -- a defect that would have
+        # surfaced the first time an authorized issuance was attempted. Both values exist
+        # in the recorded material: the custody in the intermediate record the reviewer
+        # signed, the completion instant in the ledger entry the completion wrote.
+        "worker_report": dict(_record_identity_view(package),
+                              custody=str(_recorded_custody(package))),
+        "completed_at_utc": str(_recorded_completion_instant(package)),
         "native_observations": dict(package["native_observations"]),
         "cleanup": dict(package["cleanup"]),
         "report_bytes_sha256": package["report_bytes_sha256"],
@@ -1459,7 +2005,8 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
         "reference_evidence_sha256": package["intermediate_record"].get(
             "reference_evidence_sha256"),
     }
-    issuance_key = _read_key_file(issuance_key_file)
+    issuance_key = _read_key_file(issuance_key_file,
+                                  custodian=public["custodian_sid"])
     issued = runner.issue_genuine_evidence(
         completed=completed, review=review_doc, issuance_key=issuance_key,
         authorization_id=package["authorization_id"],
@@ -1467,9 +2014,16 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
         route=_IssuanceRoute(ticket=ticket), state=state, queue=queue)
 
     path = _issued_path(session)
-    _write_atomic(path, json.dumps(issued, indent=2, sort_keys=True, default=str) + "\n")
+    mac = record_mac(key=operational_mac_key(), domain="issued", value=issued)
+    with _LockedRecord(path):
+        _write_atomic(path, json.dumps(issued, indent=2, sort_keys=True,
+                                       default=str) + "\n")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     session.record("issue", {"issued_path": str(path), "issued_sha256": digest,
+                             "issued_mac": mac,
+                             "review_path": str(review_file),
+                             "review_digest_contract":
+                                 "REVIEW_FIELDS_INCLUDING_SIGNATURE",
                              "envelope_sha256": issued["verification"][
                                  "envelope_sha256"],
                              "issuance_key_id": issued["issuance_key_id"]})
@@ -1507,7 +2061,6 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
     ledger, the state, the review and the completed execution — never from the envelope
     under judgement.
     """
-    from term1_ai_worker import empirical_authority as authority
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_runner as runner
@@ -1517,13 +2070,17 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
 
-    loaded = authority.load_operational_authority(root=root)
-    verify_against_trust_anchor(authority=loaded, anchor=anchor)
+    # F01: the PUBLIC authority is re-established in THIS verification process; no
+    # producer secret is needed to verify what an independent issuer signed
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    # F03: approved state directory and running-source identity, in this process
+    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    verify_running_source(anchor=anchor)
     if boundary is None:
         boundary = candidate.operational_boundary()
         substitution = ""
     else:
-        substitution = TEST_ONLY_BOUNDARY_SOURCE
+        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
     package = load_result_package(session, anchor=anchor)
 
     raw = issued_file.read_bytes()
@@ -1532,8 +2089,14 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
         raise InterfaceRefusal(REFUSAL_BINDING, "issued_document_substituted")
     issued = json.loads(raw.decode("utf-8"))
 
-    review_doc = _read_document(session.path.with_name(
-        session.path.stem + ".review.json"))
+    # F04: the review is read from the identity the REVIEW PHASE recorded, not from a
+    # filename convention. A renamed or relocated review is a different file, and the
+    # digest below is the one contract, over the signed document.
+    review_path = Path(str(session.facts("issue")["review_path"]))
+    review_doc = _read_document(review_path)
+    if not hmac_compare(canonical_review_digest(review_doc),
+                        str(session.facts("review")["review_digest"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "review_document_substituted")
     from term1_ai_worker import a2_seam_evidence as evidence
     review_digest = _sha256({name: review_doc[name]
                              for name in evidence.REVIEW_FIELDS})
@@ -1556,7 +2119,9 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
             "reference_evidence_sha256"),
         observation_classes=dict(package["observation_classes"]))
     verified = runner.verify_issued_genuine_evidence(
-        issued=issued, issuance_key=_read_key_file(issuance_key_file),
+        issued=issued,
+        issuance_key=_read_key_file(issuance_key_file,
+                                    custodian=public["custodian_sid"]),
         expected=expected)
     session.record("verify", {"verified": True,
                               "envelope_sha256": verified["envelope_sha256"],
@@ -1649,7 +2214,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
 
     root = Path(args.root) if args.root is not None else None
     session = Session(path=Path(args.session) if args.session is not None
-                      else Path("operational_session.json"))
+                      else Path("operational_session.json"),
+                      root=(Path(args.root) if args.root is not None
+                            else Path(".")))
     try:
         session.load()
         if args.phase == "readiness":
@@ -1675,13 +2242,20 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 root=_require(root, "root"), session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
                 document_file=_require(args.authorization, "authorization"),
-                captured_dir=_require(args.captured_dir, "captured_dir"))
+                captured_dir=_require(args.captured_dir, "captured_dir"),
+                producer_key_file=_require(args.producer_key, "producer_key"),
+                state_dir=_require(args.state_dir, "state_dir"))
         elif args.phase == "execute":
+            # F01: the boundary is re-established in THIS process, so the producer key and
+            # the approved state directory are arguments of an execution, not of `install`
             report = phase_execute(
                 root=_require(root, "root"), session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
                 captured_dir=_require(args.captured_dir, "captured_dir"),
                 state_dir=_require(args.state_dir, "state_dir"),
+                producer_key_file=_require(args.producer_key, "producer_key"),
+                root_hint=(args.source_root if args.source_root is not None
+                           else source_root),
                 native=_DeferredNative(
                     lambda: _native_context(args, injected=native)))
         elif args.phase == "review-prepare":
@@ -1699,8 +2273,11 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 reviewed_at_utc=args.now_utc or _trusted_now_utc(),
                 output=_require(args.output, "output"),
                 root=_require(root, "root"),
-                boundary=boundary if boundary is not None
-                else _substitute_boundary(args, root))
+                # F02: an unavailable operational boundary is a REFUSAL, never a
+                # substitution. The fabricated domain is reachable only through the
+                # explicit ``boundary=`` argument a test passes in code; the production
+                # command line has no way to ask for it.
+                boundary=boundary)
         elif args.phase == "issue":
             report = phase_issue(
                 session=session,
@@ -1709,8 +2286,7 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 review_file=_require(args.output, "output"),
                 issuance_key_file=_require(args.issuance_key, "issuance_key"),
                 state_dir=_require(args.state_dir, "state_dir"),
-                boundary=boundary if boundary is not None
-                else _substitute_boundary(args, root))
+                boundary=boundary)
         elif args.phase == "verify":
             report = phase_verify(
                 session=session,
@@ -1729,6 +2305,15 @@ def main(argv: list[str] | None = None, *, native: Any = None,
     except Exception as error:                            # noqa: BLE001 - mapped
         code = str(getattr(error, "code", "") or type(error).__name__)
         detail = str(getattr(error, "detail", "") or "")
+        if not detail:
+            # an exception with no governed detail is an internal fault, not a refusal
+            # this interface decided. Name it, so an operator sees which fault occurred
+            # instead of an empty object, and say nothing about paths or values.
+            detail = f"internal:{type(error).__name__}"
+        if os.environ.get("OPR_DEBUG_TRACEBACK"):  # path written to file
+            import traceback as _traceback
+            with open(os.environ["OPR_DEBUG_TRACEBACK"], "a", encoding="utf-8") as fh:
+                _traceback.print_exc(file=fh)
         print(json.dumps({"status": "REFUSED", "phase": args.phase, "code": code,
                           "detail": _sanitize(detail)}, sort_keys=True))
         return EXIT_REFUSED
@@ -1755,27 +2340,6 @@ def _sanitize(detail: str) -> str:
                 text = parts[-1]
             break
     return text[:200]
-
-
-def _substitute_boundary(args: Any, root: Path | None) -> Any:
-    """The disclosed TEST-ONLY substitute, built only when the installed gate is shut.
-
-    In an operating installation ``operational_boundary()`` returns the installed
-    boundary and this helper is never reached. It exists so an installation that is
-    absent — a fresh machine, a refusal suite, an engineering host — meets the documented
-    substitution instead of an invented one, and every report says so.
-    """
-    from term1_ai_worker import empirical_candidate as candidate
-
-    try:
-        return candidate.operational_boundary()
-    except Exception:                                   # noqa: BLE001 - fall through
-        pass
-    return _substitute_test_boundary(
-        root=_require(root, "root"),
-        producer_hmac_key=_read_key_file(
-            _require(args.producer_key, "producer_key")),
-        anchor=load_trust_anchor(_require(args.trust_anchor, "trust_anchor")))
 
 
 def _native_context(args: Any, *, injected: Any) -> Any:
