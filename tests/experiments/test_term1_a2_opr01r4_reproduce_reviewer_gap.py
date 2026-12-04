@@ -145,13 +145,22 @@ def test_r4_f01_the_reviewer_path_has_no_session_and_no_producer_key():
     contract positively — the set of parameters the reviewer phase accepts is exactly the
     public one — so re-introducing a session, a state directory or a producer key fails
     here with a message that says which one came back.
+
+    R6/F04 adds ONE parameter, and it is added here deliberately rather than by widening
+    the guard: ``public_authority_copy`` is the ROLE-LOCAL path to approved public
+    authority. It is a public document path — no secret, no session, no state — and it is
+    what lets the reviewer stop reading the custodian's directory at all. The exclusion
+    list below is the part that must not grow.
     """
     import inspect
 
     parameters = set(inspect.signature(interface.phase_review).parameters)
     assert parameters == {"root", "anchor_path", "package_file", "expectation_file",
                           "reviewer_key_file", "reviewer_id", "reviewed_at_utc",
-                          "output", "source_root"}, parameters
+                          "output", "source_root",
+                          # R6/F04: a PUBLIC document path, never a secret. It replaces
+                          # -- rather than joins -- a custodian-side input.
+                          "public_authority_copy"}, parameters
     assert not parameters & {"session", "state_dir", "producer_key_file",
                              "producer_key"}, parameters
 
