@@ -170,7 +170,10 @@ def test_r3_f02_the_reviewer_never_receives_the_producer_key(workspace):
     assert not any("producer" in name for name in parameters), parameters
     dispatcher = Path(interface.__file__).read_text()
     block = dispatcher[dispatcher.index('elif args.phase == "review":'):]
-    block = block[:block.index('elif args.phase == "issue":')]
+    # R4/F03: the reviewer branch ends at the NEXT branch (``review-accept``, which is
+    # the custodian's again) -- not at ``issue``, or the custodian's producer argument
+    # would be read as the reviewer's
+    block = block[:block.index('elif args.phase == "review-accept":')]
     # R4/F03: the reviewer's dispatcher branch names no producer argument at all -- it
     # takes the package, the expectation and the reviewer's own key, nothing else
     assert "producer_key" not in block
@@ -528,11 +531,17 @@ def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectatio
     prepared, session = _review_ready(workspace, with_session=True)
     review_file = workspace.tmp / "review.json"
     interface.phase_review(
-        session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-        request_file=Path(prepared["request_path"]),
-        verification_file=Path(prepared["verification_path"]),
+        anchor_path=workspace.anchor_path, root=workspace.root,
+        package_file=Path(prepared["package_path"]),
+        expectation_file=Path(prepared["expectation_path"]),
         reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
         reviewed_at_utc=NOW, output=review_file, source_root=REPO)
+    # R4/F03: the custodian's acceptance is what makes the review issuable
+    interface.phase_review_accept(
+        root=workspace.root, session=session, anchor_path=workspace.anchor_path,
+        producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
+        review_file=review_file, package_file=Path(prepared["package_path"]),
+        expectation_file=Path(prepared["expectation_path"]), source_root=REPO)
 
     # the issuance inputs are reconstructed from the handoff, not passed in
     reopened = interface.Session(path=workspace.session, root=workspace.root)

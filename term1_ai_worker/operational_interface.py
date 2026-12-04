@@ -2335,7 +2335,7 @@ def phase_review_accept(*, root: Path, session: Session, anchor_path: Path,
         "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
         "producer_secret_held": False})
     return {"phase": "review-accept", "record_digest": digest,
-            "review_digest": review_digest,
+            "review_digest": review_digest, "review_accepted": True,
             "signature_verified": True, "accepted_by": "CUSTODIAN",
             "verification_key": "APPROVED_REVIEW_PUBLIC_KEY",
             "path": str(review_file), "issues_evidence": False}
