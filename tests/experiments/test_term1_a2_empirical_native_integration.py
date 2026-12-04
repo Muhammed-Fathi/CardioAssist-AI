@@ -450,6 +450,9 @@ def _anchor_store():
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
         "commit": "a" * 40, "tree": "b" * 40,
         "artifact_identity": _identity(),
+        "custodian_sid": "S-1-5-21-1111111111-1111111111-1111111111-1001",
+        "reviewer_sid": "S-1-5-21-2222222222-2222222222-2222222222-1002",
+        "issuer_sid": "S-1-5-21-3333333333-3333333333-3333333333-1003",
         "execution_authorization_public": (b"E" * 32).hex(),
         "evidence_issuance_public": (b"I" * 32).hex(),
         "review_public": (b"R" * 32).hex(),
@@ -468,6 +471,12 @@ def _transport_from_store(store):
         "owner_id": store["owner_id"], "reviewer_id": store["reviewer_id"],
         "commit": store["commit"], "tree": store["tree"],
         "target_identity": dict(store["artifact_identity"]),
+        # R6/F02: the approved role identities are part of the store, so they are part of
+        # what the worker reconstructs. Omitting them here would make this projector
+        # describe a different document than the commitment covers.
+        "custodian_sid": store["custodian_sid"],
+        "reviewer_sid": store["reviewer_sid"],
+        "issuer_sid": store["issuer_sid"],
     }
     for name, _role in authority_module.OPERATIONAL_PUBLIC_KEYS:
         transport[name] = bytes.fromhex(store[name])
@@ -585,6 +594,9 @@ def test_f03_a_fabricated_commitment_file_cannot_be_loaded_operationally(tmp_pat
         "owner_id": "o", "reviewer_id": "r",
         "commit": "a" * 40, "tree": "b" * 40,
         "artifact_identity": _identity(),
+        "custodian_sid": "S-1-5-21-1111111111-1111111111-1111111111-1001",
+        "reviewer_sid": "S-1-5-21-2222222222-2222222222-2222222222-1002",
+        "issuer_sid": "S-1-5-21-3333333333-3333333333-3333333333-1003",
         "execution_authorization_public": (b"e" * 32).hex(),
         "evidence_issuance_public": (b"i" * 32).hex(),
         "review_public": (b"r" * 32).hex(),

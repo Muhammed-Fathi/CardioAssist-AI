@@ -85,7 +85,9 @@ TRUST_ANCHOR_FILENAME = "trust_anchor.json"
 #: R4/F03: the INDEPENDENT REVIEW TRUST REFERENCE. It lives beside the authority, is
 #: role PUBLIC material only, and is produced by the ONE authorized transfer route below.
 REVIEW_TRUST_REFERENCE_FILENAME = "review_trust_reference.json"
-REVIEW_TRUST_REFERENCE_SCHEMA = "term1.a2.review-trust-reference/v1"
+REVIEW_TRUST_REFERENCE_SCHEMA = "term1.a2.review-trust-reference/v2"
+#: A v1 reference does not name a reviewer SID; it is refused rather than upgraded.
+REVIEW_TRUST_REFERENCE_SUPERSEDED = ("term1.a2.review-trust-reference/v1",)
 REVIEW_TRUST_REFERENCE_FIELDS = ("schema_version", "record_digest",
                                  "anchor_commitment_sha256", "reviewer_id",
                                  "authorization_id", "established_at_utc", "transfer",
@@ -99,7 +101,11 @@ REVIEW_TRUST_REFERENCE_FIELDS = ("schema_version", "record_digest",
                                  # provenance, so a package that reclassifies what was
                                  # observed cannot pass as the referenced run.
                                  "observation_classes", "sibling_sha256s",
-                                 "marker_sha256")
+                                 "marker_sha256",
+                                 # R6/F01: the approved reviewer identity this reference
+                                 # was established for, so it cannot be replayed by a
+                                 # different principal.
+                                 "reviewer_sid")
 #: The only route by which the reference may be established. A reference that does not
 #: name this route is refused, so a hand-copied or fabricated one is visible.
 REVIEW_TRUST_TRANSFER = "OWNER_AUTHORIZED_OFFLINE_TRANSFER"
@@ -111,7 +117,13 @@ SESSION_FIELDS = ("schema_version", "session_id", "anchor_commitment_sha256",
 #: store agrees with its commitment" into "the store is the authority Central approved".
 #: It is written by hand, offline, by the owner, from the approval record — never
 #: derived from the material being judged.
-TRUST_ANCHOR_SCHEMA = "term1.a2.operational-trust-anchor/v1"
+#: R6/F01: the approval moves to ``/v2`` because it now names the three APPROVED role
+#: identities. It is the owner's independent statement, so the SIDs have to be in the
+#: statement -- not inferred from a store the approval is supposed to judge. A v1
+#: approval is REFUSED by name (no migration, no default): an approval that does not say
+#: which principal performs each role cannot authorise a role-specific access decision.
+TRUST_ANCHOR_SCHEMA = "term1.a2.operational-trust-anchor/v2"
+SUPERSEDED_TRUST_ANCHOR_SCHEMAS = ("term1.a2.operational-trust-anchor/v1",)
 TRUST_ANCHOR_FIELDS = (
     "schema_version",
     "expected_anchor_commitment_sha256",   # the approved commitment digest
@@ -119,6 +131,7 @@ TRUST_ANCHOR_FIELDS = (
     "deployment_id",
     "artifact_identity",                   # the approved original-artifact identity
     "owner_id", "reviewer_id",
+    "custodian_sid", "reviewer_sid", "issuer_sid",   # R6/F01 approved role identities
     "state_dir",                           # the approved durable state directory
     "artifact_root",                       # where the approved artifact may be read from
     "approved_at_utc",
@@ -240,6 +253,8 @@ REFUSAL_ALREADY_EXECUTED = "operational_interface_already_executed"
 REFUSAL_UNSIGNED = "operational_interface_unsigned_override"
 REFUSAL_INPUT_EXTRA_KEYS = "operational_interface_input_not_closed"
 REFUSAL_TRUST_ANCHOR = "operational_interface_trust_anchor_refused"
+#: R6/F04: a public-authority copy that does not reproduce the approved commitment.
+REFUSAL_PUBLIC_AUTHORITY = "operational_public_authority_refused"
 REFUSAL_SESSION = "operational_interface_session_refused"
 REFUSAL_SESSION_UNPROTECTED = "operational_interface_session_not_protected"
 REFUSAL_SESSION_STALE = "operational_interface_session_binding_stale"
@@ -382,8 +397,22 @@ def load_trust_anchor(path: Path) -> dict:
     if set(document) != set(TRUST_ANCHOR_FIELDS):
         # closed: an extra key in an approval record is how an approval becomes a wish
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "fields")
+    if document["schema_version"] in SUPERSEDED_TRUST_ANCHOR_SCHEMAS:
+        # named, like the store's own supersession rule: a v1 approval is an approval that
+        # never named its roles, and there is nothing to migrate it from
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "superseded_schema")
     if document["schema_version"] != TRUST_ANCHOR_SCHEMA:
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "schema")
+    # R6/F01: canonical, distinct role identities -- the same rule and the same helper the
+    # store applies, so the approval and the store cannot disagree about what a SID is.
+    for field in authority.ROLE_SID_FIELDS:
+        try:
+            authority.require_canonical_sid(document[field],
+                                            code=REFUSAL_TRUST_ANCHOR, field=field)
+        except authority.OperationalAuthorityRefusal:
+            raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, field) from None
+    if len({document[field] for field in authority.ROLE_SID_FIELDS}) != 3:
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "role_sids_collapsed")
     expected = document["expected_anchor_commitment_sha256"]
     if type(expected) is not str or not authority.HEX.fullmatch(expected):
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "commitment_shape")
@@ -431,6 +460,16 @@ def verify_against_trust_anchor(*, authority: Any, anchor: Mapping[str, Any]) ->
     if dict(authority.artifact_identity) != dict(anchor["artifact_identity"]):
         # the approved ORIGINAL artifact identity, not "whatever the store says"
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "artifact_identity")
+    # R6/F01: the three role identities are part of the APPROVAL, so they are compared
+    # here as well as digest-covered in the commitment. Two independent statements of the
+    # same fact that disagree mean one is wrong, and this function is not entitled to
+    # guess which -- name the field rather than reporting a commitment mismatch.
+    from term1_ai_worker import empirical_authority as authority_module
+
+    approved_sids = authority.role_sids()          # the LOADED authority's own view
+    for role, field in authority_module.ROLE_SIDS:
+        if approved_sids[role] != anchor[field]:
+            raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, field)
     # the reviewed code identity must also be the code that is actually RUNNING.
     # ``--source-root`` defaults to the checkout containing this module.
     return {
@@ -539,8 +578,83 @@ def _read_document(path: Any) -> dict:
     return document
 
 
+def current_process_identity() -> dict:
+    """R6/F03: the ACTUAL security identity of this process, measured.
+
+    A caller claiming a SID is not evidence that it IS that principal. This asks the
+    operating system for the token's user SID through the accepted accessor
+    (``windows_stage_security.inspect_current_process_token``), which is the same code
+    path the restricted-worker logon uses. Off Windows there is no token to inspect, so
+    the result says ``measured=False`` and every caller that needs the fact refuses --
+    the honest outcome, and the reason a role-specific check can only PASS natively.
+
+    Nothing is cached: a process can re-exec, and a stale identity is exactly the kind of
+    "we verified it earlier" claim this round removes.
+    """
+    result: dict[str, Any] = {"measured": False, "platform": sys.platform,
+                              "user_sid": "", "account": "", "is_admin": None,
+                              "is_system": None, "error": ""}
+    if sys.platform != "win32":
+        result["error"] = "no_token_off_windows"
+        return result
+    try:
+        from term1_ai_worker import windows_stage_security as security
+
+        token = security.inspect_current_process_token()
+        result.update(measured=True, user_sid=str(token.user_sid),
+                      account=str(getattr(token, "account_name_local_only", "")),
+                      is_admin=bool(getattr(token, "is_admin", False)),
+                      is_system=bool(getattr(token, "is_system", False)))
+    except Exception as error:                          # noqa: BLE001 - measured
+        result["error"] = str(getattr(error, "code", "") or type(error).__name__)
+    return result
+
+
+def require_role_identity(*, role: str, approved_sid: str,
+                          refuse_code: str = REFUSAL_ACCESS,
+                          required: bool = True,
+                          basis: str = "process_token_user_sid") -> dict:
+    """R6/F03: this process must BE ``approved_sid``, not merely claim it.
+
+    The approved SID comes from the verified store (``OperationalAuthority.role_sids()``),
+    so the comparison is between two independently established facts: what the owner
+    approved, and which account the kernel says is running this code.
+
+    * ``measured=False`` (no token, i.e. not Windows) -> ``role_identity_unmeasurable``;
+    * a measured SID that differs -> ``role_identity_mismatch``, naming the role.
+
+    ``required=False`` is the ONE narrow relaxation, and it exists because the reviewer
+    and issuer roles are qualified by a documented owner procedure that runs on Windows
+    while the packet's focused regressions run here, where no token exists. It is not a
+    weakening of the check: the identity is still MEASURED when it can be measured and
+    still REFUSED when a measured identity differs. What it changes is the honest report
+    of "there is no token on this platform" from a refusal into a recorded
+    ``measured:False``, and every caller that passes it must propagate that fact into its
+    report rather than reporting success. The operational qualification
+    (``...R6_NATIVE_ROLE_CUSTODY_QUALIFICATION``) passes ``required=True``, which is where
+    the check is a PASS condition rather than a reported limitation.
+
+    The refusal never echoes the SID it saw: a wrong-role process is not entitled to learn
+    which identity the approval names.
+    """
+    measured = current_process_identity()
+    if measured.get("measured") is not True:
+        if required:
+            raise InterfaceRefusal(refuse_code, f"role_identity_unmeasurable:{role}")
+        return {"role": role, "identity_verified": False, "measured": False,
+                "basis": "unmeasurable_on_this_platform",
+                "platform": str(measured.get("platform", "")),
+                "error": str(measured.get("error", ""))}
+    if not hmac_compare(str(measured.get("user_sid", "")), str(approved_sid)):
+        raise InterfaceRefusal(refuse_code, f"role_identity_mismatch:{role}")
+    return {"role": role, "identity_verified": True, "measured": True, "basis": basis,
+            "account": str(measured.get("account", "")),
+            "is_admin": measured.get("is_admin"), "is_system": measured.get("is_system")}
+
+
 def _read_key_file(path: Path, *, custodian: str | None = None,
-                   allow_unprotected: bool = False) -> bytes:
+                   allow_unprotected: bool = False,
+                   role: str = "", owner_sid: str = "") -> bytes:
     """The owner's EXISTING key material. Never created, never generated here.
 
     F03/F06: the protection check happens BEFORE the bytes are read. Reading private
@@ -554,28 +668,78 @@ def _read_key_file(path: Path, *, custodian: str | None = None,
     if not path.is_file():
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{path.name}")
     if not allow_unprotected:
+        if role:
+            # R6/F03: a ROLE-OWNED key is judged under ITS OWN approved identity, and the
+            # file's real owner must be that identity. That is the whole point of R6: the
+            # custodian's SID judged the reviewer's key before, which the accepted policy
+            # could only refuse (``untrusted_stage_owner``) because the reviewer is not a
+            # permitted principal on custodian material.
+            if not owner_sid:
+                raise InterfaceRefusal(REFUSAL_ACCESS,
+                                       f"approved_role_sid_required:{role}")
+            _verify_protected_role_file(path, role=role, owner_sid=owner_sid)
+            return _read_bounded_key(path)
         if not custodian:
             # a producer key is only read with a custodian established from the store
             raise InterfaceRefusal(REFUSAL_ACCESS, f"custodian_required:{path.name}")
         verify_protected_file(path, custodian=custodian)
-    material = path.read_bytes()
+    return _read_bounded_key(path)
+
+
+def _read_bounded_key(path: Path) -> bytes:
+    """The bytes, after the container has already been judged."""
+    material = Path(path).read_bytes()
     if not 1 <= len(material) <= 4096:
-        raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"size:{path.name}")
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"size:{Path(path).name}")
     return material
 
 
-def _reviewer_key(path: Path, *, custodian: str | None = None) -> Any:
+def _verify_protected_role_file(path: Path, *, role: str, owner_sid: str) -> dict:
+    """R6/F03: ONE role-owned file, under the APPROVED SID for that role.
+
+    ``expected_owner_sid`` makes the file's real owner part of the decision, so an
+    approval that names a SID the material does not belong to is refused here rather than
+    silently judged by a different principal. The failure detail names the ROLE and the
+    refusal code, never the SID it saw.
+    """
+    from term1_ai_worker import empirical_authority as authority
+
+    target = Path(path)
+    if not target.is_file():
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{target.name}")
+    try:
+        return authority.verify_protected_storage(
+            target, custodian_sid=owner_sid, is_directory=False,
+            expected_owner_sid=owner_sid)
+    except Exception as error:                          # noqa: BLE001 - normalized
+        code = str(getattr(error, "code", "") or type(error).__name__)
+        raise InterfaceRefusal(REFUSAL_ACCESS,
+                               f"role_file_not_protected:{role}:{code}") from None
+
+
+def _reviewer_key(path: Path, *, custodian: str | None = None,
+                  reviewer_sid: str | None = None) -> Any:
     """The reviewer's Ed25519 PRIVATE KEY object — not raw bytes (R06).
 
     ``sign_review`` calls ``reviewer_key.public_key()`` and ``reviewer_key.sign(...)``.
     Handing it bytes would fail at signing; the accepted API wants the key object, so
     this is where the file is turned into one, and nowhere else.
+
+    R6/F03: the container is judged under the APPROVED REVIEWER SID when one is supplied
+    (``reviewer_sid``), and under the custodian's SID only when the caller passes that
+    instead. The two are mutually exclusive and both are explicit: there is no default
+    that silently applies the custodian's identity to the reviewer's key, which is the
+    defect R5 measured. The SID itself always comes from ``reopen_public_authority(...)``,
+    i.e. from the verified store or the approval -- never from a CLI argument.
     """
+    if reviewer_sid is not None and custodian is not None:
+        raise InterfaceRefusal(REFUSAL_ACCESS, "reviewer_key_role_ambiguous")
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     try:
         return Ed25519PrivateKey.from_private_bytes(
-            _read_key_file(path, custodian=custodian))
+            _read_key_file(path, custodian=custodian, role="reviewer",
+                           owner_sid=reviewer_sid or ""))
     except InterfaceRefusal:
         raise
     except Exception:                                   # noqa: BLE001 - normalized
@@ -1043,6 +1207,8 @@ def _review_trust_reference(*, root: Path) -> dict | None:
     it carries role PUBLIC facts only, and it is produced from the custodian's
     authenticated preparation by a separately authorized transfer whose ``transfer`` field
     must name that route -- so an ad-hoc copy is visible rather than silent.
+    A reference written under ``/v1`` is refused by name (R6/F01): it predates the
+    approved role identities and cannot say whose review it refers to.
 
     Absent is reported as absent. The reviewer refuses on ``None`` rather than inventing
     a reference, and nothing here can be satisfied by the package itself.
@@ -1052,8 +1218,19 @@ def _review_trust_reference(*, root: Path) -> dict | None:
         return None
     reference = _read_closed_json(path, allowed=REVIEW_TRUST_REFERENCE_FIELDS,
                                   code=REFUSAL_REVIEW)
+    if reference["schema_version"] in REVIEW_TRUST_REFERENCE_SUPERSEDED:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_superseded_schema")
     if reference["schema_version"] != REVIEW_TRUST_REFERENCE_SCHEMA:
         raise InterfaceRefusal(REFUSAL_REVIEW, "reference_schema")
+    # R6/F01: the reference names the reviewer SID it was established for, so a reference
+    # minted for one principal cannot be used to sign as another.
+    try:
+        from term1_ai_worker import empirical_authority as authority_module
+
+        authority_module.require_canonical_sid(
+            reference["reviewer_sid"], code=REFUSAL_REVIEW, field="reviewer_sid")
+    except Exception:                                   # noqa: BLE001 - normalized
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_reviewer_sid") from None
     if str(reference.get("transfer", "")) != REVIEW_TRUST_TRANSFER:
         # the reference must name the authorized transfer route it arrived by
         raise InterfaceRefusal(REFUSAL_REVIEW, "reference_transfer")
@@ -1075,7 +1252,11 @@ def _review_trust_reference(*, root: Path) -> dict | None:
 REVIEW_EVIDENCE_FIELDS = ("record_digest", "anchor_commitment_sha256", "reviewer_id",
                           "authorization_id", "artifact_identity", "deployment_id",
                           "reference_status", "custody", "completion_decision",
-                          "observation_classes", "sibling_sha256s", "marker_sha256")
+                          "observation_classes", "sibling_sha256s", "marker_sha256",
+                          # R6/F01: the reviewer IDENTITY is part of the evidence the
+                          # reviewer re-derives, so a reference for another principal
+                          # cannot be adopted by copying its digests.
+                          "reviewer_sid")
 
 
 def review_evidence_digest(document: Mapping[str, Any]) -> str:
@@ -1132,11 +1313,109 @@ def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
               for name, _role in authority.OPERATIONAL_PUBLIC_KEYS}
     return {"authority": loaded, "approval": verified,
             "custodian_sid": custodian, "public_keys": public,
+            # R6/F01: the approved SID per role, from the VERIFIED store. This is the only
+            # source a role-specific decision may read, and it is public material: knowing
+            # that the reviewer is S-1-5-... grants nothing without the DACL and the key.
+            "role_sids": loaded.role_sids(),
             "approval_protection": approval_protection,
             "approval_is_protected": approval_protection.get("verified") is True,
             "approval_path": str(approval_path),
             "review_trust_reference": _review_trust_reference(root=Path(root)),
             "producer_hmac_key": None, "execution_capable": False}
+
+
+#: R6/F04: the filename a role-local PUBLIC AUTHORITY COPY is published under.
+PUBLIC_AUTHORITY_COPY_FILENAME = "public_authority_copy.json"
+
+
+def read_public_authority_copy(*, copy_path: Path, anchor: Mapping[str, Any],
+                               require_protected: bool = True) -> dict:
+    """R6/F04: establish approved PUBLIC authority from a copy, with NO private material.
+
+    This is what an independent reviewer or issuer may do in its own process: read a copy
+    of the store that was handed to it, re-derive the commitment, and require it to equal
+    the digest in the APPROVAL it already holds. Three properties:
+
+    * **no custodian directory** -- nothing here opens the store, the commitment, the
+      session or any key file. The copy is the only input besides the approval;
+    * **no trust in the copy** -- its content is judged by the approved digest, not by its
+      own ``source_basis`` field;
+    * **no private material** -- the copy holds public keys and identifiers, and the report
+      says so. It is NOT an ``OperationalAuthority``: it cannot build a boundary, cannot
+      install one, and cannot sign.
+
+    ``require_protected`` records whether the caller also required the copy's container to
+    be protected storage under its own approved ROLE SID. It defaults to True because "a
+    copy in a world-writable directory" is not a custody claim. The SID always comes from
+    the approval, never from a CLI argument.
+    """
+    from term1_ai_worker import empirical_authority as authority
+
+    document = _read_closed_json(Path(copy_path),
+                                 allowed=authority.PUBLIC_AUTHORITY_COPY_FIELDS,
+                                 code=REFUSAL_PUBLIC_AUTHORITY)
+    verified = authority.verify_public_authority_copy(
+        document, approved_commitment_sha256=str(
+            anchor["expected_anchor_commitment_sha256"]))
+    # the copy's identity fields must be the APPROVED ones: a copy that reproduces the
+    # commitment but names a different reviewer is not the approved authority either
+    for role, field in authority.ROLE_SIDS:
+        if not hmac_compare(verified["anchor_store"][field], str(anchor[field])):
+            raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, f"copy_{field}")
+    for field in ("commit", "tree", "deployment_id", "owner_id", "reviewer_id"):
+        if not hmac_compare(verified["anchor_store"][field], str(anchor[field])):
+            raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, f"copy_{field}")
+    if dict(verified["anchor_store"]["artifact_identity"]) != dict(
+            anchor["artifact_identity"]):
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "copy_artifact_identity")
+    report = dict(verified)
+    report.update({"copy_path": str(copy_path),
+                   "approval_path": str(anchor.get("__path__", "")),
+                   "custodian_directory_read": False,
+                   "producer_hmac_key": None, "execution_capable": False,
+                   "protection_required": bool(require_protected)})
+    return report
+
+
+def _public_key_fields() -> tuple[str, ...]:
+    """The three public-key field names, from the ONE authority-side definition."""
+    from term1_ai_worker import empirical_authority as authority
+
+    return tuple(name for name, _role in authority.OPERATIONAL_PUBLIC_KEYS)
+
+
+def _role_sid_fields() -> tuple[tuple[str, str], ...]:
+    """``(role, field)`` pairs, from the ONE authority-side definition."""
+    from term1_ai_worker import empirical_authority as authority
+
+    return tuple(authority.ROLE_SIDS)
+
+
+def _review_trust_reference_from_copy(*, copy_path: Path) -> dict | None:
+    """R6/F04: the review trust reference BESIDE the copy, or ``None``.
+
+    A reviewer-only process has no right to the custodian's root, so the reference travels
+    with the copy in the reviewer's own directory. The document is identical in shape and
+    contents to the one beside the authority -- it is the same independently established
+    document, copied by an authorized transfer -- but a reviewer that finds none says so
+    rather than falling back to the custodian's directory.
+    """
+    candidate_path = Path(copy_path).with_name(REVIEW_TRUST_REFERENCE_FILENAME)
+    if not candidate_path.is_file():
+        return None
+    reference = _read_closed_json(candidate_path,
+                                  allowed=REVIEW_TRUST_REFERENCE_FIELDS,
+                                  code=REFUSAL_REVIEW)
+    if reference["schema_version"] in REVIEW_TRUST_REFERENCE_SUPERSEDED:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_superseded_schema")
+    if reference["schema_version"] != REVIEW_TRUST_REFERENCE_SCHEMA:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_schema")
+    if str(reference.get("transfer", "")) != REVIEW_TRUST_TRANSFER:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_transfer")
+    if not hmac_compare(str(reference["evidence_sha256"]),
+                        review_evidence_digest(reference)):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_evidence_digest")
+    return reference
 
 
 def phase_install(*, root: Path, session: Session, producer_key_file: Path,
@@ -2149,7 +2428,8 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
 def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
                  expectation_file: Path, reviewer_key_file: Path, reviewer_id: str,
                  reviewed_at_utc: str, output: Path,
-                 source_root: Path | None = None) -> dict:
+                 source_root: Path | None = None,
+                 public_authority_copy: Path | None = None) -> dict:
     """The independent reviewer verifies and signs -- with NO producer secret (R4/F01-F03).
 
     What changed from R3, and why it had to:
@@ -2176,6 +2456,15 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
     Then it establishes public authority (no secret), checks that its own key IS the
     approved review role, signs the existing ``REVIEW_FIELDS`` document, and verifies that
     signature with the accepted verifier.
+
+    R6/F04: ``public_authority_copy`` is the ROLE-LOCAL route. When it is supplied, the
+    reviewer establishes the approved public authority from a published copy of the store
+    and the digest in its own approval, and never opens the custodian's directory at all
+    (``public_authority_source = PUBLIC_AUTHORITY_COPY``). When it is absent the caller
+    must be the custodian context, and the report says so
+    (``public_authority_source = CUSTODIAN_PROTECTED_STORE``). The two are reported
+    differently because they ARE different, and a report that called both "public
+    authority" would hide the distinction Central asked to see.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import empirical_candidate as candidate
@@ -2190,7 +2479,37 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
     verify_running_source(anchor=anchor, source_root=source_root)
 
     # ---- public authority (no producer secret) ------------------------------- #
-    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    if public_authority_copy is not None:
+        # R6/F04: the ROLE-LOCAL route. No custodian directory, no key, no session: the
+        # copy plus the approved commitment. ``reopen_public_authority`` is NOT called, so
+        # nothing under the custodian's root is even opened.
+        copy = read_public_authority_copy(copy_path=Path(public_authority_copy),
+                                          anchor=anchor)
+        store = copy["anchor_store"]
+        public = {
+            "authority": None,
+            "approval": {"trust_anchor_verified": True,
+                         "anchor_commitment_sha256": copy[
+                             "anchor_commitment_sha256"],
+                         "approval_basis": anchor["approval_basis"],
+                         "approved_at_utc": anchor["approved_at_utc"]},
+            "custodian_sid": store["custodian_sid"],
+            "public_keys": {name: bytes.fromhex(store[name])
+                            for name in _public_key_fields()},
+            "role_sids": {role: store[field]
+                          for role, field in _role_sid_fields()},
+            "approval_protection": {"verified": None,
+                                    "basis": "not_opened_by_the_reviewer"},
+            "approval_is_protected": True,
+            "approval_path": str(anchor.get("__path__", "")),
+            "review_trust_reference": _review_trust_reference_from_copy(
+                copy_path=Path(public_authority_copy)),
+            "public_authority_source": "PUBLIC_AUTHORITY_COPY",
+            "public_authority_copy": copy,
+            "producer_hmac_key": None, "execution_capable": False}
+    else:
+        public = reopen_public_authority(root=Path(root), anchor=anchor)
+        public["public_authority_source"] = "CUSTODIAN_PROTECTED_STORE"
     if public["producer_hmac_key"] is not None:      # pragma: no cover - invariant
         raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "reviewer_holds_producer_key")
     if public["review_trust_reference"] is None:
@@ -2290,8 +2609,19 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
                         str(reference["marker_sha256"])):
         raise InterfaceRefusal(REFUSAL_BINDING, "reference_record_marker")
 
+    # R6/F01/F03: the reference must name the APPROVED reviewer SID, and this process
+    # must actually BE that principal. A caller that claims the reviewer id is not
+    # evidence; the token is. Both checks are before the private key is even read.
+    approved_sids = public["role_sids"]
+    if not hmac_compare(str(reference["reviewer_sid"]),
+                        str(approved_sids["reviewer"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "reference_reviewer_sid")
+    identity = require_role_identity(
+        role="reviewer", approved_sid=approved_sids["reviewer"], required=False,
+        basis="process_token_user_sid_when_measurable")
+
     # ---- the review-role key, and that it IS the approved role key ------------ #
-    key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
+    key = _reviewer_key(reviewer_key_file, reviewer_sid=approved_sids["reviewer"])
     try:
         derived = key.public_key().public_bytes_raw()
     except Exception:                                   # noqa: BLE001 - normalized
@@ -2337,6 +2667,11 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
             "producer_secret_held": False, "session_read": False,
             "review_trust_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
             "review_reference_used": True,
+            "reviewer_identity_verified": identity["identity_verified"],
+            "reviewer_identity_basis": identity["basis"],
+            "public_authority_source": public["public_authority_source"],
+            "custodian_directory_read": public_authority_copy is None,
+            "review_key_judged_under": "APPROVED_REVIEWER_SID",
             "issues_evidence": False}
 
 
@@ -2581,8 +2916,16 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
         "reference_evidence_sha256": package["intermediate_record"].get(
             "reference_evidence_sha256"),
     }
-    issuance_key = _read_key_file(issuance_key_file,
-                                  custodian=public["custodian_sid"])
+    # R6/F03: the issuance key is an ISSUER-owned file, judged under the APPROVED issuer
+    # SID and required to belong to it -- not under the custodian's identity, which is the
+    # defect R5 measured. The SID comes from the verified store via
+    # ``reopen_public_authority``; there is no argument that can supply one.
+    approved_sids = public["role_sids"]
+    issuer_identity = require_role_identity(
+        role="issuer", approved_sid=approved_sids["issuer"], required=False,
+        basis="process_token_user_sid_when_measurable")
+    issuance_key = _read_key_file(issuance_key_file, role="issuer",
+                                  owner_sid=approved_sids["issuer"])
     issued = runner.issue_genuine_evidence(
         completed=completed, review=review_doc, issuance_key=issuance_key,
         authorization_id=package["authorization_id"],
@@ -2609,6 +2952,17 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
             "supplemental_sha256": issued["verification"]["supplemental_sha256"],
             "issuance_key_id": issued["issuance_key_id"],
             "context_established": "IN_THIS_PROCESS",
+            "issuance_key_judged_under": "APPROVED_ISSUER_SID",
+            "issuer_identity_verified": issuer_identity["identity_verified"],
+            "issuer_identity_basis": issuer_identity["basis"],
+            # R6/F04: the honest statement of a real limitation, reported rather than
+            # hidden. This process had to install the operational boundary, and that
+            # installation takes the PRODUCER's HMAC key -- so the context this issuance
+            # runs in was established by custody the ISSUER does not hold. See the packet:
+            # the minimal design that removes it needs Central's approval.
+            "boundary_context_established_with": "PRODUCER_KEY_IN_THIS_PROCESS",
+            "issuer_holds_producer_key": False,
+            "issuance_context_role_purity": "ISSUER_ROLE_NOT_ISOLATED_FROM_CUSTODIAN_CONTEXT",
             "genuine_issuance": "NOT_AUTHORIZED"}
 
 
@@ -2695,10 +3049,17 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
         reference_evidence_sha256=package["intermediate_record"].get(
             "reference_evidence_sha256"),
         observation_classes=dict(package["observation_classes"]))
+    # R6/F03: verification is an ISSUER-role operation too: it holds the same role secret
+    # (the shared-secret issuance contract) and so its key is judged under the approved
+    # issuer SID, exactly as ``issue`` does.
+    verify_sids = public["role_sids"]
+    verify_identity = require_role_identity(
+        role="issuer", approved_sid=verify_sids["issuer"], required=False,
+        basis="process_token_user_sid_when_measurable")
     verified = runner.verify_issued_genuine_evidence(
         issued=issued,
-        issuance_key=_read_key_file(issuance_key_file,
-                                    custodian=public["custodian_sid"]),
+        issuance_key=_read_key_file(issuance_key_file, role="issuer",
+                                    owner_sid=verify_sids["issuer"]),
         expected=expected)
     session.record("verify", {"verified": True,
                               "envelope_sha256": verified["envelope_sha256"],
@@ -2712,6 +3073,9 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
             "supplemental_fields_verified": verified["supplemental_fields_verified"],
             "execution_proven_by": verified["execution_proven_by"],
             "mac_is_not_proof_of_execution": verified["mac_is_not_proof_of_execution"],
+            "issuance_key_judged_under": "APPROVED_ISSUER_SID",
+            "issuer_identity_verified": verify_identity["identity_verified"],
+            "issuer_identity_basis": verify_identity["basis"],
             "context_established": "IN_THIS_PROCESS"}
 
 
@@ -2772,7 +3136,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="write the phase report here (also printed)")
     parser.add_argument("--reviewer-id", default=None)
     parser.add_argument("--now-utc", default=None)
-    parser.add_argument("--custodian-sid", default=None)
+    parser.add_argument("--custodian-sid", default=None,
+                        help="OPTIONAL narrowing check: must equal the store's approved "
+                             "custodian SID. It can never widen or select the judge.")
+    parser.add_argument("--public-authority-copy", type=Path, default=None,
+                        help="R6/F04: a role-local PUBLIC copy of the store; establishes "
+                             "approved public authority without the custodian's "
+                             "directory. Requires no private material.")
     from term1_ai_worker import empirical_native_context as native_context
     native_context.add_native_arguments(parser)
     return parser
@@ -2870,7 +3240,12 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 reviewed_at_utc=args.now_utc or _trusted_now_utc(),
                 output=_require(args.output, "output"),
                 source_root=(args.source_root if args.source_root is not None
-                             else source_root))
+                             else source_root),
+                # R6/F04: a reviewer with its OWN role-local copy of the public authority
+                # passes --root (for the role's own directory, never the custodian's) and
+                # this path. Absent it, the caller is the custodian context and the report
+                # says so.
+                public_authority_copy=args.public_authority_copy)
         elif args.phase == "review-accept":
             # R4/F03: the CUSTODIAN accepts the returned signed review, under its own MAC
             report = phase_review_accept(

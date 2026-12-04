@@ -153,6 +153,10 @@ SPEC_MAX_BYTES = 192 * 1024 * 1024
 EMPIRICAL_ANCHOR_PUBLIC_FIELDS = (
     "execution_authorization_public", "evidence_issuance_public", "review_public",
     "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
+    # R6/F02: the three APPROVED role SIDs. They travel as plain strings (the decoder
+    # base64-decodes only ``*_public``), and they are part of the store the worker
+    # reconstructs, so omitting one would make an honest transport fail closed-side.
+    "custodian_sid", "reviewer_sid", "issuer_sid",
     # the two DOMAIN flags: which trust domain this leg runs in, and which artifact it
     # may target. Not secrets, and the worker's own view cannot be reconstructed
     # without them (V11 connected execution refused for exactly this gap).

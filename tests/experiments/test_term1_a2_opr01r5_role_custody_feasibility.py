@@ -194,46 +194,66 @@ def test_r5_f02_a_mutable_session_is_not_the_object_this_evaluator_protects():
 # F01 — what the interface actually does, read from the source
 # --------------------------------------------------------------------------- #
 
-def test_r5_f01_the_reviewer_key_is_verified_under_the_custodian_sid():
-    """The contradiction, read from the accepted source rather than paraphrased."""
+#: R6 SUPERSEDES the three tests that stood here. They recorded R5's state accurately --
+#: the reviewer key was judged under the custodian's SID, and neither the store nor the
+#: approval had anywhere to put an approved role identity -- and Central has since approved
+#: exactly the schema correction they proposed. Keeping the old assertions would assert a
+#: defect that no longer exists, so they are replaced by the assertions that now hold, with
+#: the R5 finding still named in each docstring. The R5 packet keeps the record.
+
+def test_r6_f01_supersedes_r5_the_reviewer_key_is_no_longer_judged_by_the_custodian():
+    """R5 measured ``_read_key_file(path, custodian=custodian)`` for the reviewer's key.
+
+    R6 replaces that call site with a ROLE-owned read: the container is judged under the
+    approved REVIEWER SID, and the file's real owner must be that SID. The custodian's
+    identity is no longer involved in the decision at all.
+    """
     import inspect
 
     from term1_ai_worker import operational_interface as interface
 
     source = inspect.getsource(interface._reviewer_key)
-    assert "_read_key_file(path, custodian=custodian)" in source
-    key_reader = inspect.getsource(interface._read_key_file)
-    assert "verify_protected_file(path, custodian=custodian)" in key_reader
+    assert '_read_key_file(path, custodian=custodian, role="reviewer"' in source
+    assert 'owner_sid=reviewer_sid or ""' in source
+    role_reader = inspect.getsource(interface._verify_protected_role_file)
+    assert "expected_owner_sid=owner_sid" in role_reader
 
 
-def test_r5_f01_the_reviewer_phase_passes_the_custodian_sid_to_the_key_reader():
-    """And the caller that supplies it is the reviewer phase, with the store's SID."""
+def test_r6_f01_supersedes_r5_the_reviewer_phase_passes_the_approved_reviewer_sid():
+    """And the SID it passes comes from the VERIFIED store, not from the custodian."""
     import inspect
 
     from term1_ai_worker import operational_interface as interface
 
     source = inspect.getsource(interface.phase_review)
-    assert '_reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])' in source
+    assert '_reviewer_key(reviewer_key_file, reviewer_sid=approved_sids["reviewer"])' \
+        in source
+    # the custodian's SID is not the reviewer's judge any more
+    assert '_reviewer_key(reviewer_key_file, custodian=' not in source
+    # ... and the approved SIDs come from the verified authority's own accessor
+    reopened = inspect.getsource(interface.reopen_public_authority)
+    assert '"role_sids": loaded.role_sids()' in reopened
 
 
-def test_r5_f01_the_store_carries_no_reviewer_identity_field():
-    """The minimal design consequence: there is nowhere to put an approved role SID.
+def test_r6_f01_supersedes_r5_the_store_and_the_approval_now_name_their_roles():
+    """R5's minimal design consequence, now applied: both closed sets carry the SIDs.
 
-    ``STORE_FIELDS`` is CLOSED and the commitment covers it in order. Adding a role SID is
-    therefore an authority-schema change, which R5 §3 says to stop and propose rather than
-    perform inside a bounded round.
+    The R5 test asserted ``"reviewer_sid" not in authority.STORE_FIELDS``; that was true
+    then and is false now, by Central's approval. The SHAPE of the rule is unchanged: both
+    documents stay CLOSED, and the commitment covers the SIDs by the same digest.
     """
-    from pathlib import Path
-
     from term1_ai_worker import operational_interface as interface
 
-    assert "reviewer_sid" not in authority.STORE_FIELDS
-    assert "issuer_sid" not in authority.STORE_FIELDS
     assert tuple(authority.STORE_FIELDS) == (
         "schema_version", "domain", "deployment_id", "owner_id", "reviewer_id",
         "commit", "tree", "artifact_identity",
+        "custodian_sid", "reviewer_sid", "issuer_sid",
         "execution_authorization_public", "evidence_issuance_public", "review_public")
-    # the approval is closed too, and carries no identity either
-    assert "reviewer_sid" not in interface.TRUST_ANCHOR_FIELDS
-    # and the store documents the closed-set rule that makes this a schema change
-    assert Path(authority.__file__).is_file()
+    for field in authority.ROLE_SID_FIELDS:
+        assert field in interface.TRUST_ANCHOR_FIELDS, field
+        assert field in authority.COMMITMENT_FIELDS, field
+    # closed, not widened: nothing else arrived with them
+    assert set(authority.STORE_FIELDS) - set(authority.ROLE_SID_FIELDS) == {
+        "schema_version", "domain", "deployment_id", "owner_id", "reviewer_id",
+        "commit", "tree", "artifact_identity",
+        "execution_authorization_public", "evidence_issuance_public", "review_public"}

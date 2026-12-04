@@ -502,6 +502,10 @@ def _declared_lane(route: Any) -> str:
 EMPIRICAL_TRANSPORT_PUBLIC = (
     "execution_authorization_public", "evidence_issuance_public", "review_public",
     "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
+    # R6/F02: the APPROVED role identities travel with the anchors, because the store the
+    # worker reconstructs carries them and its digest covers them. They are identities,
+    # not capabilities: a SID grants nothing without a DACL that names it.
+    "custodian_sid", "reviewer_sid", "issuer_sid",
     # domain flags: which trust domain, and which artifact may be targeted
     "test_only", "target_identity")
 EMPIRICAL_TRANSPORT_DOCUMENTS = (

@@ -579,6 +579,14 @@ class EmpiricalTrustBoundary:
     #: for an operational boundary. It is what the worker re-derives from the public
     #: keys it receives, so keys in a spec are worthless without it.
     anchor_commitment_sha256: str | None = None
+    #: R6/F02: the three APPROVED role SIDs, carried so the worker can rebuild the store
+    #: whose digest the commitment names. Empty strings mean "this boundary is not bound
+    #: to an approved authority" -- which is exactly true of a fabricated test boundary,
+    #: and is why the worker's reconstruction demands real values only for an operational
+    #: leg. Defaults are empty rather than invented: a fabricated SID would be a claim.
+    custodian_sid: str = ""
+    reviewer_sid: str = ""
+    issuer_sid: str = ""
 
     def role_digests(self) -> dict[str, str]:
         digests = {
@@ -615,6 +623,12 @@ class EmpiricalTrustBoundary:
             "reviewer_id": self.reviewer_id,
             "test_only": self.test_only,
             "target_identity": dict(self.target_identity),
+            # R6/F02: the approved role SIDs cross with the public anchors. They are part
+            # of the store the worker reconstructs and therefore of the commitment digest;
+            # without them an honest transport could not reproduce the approved store.
+            "custodian_sid": self.custodian_sid,
+            "reviewer_sid": self.reviewer_sid,
+            "issuer_sid": self.issuer_sid,
             "scratch_root": str(scratch_root),
             # F03: the anchor COMMITMENT crosses the boundary, so the worker can prove
             # the keys it received are the independently established ones. It is a
@@ -628,7 +642,9 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
                        deployment_id: str, commit: str, tree: str, state_dir: Path,
                        owner_id: str, reviewer_id: str, test_only: bool,
                        target_identity: Mapping[str, str] | None = None,
-                       anchor_commitment_sha256: str | None = None
+                       anchor_commitment_sha256: str | None = None,
+                       custodian_sid: str = "", reviewer_sid: str = "",
+                       issuer_sid: str = ""
                        ) -> EmpiricalTrustBoundary:
     """Validate and freeze a boundary. Role separation is enforced here, not asserted.
 
@@ -673,6 +689,23 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
         # caller-created trust F03 prohibits: refuse it at construction.
         raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
                                         "operational_boundary_without_commitment")
+    # R6/F02: an OPERATIONAL boundary must name its three approved role identities.
+    # ``load_boundary_with_producer_key`` takes them from the verified authority, never
+    # from an argument a caller could choose, so their absence here means the boundary was
+    # built by something other than the loader. A TEST boundary may leave them empty: it
+    # is not bound to an approved authority and must not pretend to name one.
+    role_sids = {"custodian_sid": custodian_sid, "reviewer_sid": reviewer_sid,
+                 "issuer_sid": issuer_sid}
+    for field, value in role_sids.items():
+        if type(value) is not str:
+            raise EmpiricalCandidateRefusal(REFUSAL_MALFORMED, field)
+        if not test_only and not value:
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                            f"{field}_absent")
+    if not test_only and len(set(role_sids.values())) != len(role_sids):
+        # two roles on one identity is the collapse the whole contract forbids
+        raise EmpiricalCandidateRefusal(REFUSAL_POLICY_CONFLICT,
+                                        "role_sids_collapsed")
     if test_only:
         target = dict(target_identity) if target_identity is not None else {}
         if target == dict(ORIGINAL_ARTIFACT):
@@ -691,7 +724,9 @@ def provision_boundary(*, producer_hmac_key: bytes, execution_authorization_publ
         review_public=review_public, deployment_id=deployment_id,
         commit=commit, tree=tree, state_dir=Path(state_dir),
         test_only=test_only, owner_id=owner_id, reviewer_id=reviewer_id,
-        target_identity=target, anchor_commitment_sha256=anchor_commitment_sha256)
+        target_identity=target, anchor_commitment_sha256=anchor_commitment_sha256,
+        custodian_sid=custodian_sid, reviewer_sid=reviewer_sid,
+        issuer_sid=issuer_sid)
     boundary.role_digests()             # separation is enforced, not documented
     return boundary
 
@@ -1466,6 +1501,10 @@ def authorize_empirical_execution(*, expected_identity: Any, captured: Any,
 ANCHOR_PUBLIC_KEYS: tuple[str, ...] = (
     "execution_authorization_public", "evidence_issuance_public", "review_public",
     "deployment_id", "commit", "tree", "owner_id", "reviewer_id",
+    # R6/F02: the APPROVED role identities, part of the closed anchor set the worker
+    # reconstructs. ``worker_anchors_from_mapping`` requires them and refuses an absent
+    # one by name; nothing here is a capability.
+    "custodian_sid", "reviewer_sid", "issuer_sid",
     "test_only", "target_identity",
 )
 ANCHOR_DOCUMENT_KEYS: tuple[str, ...] = (
@@ -1495,6 +1534,11 @@ class WorkerEmpiricalAnchors:
     test_only: bool
     target_identity: Mapping[str, str]
     producer_hmac_key: bytes = b""      # never present in the worker
+    #: R6/F02: the approved role identities the worker received, carried so the store it
+    #: reconstructs is the same document the commitment digests.
+    custodian_sid: str = ""
+    reviewer_sid: str = ""
+    issuer_sid: str = ""
 
     def role_digests(self) -> dict[str, str]:
         digests = {
@@ -1524,6 +1568,25 @@ def worker_anchors_from_mapping(anchors: Any) -> WorkerEmpiricalAnchors:
                                         ",".join(sorted(missing)))
     if type(anchors["test_only"]) is not bool:
         raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, "test_only")
+    # R6/F02: the role SIDs are validated HERE, before the store is reconstructed, so a
+    # non-canonical value is refused by name rather than surfacing later as a digest
+    # mismatch that names nothing. An operational leg requires all three; a test leg may
+    # carry none (a fabricated boundary is not bound to an approved authority).
+    for field in ("custodian_sid", "reviewer_sid", "issuer_sid"):
+        value = anchors[field]
+        if type(value) is not str:
+            raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, field)
+        if not anchors["test_only"]:
+            if not value:
+                raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                                f"{field}_absent")
+            from term1_ai_worker import empirical_authority as _authority
+            try:
+                _authority.require_canonical_sid(
+                    value, code="operational_role_sids_invalid", field=field)
+            except Exception:                        # noqa: BLE001 - normalized
+                raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED,
+                                                field) from None
     for label in ("commit", "tree"):
         if not isinstance(anchors[label], str) or not COMMIT.fullmatch(anchors[label]):
             raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, label)
@@ -1542,7 +1605,9 @@ def worker_anchors_from_mapping(anchors: Any) -> WorkerEmpiricalAnchors:
         deployment_id=anchors["deployment_id"], commit=anchors["commit"],
         tree=anchors["tree"], owner_id=anchors["owner_id"],
         reviewer_id=anchors["reviewer_id"], test_only=anchors["test_only"],
-        target_identity=dict(anchors["target_identity"]))
+        target_identity=dict(anchors["target_identity"]),
+        custodian_sid=anchors["custodian_sid"], reviewer_sid=anchors["reviewer_sid"],
+        issuer_sid=anchors["issuer_sid"])
     if type(view.test_only) is not bool:
         raise EmpiricalCandidateRefusal(REFUSAL_ANCHOR_UNTRUSTED, "test_only")
     if view.test_only and dict(view.target_identity) == dict(ORIGINAL_ARTIFACT):

@@ -95,12 +95,24 @@ CONSUMPTION_STATE_DIRNAME = "consumption_state"
 #: schema omitted them while :func:`load_boundary_with_producer_key` read them. A store
 #: written to the v1 schema is REFUSED, never upgraded by default: silently reinterpreting
 #: an old document as a new one is how a schema version stops meaning anything.
-ANCHOR_STORE_SCHEMA = "term1.a2.operational-anchor-store/v2"
-ANCHOR_COMMITMENT_SCHEMA = "term1.a2.operational-anchor-commitment/v2"
-#: v1 is still *named* so a v1 file can be refused with a precise reason instead of the
-#: generic "schema" code. It is not accepted anywhere.
-SUPERSEDED_STORE_SCHEMAS = ("term1.a2.operational-anchor-store/v1",)
-SUPERSEDED_COMMITMENT_SCHEMAS = ("term1.a2.operational-anchor-commitment/v1",)
+#:
+#: OPR-01-R6/F01 APPROVED SCHEMA CORRECTION: both documents move to ``/v3`` and gain the
+#: three approved ROLE SIDs (``custodian_sid``, ``reviewer_sid``, ``issuer_sid``). The
+#: reason is not convenience: the accepted access policy refuses any principal it was not
+#: handed, so a role-owned key can only be judged if the APPROVED authority states which
+#: principal owns it. Until v3 there was nowhere to record that, which is exactly what R5
+#: measured (`untrusted_stage_owner` for a correctly-owned reviewer key). v2 is therefore
+#: REFUSED by name, like v1: a v2 store describes an authority that does not name its
+#: roles, and reading it as a v3 store would silently invent three SIDs that Central never
+#: approved. There is no migration path in this module, by design.
+ANCHOR_STORE_SCHEMA = "term1.a2.operational-anchor-store/v3"
+ANCHOR_COMMITMENT_SCHEMA = "term1.a2.operational-anchor-commitment/v3"
+#: Superseded versions are still *named* so they can be refused with a precise reason
+#: instead of the generic "schema" code. They are not accepted anywhere.
+SUPERSEDED_STORE_SCHEMAS = ("term1.a2.operational-anchor-store/v1",
+                            "term1.a2.operational-anchor-store/v2")
+SUPERSEDED_COMMITMENT_SCHEMAS = ("term1.a2.operational-anchor-commitment/v1",
+                                 "term1.a2.operational-anchor-commitment/v2")
 MAX_STORE_BYTES = 16_384
 MAX_COMMITMENT_BYTES = 16_384
 
@@ -110,18 +122,42 @@ OPERATIONAL_PUBLIC_KEYS: tuple[tuple[str, str], ...] = (
     ("evidence_issuance_public", "evidence_issuance"),
     ("review_public", "review"),
 )
+#: OPR-01-R6/F01: the three APPROVED ROLE identities, in role order. Each is a Windows
+#: security identifier in canonical ``S-1-5-21-...`` form, recorded by the approval and
+#: covered by the commitment.
+#:
+#: The names are deliberately neutral. ``a2_seam_native_runner`` refuses any transported
+#: field whose lowered name contains a secret marker (``private``, ``secret``, ``hmac_key``,
+#: ``signing_key``, ``producer_hmac``, ``password``, ``key_bytes``); a SID is an identity,
+#: not a capability, and naming it e.g. ``*_secret_sid`` would make an honest transport
+#: look like a key leak.
+ROLE_SID_FIELDS: tuple[str, ...] = ("custodian_sid", "reviewer_sid", "issuer_sid")
+
+#: The roles a SID may be recorded for, paired with the document field that carries it.
+ROLE_SIDS: tuple[tuple[str, str], ...] = (
+    ("custodian", "custodian_sid"),
+    ("reviewer", "reviewer_sid"),
+    ("issuer", "issuer_sid"),
+)
+
 #: The CLOSED field set of the store, in the order the commitment covers it. ``commit``
 #: and ``tree`` are the reviewed code identity (F02); ``artifact_identity`` is the
 #: reviewed ARTIFACT identity. They are different facts about different things and both
 #: are required: a store can name the right bundle while being bound to unreviewed code.
+#:
+#: R6/F01: the three role SIDs are part of the CLOSED set, so the commitment covers them
+#: by the same digest as everything else. A store that omits one is not an old store that
+#: needs upgrading -- it is a document that does not say who its roles are.
 STORE_FIELDS: tuple[str, ...] = (
     "schema_version", "domain", "deployment_id", "owner_id", "reviewer_id",
     "commit", "tree", "artifact_identity",
+    *ROLE_SID_FIELDS,
     *(name for name, _ in OPERATIONAL_PUBLIC_KEYS),
 )
 COMMITMENT_FIELDS: tuple[str, ...] = (
     "schema_version", "domain", "anchor_store_sha256", "deployment_id",
     "owner_id", "reviewer_id", "commit", "tree", "artifact_identity",
+    *ROLE_SID_FIELDS,
     "committed_at_utc",
 )
 
@@ -145,6 +181,9 @@ REFUSAL_ACCESS_POLICY = "operational_storage_access_policy_unverified"
 REFUSAL_NOT_WINDOWS = "operational_authority_requires_native_host"
 REFUSAL_TARGET = "operational_anchor_target_mismatch"
 REFUSAL_ROLES = "operational_roles_not_separated"
+#: R6/F01: distinct code so "the store does not say who its roles are" is never reported
+#: as "two roles were collapsed".
+REFUSAL_ROLE_SIDS = "operational_role_sids_invalid"
 
 
 # --------------------------------------------------------------------------- #
@@ -177,7 +216,8 @@ STORAGE_POLICY = {
 
 
 def verify_protected_storage(path: Path, *, custodian_sid: str | None = None,
-                             is_directory: bool | None = None) -> dict:
+                             is_directory: bool | None = None,
+                             expected_owner_sid: str | None = None) -> dict:
     """Check that only the owner (and SYSTEM/Administrators) can reach ``path``.
 
     F03: the V11 version called ``windows_stage_security.evaluate_file_access_policy``,
@@ -203,6 +243,20 @@ def verify_protected_storage(path: Path, *, custodian_sid: str | None = None,
     Off Windows there is no ACL and no reparse check to perform, so this refuses. That
     is the honest outcome: the alternative is a loader that reports "protected" on a
     host where nothing was checked.
+
+    ``custodian_sid`` is the principal the accepted evaluator JUDGES the DACL against: it
+    is the identity a file must belong to, and the one that must be the only non-system
+    principal on it. It is deliberately not the same thing as the file's actual owner:
+    R5 measured that a correctly reviewer-owned key is refused ``untrusted_stage_owner``
+    when judged with the custodian's SID, which is the defect R6/F01 fixes by recording
+    an approved SID per role.
+
+    ``expected_owner_sid`` is a SEPARATE, independent check (R6/F01): the object's real
+    owner, read from the pinned handle, must be exactly this SID. The store loader passes
+    the approved ``custodian_sid`` here, so "the custodian SID this store is judged under"
+    is a fact re-derived from the filesystem rather than a claim taken from the document
+    being judged. A caller-supplied SID that merely names a permitted principal is not
+    enough: the bytes on disk have to agree.
 
     Known limitations, declared rather than hidden: an administrator can rewrite both
     the store and the commitment, so this is anti-substitution and not
@@ -253,9 +307,17 @@ def verify_protected_storage(path: Path, *, custodian_sid: str | None = None,
         if STORAGE_POLICY["require_protected_dacl"] and not snapshot.dacl_protected:
             raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
                                               "dacl_not_protected")
+        # R6/F01: the APPROVED identity, when one was supplied, is the judge -- and the
+        # object's real owner must be that identity. Without an approved SID the object's
+        # own owner is the best available statement, which is what the pre-R6 loader used.
+        judge_sid = owner_sid if custodian_sid is None else custodian_sid
+        if expected_owner_sid is not None and owner_sid != expected_owner_sid:
+            # the approved authority names a SID that does not own the material: refuse,
+            # whatever the DACL says, because the two statements disagree
+            raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
+                                              "owner_not_the_approved_role")
         decision = _evaluate_store_dacl(
-            security=security, snapshot=snapshot,
-            owner_sid=owner_sid if custodian_sid is None else custodian_sid,
+            security=security, snapshot=snapshot, owner_sid=judge_sid,
             is_directory=directory)
         if not decision.ok:
             raise OperationalAuthorityRefusal(REFUSAL_ACCESS_POLICY,
@@ -271,7 +333,16 @@ def verify_protected_storage(path: Path, *, custodian_sid: str | None = None,
                        "dacl_present": True, "dacl_protected": True,
                        "permitted_principals_only": True,
                        "required_effective_access": True,
-                       "platform": sys.platform}}
+                       "platform": sys.platform},
+            # R6/F01: a SEPARATE block, because these are facts about WHICH principal the
+            # policy was applied to rather than measurements of the object. Keeping them
+            # out of ``checks`` keeps that field's documented nine-check contract intact.
+            "role_policy": {
+                "judged_under": ("object_owner" if custodian_sid is None
+                                 else "supplied_role_sid"),
+                "approved_owner_required": expected_owner_sid is not None,
+                "owner_is_approved_role": expected_owner_sid is None
+                or owner_sid == expected_owner_sid}}
 
 
 def _evaluate_store_dacl(*, security: Any, snapshot: Any, owner_sid: str,
@@ -382,6 +453,57 @@ def _validate_commit_and_tree(document: Mapping[str, Any], *, code: str) -> None
             raise OperationalAuthorityRefusal(code, field)
 
 
+#: R6/F01: a CANONICAL Windows SID, exactly as the owner's approval records it.
+#:
+#: ``S-1-`` + authority + at least one sub-authority, every component a decimal integer
+#: without a leading zero (except ``0`` itself). Anchored, so a value that merely CONTAINS
+#: a SID -- an SDDL string, a message, a path -- is refused rather than mined.
+#:
+#: The length bound is deliberate: the longest realistic local SID is a domain-qualified
+#: ``S-1-5-21-a-b-c-rid`` at roughly 60 characters, and a SID cannot exceed 68.
+#:
+#: NO NORMALISATION, ever. ``S-1-05-18`` is not ``S-1-5-18``; upper/lower case is not a
+#: spelling difference for a value that decides a filesystem policy; whitespace is not
+#: trimmed. This is the same rule the loader already applies to ``commit``/``tree``: two
+#: strings that a comparison would treat as one identity must be refused, not repaired.
+CANONICAL_SID = re.compile(r"^S-1-[0-9]+(?:-[0-9]+){1,14}$")
+MAX_SID_LENGTH = 68
+
+
+def require_canonical_sid(value: Any, *, code: str, field: str) -> str:
+    """``value`` is a canonical SID string, or a refusal naming ``field``."""
+    if type(value) is not str or not 1 <= len(value) <= MAX_SID_LENGTH:
+        raise OperationalAuthorityRefusal(code, field)
+    if not CANONICAL_SID.match(value):
+        raise OperationalAuthorityRefusal(code, field)
+    # leading zeros make two spellings of one SID; the canonical form has none
+    for component in value.split("-")[2:]:
+        if len(component) > 1 and component.startswith("0"):
+            raise OperationalAuthorityRefusal(code, field)
+    return value
+
+
+def _validate_role_sids(document: Mapping[str, Any], *, code: str) -> dict[str, str]:
+    """The three approved role SIDs: present, canonical, and all DISTINCT.
+
+    F01's requirement is that the approved authority says which principal performs each
+    role. Three checks make that a statement rather than a formality:
+
+    1. each SID is canonical (see :data:`CANONICAL_SID`) -- never normalised;
+    2. the three are pairwise distinct. One SID standing for two roles is precisely the
+       identity collapse the whole contract forbids, and ``provision_boundary`` already
+       refuses a boundary whose roles share KEY material;
+    3. the file's own owner is validated against ``custodian_sid`` elsewhere (the loader
+       does it, from the real handle), because a document cannot prove who owns it.
+    """
+    sids: dict[str, str] = {}
+    for _role, field in ROLE_SIDS:
+        sids[field] = require_canonical_sid(document.get(field), code=code, field=field)
+    if len(set(sids.values())) != len(sids):
+        raise OperationalAuthorityRefusal(REFUSAL_ROLES, "role_sids_collapsed")
+    return sids
+
+
 def _validate_artifact_identity(identity: Any, *, code: str) -> dict:
     """The ten ratified identity keys, exactly, all non-empty ASCII strings.
 
@@ -430,6 +552,10 @@ def load_anchor_commitment(path: Path) -> dict:
                                           "field") from None
     if document["owner_id"] == document["reviewer_id"]:
         raise OperationalAuthorityRefusal(REFUSAL_ROLES, "reviewer_is_owner")
+    # R6/F01: the APPROVED role identities are part of the independent statement, so the
+    # commitment names them exactly as the store must. The commitment is what the owner
+    # approved; the store is what is installed. Both carry the same three SIDs.
+    _validate_role_sids(document, code=REFUSAL_COMMITMENT_MALFORMED)
     # F02: the reviewed CODE identity is part of the independent statement
     _validate_commit_and_tree(document, code=REFUSAL_COMMITMENT_MALFORMED)
     document["artifact_identity"] = _validate_artifact_identity(
@@ -443,6 +569,25 @@ def load_anchor_store(path: Path) -> dict:
     """Load and validate the anchor store (the public keys plus their bindings)."""
     document = _load_strict(path, max_bytes=MAX_STORE_BYTES,
                             code=REFUSAL_STORE_MALFORMED)
+    return validate_anchor_store_document(document)
+
+
+def validate_anchor_store_document(document: Any) -> dict:
+    """The store's CLOSED schema, applied to a document already in memory.
+
+    ONE validator, two callers: :func:`load_anchor_store` (the protected file the loader
+    reads) and :func:`publish_public_authority` (R6/F04's independently verified
+    public-material copy, which is read by a reviewer who does not hold the store's
+    private directory). A second, "slightly different" validator for the copy is the same
+    class of defect as a second commitment encoding: the copy would be judged by weaker
+    rules than the original and nothing would say so.
+
+    The document is projected, never mutated: the caller's mapping keeps whatever else it
+    carried, so a caller cannot use this function to rewrite a store in place.
+    """
+    if not isinstance(document, Mapping):
+        raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "not_object")
+    document = dict(document)
     if set(document) != set(STORE_FIELDS):
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "fields")
     if document["schema_version"] in SUPERSEDED_STORE_SCHEMAS:
@@ -451,6 +596,11 @@ def load_anchor_store(path: Path) -> dict:
         raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "schema")
     if document["domain"] != OPERATIONAL_DOMAIN:
         raise OperationalAuthorityRefusal(REFUSAL_DOMAIN, str(document["domain"]))
+    # R6/F01: the three approved role SIDs. Canonical, closed, distinct -- and checked
+    # HERE as well as in the commitment, so a store that is well-formed on its own but
+    # disagrees with its approval is caught by the field-by-field comparison in
+    # :func:`load_operational_authority`, not by a digest mismatch masking the reason.
+    _validate_role_sids(document, code=REFUSAL_STORE_MALFORMED)
     # F02: the reviewed code identity lives in the STORE (it is what the commitment
     # digests), so it is validated here, with the same helper the commitment uses
     _validate_commit_and_tree(document, code=REFUSAL_STORE_MALFORMED)
@@ -488,10 +638,39 @@ class OperationalAuthority:
     reviewer_id: str
     deployment_id: str
     artifact_identity: Mapping[str, Any]
+    #: R6/F01: the three APPROVED role identities. They are the approved authority's own
+    #: statement of WHICH principal performs each role, so nothing downstream has to infer
+    #: it from a filename, an argument, or the identity of whoever happens to be running.
+    #: No defaults: an authority object that does not carry them cannot be constructed.
+    custodian_sid: str
+    reviewer_sid: str
+    issuer_sid: str
 
     def anchor_commitment_digest(self) -> str:
         """The exact value to bind into the spec and re-check inside the worker."""
         return self.anchor_commitment_sha256
+
+    def role_sids(self) -> dict[str, str]:
+        """The approved SID per role, by ROLE name (R6/F01).
+
+        One accessor, so a caller asks "who is the reviewer" instead of reaching into the
+        store with a field name of its choosing. The values are re-checked here, not
+        merely returned: a value that was mutated into something non-canonical after the
+        load cannot be handed to the access policy.
+        """
+        sids = {role: require_canonical_sid(getattr(self, field),
+                                            code=REFUSAL_ROLE_SIDS, field=field)
+                for role, field in ROLE_SIDS}
+        if len(set(sids.values())) != len(sids):
+            raise OperationalAuthorityRefusal(REFUSAL_ROLES, "role_sids_collapsed")
+        return sids
+
+    def sid_for(self, role: str) -> str:
+        """The approved SID for ONE role, by name. An unknown role is a refusal."""
+        sids = self.role_sids()
+        if role not in sids:
+            raise OperationalAuthorityRefusal(REFUSAL_ROLE_SIDS, f"unknown_role:{role}")
+        return sids[role]
 
     def public_keys(self) -> dict[str, Any]:
         """The three public keys, as raw 32-byte Ed25519 material (F03).
@@ -524,6 +703,30 @@ def operational_root() -> Path:
     return Path(configured)
 
 
+def _declared_custodian_sid(store_path: Path) -> str | None:
+    """The ``custodian_sid`` the store DOCUMENT declares, or ``None`` if unreadable.
+
+    Reading one field of a document is not trusting the document: the value returned here
+    is used only as the PRINCIPAL THE POLICY IS APPLIED UNDER, and the policy then has to
+    agree that this principal owns the file, is the only non-system principal on it, and
+    holds the required access. A forged SID in a forged store therefore judges the forged
+    store and fails on its own DACL; a forged SID over honest material fails the owner
+    check. ``None`` means "the file could not be parsed at all", in which case the loader
+    falls back to the pre-R6 behaviour and the parse refusal is raised by the real loaders
+    moments later with the precise code.
+    """
+    try:
+        raw = store_path.read_bytes()
+        if not 0 < len(raw) <= MAX_STORE_BYTES:
+            return None
+        document = bounded_json_object(raw, max_bytes=MAX_STORE_BYTES,
+                                       refusal_code=REFUSAL_STORE_MALFORMED)
+    except Exception:                                    # noqa: BLE001 - normalized
+        return None
+    value = document.get("custodian_sid") if isinstance(document, Mapping) else None
+    return value if type(value) is str else None
+
+
 def load_operational_authority(*, root: Path | None = None,
                                custodian_sid: str | None = None) -> OperationalAuthority:
     """The ONLY way operational trust is established (F03).
@@ -545,10 +748,25 @@ def load_operational_authority(*, root: Path | None = None,
     base = Path(root) if root is not None else operational_root()
     store_path = base / ANCHOR_STORE_FILENAME
     commitment_path = base / ANCHOR_COMMITMENT_FILENAME
+    # R6/F01: WHEN THE STORE NAMES ITS CUSTODIAN, THAT SID IS THE JUDGE.
+    #
+    # Before R6 the caller's optional ``custodian_sid`` (or, absent it, each file's own
+    # owner) decided which principal the policy applied -- so "the store belongs to the
+    # custodian" was a claim, not a fact. Now the store is read FIRST (still within the
+    # loader, before anything is trusted), its approved ``custodian_sid`` is what judges
+    # the access policy, and `expected_owner_sid` additionally requires the file's REAL
+    # owner to be that SID. A caller-supplied value can therefore only ever narrow the
+    # judgment: it is refused if it is not the approved one.
+    declared = _declared_custodian_sid(store_path)
+    if custodian_sid is not None and declared != custodian_sid:
+        raise OperationalAuthorityRefusal(REFUSAL_ROLE_SIDS,
+                                          "caller_sid_is_not_the_approved_custodian")
+    judge = declared if declared is not None else custodian_sid
     access = {
-        "store": verify_protected_storage(store_path, custodian_sid=custodian_sid),
-        "commitment": verify_protected_storage(commitment_path,
-                                               custodian_sid=custodian_sid),
+        "store": verify_protected_storage(store_path, custodian_sid=judge,
+                                          expected_owner_sid=declared),
+        "commitment": verify_protected_storage(
+            commitment_path, custodian_sid=judge, expected_owner_sid=declared),
     }
     commitment = load_anchor_commitment(commitment_path)
     store = load_anchor_store(store_path)
@@ -558,7 +776,7 @@ def load_operational_authority(*, root: Path | None = None,
         # individual keys look like
         raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MISMATCH)
     for field in ("deployment_id", "owner_id", "reviewer_id", "commit", "tree",
-                  "artifact_identity"):
+                  "artifact_identity", *ROLE_SID_FIELDS):
         left, right = store[field], commitment[field]
         if field == "artifact_identity":
             left, right = dict(left), dict(right)
@@ -573,7 +791,20 @@ def load_operational_authority(*, root: Path | None = None,
         anchor_commitment_sha256=actual,
         root=base, owner_id=store["owner_id"], reviewer_id=store["reviewer_id"],
         deployment_id=store["deployment_id"],
-        artifact_identity=dict(store["artifact_identity"]))
+        artifact_identity=dict(store["artifact_identity"]),
+        custodian_sid=store["custodian_sid"], reviewer_sid=store["reviewer_sid"],
+        issuer_sid=store["issuer_sid"])
+    # the three role SIDs must be distinct, and -- F01's decisive clause -- the store's
+    # declared custodian must be the identity the material was REALLY verified under.
+    # The second half is not taken on trust here: it is read back out of the access
+    # reports, which recorded what the platform said about each object's owner.
+    authority.role_sids()
+    if declared is not None:
+        for label in ("store", "commitment"):
+            report = access[label]
+            if report.get("role_policy", {}).get("owner_is_approved_role") is not True:
+                raise OperationalAuthorityRefusal(REFUSAL_ROLE_SIDS,
+                                                  f"{label}_owner_not_verified")
     # the three roles must be distinct key material (D3), checked here as well as in
     # the boundary builder so a store cannot encode the defect
     from term1_ai_worker.empirical_candidate import public_key_digest
@@ -623,7 +854,12 @@ def load_boundary_with_producer_key(*, authority: OperationalAuthority,
         tree=_tree_of(authority), state_dir=state_dir,
         owner_id=authority.owner_id, reviewer_id=authority.reviewer_id,
         test_only=False, target_identity=dict(authority.artifact_identity),
-        anchor_commitment_sha256=authority.anchor_commitment_sha256)
+        anchor_commitment_sha256=authority.anchor_commitment_sha256,
+        # R6/F02: taken from the VERIFIED authority, never from a caller argument. This
+        # is the producer side of the same fact the worker re-derives from the transport.
+        custodian_sid=authority.custodian_sid,
+        reviewer_sid=authority.reviewer_sid,
+        issuer_sid=authority.issuer_sid)
 
 
 def _commit_of(authority: OperationalAuthority) -> str:
@@ -947,6 +1183,14 @@ def verify_anchor_commitment(*, anchors: Mapping[str, Any],
     F02: the rebuilt body is the store's CLOSED field set **including** ``commit`` and
     ``tree``. The v1 body omitted them, so it could never reproduce the digest of a
     store that carried them -- an honest transport would have looked forged.
+
+    R6/F02: the body also carries the three role SIDs, for exactly the same reason and
+    with exactly the same closed-set rule. Each one is read from the transport by name,
+    validated as a canonical SID, and placed in the body; an OMITTED SID is a refusal
+    naming the field (not a body that silently hashes to something else), an ALTERED SID
+    hashes to a different store and fails ``operational_anchor_commitment_mismatch``, and
+    a SUBSTITUTED one either fails the same comparison or is refused as non-canonical. The
+    three must also remain distinct, so a transport cannot collapse two roles into one.
     """
     if type(expected_commitment_sha256) is not str or not HEX.fullmatch(
             expected_commitment_sha256):
@@ -959,6 +1203,18 @@ def verify_anchor_commitment(*, anchors: Mapping[str, Any],
         "reviewer_id": anchors.get("reviewer_id"),
         "artifact_identity": _transported_identity(anchors),
     }
+    # R6/F02: the approved role SIDs are part of the store, so they are part of the body.
+    # An absent field is refused by NAME rather than left out of the digest: a body that
+    # merely omits it would describe a different document, and the resulting mismatch
+    # would point at the commitment instead of at the transport that lost the field.
+    for _role, field in ROLE_SIDS:
+        if field not in anchors:
+            raise OperationalAuthorityRefusal(REFUSAL_COMMITMENT_MALFORMED, field)
+        body[field] = require_canonical_sid(anchors.get(field),
+                                            code=REFUSAL_COMMITMENT_MALFORMED,
+                                            field=field)
+    if len({body[field] for _role, field in ROLE_SIDS}) != len(ROLE_SIDS):
+        raise OperationalAuthorityRefusal(REFUSAL_ROLES, "role_sids_collapsed")
     # the reviewed code identity travels with the anchors; it is part of the commitment
     for field in ("commit", "tree"):
         if field not in anchors:
@@ -982,6 +1238,92 @@ def verify_anchor_commitment(*, anchors: Mapping[str, Any],
             "anchor_commitment_sha256": digest,
             "verified_inside_worker": True,
             "basis": "independent_commitment_not_spec_keys"}
+
+
+# --------------------------------------------------------------------------- #
+# R6/F04 -- the PUBLIC AUTHORITY COPY a reviewer can independently verify
+# --------------------------------------------------------------------------- #
+#
+# The problem Central named: the independent reviewer must be able to establish the
+# approved public authority WITHOUT the custodian's private directory. R5 measured why
+# that is not a copy: the store's DACL policy refuses any principal outside
+# {owner, SYSTEM, Administrators} (``unauthorized_stage_principal``), so a second role
+# cannot read the store file itself -- and even if it could, reading the custodian's
+# directory would make "independent" false.
+#
+# The mechanism is therefore TWO documents and NO new privilege:
+#
+#   1. a PUBLIC AUTHORITY COPY: the store document itself, byte for byte, published to a
+#      role-local directory. It contains public keys and identifiers only -- no private
+#      key, no HMAC secret, no producer key -- so publishing it grants no capability.
+#   2. the reviewer's own APPROVED COMMITMENT: the digest from the approval, which the
+#      reviewer holds independently of the copy.
+#
+# The reviewer re-derives ``sha256(canonical(copy))`` and requires it to equal the
+# approved commitment. A copy that was altered in transit, truncated, or minted from a
+# different store fails that comparison -- which is the ONLY thing that makes the copy
+# trustworthy. The copy is never "the authority"; it is a candidate document that the
+# independent digest either admits or refuses.
+
+PUBLIC_AUTHORITY_COPY_SCHEMA = "term1.a2.public-authority-copy/v1"
+PUBLIC_AUTHORITY_COPY_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "anchor_store",          # the store document, byte-for-byte as published
+    "source_basis",          # what the copy was taken from -- a claim, checked below
+    "published_at_utc",
+)
+#: The only route by which a copy may be established. Same discipline as the review trust
+#: reference: a document that does not name its transfer route is refused, so a hand-made
+#: copy is visible rather than silent.
+PUBLIC_AUTHORITY_TRANSFER = "OWNER_AUTHORIZED_OFFLINE_TRANSFER"
+
+
+class PublicAuthorityCopyRefusal(OperationalAuthorityRefusal):
+    """A copy that does not reproduce the approved commitment, or is not a copy."""
+
+
+def public_authority_copy_document(*, anchor_store: Mapping[str, Any],
+                                   published_at_utc: str,
+                                   source_basis: str = "protected_anchor_store"
+                                   ) -> dict:
+    """Build the PUBLIC COPY of an already-verified store (custodian side)."""
+    store = validate_anchor_store_document(dict(anchor_store))
+    if type(published_at_utc) is not str or not published_at_utc:
+        raise OperationalAuthorityRefusal(REFUSAL_STORE_MALFORMED, "published_at_utc")
+    return {"schema_version": PUBLIC_AUTHORITY_COPY_SCHEMA,
+            "anchor_store": store,
+            "source_basis": str(source_basis),
+            "published_at_utc": published_at_utc}
+
+
+def verify_public_authority_copy(document: Any, *,
+                                 approved_commitment_sha256: str) -> dict:
+    """R6/F04: does this copy reproduce the INDEPENDENTLY approved commitment?
+
+    Deliberately the same closure and the same store validator as the protected loader,
+    plus the one comparison that matters. Nothing here reads the custodian's directory,
+    nothing here trusts the copy's own fields, and nothing here needs a private key.
+    """
+    if not isinstance(document, Mapping) or set(document) != set(
+            PUBLIC_AUTHORITY_COPY_FIELDS):
+        raise PublicAuthorityCopyRefusal(REFUSAL_STORE_MALFORMED, "copy_fields")
+    if document["schema_version"] != PUBLIC_AUTHORITY_COPY_SCHEMA:
+        raise PublicAuthorityCopyRefusal(REFUSAL_STORE_MALFORMED, "copy_schema")
+    if type(approved_commitment_sha256) is not str or not HEX.fullmatch(
+            approved_commitment_sha256):
+        raise PublicAuthorityCopyRefusal(REFUSAL_COMMITMENT_MALFORMED, "approval")
+    store = validate_anchor_store_document(document["anchor_store"])
+    derived = commitment_digest(store)
+    if not hmac.compare_digest(derived, approved_commitment_sha256):
+        # the copy is not the approved authority. Which of the two is "wrong" is not
+        # knowable here and does not matter: they disagree, so neither is usable.
+        raise PublicAuthorityCopyRefusal(REFUSAL_COMMITMENT_MISMATCH, "public_copy")
+    return {"public_authority_verified": True,
+            "anchor_commitment_sha256": derived,
+            "basis": "approved_commitment_over_published_public_copy",
+            "anchor_store": store,
+            "source_basis": str(document.get("source_basis", "")),
+            "private_material_present": False}
 
 
 def limitations() -> dict[str, str]:

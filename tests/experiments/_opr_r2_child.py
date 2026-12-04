@@ -36,7 +36,7 @@ def _apply_os_substitutions() -> None:
         lambda path, *, is_directory, expected_volume_serial: (
             handle, SimpleNamespace(link_count=1, is_reparse_point=False)))
     security.inspect_handle_security_descriptor = (
-        lambda pinned: SimpleNamespace(owner_sid="S-1-5-21-owner", dacl_protected=True))
+        lambda pinned: SimpleNamespace(owner_sid="S-1-5-21-1111111111-1111111111-1111111111-1001", dacl_protected=True))
     security.close_win32_handle = lambda pinned: None
     security.evaluate_stage_handle_dacl_policy = (
         lambda snapshot, *, custodian_sid, worker_sid, is_directory, allow_worker_read:

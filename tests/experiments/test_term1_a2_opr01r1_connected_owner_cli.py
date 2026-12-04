@@ -72,6 +72,12 @@ DEPLOYMENT = "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11"
 COMMIT, TREE = "a" * 40, "b" * 40
 NOW = "2026-12-02T12:00:00Z"
 OWNER, REVIEWER = "owner-test-01", "reviewer-test-01"
+#: R6/F01: the three approved ROLE SIDs, TEST-ONLY synthetic principals. They are what the
+#: store/approval/commitment now name, and what a role-specific access decision is judged
+#: against. No real account has these SIDs; they exist only in this fixture.
+CUSTODIAN_SID = "S-1-5-21-1111111111-1111111111-1111111111-1001"
+REVIEWER_SID = "S-1-5-21-2222222222-2222222222-2222222222-1002"
+ISSUER_SID = "S-1-5-21-3333333333-3333333333-3333333333-1003"
 AUTHORIZATION_ID = "3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91"
 
 
@@ -127,7 +133,7 @@ class SIMULATED_NATIVE_ACCESS_POLICY:
                 handle, SimpleNamespace(link_count=1, is_reparse_point=False)))
         monkeypatch.setattr(
             security, "inspect_handle_security_descriptor",
-            lambda pinned: SimpleNamespace(owner_sid="S-1-5-21-owner",
+            lambda pinned: SimpleNamespace(owner_sid="S-1-5-21-1111111111-1111111111-1111111111-1001",
                                            dacl_protected=True))
         monkeypatch.setattr(security, "close_win32_handle", lambda pinned: None)
         monkeypatch.setattr(
@@ -201,7 +207,7 @@ def workspace(tmp_path, monkeypatch):
     issuance_pin = issuance_key.public_key().public_bytes_raw()
     review_pin = review_key.public_key().public_bytes_raw()
 
-    # ---- the protected authority material, v2 -------------------------------------- #
+    # ---- the protected authority material, v3 -------------------------------------- #
     root = tmp_path / "authority"
     root.mkdir()
     store = {
@@ -209,6 +215,8 @@ def workspace(tmp_path, monkeypatch):
         "domain": authority.OPERATIONAL_DOMAIN,
         "deployment_id": DEPLOYMENT, "owner_id": OWNER, "reviewer_id": REVIEWER,
         "commit": commit, "tree": tree, "artifact_identity": dict(RATIFIED_IDENTITY),
+        "custodian_sid": CUSTODIAN_SID, "reviewer_sid": REVIEWER_SID,
+        "issuer_sid": ISSUER_SID,
         "execution_authorization_public": execution_pin.hex(),
         "evidence_issuance_public": issuance_pin.hex(),
         "review_public": review_pin.hex(),
@@ -221,6 +229,8 @@ def workspace(tmp_path, monkeypatch):
         "anchor_store_sha256": commitment_sha,
         "deployment_id": DEPLOYMENT, "owner_id": OWNER, "reviewer_id": REVIEWER,
         "commit": commit, "tree": tree, "artifact_identity": dict(RATIFIED_IDENTITY),
+        "custodian_sid": CUSTODIAN_SID, "reviewer_sid": REVIEWER_SID,
+        "issuer_sid": ISSUER_SID,
         "committed_at_utc": "2026-12-02T00:00:00Z"}))
 
     state_dir = tmp_path / "consumption"
@@ -231,6 +241,8 @@ def workspace(tmp_path, monkeypatch):
         "commit": commit, "tree": tree, "deployment_id": DEPLOYMENT,
         "artifact_identity": dict(RATIFIED_IDENTITY),
         "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "custodian_sid": CUSTODIAN_SID, "reviewer_sid": REVIEWER_SID,
+        "issuer_sid": ISSUER_SID,
         "state_dir": str(state_dir), "artifact_root": str(tmp_path),
         "approved_at_utc": "2026-12-02T00:00:00Z",
         "approval_basis": "OPR-01-R1 focused regression approval record",

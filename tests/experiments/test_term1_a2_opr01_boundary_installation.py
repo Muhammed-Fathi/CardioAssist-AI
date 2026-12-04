@@ -58,8 +58,15 @@ def _public(seed: int) -> bytes:
     return _key_pair(seed).public_key().public_bytes_raw()
 
 
+#: R6/F01: the three approved ROLE SIDs, TEST-ONLY. Distinct synthetic principals, the
+#: same three the R5 access matrix used, so the shapes stay comparable across rounds.
+CUSTODIAN_SID = "S-1-5-21-1111111111-1111111111-1111111111-1001"
+REVIEWER_SID = "S-1-5-21-2222222222-2222222222-2222222222-1002"
+ISSUER_SID = "S-1-5-21-3333333333-3333333333-3333333333-1003"
+
+
 def _store() -> dict:
-    """A complete v2 store for the RATIFIED original artifact identity."""
+    """A complete v3 store for the RATIFIED original artifact identity."""
     identity = {key: candidate.ORIGINAL_ARTIFACT[key]
                 for key in authority.ARTIFACT_IDENTITY_KEYS}
     return {
@@ -69,6 +76,9 @@ def _store() -> dict:
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
         "commit": COMMIT, "tree": TREE,
         "artifact_identity": identity,
+        "custodian_sid": CUSTODIAN_SID,
+        "reviewer_sid": REVIEWER_SID,
+        "issuer_sid": ISSUER_SID,
         "execution_authorization_public": _public(11).hex(),
         "evidence_issuance_public": _public(12).hex(),
         "review_public": _public(13).hex(),
@@ -97,6 +107,9 @@ def _write_authority(root: Path, store: dict | None = None) -> Path:
         "owner_id": store["owner_id"], "reviewer_id": store["reviewer_id"],
         "commit": store["commit"], "tree": store["tree"],
         "artifact_identity": dict(store["artifact_identity"]),
+        "custodian_sid": store["custodian_sid"],
+        "reviewer_sid": store["reviewer_sid"],
+        "issuer_sid": store["issuer_sid"],
         "committed_at_utc": "2026-12-02T00:00:00Z",
     }
     (root / authority.ANCHOR_COMMITMENT_FILENAME).write_text(json.dumps(commitment))
@@ -122,7 +135,7 @@ def staged_windows(monkeypatch, tmp_path):
         return handle, SimpleNamespace(link_count=1, is_reparse_point=False)
 
     def inspect_handle_security_descriptor(pinned):
-        return SimpleNamespace(owner_sid="S-1-5-21-owner", dacl_protected=True)
+        return SimpleNamespace(owner_sid="S-1-5-21-1111111111-1111111111-1111111111-1001", dacl_protected=True)
 
     def close_win32_handle(pinned):
         return None
@@ -287,7 +300,11 @@ def test_f01_a_direct_dataclass_authority_cannot_be_installed(tmp_path):
         anchor_store=store, anchor_commitment={},
         anchor_commitment_sha256=authority.commitment_digest(store),
         root=tmp_path, owner_id="owner-01", reviewer_id="reviewer-01",
-        deployment_id=DEPLOYMENT, artifact_identity=dict(store["artifact_identity"]))
+        deployment_id=DEPLOYMENT, artifact_identity=dict(store["artifact_identity"]),
+        # R6/F01: the dataclass has NO defaults for the approved role SIDs, so even this
+        # hand-built value has to name them -- and it still installs nothing.
+        custodian_sid=store["custodian_sid"], reviewer_sid=store["reviewer_sid"],
+        issuer_sid=store["issuer_sid"])
     assert isinstance(hand_built, authority.OperationalAuthority)
     assert authority.installed_operational_report()["installed"] is False
 
@@ -299,7 +316,9 @@ def test_f01_an_authority_that_does_not_match_its_store_is_refused(tmp_path):
         anchor_store=store, anchor_commitment={},
         anchor_commitment_sha256="f" * 64,
         root=tmp_path, owner_id="owner-01", reviewer_id="reviewer-01",
-        deployment_id=DEPLOYMENT, artifact_identity=dict(store["artifact_identity"]))
+        deployment_id=DEPLOYMENT, artifact_identity=dict(store["artifact_identity"]),
+        custodian_sid=store["custodian_sid"], reviewer_sid=store["reviewer_sid"],
+        issuer_sid=store["issuer_sid"])
     # the evidence registry re-derives the digest from the store; it refuses
     from term1_ai_worker import a2_seam_evidence as evidence
 
@@ -452,7 +471,11 @@ def test_f01_the_ledger_detects_a_replaced_entry(staged_windows, tmp_path,
             state_dir=tmp_path / "state", owner_id="owner-01",
             reviewer_id="reviewer-01", test_only=False,
             target_identity=dict(candidate.ORIGINAL_ARTIFACT),
-            anchor_commitment_sha256=authentic._commitment),
+            anchor_commitment_sha256=authentic._commitment,
+            # R6/F02: an operational boundary carries the approved role SIDs, so this
+            # forged one has to as well -- it is still detected, by its seal.
+            custodian_sid=CUSTODIAN_SID, reviewer_sid=REVIEWER_SID,
+            issuer_sid=ISSUER_SID),
         _seal="not-the-seal", _commitment=authentic._commitment,
         _install_id=authentic._install_id, _root=authentic._root,
         _installed_at_utc=authentic._installed_at_utc,

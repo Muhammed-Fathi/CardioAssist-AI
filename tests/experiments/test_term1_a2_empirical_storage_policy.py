@@ -332,6 +332,9 @@ def _store(commit="a" * 40, tree="b" * 40):
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
         "commit": commit, "tree": tree,
         "artifact_identity": _identity(),
+        "custodian_sid": "S-1-5-21-1111111111-1111111111-1111111111-1001",
+        "reviewer_sid": "S-1-5-21-2222222222-2222222222-2222222222-1002",
+        "issuer_sid": "S-1-5-21-3333333333-3333333333-3333333333-1003",
     }
 
 
