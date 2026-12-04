@@ -1,0 +1,1357 @@
+{
+  "event": [
+    {
+      "listen": "prerequest",
+      "script": {
+        "type": "text/javascript",
+        "exec": [
+          "// One run scope per collection run: unique doctor/patient emails and a",
+          "// unique synthetic subject id, so a second run never collides with the",
+          "// rows the first run created (409 / invalid_invitation otherwise).",
+          "if (!pm.collectionVariables.get('runSuffix')) {",
+          "  const suffix = Math.random().toString(36).slice(2, 8);",
+          "  pm.collectionVariables.set('runSuffix', suffix);",
+          "  pm.collectionVariables.set('subjectId',",
+          "    'DEMO-ID-' + String(Math.floor(10000 + Math.random() * 89999)));",
+          "}"
+        ]
+      }
+    }
+  ],
+  "info": {
+    "_postman_id": "303a3d42-e6bf-4cec-a5f5-c0840ae861d8",
+    "name": "CardioAssist Term 1 shell \u2014 software team handoff",
+    "description": "Doctor and patient walkthroughs for the Term 1 shell delivery package.\n\nOrder matters: later requests use variables created by earlier ones (visitId, accessCode, assignmentId, healthProfileId, assessmentId).\n\nSet baseUrl to your running backend. The collection generates a fresh runSuffix and synthetic subject id on every run (collection pre-request script) so runs never collide; to re-run against the same scope, pass --env-var runSuffix=<the previous value>. Requests 11, 13, 17 and 18 assert documented refusals; a failure there means behaviour drifted, not that the request was wrong.\n\nSee delivery/term1-shell/DEMO_SCENARIOS.md for the narrative version.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "A \u00b7 Inventory",
+      "item": [
+        {
+          "name": "00 \u00b7 Served OpenAPI inventory",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/openapi.json",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "openapi.json"
+              ]
+            },
+            "description": "No auth. Confirms 45 operations / 43 paths."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('45 operations / 43 paths', () => { const d = pm.response.json(); const ops = Object.values(d.paths).reduce((n, i) => n + Object.keys(i).filter(m => ['get','post','put','patch','delete'].includes(m)).length, 0); pm.expect(ops).to.eql(45); pm.expect(Object.keys(d.paths).length).to.eql(43); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "B \u00b7 Doctor scenario",
+      "item": [
+        {
+          "name": "01 \u00b7 Login as the demo administrator",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "description": "Admin login. Stores the token in {{authToken}}.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{adminEmail}}\",\n  \"password\": \"{{adminPassword}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('adminToken', pm.response.json().session_token);",
+                  "pm.collectionVariables.set('authToken', pm.response.json().session_token);",
+                  "pm.test('role is admin', () => pm.expect(pm.response.json().role).to.eql('admin'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "02 \u00b7 Provision a synthetic doctor",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{02-idem-cbf382}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/admin/doctors",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "admin",
+                "doctors"
+              ]
+            },
+            "description": "Requires {{runSuffix}} (a per-run suffix set by the collection pre-request script, e.g. hand-edited or generated by the runner). Store temp_secret immediately \u2014 it is shown once.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"demo.doctor.{{runSuffix}}@cardioassist.local\",\n  \"display_name\": \"Dr Demo {{runSuffix}}\",\n  \"temp_password_policy\": \"one_time_secret\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('doctorEmail', 'demo.doctor.' + pm.collectionVariables.get('runSuffix') + '@cardioassist.local');",
+                  "if (!pm.collectionVariables.get('02-idem-cbf382')) { pm.collectionVariables.set('02-idem-cbf382', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('doctorTempSecret', pm.response.json().temp_secret);",
+                  "pm.collectionVariables.set('doctorId', pm.response.json().doctor_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 \u00b7 Doctor logs in with the one-time password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "description": "Temporary-password session; password_change_required is true.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{doctorEmail}}\",\n  \"password\": \"{{doctorTempSecret}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('doctorTempToken', pm.response.json().session_token);",
+                  "pm.collectionVariables.set('authToken', pm.response.json().session_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "04 \u00b7 Doctor clears the temporary password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "password"
+              ]
+            },
+            "description": "Passwords must be at least 12 bytes. Then log in again (step 05).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"current_password\": \"{{doctorTempSecret}}\",\n  \"new_password\": \"demo doctor password {{runSuffix}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 \u00b7 Doctor logs in with the new password",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/login",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "login"
+              ]
+            },
+            "description": "Full doctor session; stored in {{doctorToken}} and {{authToken}}.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{doctorEmail}}\",\n  \"password\": \"demo doctor password {{runSuffix}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('doctorToken', pm.response.json().session_token);",
+                  "pm.collectionVariables.set('authToken', pm.response.json().session_token);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "06 \u00b7 Who am I (doctor)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{doctorToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "me"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.test('role is doctor', () => pm.expect(pm.response.json().role).to.eql('doctor'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "07 \u00b7 Attest a verified visit",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{doctorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{visitIdemKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/doctor/verified-visits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "doctor",
+                "verified-visits"
+              ]
+            },
+            "description": "subject_identifier must match DEMO-ID-000..999999 ({{subjectId}}).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"visit_ref\": \"VISIT-{{runSuffix}}\",\n  \"subject_identifier\": \"{{subjectId}}\",\n  \"asserted_visit_at\": \"2026-11-25T10:00:00Z\",\n  \"attestation_code\": \"PRIOR_IN_PERSON_VISIT_DEMO\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('visitIdemKey')) { pm.collectionVariables.set('visitIdemKey', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('visitId', pm.response.json().visit_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "08 \u00b7 Replay the visit with the same Idempotency-Key",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{doctorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{visitIdemKey}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/doctor/verified-visits",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "doctor",
+                "verified-visits"
+              ]
+            },
+            "description": "Deliberately reuses the Idempotency-Key from step 07 rather than minting a new one \u2014 that is what a client retry must do. Expect the SAME visit_id and no second visit.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"visit_ref\": \"VISIT-{{runSuffix}}\",\n  \"subject_identifier\": \"{{subjectId}}\",\n  \"asserted_visit_at\": \"2026-11-25T10:00:00Z\",\n  \"attestation_code\": \"PRIOR_IN_PERSON_VISIT_DEMO\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.test('replay returns the same visit', () => pm.expect(pm.response.json().visit_id).to.eql(pm.collectionVariables.get('visitId')));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "09 \u00b7 Issue the patient invitation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{doctorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{09-idem-1eec2e}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/doctor/verified-visits/{{visitId}}/invitations",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "doctor",
+                "verified-visits",
+                "{{visitId}}",
+                "invitations"
+              ]
+            },
+            "description": "access_code is returned exactly once \u2014 it cannot be retrieved again.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"subject_identifier\": \"{{subjectId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('09-idem-1eec2e')) { pm.collectionVariables.set('09-idem-1eec2e', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('accessCode', pm.response.json().access_code);",
+                  "pm.collectionVariables.set('invitationId', pm.response.json().invitation_id);"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "C \u00b7 Patient scenario",
+      "item": [
+        {
+          "name": "10 \u00b7 Patient registers with the access code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{10-idem-c4fa38}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/patients/register",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "patients",
+                "register"
+              ]
+            },
+            "description": "Anonymous; Idempotency-Key required. Returns a session and the assignment.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"access_code\": \"{{accessCode}}\",\n  \"identifier\": \"{{subjectId}}\",\n  \"email\": \"{{patientEmail}}\",\n  \"password\": \"demo patient password {{runSuffix}}\",\n  \"consent_ack\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('patientEmail', 'demo.patient.' + pm.collectionVariables.get('runSuffix') + '@cardioassist.local');",
+                  "if (!pm.collectionVariables.get('10-idem-c4fa38')) { pm.collectionVariables.set('10-idem-c4fa38', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('patientToken', pm.response.json().session_token);",
+                  "pm.collectionVariables.set('authToken', pm.response.json().session_token);",
+                  "pm.collectionVariables.set('assignmentId', pm.response.json().assignment_id);"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "11 \u00b7 Link with the consumed invitation (expected refusal)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{11-idem-fd6867}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/patients/link",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "patients",
+                "link"
+              ]
+            },
+            "description": "Correct behaviour: registration already consumed the single-use invitation.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contract_version\": \"v1\",\n  \"access_code\": \"{{accessCode}}\",\n  \"identifier\": \"{{subjectId}}\",\n  \"accept_linking\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('11-idem-fd6867')) { pm.collectionVariables.set('11-idem-fd6867', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 401', () => pm.response.to.have.status(401));",
+                  "pm.test('invalid_invitation', () => pm.expect(pm.response.json().error.code).to.eql('invalid_invitation'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "12 \u00b7 List my assignments",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/assignments",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "assignments"
+              ]
+            },
+            "description": "Confirm the doctor label and active assignment."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "13 \u00b7 Health profile before any entry (documented empty state)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/health-profile",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "health-profile"
+              ]
+            },
+            "description": "404 health_profile_not_found means 'no data yet', not an error."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 404', () => pm.response.to.have.status(404));",
+                  "pm.test('health_profile_not_found', () => pm.expect(pm.response.json().error.code).to.eql('health_profile_not_found'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "14 \u00b7 Enter the da_a2_resting_v1 panel",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{14-idem-f153a2}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/health-profile",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "health-profile"
+              ]
+            },
+            "description": "Closed panel: only age/sex/cp/trestbps/restecg. Laboratory fields are refused.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contract_version\": \"v1\",\n  \"panel_id\": \"da_a2_resting_v1\",\n  \"panel_version\": \"1.0.0\",\n  \"inputs\": {\n    \"age\": 58,\n    \"sex\": 1,\n    \"cp\": 4,\n    \"trestbps\": 140,\n    \"restecg\": 1\n  },\n  \"units\": {\n    \"age\": \"years\",\n    \"trestbps\": \"mmHg\"\n  },\n  \"missing_reasons\": {}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('14-idem-f153a2')) { pm.collectionVariables.set('14-idem-f153a2', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('healthProfileId', pm.response.json().health_profile_id);",
+                  "pm.test('profile is COMPLETE', () => pm.expect(pm.response.json().status).to.eql('COMPLETE'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "15 \u00b7 Submit an assessment",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{15-idem-2528ff}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/assessments",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "assessments"
+              ]
+            },
+            "description": "Persists the snapshot. Expect status INFERENCE_UNAVAILABLE / real_ai_not_authorized \u2014 the AI boundary, not a failure.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contract_version\": \"v1\",\n  \"assignment_id\": \"{{assignmentId}}\",\n  \"health_profile_id\": \"{{healthProfileId}}\",\n  \"panel_id\": \"da_a2_resting_v1\",\n  \"panel_version\": \"1.0.0\",\n  \"input_mode\": \"manual\",\n  \"panel_input\": {\n    \"inputs\": {\n      \"age\": 58,\n      \"sex\": 1,\n      \"cp\": 4,\n      \"trestbps\": 140,\n      \"restecg\": 1\n    },\n    \"units\": {\n      \"age\": \"years\",\n      \"trestbps\": \"mmHg\"\n    },\n    \"missing_reasons\": {}\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('15-idem-2528ff')) { pm.collectionVariables.set('15-idem-2528ff', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 201', () => pm.response.to.have.status(201));",
+                  "pm.collectionVariables.set('assessmentId', pm.response.json().assessment_id);",
+                  "pm.test('AI boundary holds', () => { const b = pm.response.json(); pm.expect(b.status).to.eql('INFERENCE_UNAVAILABLE'); pm.expect(b.reason_code).to.eql('real_ai_not_authorized'); });"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "D \u00b7 Review boundary",
+      "item": [
+        {
+          "name": "16 \u00b7 Read the assessment (patient projection)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/assessments/{{assessmentId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "assessments",
+                "{{assessmentId}}"
+              ]
+            },
+            "description": "Status-only projection; research_output is null until the real-model track."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "17 \u00b7 Doctor review attempt (expected refusal)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{doctorToken}}"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{17-idem-584c3e}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/assessments/{{assessmentId}}/reviews",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "assessments",
+                "{{assessmentId}}",
+                "reviews"
+              ]
+            },
+            "description": "No durable result row can exist, so the transition is refused.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"contract_version\": \"v1\",\n  \"expected_review_state\": \"NOT_REVIEWED\",\n  \"expected_review_version\": 0,\n  \"decision\": \"ACCEPTED\",\n  \"reason_code\": \"REVIEW_COMPLETE\",\n  \"rationale\": \"Synthetic demo review attempt inside the Postman walkthrough.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('17-idem-584c3e')) { pm.collectionVariables.set('17-idem-584c3e', pm.variables.replaceIn('{{$guid}}')); }"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 409', () => pm.response.to.have.status(409));",
+                  "pm.test('review_transition_conflict', () => pm.expect(pm.response.json().error.code).to.eql('review_transition_conflict'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "18 \u00b7 Role guard: patient cannot read doctor patients",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/doctor/patients",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "doctor",
+                "patients"
+              ]
+            },
+            "description": "Uses {{patientToken}} explicitly (not {{authToken}}, which the doctor steps left in place) so the role guard is what is actually being exercised."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 403', () => pm.response.to.have.status(403));",
+                  "pm.test('forbidden', () => pm.expect(pm.response.json().error.code).to.eql('forbidden'));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "19 \u00b7 Notifications (empty state)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/notifications",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "notifications"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "20 \u00b7 Messages (empty state)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "messages"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "21 \u00b7 History",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{authToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/history",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "history"
+              ]
+            },
+            "description": ""
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "22 \u00b7 Documents list (empty state)",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/me/documents",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "me",
+                "documents"
+              ]
+            },
+            "description": "Listing works; upload/extract need the operator OCR worker."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "E \u00b7 Session lifecycle",
+      "item": [
+        {
+          "name": "23 \u00b7 Log out",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/logout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "logout"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 200', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "24 \u00b7 The revoked session is refused",
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Authorization",
+                "value": "Bearer {{patientToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/v1/auth/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "v1",
+                "auth",
+                "me"
+              ]
+            },
+            "description": "Same token as step 23."
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('status is 401', () => pm.response.to.have.status(401));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://127.0.0.1:8000"
+    },
+    {
+      "key": "adminEmail",
+      "value": "demo.admin@cardioassist.local"
+    },
+    {
+      "key": "adminPassword",
+      "value": "demo admin password 001"
+    },
+    {
+      "key": "runSuffix",
+      "value": ""
+    },
+    {
+      "key": "subjectId",
+      "value": ""
+    },
+    {
+      "key": "authToken",
+      "value": ""
+    },
+    {
+      "key": "adminToken",
+      "value": ""
+    },
+    {
+      "key": "doctorToken",
+      "value": ""
+    },
+    {
+      "key": "doctorEmail",
+      "value": ""
+    },
+    {
+      "key": "doctorTempSecret",
+      "value": ""
+    },
+    {
+      "key": "doctorTempToken",
+      "value": ""
+    },
+    {
+      "key": "doctorId",
+      "value": ""
+    },
+    {
+      "key": "patientToken",
+      "value": ""
+    },
+    {
+      "key": "patientEmail",
+      "value": ""
+    },
+    {
+      "key": "visitId",
+      "value": ""
+    },
+    {
+      "key": "invitationId",
+      "value": ""
+    },
+    {
+      "key": "accessCode",
+      "value": ""
+    },
+    {
+      "key": "assignmentId",
+      "value": ""
+    },
+    {
+      "key": "healthProfileId",
+      "value": ""
+    },
+    {
+      "key": "assessmentId",
+      "value": ""
+    },
+    {
+      "key": "idemKey",
+      "value": ""
+    }
+  ]
+}
