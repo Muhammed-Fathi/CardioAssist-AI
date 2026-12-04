@@ -710,9 +710,10 @@ if ($LASTEXITCODE -ne 0) { throw "contract suite failed (exit $LASTEXITCODE)" }
 Pop-Location
 ```
 
-Expect `15 passed` then `17 passed`. The first suite asserts both halves: the authorized
+Expect `21 passed` then `17 passed`. The first suite asserts both halves: the authorized
 path end to end, and the default path unchanged (no dispatch, attempt unavailable, zero
-result rows).
+result rows) — plus the startup gate itself (head accepted, prepared stage accepted, and
+five tampered shapes refused).
 
 ---
 

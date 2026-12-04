@@ -892,3 +892,90 @@ def _login(client, ids, *, patient: bool = False) -> str:
     token = response.json().get("session_token")
     assert token
     return token
+
+
+# --------------------------------------------------------------------------- #
+# 5 — the startup gate: exactly one extra stage, exactly pinned
+# --------------------------------------------------------------------------- #
+
+
+def _fresh_url(tmp_path, name: str) -> str:
+    url = f"sqlite:///{(tmp_path / name).as_posix()}"
+    config = Config(str(ROOT / "alembic.ini"))
+    config.attributes["database_url"] = url
+    command.upgrade(config, "head")
+    return url
+
+
+def _schema_accepts(url: str) -> bool:
+    from backend.app.storage.database import Database
+
+    database = Database(url)
+    try:
+        database.verify_schema()
+        return True
+    except RuntimeError:
+        return False
+    finally:
+        database.dispose()
+
+
+def _execute(url: str, *statements: str) -> None:
+    engine = create_engine(url)
+    try:
+        with engine.begin() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+    finally:
+        engine.dispose()
+
+
+def test_head_database_is_still_accepted_by_the_original_verifier(tmp_path):
+    assert _schema_accepts(_fresh_url(tmp_path, "head.sqlite3"))
+
+
+def test_prepared_stage_is_recognised_only_with_the_reviewed_guard(tmp_path):
+    url = _fresh_url(tmp_path, "stage.sqlite3")
+    _apply_candidate(url)
+    assert _schema_accepts(url)
+
+    # grant table present but the head barrier restored -> NOT the stage
+    _execute(
+        url,
+        "DROP TRIGGER tr_result_insert_guard",
+        "CREATE TRIGGER tr_result_insert_forbidden BEFORE INSERT ON inference_result "
+        "FOR EACH ROW BEGIN SELECT RAISE(ABORT,'x'); END",
+    )
+    assert not _schema_accepts(url)
+
+
+def test_a_modified_guard_is_refused(tmp_path):
+    url = _fresh_url(tmp_path, "guard.sqlite3")
+    _apply_candidate(url)
+    _execute(
+        url,
+        "DROP TRIGGER tr_result_insert_guard",
+        "CREATE TRIGGER tr_result_insert_guard BEFORE INSERT ON inference_result "
+        "FOR EACH ROW BEGIN SELECT 1; END",
+    )
+    assert not _schema_accepts(url)
+
+
+def test_an_active_row_without_a_grant_row_is_refused(tmp_path):
+    url = _fresh_url(tmp_path, "active_nogrant.sqlite3")
+    _apply_candidate(url)
+    _execute(
+        url,
+        "UPDATE a3_activation_state SET state='ACTIVE', "
+        f"grant_id='{uuid.uuid4()}', grant_sha256='{'e' * 64}', "
+        f"reviewed_commit='{'a' * 40}', reviewed_tree='{'b' * 40}', "
+        f"deployment_id='{uuid.uuid4()}' WHERE singleton=1",
+    )
+    assert not _schema_accepts(url)
+
+
+def test_an_extra_table_beyond_the_one_stage_table_is_refused(tmp_path):
+    url = _fresh_url(tmp_path, "extra.sqlite3")
+    _apply_candidate(url)
+    _execute(url, "CREATE TABLE d4r1_undeclared (x INTEGER PRIMARY KEY)")
+    assert not _schema_accepts(url)
