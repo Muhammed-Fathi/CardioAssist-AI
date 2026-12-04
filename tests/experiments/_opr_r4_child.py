@@ -130,26 +130,22 @@ def main(argv: list[str]) -> int:
                             "detail": str(getattr(error, "detail", "")
                                           or type(error).__name__)})
     elif role == "reviewer-r3":
-        # The R3 CONTRACT, called exactly as R3 defines it: it takes the custodian's
-        # session, and authenticates that session's preparation record. This exists to
-        # document the defect precisely; it is not the R4 reviewer.
+        # THE R3 DEFECT, reproduced at its actual first step.
+        #
+        # R3's ``phase_review`` opened by authenticating the custodian's preparation:
+        # ``session.facts("review-prepare")``. That call recomputes the record's MAC, so it
+        # needs ``operational_mac_key()`` -- the producer secret of a boundary installed in
+        # this process. R4 removed the parameter, so the call cannot be made through
+        # ``phase_review`` any more; it is made here directly, unchanged, which is the same
+        # code the R3 reviewer executed and the whole of the defect.
         outcome["producer_secret_access"] = _probe_mac_key_access()
         try:
-            report = interface.phase_review(
-                session=interface.Session(
-                    path=__import__("pathlib").Path(request["session"]),
-                    root=__import__("pathlib").Path(request["root"])),
-                anchor_path=__import__("pathlib").Path(request["anchor"]),
-                root=__import__("pathlib").Path(request["root"]),
-                request_file=__import__("pathlib").Path(request["package"]),
-                verification_file=__import__("pathlib").Path(request["expectation"]),
-                reviewer_key_file=__import__("pathlib").Path(
-                    request["reviewer_key"]),
-                reviewer_id=request["reviewer_id"],
-                reviewed_at_utc=request["now_utc"],
-                output=__import__("pathlib").Path(request["output"]),
-                source_root=__import__("pathlib").Path(request["source_root"]))
-            outcome.update({"status": "OK", "report": report})
+            session = interface.Session(
+                path=__import__("pathlib").Path(request["session"]),
+                root=__import__("pathlib").Path(request["root"]))
+            session.load()
+            facts = session.facts("review-prepare")
+            outcome.update({"status": "OK", "report": facts})
         except Exception as error:                      # noqa: BLE001 - reported
             import traceback as _tb
             outcome.update({"status": "REFUSED",

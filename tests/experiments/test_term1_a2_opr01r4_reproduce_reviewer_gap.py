@@ -89,8 +89,8 @@ def test_r4_f01_the_r3_reviewer_contract_needs_the_producer_secret(workspace):
     code, outcome = _child("reviewer-r3", {
         "anchor": workspace.anchor_path, "root": workspace.root,
         "session": workspace.session,
-        "package": prepared["request_path"],
-        "expectation": prepared["verification_path"],
+        "package": prepared["package_path"],
+        "expectation": prepared["expectation_path"],
         "reviewer_key": workspace.reviewer_file, "reviewer_id": REVIEWER,
         "now_utc": NOW, "output": workspace.tmp / "review.json",
         "source_root": REPO})
@@ -132,7 +132,7 @@ def test_r4_f01_no_producer_private_material_travels_with_the_package(workspace)
     operational(workspace)
     prepared, _session = _review_ready(workspace, with_session=True)
     producer = Path(workspace.producer_file).read_bytes()
-    for name in (prepared["request_path"], prepared["verification_path"]):
+    for name in (prepared["package_path"], prepared["expectation_path"]):
         raw = Path(name).read_bytes()
         assert producer.hex().encode() not in raw
         assert producer not in raw
@@ -164,11 +164,11 @@ def _review_ready(workspace, *, with_session: bool = False):
                     "result_mac": interface.record_mac(
                         key=interface.operational_mac_key(), domain="result",
                         value=json.loads(material.decode("utf-8")))}})
-    request_file = workspace.tmp / "review_request.json"
-    verification_file = workspace.tmp / "review_verification.json"
+    package_file = workspace.tmp / "review_package.json"
+    expectation_file = workspace.tmp / "review_expectation.json"
     prepared = interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=request_file, verification_output=verification_file,
+        output=package_file, expectation_output=expectation_file,
         source_root=REPO)
     return (prepared, session) if with_session else prepared

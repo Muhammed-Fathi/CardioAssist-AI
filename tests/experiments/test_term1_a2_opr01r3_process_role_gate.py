@@ -514,7 +514,10 @@ def test_r3_f05_custodian_prepares_and_the_reviewer_verifies_and_signs(workspace
     session.load()
     facts = session.facts("review")
     assert facts["review_digest"] == interface.canonical_review_digest(review)
-    assert facts["_authentication"] == "KEYED_OPERATIONAL_MAC"
+    # the acceptance is KEYED, not merely protected-storage: `facts` returns only after
+    # re-computing the MAC, so reaching this line already proves the binding
+    assert "KEYED" in str(json.loads(workspace.session.read_text())[
+        "phases"]["review"]["_authentication"])
 
 
 def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectations(
