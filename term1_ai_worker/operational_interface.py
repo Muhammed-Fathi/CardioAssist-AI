@@ -705,9 +705,17 @@ class Session:
         return phase in (self.state.get("phases") or {})
 
     def record(self, phase: str, facts: Mapping[str, Any]) -> dict:
-        phases = self.state.setdefault("phases", {})
-        if phase in phases:
-            raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"already:{phase}")
+        """Record ONE phase, against the LATEST protected state (OPR-01-R3/F04).
+
+        Central's F04: R2 decided "is this phase already recorded?" against the state
+        this object had loaded, and took the lock only to WRITE. Two processes could
+        both read the previous state, both modify it, and both replace the file -- the
+        second silently discarding the first, which is how a completed phase is lost.
+
+        The decision now happens inside the lock, against the state read under it, so a
+        phase another process completed while this one was working is REFUSED rather
+        than overwritten. ``_write`` is the only writer, and it re-reads.
+        """
         entry = dict(facts)
         # F06: every phase record is bound to the authority it was recorded under with a
         # KEYED mac. An unkeyed digest let any writer who could edit a field recompute
@@ -721,25 +729,70 @@ class Session:
                    "anchor_commitment_sha256": self.state.get(
                        "anchor_commitment_sha256", ""),
                    "facts": dict(facts)}) if key else "")
-        phases[phase] = entry
-        self._write()
+        self._write(phase=phase, entry=entry)
         return entry
 
-    def _write(self) -> None:
-        """Locked read-modify-write into protected storage (F06).
+    def _write(self, *, phase: str, entry: Mapping[str, Any]) -> None:
+        """The COMPLETE read-modify-write, under one lock, from the latest state (F04).
 
-        The lock is what makes this a *sequence* rather than two atomic writes racing:
-        with ``os.replace`` alone, two phases starting together both read, both modify
-        and the second silently discards the first, which is exactly how a single-use
-        record loses an entry. The directory is the approved durable state directory, so
-        it is already protected storage; the file is re-verified after creation.
+        What this guarantees, and what it does not:
+
+        * the previous protected state is re-read, re-validated and re-protected-checked
+          INSIDE the lock, immediately before the replacement, so a write can never be
+          based on a snapshot another process has already superseded;
+        * a phase recorded by another process since this object loaded is refused
+          ``already:<phase>`` -- the phase is not lost and not silently merged;
+        * a binding that changed under this object is refused ``stale_binding``.
+
+        It does NOT give rollback protection: restoring an older valid state file intact
+        is not detected, because nothing here is monotonic. Nor does it protect against a
+        compromised custodian, who owns the file. Both are stated limitations.
         """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with _LockedRecord(self.path):
-            _write_atomic(self.path,
-                          json.dumps(self.state, indent=2, sort_keys=True) + "\n")
-            if self.state.get("anchor_commitment_sha256"):
+            latest = self._read_state_for_update()
+            if latest is not None:
+                recorded = dict(latest.get("phases") or {})
+                if phase in recorded:
+                    raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"already:{phase}")
+                for key in ("session_id", "anchor_commitment_sha256", "commit", "tree",
+                            "deployment_id", "state_dir"):
+                    if self.state.get(key) and latest.get(key) != self.state.get(key):
+                        # the record this process is working from is no longer the
+                        # record on disk; re-recording would launder a stale decision
+                        raise InterfaceRefusal(REFUSAL_SESSION_STALE, "stale_binding")
+                merged = latest
+            else:
+                merged = dict(self.state)
+            merged.setdefault("phases", {})[phase] = dict(entry)
+            text = json.dumps(merged, indent=2, sort_keys=True) + "\n"
+            _write_atomic(self.path, text)
+            if merged.get("anchor_commitment_sha256"):
                 verify_protected_file(self.path, custodian=self._custodian())
+        self.state = merged
+
+    def _read_state_for_update(self) -> dict[str, Any] | None:
+        """Re-read and re-validate the protected state inside the lock (F04).
+
+        The same validation ``load`` performs, applied to the bytes as they are NOW, so
+        the read-modify-write starts from what is on disk rather than from what this
+        object happened to load earlier in the phase.
+        """
+        if not self.path.is_file():
+            return None
+        self._verify_before_read()
+        raw = self.path.read_bytes()
+        if not 0 < len(raw) <= 256 * 1024:
+            raise InterfaceRefusal(REFUSAL_SESSION, "bounds")
+        try:
+            document = json.loads(raw.decode("utf-8"))
+        except Exception:                               # noqa: BLE001 - normalized
+            raise InterfaceRefusal(REFUSAL_SESSION, "not_json") from None
+        if not isinstance(document, dict) or set(document) != set(SESSION_FIELDS):
+            raise InterfaceRefusal(REFUSAL_SESSION, "fields")
+        if not isinstance(document.get("phases"), dict):
+            raise InterfaceRefusal(REFUSAL_SESSION, "phases")
+        return document
 
     def facts(self, phase: str) -> dict:
         entry = dict((self.state.get("phases") or {}).get(phase) or {})
@@ -1303,16 +1356,37 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
     from term1_ai_worker import empirical_runner as runner
     from term1_ai_worker import empirical_verification as verification
 
+    # ---- OPR-01-R3/F01: the process sequence, in the order it must happen ------- #
+    # Central's F01. R2 read ``session.facts("authorize")`` FIRST -- and
+    # ``Session.facts`` authenticates with ``operational_mac_key()``, which is read from
+    # the boundary installed in THIS process. A fresh CLI process has no such boundary
+    # yet, so the very first phase statement refused ``mac_key_absent`` before anything
+    # had established the key it needed. The order below is the order Central specified,
+    # and each step now happens only once the material it depends on exists.
     session.load()
-    session.require("authorize", "install")
+
+    # (1) protected authority, and the independently approved expectation
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
-    # F03: the durable state directory is the APPROVED one -- resolved, reparse-free and
-    # identical to the approval -- before the state is read, before any credential is
-    # acquired and before anything can execute. A second directory would be a second
+
+    # (2) the running reviewed code, measured in THIS process. A process that is not the
+    # approved commit must not execute, and that is a fact about the code, not about the
+    # session -- so it is established before any session claim is read.
+    verify_running_source(anchor=anchor, source_root=root_hint)
+
+    # (3) the approved state-directory binding. A second directory would be a second
     # single-use gate, which is the same authorization used twice.
     canonical_state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
     state_dir = canonical_state_dir
+
+    # (4) the operational context: the verified boundary, re-established HERE, which is
+    # what installs the MAC key steps (5) and (6) authenticate with.
+    boundary = establish_operational_boundary(
+        root=root, anchor=anchor, producer_key_file=producer_key_file,
+        state_dir=state_dir)["boundary"]
+
+    # (5) now -- and only now -- the session's authorization facts can be authenticated
+    session.require("authorize", "install")
     if session.has("execute"):
         raise InterfaceRefusal(REFUSAL_ALREADY_EXECUTED, "session_records_execution")
     authorized = session.facts("authorize")
@@ -1320,14 +1394,6 @@ def phase_execute(*, root: Path, session: Session, anchor_path: Path,
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, "authorization_already_reserved")
 
     authorization_id = str(authorized["authorization_id"])
-
-    # ---- F01: RE-ESTABLISH the boundary in THIS process --------------------- #
-    boundary = establish_operational_boundary(
-        root=root, anchor=anchor, producer_key_file=producer_key_file,
-        state_dir=state_dir)["boundary"]
-    # F03: the running reviewed code is re-verified in THIS process, not only in the
-    # authority phase. A process that is not the approved commit must not execute.
-    verify_running_source(anchor=anchor, source_root=root_hint)
 
     # ---- R09: the durable gates, read fresh --------------------------------- #
     state = candidate.LocalConsumptionState(state_dir=Path(state_dir))
