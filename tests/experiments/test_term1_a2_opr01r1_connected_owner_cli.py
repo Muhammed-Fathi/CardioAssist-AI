@@ -1170,6 +1170,7 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
     session, record, record_file, _prepared = _review_ready(workspace)
     review_file = workspace.tmp / "review.json"
     report = interface.phase_review(
+        anchor_path=workspace.anchor_path,
         package_file=record_file,
         expectation_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
@@ -1229,6 +1230,7 @@ def test_r06_a_key_that_is_not_the_approved_role_key_is_refused(workspace):
     session, _record, record_file, _prepared = _review_ready(workspace)
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_review(
+            anchor_path=workspace.anchor_path,
             package_file=record_file, expectation_file=_verification_for(workspace),
             reviewer_key_file=workspace.wrong_reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
@@ -1242,6 +1244,7 @@ def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspa
                              ("someone-else", "reviewer_id_not_approved")):
         with pytest.raises(interface.InterfaceRefusal) as excinfo:
             interface.phase_review(
+                anchor_path=workspace.anchor_path,
                 package_file=record_file,
                 expectation_file=_verification_for(workspace),
                 reviewer_key_file=workspace.reviewer_file,
@@ -1258,6 +1261,7 @@ def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(worksp
     record_file.write_text(json.dumps(package_doc))
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_review(
+            anchor_path=workspace.anchor_path,
             package_file=record_file,
             expectation_file=_verification_for(workspace),
             reviewer_key_file=workspace.reviewer_file,
@@ -1290,6 +1294,7 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_review(
             anchor_path=workspace.anchor_path,
+            anchor_path=workspace.anchor_path,
             package_file=record_file,
             expectation_file=expectation_file,
             reviewer_key_file=workspace.reviewer_file,
@@ -1308,6 +1313,7 @@ def _issued_ready(workspace):
     session, record, record_file, _prepared = _review_ready(workspace)
     review_file = workspace.tmp / "review.json"
     interface.phase_review(
+        anchor_path=workspace.anchor_path,
         package_file=record_file,
         expectation_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
