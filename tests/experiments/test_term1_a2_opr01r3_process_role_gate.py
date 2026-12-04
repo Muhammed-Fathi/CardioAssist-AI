@@ -505,8 +505,7 @@ def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectatio
     from term1_ai_worker import empirical_runner as runner
 
     operational(workspace)
-    prepared = _review_ready(workspace)
-    session = interface.Session(path=workspace.session, root=workspace.root)
+    prepared, session = _review_ready(workspace, with_session=True)
     review_file = workspace.tmp / "review.json"
     interface.phase_review(
         session=session, anchor_path=workspace.anchor_path, root=workspace.root,
@@ -561,7 +560,7 @@ def test_r3_f05_concurrent_session_updates_keep_the_completed_phase(workspace):
 # helpers used above (kept at the bottom so the claims read first)
 # --------------------------------------------------------------------------- #
 
-def _review_ready(workspace) -> dict:
+def _review_ready(workspace, *, with_session: bool = False):
     """Prepare a review through the production function, in this process."""
     result, record = _completed(workspace)
     package = interface._build_result_package(
@@ -572,11 +571,12 @@ def _review_ready(workspace) -> dict:
     session = _session_with(workspace, record=record, result_path=path)
     request_file = workspace.tmp / "review_request.json"
     verification_file = workspace.tmp / "review_verification.json"
-    return interface.phase_review_prepare(
+    prepared = interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
         output=request_file, verification_output=verification_file,
         source_root=REPO)
+    return (prepared, session) if with_session else prepared
 
 
 def _session_with(workspace, *, record, result_path) -> interface.Session:
