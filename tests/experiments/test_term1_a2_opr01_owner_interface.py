@@ -34,9 +34,12 @@ from term1_ai_worker import operational_interface as interface
 
 def test_f06_the_phases_are_distinct_and_ordered():
     """Nine phases. Authorization, execution and issuance are never one step."""
+    # R4/F03: TEN phases. ``review-accept`` is the custodian's import and acceptance of
+    # the independent reviewer's signed document -- a separate role and a separate step,
+    # which is exactly why the reviewer needs no write access to the custodian session.
     assert interface.PHASES == ("readiness", "authority", "install", "authorize",
-                                "execute", "review-prepare", "review", "issue",
-                                "verify")
+                                "execute", "review-prepare", "review",
+                                "review-accept", "issue", "verify")
     # each phase appears exactly once, and the dangerous ones are not adjacent pairs
     assert len(set(interface.PHASES)) == len(interface.PHASES)
     assert interface.PHASES.index("authorize") < interface.PHASES.index("execute") \
@@ -78,7 +81,7 @@ def test_f06_the_module_can_generate_no_key_material():
                for option in action.option_strings}
     for word in ("--generate", "--new-key", "--create-key", "--keygen"):
         assert word not in options
-    assert Path(interface.__file__).read_text().count("def phase_") == 9
+    assert Path(interface.__file__).read_text().count("def phase_") == 10
 
 
 def test_f06_execute_runs_at_most_once(tmp_path, capsys):

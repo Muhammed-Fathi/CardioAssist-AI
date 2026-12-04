@@ -235,7 +235,10 @@ def workspace(tmp_path, monkeypatch):
         "approved_at_utc": "2026-12-02T00:00:00Z",
         "approval_basis": "OPR-01-R1 focused regression approval record",
     }
-    anchor_path = tmp_path / "trust_anchor.json"
+    # R4/F04: the APPROVAL is protected storage, and it is judged under the custodian the
+    # store beside it establishes -- so it lives beside the store, not in a caller-writable
+    # temp directory. That is a real constraint of the accepted policy, not a convenience.
+    anchor_path = root / interface.TRUST_ANCHOR_FILENAME
     anchor_path.write_text(json.dumps(anchor))
 
     # the TEST-ONLY boundary over the FABRICATED capture: what artifact-level
