@@ -1171,6 +1171,9 @@ def review_reference(workspace, *, package, transfer=None, reviewer_id=None):
         "observation_classes": dict(package["observation_classes"]),
         "sibling_sha256s": dict(package["sibling_sha256s"]),
         "marker_sha256": str(package["marker_sha256"]),
+        # R6/F01: the reference names the APPROVED reviewer identity it was established
+        # for, so it cannot be replayed by a different principal.
+        "reviewer_sid": REVIEWER_SID,
     }
     reference["evidence_sha256"] = interface.review_evidence_digest(reference)
     return reference

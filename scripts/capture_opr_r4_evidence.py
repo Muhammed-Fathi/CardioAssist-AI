@@ -131,6 +131,8 @@ def main(argv: list[str]) -> int:
         "observation_classes": dict(document["observation_classes"]),
         "sibling_sha256s": dict(document["sibling_sha256s"]),
         "marker_sha256": str(document["marker_sha256"]),
+        # R6/F01: the approved reviewer identity the reference was established for
+        "reviewer_sid": built.store["reviewer_sid"],
     }
     reference["evidence_sha256"] = interface.review_evidence_digest(reference)
     (built.root / interface.REVIEW_TRUST_REFERENCE_FILENAME).write_text(
