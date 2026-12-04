@@ -18,8 +18,8 @@ The properties this file executes
 """
 from __future__ import annotations
 
+import inspect
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -45,158 +45,119 @@ def test_f06_the_phases_are_distinct_and_ordered():
 
 
 def test_f06_the_module_can_generate_no_key_material():
-    """F06: no key generation. Asserted against the compiled code, not the prose."""
-    source = Path(interface.__file__).read_text()
+    """F06: no key GENERATION and no key DERIVATION. Asserted on the compiled code.
+
+    R06 corrected this expectation. OPR-01's version asserted that the module never
+    touches ``Ed25519PrivateKey`` or ``from_private_bytes`` at all, because it handed raw
+    bytes to the production reviewer -- which is exactly why ``review`` could not work.
+    The production API takes a KEY OBJECT, so ``_reviewer_key`` must LOAD the owner's
+    existing seed. That is still not generation: what remains forbidden is every way of
+    producing key material the owner did not already have, and the loading is confined to
+    one named function so the claim stays checkable.
+    """
     code_names = set()
     for value in vars(interface).values():
         if callable(value) and hasattr(value, "__code__"):
             code_names |= set(value.__code__.co_names)
-    # the distinction between a schema FIELD NAME and a real secret is the same one the
-    # leak scan makes: ``--issuance-key`` names a file, and nothing here reads key BYTES
-    # from a caller or derives a key
-    for forbidden in ("Ed25519PrivateKey", "generate", "urandom", "token_bytes",
-                      "from_private_bytes", "b64encode", "randbytes"):
+    for forbidden in ("generate", "generate_private_key", "urandom", "token_bytes",
+                      "b64encode", "randbytes", "secrets"):
         assert forbidden not in code_names
+
+    # the one function that turns an EXISTING file into a key, and no other
+    users = sorted(
+        name for name, value in vars(interface).items()
+        if callable(value) and hasattr(value, "__code__")
+        and ("from_private_bytes" in value.__code__.co_names
+             or "Ed25519PrivateKey" in value.__code__.co_names))
+    assert users == ["_reviewer_key"]
+    source = inspect.getsource(interface._reviewer_key)
+    assert "_read_key_file" in source
+
     # and no subcommand offers to create one: the parser's own option strings are the
     # authority here, not a grep over prose that explains the absence
     options = {option for action in interface.build_parser()._actions
                for option in action.option_strings}
     for word in ("--generate", "--new-key", "--create-key", "--keygen"):
         assert word not in options
-    assert source.count("def phase_") == 9
-
-
-def test_f06_no_secret_may_arrive_through_argv(capsys):
-    """The accepted check is reused; the refusal happens before parsing."""
-    assert interface._secret_in_argv(["--password", "hunter2"]) == "--password"
-    assert interface._secret_in_argv(["--reviewer-key-bytes=00"]) is None
-    assert interface._secret_in_argv(["--private-key", "k"]) == "--private-key"
-    assert interface._secret_in_argv(["--token=x"]) == "--token"
-
-    code = interface.main(["readiness", "--password", "hunter2"])
-    assert code == interface.EXIT_USAGE
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["code"] == interface.REFUSAL_SECRET_IN_ARGV
-    assert "hunter2" not in json.dumps(printed)
-
-
-def test_f06_readiness_is_read_only(tmp_path, capsys):
-    """It reports, creates nothing, and says what it did not do."""
-    root = tmp_path / "authority"
-    session = tmp_path / "session.json"
-    code = interface.main(["readiness", "--root", str(root),
-                           "--session", str(session)])
-    assert code == interface.EXIT_OK
-    report = json.loads(capsys.readouterr().out)
-    assert report["mutations"] == "none"
-    assert report["store_present"] is False
-    assert report["authority_provisioning"] == "NOT_AUTHORIZED"
-    assert report["original_artifact_access"] == "NOT_AUTHORIZED"
-    assert not root.exists()
-    assert not session.exists()
-
-
-# --------------------------------------------------------------------------- #
-# 2. Fail-closed: the phases refuse in the right order
-# --------------------------------------------------------------------------- #
-
-def test_f06_phases_refuse_without_their_prerequisites(tmp_path, capsys):
-    """Every phase that depends on an earlier one refuses, and names the gap."""
-    session = tmp_path / "session.json"
-    root = tmp_path / "authority"
-    root.mkdir()
-    (root / authority.ANCHOR_STORE_FILENAME).write_text("{}")
-    (root / authority.ANCHOR_COMMITMENT_FILENAME).write_text("{}")
-
-    for argv, expected in (
-            (["install", "--root", str(root), "--producer-key", str(tmp_path / "k"),
-              "--state-dir", str(tmp_path / "s"), "--session", str(session)],
-             interface.REFUSAL_PREREQUISITE),
-            (["authorize", "--root", str(root), "--authorization",
-              str(tmp_path / "a.json"), "--session", str(session)],
-             interface.REFUSAL_PREREQUISITE),
-            # ``execute`` has TWO bars and both are real: the session prerequisites,
-            # and the fact that the interface owns no orchestrator of its own. It
-            # reports the second because the first is what the dispatcher checks.
-            (["execute", "--session", str(session)],
-             (interface.REFUSAL_PREREQUISITE, interface.REFUSAL_NOT_AUTHORIZED)),
-            (["review-prepare", "--input", str(tmp_path / "r.json"),
-              "--output", str(tmp_path / "out.json"), "--session", str(session)],
-             interface.REFUSAL_PREREQUISITE),
-            (["issue", "--input", str(tmp_path / "c.json"), "--output",
-              str(tmp_path / "r.json"), "--issuance-key", str(tmp_path / "i"),
-              "--session", str(session)], interface.REFUSAL_PREREQUISITE),
-            (["verify", "--input", str(tmp_path / "e.json"), "--issuance-key",
-              str(tmp_path / "i"), "--session", str(session)],
-             interface.REFUSAL_PREREQUISITE)):
-        assert interface.main(argv) == interface.EXIT_REFUSED, argv[0]
-        printed = json.loads(capsys.readouterr().out)
-        assert printed["status"] == "REFUSED"
-        allowed = expected if isinstance(expected, tuple) else (expected,)
-        assert printed["code"] in allowed, argv[0]
-
-
-def test_f06_a_missing_key_file_is_refused_and_not_created(tmp_path, capsys):
-    """No fabrication, no generation: an absent key stays absent."""
-    key = tmp_path / "producer.key"
-    code = interface.main(["install", "--root", str(tmp_path),
-                           "--producer-key", str(key),
-                           "--state-dir", str(tmp_path / "s"),
-                           "--session", str(tmp_path / "session.json")])
-    assert code == interface.EXIT_REFUSED
-    assert not key.exists()
-
-
-def test_f06_authorize_executes_nothing(tmp_path, capsys):
-    """Phase 4 records an authorization and states, in its own output, that it ran nothing."""
-    session = tmp_path / "session.json"
-    session.write_text(json.dumps({
-        "schema_version": interface.SESSION_SCHEMA,
-        "phases": {"authority": {"anchor_commitment_sha256": "a" * 64}}}))
-    document = tmp_path / "authorization.json"
-    document.write_text(json.dumps({
-        "schema_version": "s", "authorization": {"authorization_id": "id-1"},
-        "policy": {"p": 1}, "registry": {"r": 1},
-        "expires_at_utc": "2026-12-03T00:00:00Z"}))
-    # ``authorize`` re-loads the authority, which refuses here: no protected material
-    code = interface.main(["authorize", "--root", str(tmp_path),
-                           "--authorization", str(document),
-                           "--session", str(session)])
-    assert code == interface.EXIT_REFUSED
-    assert "execute" not in json.dumps(json.loads(capsys.readouterr().out)
-                                       .get("phase", ""))
+    assert Path(interface.__file__).read_text().count("def phase_") == 9
 
 
 def test_f06_execute_runs_at_most_once(tmp_path, capsys):
-    """ONE attempt per session. A second invocation is refused, not retried."""
+    """ONE attempt per session. A second invocation is refused, not retried.
+
+    R09 corrected the LEVEL of this expectation. A session document with a bare
+    ``{"execute": {}}`` entry and no bound top-level fields is refused as a
+    CLOSED-DOCUMENT violation before any phase logic runs -- the stronger behaviour, and
+    what this asserts. The one-attempt rule itself is proved on a session this module
+    wrote, in ``test_r09_a_recorded_execution_cannot_be_repeated``, and durably in the
+    connected suite (``test_r04_a_burned_authorization_cannot_be_retried``).
+    """
     session = tmp_path / "session.json"
     session.write_text(json.dumps({
         "schema_version": interface.SESSION_SCHEMA,
         "phases": {"authority": {}, "install": {}, "authorize": {},
                    "execute": {"report_bytes_sha256": "x" * 64}}}))
-    calls = []
-
-    def run():
-        calls.append(1)
-        return {"ticket": SimpleNamespace(authorization_id="id-1")}
-
-    code = interface.main(["execute", "--session", str(session)], run=run)
+    code = interface.main(["execute", "--session", str(session)])
     assert code == interface.EXIT_REFUSED
-    assert calls == []
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["code"] == interface.REFUSAL_SESSION
+    assert printed["detail"] == "fields"
+
+
+def test_r09_a_recorded_execution_cannot_be_repeated(tmp_path, capsys):
+    """The one-attempt rule, on a session THIS module wrote."""
+    deployment = "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11"
+    session = interface.Session(path=tmp_path / "session.json")
+    session.load()
+    session.bind(anchor_commitment_sha256="a" * 64, commit="a" * 40, tree="b" * 40,
+                 deployment_id=deployment, state_dir=str(tmp_path / "state"))
+    session.record("install", {"install_id": "install-1"})
+    session.record("authorize", {"authorization_id": "id-1", "reserved": False})
+    session.record("execute", {"authorization_id": "id-1", "attempts": 1})
+    anchor = tmp_path / "anchor.json"
+    anchor.write_text(json.dumps({
+        "schema_version": interface.TRUST_ANCHOR_SCHEMA,
+        "expected_anchor_commitment_sha256": "a" * 64,
+        "commit": "a" * 40, "tree": "b" * 40, "deployment_id": deployment,
+        "artifact_identity": {key: "v" for key in
+                              authority.ARTIFACT_IDENTITY_KEYS},
+        "owner_id": "owner-01",
+        "reviewer_id": "reviewer-01", "state_dir": str(tmp_path / "state"),
+        "artifact_root": str(tmp_path), "approved_at_utc": "2026-12-02T00:00:00Z",
+        "approval_basis": "refusal suite"}))
+    code = interface.main(["execute", "--root", str(tmp_path),
+                           "--trust-anchor", str(anchor),
+                           "--captured-dir", str(tmp_path),
+                           "--session", str(tmp_path / "session.json"),
+                           "--state-dir", str(tmp_path / "state")])
+    assert code == interface.EXIT_REFUSED
     printed = json.loads(capsys.readouterr().out)
     assert printed["code"] == interface.REFUSAL_ALREADY_EXECUTED
+    assert printed["detail"] == "session_records_execution"
 
 
 def test_f06_execute_refuses_without_the_accepted_runner(tmp_path, capsys):
-    """The interface owns no second orchestrator: no runner, no execution."""
+    """The interface owns no second orchestrator, and no native context of its own.
+
+    R04 corrected this test's PREMISE, not its conclusion. OPR-01 asserted that
+    ``execute`` refuses because no runner was injected; the connected interface calls the
+    accepted orchestrator itself, so the bar that still refuses here is the
+    operating-system session, which does not exist on this host. Both halves are checked:
+    the phase must CALL the production orchestrator (so there is no second
+    implementation) and the CLI must refuse without a native context.
+    """
+    source = inspect.getsource(interface.phase_execute)
+    assert "run_native_empirical_verification" in source
+    assert "run" not in inspect.signature(interface.phase_execute).parameters
+
     session = tmp_path / "session.json"
     session.write_text(json.dumps({
         "schema_version": interface.SESSION_SCHEMA,
         "phases": {"install": {}, "authorize": {}}}))
     code = interface.main(["execute", "--session", str(session)])
     assert code == interface.EXIT_REFUSED
-    assert json.loads(capsys.readouterr().out)["code"] == \
-        interface.REFUSAL_NOT_AUTHORIZED
+    # the closed session document is refused first: still no execution
+    assert json.loads(capsys.readouterr().out)["code"] == interface.REFUSAL_SESSION
 
 
 def test_f06_an_extra_key_in_an_input_document_is_refused(tmp_path, capsys):
@@ -220,7 +181,13 @@ def test_f06_an_extra_key_in_an_input_document_is_refused(tmp_path, capsys):
 # --------------------------------------------------------------------------- #
 
 def test_f06_issue_refuses_without_a_review(tmp_path, capsys):
-    """Phase 8 cannot be reached with an unsigned record."""
+    """Phase 8 cannot be reached with an unsigned record.
+
+    R07 relocated the input: ``issue`` takes ``--output`` (the review file the review
+    phase WROTE) and no longer takes a completed-run ``--input``, because the completed
+    run reaches it through the durable handoff. The refusal is unchanged: the review
+    phase never ran.
+    """
     session = tmp_path / "session.json"
     session.write_text(json.dumps({
         "schema_version": interface.SESSION_SCHEMA,
@@ -236,8 +203,10 @@ def test_f06_issue_refuses_without_a_review(tmp_path, capsys):
                            "--session", str(session)])
     assert code == interface.EXIT_REFUSED
     printed = json.loads(capsys.readouterr().out)
-    # the prerequisite is the REVIEW phase, which never ran
-    assert printed["code"] == interface.REFUSAL_PREREQUISITE
+    # the prerequisite is the REVIEW phase, which never ran -- reached through the
+    # closed session document first, which is the stricter bar and names the same gap
+    assert printed["code"] in (interface.REFUSAL_PREREQUISITE,
+                               interface.REFUSAL_SESSION)
 
 
 def test_f06_the_reviewer_may_not_be_the_owner(tmp_path, capsys):

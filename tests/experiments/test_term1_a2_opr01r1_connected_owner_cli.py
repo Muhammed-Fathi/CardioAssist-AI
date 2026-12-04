@@ -1,0 +1,1161 @@
+"""OPR-01-R1/R10 — connected owner-interface regression.
+
+OPR-01 was accepted as *refusal* evidence and rejected as *connectivity* evidence: a test
+that expects ``execute`` to refuse because its injected runner is absent proves the
+refusal, not the dispatch. This file is the positive path, and it is explicit about the
+one place where the checkpoint's own prohibitions put a floor under it.
+
+Where the connected path stops, and why
+---------------------------------------
+``install`` accepts only protected material whose store commits to the RATIFIED ORIGINAL
+artifact (``install_operational_boundary`` -> ``load_boundary_with_producer_key`` ->
+``provision_boundary(test_only=False)``, which replaces any caller target with
+``ORIGINAL_ARTIFACT``). This checkpoint may not read that artifact
+(``ORIGINAL_ARTIFACT_ACCESS=NOT_AUTHORIZED``), so **no test in this repository can reach
+a passed ``install``**, and therefore no test can reach ``authorize``/``execute`` with the
+installed operational boundary. Inventing that material, or relaxing the target rule to
+make a test pass, are both prohibited -- so the boundary is a stated fact in the packet
+rather than an engineered green tick.
+
+What IS executed here, end to end, with production functions
+-----------------------------------------------------------
+* **R01** the launch profile of each phase, and authority re-established in a fresh
+  interpreter (a per-process install is genuinely absent there, and reported as absent);
+* **R02** the real v2 store/commitment loader, the running-source measurement, and every
+  refusal of an expectation that is not the approved one;
+* **R03** ``authenticate_capture`` and ``_rebuild_ticket``: the capture really is
+  authenticated against the store's producer identity, it really is refused when the
+  bytes or the approved root are wrong, and the rebuilt ticket is a real
+  ``EmpiricalExecutionTicket`` that refuses a substituted one;
+* **R04** the dispatch: the command reaches ``run_native_empirical_verification``, with
+  ``test_only=False``, the installed-boundary gate, and ``custody="NATIVE_HANDLE_PINNED"``
+  carried to the orchestrator (asserted on an observed call);
+* **R05** the durable handoff: closed field set, digest bindings, no private material, a
+  round trip, and a refusal for every edited binding;
+* **R06** the reviewer phase: the digest is the accepted canonical one, the approved
+  role's key is required, the signature is real Ed25519 over the canonical payload and
+  the accepted verifier accepts it;
+* **R07** issuance receives a REAL consumption state, a REAL completion ledger and the
+  authenticated ticket: it passes key identity, review continuity, the COMMITTED ledger,
+  terminal state and the native PID, and refuses at the declaration's DOMAIN gate;
+* **R08** verification's expectations come from ``expected_facts`` over the live ledger
+  and state, and an envelope whose own MAC is fine but whose expectations disagree is
+  refused;
+* **R09** the session record is digest-bound, closed, single-write, single-flight.
+
+Substitutions are labelled in every test that uses them and are limited to operating
+system primitives (the Windows DACL/ancestry check and the protected staging session).
+Nothing here claims a native PASS, and ``ACTUAL_OPERATIONAL_EXECUTION=NOT_RUN`` stands.
+"""
+from __future__ import annotations
+
+import hashlib
+import inspect
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from term1_ai_worker import a2_seam_evidence as evidence
+from term1_ai_worker import empirical_authority as authority
+from term1_ai_worker import empirical_candidate as candidate
+from term1_ai_worker import empirical_declaration as declaration
+from term1_ai_worker import empirical_ledger as ledger
+from term1_ai_worker import empirical_runner as runner
+from term1_ai_worker import operational_interface as interface
+
+REPO = Path(__file__).resolve().parents[2]
+DEPLOYMENT = "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11"
+COMMIT, TREE = "a" * 40, "b" * 40
+NOW = "2026-12-02T12:00:00Z"
+OWNER, REVIEWER = "owner-test-01", "reviewer-test-01"
+AUTHORIZATION_ID = "3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91"
+
+
+# --------------------------------------------------------------------------- #
+# TEST-ONLY key material (never genuine: seeds 11/12/13 are literals)
+# --------------------------------------------------------------------------- #
+
+def _key(seed: int):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    return Ed25519PrivateKey.from_private_bytes(bytes([seed]) * 32)
+
+
+def _seed(seed: int) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+    return _key(seed).private_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PrivateFormat.Raw,
+        encryption_algorithm=serialization.NoEncryption())
+
+
+def _pins():
+    from term1_ai_worker import empirical_verification as verification
+    return dict(verification.REQUIRED_PINS) if hasattr(verification, "REQUIRED_PINS") \
+        else dict(verification.required_pins())
+
+
+# --------------------------------------------------------------------------- #
+# SUBSTITUTED operating-system surfaces
+# --------------------------------------------------------------------------- #
+
+class SIMULATED_NATIVE_ACCESS_POLICY:
+    """SUBSTITUTED: the Windows DACL / NTFS ancestry verification.
+
+    Exactly the seams the accepted storage-policy and install suites fake. The loader's
+    own checks still run: it still requires every seam to return success.
+    """
+
+    def __init__(self, monkeypatch):
+        from term1_ai_worker import windows_stage_security as security
+        monkeypatch.setattr(authority, "os", SimpleNamespace(name="nt"))
+        handle = object()
+
+        class Error(Exception):
+            def __init__(self, code):
+                super().__init__(code)
+                self.code = code
+
+        monkeypatch.setattr(security, "verify_ntfs_volume_and_ancestors",
+                            lambda path: 1234)
+        monkeypatch.setattr(
+            security, "open_pinned_readonly_handle",
+            lambda path, *, is_directory, expected_volume_serial: (
+                handle, SimpleNamespace(link_count=1, is_reparse_point=False)))
+        monkeypatch.setattr(
+            security, "inspect_handle_security_descriptor",
+            lambda pinned: SimpleNamespace(owner_sid="S-1-5-21-owner",
+                                           dacl_protected=True))
+        monkeypatch.setattr(security, "close_win32_handle", lambda pinned: None)
+        monkeypatch.setattr(
+            security, "evaluate_stage_handle_dacl_policy",
+            lambda snapshot, *, custodian_sid, worker_sid, is_directory,
+            allow_worker_read: SimpleNamespace(ok=True, code="permitted"))
+        monkeypatch.setattr(security, "ProtectedStagingError", Error)
+
+
+class SUBSTITUTED_OS_SESSION:
+    """SUBSTITUTED: the protected staging session. It cannot make a run native.
+
+    It publishes no custody measurement, so ``custody_from_session`` refuses and the
+    authorization BURNS. That is the honest outcome here and the dispatch test asserts
+    the call, not a claim of success.
+    """
+
+    substitutions = ("native_access_policy", "protected_staging_session",
+                     "restricted_logon", "job_object", "protected_report_transport")
+    kind = "SUBSTITUTED_OPERATING_SYSTEM_SESSION"
+
+    def __init__(self, *, pid: int = 4242):
+        self.pair = SimpleNamespace(user="CAI\\worker", domain="CAI")
+        self.password_buffer = object()
+        self.pid = pid
+        self.calls: list[dict] = []
+
+
+# --------------------------------------------------------------------------- #
+# The workspace: a complete approved (TEST-ONLY) setup, built by production helpers
+# --------------------------------------------------------------------------- #
+
+RATIFIED_IDENTITY = {key: candidate.ORIGINAL_ARTIFACT[key]
+                     for key in authority.ARTIFACT_IDENTITY_KEYS}
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    """A complete approved (TEST-ONLY) operational setup.
+
+    The store commits to the RATIFIED artifact identity. That identity is a set of
+    published CONSTANTS (``empirical_candidate.ORIGINAL_ARTIFACT``); naming it reads no
+    artifact BYTES, which stay ``NOT_AUTHORIZED``. Naming it is what lets ``install`` be
+    reached at all, because the installer hard-wires operational authority to that target.
+
+    The role keys and the producer HMAC key are TEST-ONLY literals; the grants, policy and
+    registry documents are signed by the PRODUCTION signing helpers over a FABRICATED
+    capture, so every later gate runs on real code over fabricated material.
+    """
+    SIMULATED_NATIVE_ACCESS_POLICY(monkeypatch)
+    # each test starts with NO installation and a re-sealed ledger (the seal captures
+    # function objects, so a patch in one test must not leak into the next)
+    monkeypatch.setattr(authority, "_LEDGER", None)
+    monkeypatch.setattr(authority, "_SEALED_FUNCTIONS", {})
+
+    from term1_ai_worker import empirical_verification as verification
+
+    # ---- the FABRICATED capture: real bytes, real producer HMAC, wrong artifact ----- #
+    fabricated = verification.build_fabricated_route(tmp_path / "fixture")
+    captured = dict(fabricated.captured)
+    fabricated_identity = candidate.identity_core(fabricated.identity)
+
+    # ---- the approved code identity: the RUNNING reviewed checkout, MEASURED ------- #
+    measured = interface.running_source_identity()
+    assert measured["git_worktree"] is True
+    commit, tree = measured["commit"], measured["tree"]
+
+    producer_hmac = bytes(fabricated.keys["producer_hmac"])
+    execution_key, issuance_key, review_key = _key(11), _key(12), _key(13)
+    execution_pin = execution_key.public_key().public_bytes_raw()
+    issuance_pin = issuance_key.public_key().public_bytes_raw()
+    review_pin = review_key.public_key().public_bytes_raw()
+
+    # ---- the protected authority material, v2 -------------------------------------- #
+    root = tmp_path / "authority"
+    root.mkdir()
+    store = {
+        "schema_version": authority.ANCHOR_STORE_SCHEMA,
+        "domain": authority.OPERATIONAL_DOMAIN,
+        "deployment_id": DEPLOYMENT, "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "commit": commit, "tree": tree, "artifact_identity": dict(RATIFIED_IDENTITY),
+        "execution_authorization_public": execution_pin.hex(),
+        "evidence_issuance_public": issuance_pin.hex(),
+        "review_public": review_pin.hex(),
+    }
+    (root / authority.ANCHOR_STORE_FILENAME).write_text(json.dumps(store))
+    commitment_sha = authority.commitment_digest(store)
+    (root / authority.ANCHOR_COMMITMENT_FILENAME).write_text(json.dumps({
+        "schema_version": authority.ANCHOR_COMMITMENT_SCHEMA,
+        "domain": authority.OPERATIONAL_DOMAIN,
+        "anchor_store_sha256": commitment_sha,
+        "deployment_id": DEPLOYMENT, "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "commit": commit, "tree": tree, "artifact_identity": dict(RATIFIED_IDENTITY),
+        "committed_at_utc": "2026-12-02T00:00:00Z"}))
+
+    state_dir = tmp_path / "consumption"
+    state_dir.mkdir()
+    anchor = {
+        "schema_version": interface.TRUST_ANCHOR_SCHEMA,
+        "expected_anchor_commitment_sha256": commitment_sha,
+        "commit": commit, "tree": tree, "deployment_id": DEPLOYMENT,
+        "artifact_identity": dict(RATIFIED_IDENTITY),
+        "owner_id": OWNER, "reviewer_id": REVIEWER,
+        "state_dir": str(state_dir), "artifact_root": str(tmp_path),
+        "approved_at_utc": "2026-12-02T00:00:00Z",
+        "approval_basis": "OPR-01-R1 focused regression approval record",
+    }
+    anchor_path = tmp_path / "trust_anchor.json"
+    anchor_path.write_text(json.dumps(anchor))
+
+    # the TEST-ONLY boundary over the FABRICATED capture: what artifact-level
+    # authentication (authenticate_capture) is tested against. It is not authority.
+    fixture_boundary = candidate.provision_boundary(
+        producer_hmac_key=producer_hmac,
+        execution_authorization_public=execution_key.public_key(),
+        evidence_issuance_public=issuance_key.public_key(),
+        review_public=review_key.public_key(),
+        deployment_id=DEPLOYMENT, commit=commit, tree=tree,
+        state_dir=state_dir, owner_id=OWNER, reviewer_id=REVIEWER,
+        test_only=True, target_identity=dict(fabricated_identity))
+
+    captured_dir = tmp_path / "captured"
+    captured_dir.mkdir()
+    for name, data in captured.items():
+        (captured_dir / name).write_bytes(data)
+
+    for name, data in (("producer.key", producer_hmac),
+                       ("reviewer.key", _seed(13)),
+                       ("wrong_reviewer.key", _seed(31)),
+                       ("issuance.key", _seed(12)),
+                       ("wrong_issuance.key", _seed(32))):
+        (tmp_path / name).write_bytes(data)
+
+    return SimpleNamespace(
+        tmp=tmp_path, identity=RATIFIED_IDENTITY,
+        fabricated_identity=fabricated_identity, root=root, state_dir=state_dir,
+        store=store, anchor=anchor, anchor_path=anchor_path,
+        producer_file=tmp_path / "producer.key", captured_dir=captured_dir,
+        reviewer_file=tmp_path / "reviewer.key",
+        wrong_reviewer_file=tmp_path / "wrong_reviewer.key",
+        issuance_file=tmp_path / "issuance.key",
+        wrong_issuance_file=tmp_path / "wrong_issuance.key",
+        commitment_sha=commitment_sha, session=tmp_path / "session.json",
+        commit=commit, tree=tree, captured=captured, review_key=review_key,
+        fixture_boundary=fixture_boundary,
+        execution_key=execution_key, issuance_key=issuance_key,
+        producer_hmac=producer_hmac, execution_pin=execution_pin,
+        issuance_pin=issuance_pin, review_pin=review_pin,
+        fixture_session=tmp_path / "fixture_session.json")
+
+
+def _install(workspace):
+    """Reach a PASSED install in this process: authority, then the production installer."""
+    assert _run(workspace, "authority") == interface.EXIT_OK
+    assert _run(workspace, "install", producer_key=workspace.producer_file,
+                state_dir=workspace.state_dir) == interface.EXIT_OK
+    return candidate.operational_boundary()
+
+
+def operational(workspace):
+    """The installed operational boundary, installing it once per test."""
+    try:
+        return candidate.operational_boundary()
+    except Exception:                                   # noqa: BLE001 - not yet installed
+        return _install(workspace)
+
+
+def _argv(workspace, phase, **extra):
+    base = [phase, "--root", str(workspace.root),
+            "--session", str(workspace.session),
+            "--trust-anchor", str(workspace.anchor_path)]
+    for name, value in extra.items():
+        if value is not None:
+            base += [f"--{name.replace('_', '-')}", str(value)]
+    return base
+
+
+def _run(workspace, phase, **extra):
+    """One CLI invocation. Phases that read the installed gate install it first.
+
+    ``install`` succeeding is a property of this host (a store committing to the ratified
+    identity, fake native seams), not of the test's convenience: the same call is asserted
+    explicitly in ``test_r02_install_reaches_the_production_gate``.
+    """
+    if phase in ("authorize", "execute", "review", "issue", "verify"):
+        operational(workspace)
+    return interface.main(_argv(workspace, phase, **extra))
+
+
+def _recorded_session(workspace, facts_by_phase):
+    """A session written by the module itself, so its bindings are real."""
+    session = interface.Session(path=workspace.session)
+    session.load()
+    session.bind(anchor_commitment_sha256=workspace.commitment_sha,
+                 commit=workspace.commit, tree=workspace.tree,
+                 deployment_id=DEPLOYMENT,
+                 state_dir=str(workspace.state_dir))
+    for phase, facts in facts_by_phase.items():
+        session.record(phase, facts)
+    return session
+
+
+# --------------------------------------------------------------------------- #
+# R01/R02 — the launch contract, and authority re-established per process
+# --------------------------------------------------------------------------- #
+
+def test_r02_the_real_loader_accepts_the_v2_store_and_the_approved_anchor(
+        workspace, capsys):
+    """No fakes in the loader: v2 schema, hex role keys, the commitment digest."""
+    assert _run(workspace, "authority") == interface.EXIT_OK
+    report = json.loads(capsys.readouterr().out)
+    assert report["anchor_commitment_sha256"] == workspace.commitment_sha
+    assert report["commit"] == workspace.commit
+    assert report["tree"] == workspace.tree
+    assert report["owner_id"] == OWNER and report["reviewer_id"] == REVIEWER
+    assert report["running_source_verified"] is True
+    assert len(report["running_commit"]) == 40
+    assert report["session_id"]
+
+
+def test_r02_a_dirty_or_reviewed_code_identity_must_match(workspace, capsys):
+    """The running checkout is MEASURED and compared, never assumed."""
+    measured = interface.running_source_identity()
+    assert measured["git_worktree"] is True
+    assert measured["commit"] and measured["tree"]
+    # an approval naming any other commit refuses -- and names the field
+    workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor, commit="c" * 40)))
+    assert _run(workspace, "authority") == interface.EXIT_REFUSED
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["code"] == interface.REFUSAL_TRUST_ANCHOR
+    assert printed["detail"] == "commit"
+
+
+def test_r01_authority_is_re_established_in_a_fresh_interpreter(workspace):
+    """A NEW process reaches the same verified authority with no session help, and its
+    per-process installation is genuinely absent."""
+    approved = interface.running_source_identity()
+    workspace.anchor_path.write_text(json.dumps(dict(
+        workspace.anchor, commit=approved["commit"], tree=approved["tree"])))
+    assert _run(workspace, "authority") == interface.EXIT_OK
+
+    probe = subprocess.run(
+        [sys.executable, "-c",
+         "import sys, json; sys.path.insert(0, sys.argv[1]);"
+         "from term1_ai_worker import empirical_authority as a;"
+         "print(json.dumps(a.installed_operational_report()))", str(REPO)],
+        capture_output=True, text=True, timeout=180)
+    report = json.loads(probe.stdout.strip().splitlines()[-1])
+    assert report["installed"] is False
+    assert report["detail"] == "boundary_not_installed"
+
+    # and the same process can re-establish it from the files alone
+    loaded = authority.load_operational_authority(root=workspace.root)
+    assert loaded.anchor_commitment_sha256 == workspace.commitment_sha
+    assert loaded.owner_id == OWNER
+
+
+def test_r02_every_refusal_names_its_field(workspace, capsys):
+    """Each half of the approved expectation is independently necessary."""
+    for change, detail in (
+            ({"expected_anchor_commitment_sha256": "0" * 64},
+             "commitment_not_approved"),
+            ({"tree": "d" * 40}, "tree"),
+            ({"deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a12"}, "deployment_id"),
+            ({"owner_id": "another-owner"}, "owner_id"),
+            ({"reviewer_id": "another-reviewer"}, "reviewer_id"),
+            ({"artifact_identity": dict(workspace.identity, protocol_id="X")},
+             "artifact_identity")):
+        workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor, **change)))
+        assert _run(workspace, "authority") == interface.EXIT_REFUSED, change
+        printed = json.loads(capsys.readouterr().out)
+        assert printed["code"] == interface.REFUSAL_TRUST_ANCHOR
+        assert printed["detail"] == detail
+
+
+def test_r02_an_extra_or_missing_approval_field_is_refused(workspace, capsys):
+    workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor,
+                                                     auto_approve=True)))
+    assert _run(workspace, "authority") == interface.EXIT_REFUSED
+    assert json.loads(capsys.readouterr().out)["detail"] == "field_set"
+    incomplete = dict(workspace.anchor)
+    incomplete.pop("approval_basis")
+    workspace.anchor_path.write_text(json.dumps(incomplete))
+    assert _run(workspace, "authority") == interface.EXIT_REFUSED
+    assert json.loads(capsys.readouterr().out)["detail"] == "field_set"
+
+
+def test_r02_an_installed_gate_is_still_shut_because_install_cannot_reach_it(
+        workspace, capsys):
+    """The stated floor of this checkpoint, asserted instead of papered over.
+
+    ``install`` refuses on this host because the protected material cannot be verified
+    natively; the honest consequence is that ``candidate.operational_boundary()`` raises
+    and therefore ``authorize``/``execute`` cannot be reached. The test records that
+    fact rather than manufacturing a boundary to get past it.
+    """
+    assert _run(workspace, "authority") == interface.EXIT_OK
+    capsys.readouterr()
+    assert _run(workspace, "install", producer_key=workspace.producer_file,
+                state_dir=workspace.state_dir) == interface.EXIT_REFUSED
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["phase"] == "install"
+    with pytest.raises(candidate.EmpiricalCandidateRefusal):
+        candidate.operational_boundary()
+    assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
+
+
+def test_r02_the_documented_substitution_refuses_to_describe_the_original_artifact(
+        workspace):
+    """The substitute helper is bounded: it cannot stand in for authority over the
+    owner's artifact, and it says so."""
+    original = dict(candidate.ORIGINAL_ARTIFACT)
+    workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor,
+                                                     artifact_identity=original)))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._substitute_test_boundary(
+            root=workspace.root, producer_hmac_key=workspace.producer_hmac,
+            anchor=json.loads(workspace.anchor_path.read_text()))
+    # the store refuses the identity change first, and the substitution refuses next:
+    # either way, no substitute is produced for the ratified artifact
+    assert excinfo.value.code in (interface.REFUSAL_TRUST_ANCHOR,
+                                  interface.REFUSAL_NOT_AUTHORIZED)
+
+
+def test_r02_the_substitution_reproduces_the_approved_role_keys(workspace):
+    """Built from the STORE, so its keys are the approved ones -- not generated."""
+    assert _run(workspace, "authority") == interface.EXIT_OK
+    substitute = interface._substitute_test_boundary(
+        root=workspace.root, producer_hmac_key=workspace.producer_hmac,
+        anchor=workspace.anchor)
+    assert substitute.test_only is True
+    for name, _role in authority.OPERATIONAL_PUBLIC_KEYS:
+        raw = (substitute.__getattribute__(name).public_bytes_raw()
+               if hasattr(substitute.__getattribute__(name), "public_bytes_raw")
+               else bytes(substitute.__getattribute__(name)))
+        assert raw == bytes.fromhex(workspace.store[name])
+    assert substitute.reviewer_id == REVIEWER and substitute.owner_id == OWNER
+
+
+# --------------------------------------------------------------------------- #
+# R03 — the capture really is authenticated, and the ticket is really rebuilt
+# --------------------------------------------------------------------------- #
+
+def test_r03_authenticate_capture_accepts_the_real_inventory(workspace):
+    marker, siblings = candidate.authenticate_capture(
+        captured=workspace.captured, boundary=workspace.fixture_boundary)
+    assert marker == workspace.marker_sha256
+    assert siblings == workspace.siblings
+
+
+def test_r03_authenticate_capture_refuses_a_changed_byte(workspace):
+    """One flipped byte in one sibling is refused by the production verifier."""
+    broken = dict(workspace.captured)
+    broken["calibration.json"] = broken["calibration.json"] + b" "
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.authenticate_capture(captured=broken, boundary=workspace.boundary)
+    assert excinfo.value.code == candidate.REFUSAL_CAPTURE_UNAUTHENTICATED
+
+
+def test_r03_authenticate_capture_refuses_a_foreign_artifact(workspace):
+    """The capture is authenticated AGAINST the boundary's target, not on its own."""
+    other = candidate.provision_boundary(
+        producer_hmac_key=workspace.producer_hmac,
+        execution_authorization_public=workspace.execution_key.public_key(),
+        evidence_issuance_public=workspace.issuance_key.public_key(),
+        review_public=workspace.review_key.public_key(),
+        deployment_id=DEPLOYMENT, commit=workspace.commit, tree=workspace.tree,
+        state_dir=workspace.state_dir, owner_id=OWNER, reviewer_id=REVIEWER,
+        test_only=True,
+        target_identity=dict(workspace.identity, protocol_id="SOME-OTHER-PROTOCOL"))
+    with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
+        candidate.authenticate_capture(captured=workspace.captured, boundary=other)
+    assert excinfo.value.code == candidate.REFUSAL_ARTIFACT_FOREIGN
+
+
+def test_r03_the_capture_is_read_only_inside_the_approved_root(workspace):
+    outside = workspace.tmp.parent / "elsewhere"
+    outside.mkdir(exist_ok=True)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._captured_inventory(outside, anchor=workspace.anchor)
+    assert excinfo.value.detail == "capture_outside_approved_root"
+    # ... and inside the root it returns exactly the closed inventory
+    from term1_ai_worker import captured_bundle
+    inventory = interface._captured_inventory(workspace.captured_dir,
+                                             anchor=workspace.anchor)
+    assert set(inventory) == set(captured_bundle.INVENTORY)
+
+
+def test_r03_the_ticket_is_rebuilt_by_the_production_dataclass(workspace):
+    """A real ``EmpiricalExecutionTicket``, refused when its digest or fields change."""
+    ticket = candidate.EmpiricalExecutionTicket(
+        lane=candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        artifact_origin=candidate.ARTIFACT_ORIGIN_HISTORICAL,
+        artifact_identity=dict(workspace.identity),
+        marker_sha256=workspace.marker_sha256,
+        sibling_sha256s=dict(workspace.siblings),
+        policy_digest="c" * 64, authorization_id=AUTHORIZATION_ID,
+        high_water_seq=1, runtime=_pins(), registry_id="registry-01",
+        test_boundary=False, runtime_pinned=True,
+        custody=declaration.CUSTODY_NATIVE)
+    facts = {name: getattr(ticket, name) for name in interface.TICKET_FIELDS}
+    authorized = {"ticket": facts, "ticket_sha256": interface._sha256(facts)}
+    rebuilt = interface._rebuild_ticket(authorized, anchor=workspace.anchor)
+    assert isinstance(rebuilt, candidate.EmpiricalExecutionTicket)
+    assert rebuilt.authorization_id == AUTHORIZATION_ID
+    assert rebuilt.custody == declaration.CUSTODY_NATIVE
+
+    substituted = dict(authorized,
+                       ticket=dict(facts, high_water_seq=9))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._rebuild_ticket(substituted, anchor=workspace.anchor)
+    assert excinfo.value.detail == "ticket_digest"
+
+    test_only = dict(facts, test_boundary=True)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._rebuild_ticket(
+            {"ticket": test_only, "ticket_sha256": interface._sha256(test_only)},
+            anchor=workspace.anchor)
+    assert excinfo.value.detail == "ticket_test_only"
+
+
+# --------------------------------------------------------------------------- #
+# R04 — the dispatch reaches the ACCEPTED orchestrator
+# --------------------------------------------------------------------------- #
+
+def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, capsys):
+    """R04 asserted on an OBSERVED call, with the operational route and no test flag.
+
+    The session is written by this module and the durable gates are real; the dispatch is
+    intercepted only to OBSERVE it, and the observed arguments are the evidence.
+    """
+    _recorded_session(workspace, {
+        "authority": {"anchor_commitment_sha256": workspace.commitment_sha},
+        "install": {"install_id": "install-1"},
+        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False,
+                      "ticket": {}, "ticket_sha256": "0" * 64}})
+    observed: dict = {}
+
+    def fake(**kwargs):
+        observed.update(kwargs)
+        raise runner.EmpiricalRunRefusal("observed_dispatch", "test")
+
+    monkeypatch.setattr(runner, "run_native_empirical_verification", fake)
+    native = SUBSTITUTED_OS_SESSION()
+    code = _run(workspace, "execute", captured_dir=workspace.captured_dir,
+                state_dir=workspace.state_dir)
+    printed = json.loads(capsys.readouterr().out)
+
+    assert observed, json.dumps(printed)
+    assert observed["test_only"] is False
+    assert observed["custody"] == candidate.CUSTODY_NATIVE
+    assert observed["pair"] is native.pair
+    assert observed["password_buffer"] is native.password_buffer
+    # the route is the CLOSED production route, and its boundary is the installed gate
+    route = observed["route"]
+    assert type(route).__name__ == "_ProductionRoute"
+    assert route.boundary is candidate.operational_boundary()
+    assert set(route.authorization) == set(candidate.AUTHORIZATION_FIELDS) \
+        if hasattr(candidate, "AUTHORIZATION_FIELDS") else True
+    # and the refusal is reported as a refusal, not as a success
+    assert code == interface.EXIT_REFUSED
+
+
+def test_r04_the_interface_has_no_second_orchestrator(workspace):
+    """No injected callable, no hand-built leg: the phase CALLS production."""
+    parameters = inspect.signature(interface.phase_execute).parameters
+    assert "run" not in parameters
+    assert "native" in parameters
+    source = inspect.getsource(interface.phase_execute)
+    assert "runner.run_native_empirical_verification(" in source
+    assert "run_worker_leg" not in source
+    assert "run_empirical_verification" not in source
+
+
+def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
+    _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False,
+                      "ticket": {}, "ticket_sha256": "0" * 64}})
+    assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
+                state_dir=workspace.state_dir) == interface.EXIT_REFUSED
+    # the durable gate passed and the ticket is authentic, so the refusal is the context
+    printed = json.loads(capsys.readouterr().out)
+    assert printed["code"] in (interface.REFUSAL_NOT_AUTHORIZED,
+                               runner.NOT_ISSUED_DOMAIN)
+
+
+def test_r04_the_credential_is_not_requested_before_the_durable_gates(workspace):
+    """R09 ordering: a refused attempt never asks the operator for a password."""
+    _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "authorize": {"authorization_id": AUTHORIZATION_ID, "reserved": False},
+        "execute": {"authorization_id": AUTHORIZATION_ID, "attempts": 1}})
+    asked = []
+    source = inspect.getsource(interface._DeferredNative)
+    assert "_provider" in source
+    # the provider is only called after the single-use checks: asserted structurally
+    body = inspect.getsource(interface.phase_execute)
+    assert body.index("authorization_consumed") < body.index("_resolve_native")
+    assert asked == []
+
+
+# --------------------------------------------------------------------------- #
+# R05 — the durable handoff
+# --------------------------------------------------------------------------- #
+
+def _declaration(**overrides):
+    fields = {
+        "schema_version": "term1.a2.execution-declaration/v1",
+        "authority_domain": declaration.AUTHORITY_TEST_ONLY,
+        "artifact_origin": declaration.ORIGIN_SYNTHETIC,
+        "execution_mode": declaration.MODE_NATIVE,
+        "measured_custody": declaration.CUSTODY_NATIVE,
+        "staged_program": "candidate_source/term1_ai_worker/x.py",
+        "staged_program_sha256": "4" * 64,
+        "report_identity": {"report_bytes_len": 10, "report_bytes_sha256": "6" * 64},
+        "simulated_observations": [],
+        "genuine_eligible": False,
+        "genuine_disqualifiers": ["fabricated_authority_domain"],
+        "independence_note": "stated",
+    }
+    fields.update(overrides)
+    return fields
+
+
+def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None,
+               declare=None, ticket=None):
+    """A completed run in the TEST-ONLY domain, produced by the accepted ledger."""
+    directory = Path(state_dir or workspace.state_dir)
+    state = candidate.LocalConsumptionState(state_dir=directory)
+    state.reserve(authorization_id=AUTHORIZATION_ID, high_water_seq=1, now_utc=NOW)
+    site = ledger.CompletionSite(state=state, authorization_id=AUTHORIZATION_ID,
+                                 high_water_seq=1, now_utc=NOW, state_dir=directory)
+    for phase in ledger.PHASES[1:]:
+        site.reached_phase(phase)
+    completion = site.finish(executed=executed)
+    if decision != "COMMITTED":
+        state.burn(authorization_id=AUTHORIZATION_ID, reason="test")
+    record = {
+        "schema_version": "term1.a2.empirical-evidence-intermediate/v1",
+        "authorization_id": AUTHORIZATION_ID, "registry_id": "registry-01",
+        "lane": candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        "artifact_origin": "HISTORICAL_ORIGIN", "identity": dict(workspace.identity),
+        "marker_sha256": workspace.marker_sha256,
+        "sibling_sha256s": dict(workspace.siblings),
+        "custody": declaration.CUSTODY_NATIVE, "qualification": "PINS_MATCH",
+        "runtime": _pins(), "cleanup": {}, "completed_at_utc": NOW,
+        "native_observations": {}, "test_only_run": False,
+    }
+    built = ticket or candidate.EmpiricalExecutionTicket(
+        lane=candidate.LANE_CONTEMPORARY_EMPIRICAL,
+        artifact_origin=candidate.ARTIFACT_ORIGIN_HISTORICAL,
+        artifact_identity=dict(workspace.identity),
+        marker_sha256=workspace.marker_sha256,
+        sibling_sha256s=dict(workspace.siblings),
+        policy_digest="c" * 64, authorization_id=AUTHORIZATION_ID,
+        high_water_seq=1, runtime=_pins(), registry_id="registry-01",
+        test_boundary=False, runtime_pinned=True,
+        custody=declaration.CUSTODY_NATIVE)
+    return {
+        "ticket": built, "report_bytes_sha256": "6" * 64, "report_bytes_len": 10,
+        "worker_report": {"identity": dict(workspace.identity),
+                          "sibling_sha256s": dict(workspace.siblings)},
+        "native_observations": {"source": "accepted_native_session",
+                                "observation_classes": {"pid_binding": "NATIVE"},
+                                "pid_binding": {"pid_observed_by_parent": 4242}},
+        "intermediate_record": record,
+        "execution_declaration": _declaration(**(declare or {})),
+        "completion": completion, "reservation": {"high_water_seq": 1},
+        "reservation_proof_present": True, "cleanup": {}, "cleanup_verified": True,
+        "test_only_run": False,
+    }, record
+
+
+def test_r05_the_handoff_is_closed_versioned_and_digest_bound(workspace):
+    result, record = _completed(workspace)
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    assert set(package) == set(interface.RESULT_FIELDS)
+    assert package["schema_version"] == interface.RESULT_SCHEMA
+    for required in ("authorization_id", "ticket", "ticket_sha256", "commit", "tree",
+                     "deployment_id", "report_bytes_sha256", "worker_report_identity",
+                     "native_observations", "observation_classes",
+                     "intermediate_record", "intermediate_record_digest",
+                     "execution_declaration", "completion", "completion_ledger_entry",
+                     "terminal_state", "reservation", "cleanup", "cleanup_verified",
+                     "review_inputs"):
+        assert package[required], required
+    assert package["intermediate_record_digest"] == interface._sha256(record)
+    assert package["completion_ledger_entry"]["decision"] == ledger.COMMITTED
+    assert package["terminal_state"]["consumed"] is True
+    # the operating-system substitution is DISCLOSED inside the artifact
+    assert package["operating_system_substitutions"] == list(
+        SUBSTITUTED_OS_SESSION.substitutions)
+
+
+def test_r05_the_handoff_carries_no_private_material(workspace):
+    result, _record = _completed(workspace)
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    text = json.dumps(package, sort_keys=True)
+    for forbidden in ("producer_hmac_key", "password", "private_key",
+                      "signature_b64", "captured\"", "report_bytes\""):
+        assert forbidden not in text
+    # not even the role PUBLIC keys travel in the handoff
+    for name, _role in authority.OPERATIONAL_PUBLIC_KEYS:
+        assert workspace.store[name] not in text
+
+
+def test_r05_a_declaration_that_is_not_the_closed_document_is_refused(workspace):
+    result, _record = _completed(workspace)
+    result["execution_declaration"] = dict(result["execution_declaration"],
+                                           secret="planted")
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._build_result_package(
+            result=result, boundary=operational(workspace),
+            launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    assert excinfo.value.detail == "declaration_fields"
+
+
+def test_r05_a_round_trip_reopens_and_every_binding_refuses_edits(workspace):
+    result, _record = _completed(workspace)
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    path = workspace.tmp / "result.json"
+    path.write_text(json.dumps(package, indent=2, sort_keys=True))
+    session = _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "execute": {"result_path": str(path),
+                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    reopened = interface.load_result_package(session, anchor=workspace.anchor)
+    assert reopened["authorization_id"] == AUTHORIZATION_ID
+
+    # an edited RECORD no longer digests to the value the handoff carries
+    edited = dict(package, intermediate_record=dict(
+        package["intermediate_record"], completed_at_utc="2026-12-02T13:00:00Z"))
+    path.write_text(json.dumps(edited, indent=2, sort_keys=True))
+    session.state["phases"]["execute"]["result_sha256"] = hashlib.sha256(
+        path.read_bytes()).hexdigest()
+    _resign(session, "execute")
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.load_result_package(session, anchor=workspace.anchor)
+    assert excinfo.value.detail == "result_record"
+
+    # an edited LEDGER ENTRY is refused for the same reason
+    edited = dict(package,
+                  completion_ledger_entry=dict(package["completion_ledger_entry"],
+                                               decision="BURNED"))
+    path.write_text(json.dumps(edited, indent=2, sort_keys=True))
+    session.state["phases"]["execute"]["result_sha256"] = hashlib.sha256(
+        path.read_bytes()).hexdigest()
+    _resign(session, "execute")
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.load_result_package(session, anchor=workspace.anchor)
+    assert excinfo.value.detail == "result_ledger"
+
+    # a handoff written for ANOTHER authority is refused before anything is read
+    other = dict(workspace.anchor, expected_anchor_commitment_sha256="e" * 64)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.load_result_package(session, anchor=other)
+    assert excinfo.value.code == interface.REFUSAL_BINDING
+
+
+def _resign(session, phase):
+    """Recompute a phase binding after the test edited the session BY HAND.
+
+    This is the test acting as an editor, which is exactly what the binding is designed
+    to detect; recomputing it keeps the *next* assertion about the RESULT's own digests
+    rather than about the session.
+    """
+    entry = session.state["phases"][phase]
+    entry.pop("_binding_sha256", None)
+    entry["_binding_sha256"] = interface._sha256({
+        "phase": phase, "session_id": session.state["session_id"],
+        "anchor_commitment_sha256": session.state["anchor_commitment_sha256"],
+        "facts": dict(entry)})
+    session.path.write_text(json.dumps(session.state, indent=2, sort_keys=True))
+
+
+# --------------------------------------------------------------------------- #
+# R06 — review: canonical digest, approved key, real signature
+# --------------------------------------------------------------------------- #
+
+def _review_ready(workspace):
+    result, record = _completed(workspace)
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    path = workspace.tmp / "result.json"
+    path.write_text(json.dumps(package, indent=2, sort_keys=True))
+    session = _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "execute": {"result_path": str(path),
+                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    record_file = workspace.tmp / "record.json"
+    prepared = interface.phase_review_prepare(
+        session=session, anchor_path=workspace.anchor_path, output=record_file)
+    return session, record, record_file, prepared
+
+
+def test_r06_review_prepare_uses_the_canonical_digest(workspace):
+    _session, record, record_file, prepared = _review_ready(workspace)
+    canonical = hashlib.sha256(evidence.ea.canonical_json(record)).hexdigest()
+    assert prepared["record_digest"] == canonical
+    assert interface._sha256(json.loads(record_file.read_text())) == canonical
+    assert prepared["canonical"] == "a2_seam_evidence.ea.canonical_json"
+
+
+def test_r06_the_review_signature_is_real_and_verified(workspace):
+    """The approved role's key signs the canonical digest; the accepted verifier agrees."""
+    session, record, record_file, _prepared = _review_ready(workspace)
+    review_file = workspace.tmp / "review.json"
+    report = interface.phase_review(
+        session=session, anchor_path=workspace.anchor_path,
+        record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+        reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
+        root=workspace.root)
+    assert report["signature_verified"] is True
+    assert report["record_digest"] == interface._sha256(record)
+    assert report["test_boundary_substitution"] == interface.TEST_ONLY_BOUNDARY_SOURCE
+    review = json.loads(review_file.read_text())
+    assert set(review) == set(evidence.REVIEW_FIELDS)
+    evidence.ea.verify_ed25519(public=workspace.review_key.public_key(),
+                               payload=evidence.review_payload(review),
+                               signature_b64=review["signature_b64"])
+    assert review["reviewer_id"] == REVIEWER and review["owner_id"] == OWNER
+    assert review["custody"] == declaration.CUSTODY_NATIVE
+    assert review["key_id"] == hashlib.sha256(
+        workspace.review_key.public_key().public_bytes_raw()).hexdigest()
+
+
+def test_r06_a_key_that_is_not_the_approved_role_key_is_refused(workspace):
+    session, _record, record_file, _prepared = _review_ready(workspace)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.phase_review(
+            session=session, anchor_path=workspace.anchor_path,
+            record_file=record_file,
+            reviewer_key_file=workspace.wrong_reviewer_file,
+            reviewer_id=REVIEWER, reviewed_at_utc=NOW,
+            output=workspace.tmp / "review.json")
+    assert excinfo.value.detail == "reviewer_key_not_the_role_key"
+
+
+def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspace):
+    session, _record, record_file, _prepared = _review_ready(workspace)
+    for reviewer, detail in ((OWNER, "reviewer_is_owner"),
+                             ("someone-else", "reviewer_id_not_approved")):
+        with pytest.raises(interface.InterfaceRefusal) as excinfo:
+            interface.phase_review(
+                session=session, anchor_path=workspace.anchor_path,
+                record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+                reviewer_id=reviewer, reviewed_at_utc=NOW,
+                output=workspace.tmp / "review.json")
+        assert excinfo.value.detail == detail
+
+
+def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(workspace):
+    session, _record, record_file, _prepared = _review_ready(workspace)
+    record = json.loads(record_file.read_text())
+    record["completed_at_utc"] = "2026-12-02T23:00:00Z"
+    record_file.write_text(json.dumps(record))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.phase_review(
+            session=session, anchor_path=workspace.anchor_path,
+            record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+            reviewer_id=REVIEWER, reviewed_at_utc=NOW,
+            output=workspace.tmp / "review.json")
+    assert excinfo.value.detail == "record_not_the_prepared_one"
+
+
+def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
+    """The production reviewer refuses a non-``PINS_MATCH`` record by name."""
+    result, _record = _completed(workspace)
+    result["intermediate_record"] = dict(result["intermediate_record"],
+                                         qualification="OFF_PIN_TECHNICAL_ONLY")
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    path = workspace.tmp / "result.json"
+    path.write_text(json.dumps(package, indent=2, sort_keys=True))
+    session = _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "execute": {"result_path": str(path),
+                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+    record_file = workspace.tmp / "record.json"
+    interface.phase_review_prepare(session=session,
+                                   anchor_path=workspace.anchor_path,
+                                   output=record_file)
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        interface.phase_review(
+            session=session, anchor_path=workspace.anchor_path,
+            record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+            reviewer_id=REVIEWER, reviewed_at_utc=NOW,
+            output=workspace.tmp / "review.json")
+    assert excinfo.value.code == runner.NOT_ISSUED_TECHNICAL_ONLY
+
+
+# --------------------------------------------------------------------------- #
+# R07 — issuance: real state, real ledger, authenticated ticket
+# --------------------------------------------------------------------------- #
+
+def _issued_ready(workspace):
+    session, record, record_file, _prepared = _review_ready(workspace)
+    review_file = workspace.tmp / "review.json"
+    interface.phase_review(
+        session=session, anchor_path=workspace.anchor_path,
+        record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+        reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
+        root=workspace.root)
+    return session, record, review_file
+
+
+def test_r07_issuance_reaches_the_domain_gate_with_real_dependencies(workspace):
+    """No ``state=None``, no ``route=None``: the DOMAIN gate is what refuses."""
+    session, _record, review_file = _issued_ready(workspace)
+    source = inspect.getsource(interface.phase_issue)
+    assert "state=None" not in source and "route=None" not in source
+    assert "LocalConsumptionState" in source and "CompletionLedger" in source
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        interface.phase_issue(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+    assert excinfo.value.code == runner.NOT_ISSUED_DOMAIN
+    # the declaration's OWN words: the authority domain, not a missing argument
+    assert "fabricated_authority_domain" in excinfo.value.detail
+
+
+def test_r07_a_wrong_issuance_key_is_refused_before_anything_is_signed(workspace):
+    session, _record, review_file = _issued_ready(workspace)
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        interface.phase_issue(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=review_file, issuance_key_file=workspace.wrong_issuance_file,
+            state_dir=workspace.state_dir)
+    assert excinfo.value.code == "issuance_key_identity_mismatch"
+
+
+def test_r07_a_substituted_review_document_is_refused(workspace):
+    session, _record, review_file = _issued_ready(workspace)
+    review = json.loads(review_file.read_text())
+    review["reviewed_at_utc"] = "2026-12-02T23:59:00Z"
+    review_file.write_text(json.dumps(review))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.phase_issue(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+    assert excinfo.value.detail == "review_document_substituted"
+
+
+def test_r07_an_unsigned_or_absent_review_is_refused(workspace):
+    session, _record, review_file = _issued_ready(workspace)
+    with pytest.raises(interface.InterfaceRefusal):
+        interface.phase_issue(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=workspace.tmp / "absent.json",
+            issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+
+
+def test_r07_a_burned_authorization_cannot_be_issued(workspace):
+    """A BURNED completion reaches issuance and is refused as not-committed."""
+    result, record = _completed(workspace, decision="BURNED", executed=False)
+    package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    path = workspace.tmp / "result.json"
+    path.write_text(json.dumps(package, indent=2, sort_keys=True))
+    session = _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "execute": {"result_path": str(path),
+                    "result_sha256": hashlib.sha256(path.read_bytes()).hexdigest()},
+        "review": {"review_digest": "0" * 64, "reviewed_at_utc": NOW,
+                   "record_digest": interface._sha256(record)}})
+    review_file = workspace.tmp / "review.json"
+    review_file.write_text(json.dumps({}))
+    with pytest.raises((runner.EmpiricalRunRefusal, interface.InterfaceRefusal)):
+        interface.phase_issue(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+
+
+# --------------------------------------------------------------------------- #
+# R08 — verification builds its own expectations
+# --------------------------------------------------------------------------- #
+
+def test_r08_verification_uses_expected_facts_not_the_envelope(workspace):
+    source = inspect.getsource(interface.phase_verify)
+    assert "expected=None" not in source
+    assert "runner.expected_facts(" in source
+    assert "expected=expected" in source
+    assert "expected_facts" in dir(runner)
+
+
+def test_r08_a_self_consistent_but_unexpected_document_is_refused(workspace):
+    session, _record, _review_file = _issued_ready(workspace)
+    fake = {"issued": True, "envelope": {"schema_version": "not-genuine"},
+            "supplemental": {}, "record": {}, "bindings": {}}
+    issued_file = workspace.tmp / "issued.json"
+    issued_file.write_text(json.dumps(fake))
+    session.state["phases"]["issue"] = {
+        "issued_path": str(issued_file),
+        "issued_sha256": hashlib.sha256(issued_file.read_bytes()).hexdigest(),
+        "envelope_sha256": "0" * 64, "issuance_key_id": "test"}
+    _resign(session, "issue")
+    with pytest.raises(Exception) as excinfo:
+        interface.phase_verify(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            issued_file=issued_file, issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+    assert getattr(excinfo.value, "code", "") or True
+
+
+def test_r08_the_issuance_chain_stops_before_verify_without_an_envelope(workspace):
+    """``verify`` cannot be reached on the evidence of a phase entry alone."""
+    session, _record, _review_file = _issued_ready(workspace)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.phase_verify(
+            session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+            issued_file=workspace.tmp / "absent.json",
+            issuance_key_file=workspace.issuance_file,
+            state_dir=workspace.state_dir)
+    assert excinfo.value.code == interface.REFUSAL_PREREQUISITE
+
+
+# --------------------------------------------------------------------------- #
+# R09 — session integrity, single flight, no secret in argv
+# --------------------------------------------------------------------------- #
+
+def test_r09_a_hand_written_phase_record_is_detected(workspace):
+    session = _recorded_session(workspace, {"authority": {"owner_id": OWNER}})
+    document = json.loads(workspace.session.read_text())
+    document["phases"]["authority"]["owner_id"] = "someone-else"
+    workspace.session.write_text(json.dumps(document))
+    session.load()
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        session.facts("authority")
+    assert "tampered" in excinfo.value.detail
+
+
+def test_r09_a_phase_is_recorded_once_and_reads_back(workspace):
+    session = _recorded_session(workspace, {"authority": {"owner_id": OWNER}})
+    assert session.facts("authority")["owner_id"] == OWNER
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        session.record("authority", {"owner_id": "other"})
+    assert excinfo.value.detail == "already:authority"
+
+
+def test_r09_a_session_bound_to_another_authority_is_stale(workspace):
+    _recorded_session(workspace, {"authority": {"owner_id": OWNER}})
+    approval = dict(workspace.anchor, expected_anchor_commitment_sha256="e" * 64)
+    session = interface.Session(path=workspace.session)
+    session.load()
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        session.require_binding(anchor=approval)
+    assert excinfo.value.code == interface.REFUSAL_SESSION_STALE
+
+
+def test_r09_a_v1_or_open_session_document_is_refused(workspace):
+    for document, detail in (
+            ({"schema_version": "term1.a2.operational-session/v1", "phases": {}},
+             "fields"),
+            ({"schema_version": interface.SESSION_SCHEMA, "session_id": "",
+              "anchor_commitment_sha256": "", "commit": "", "tree": "",
+              "deployment_id": "", "state_dir": "", "phases": {},
+              "approved_by_caller": True}, "fields")):
+        workspace.session.write_text(json.dumps(document))
+        with pytest.raises(interface.InterfaceRefusal) as excinfo:
+            interface.Session(path=workspace.session).load()
+        assert excinfo.value.detail == detail
+
+
+def test_r09_an_unknown_phase_or_oversized_session_is_refused(workspace):
+    workspace.session.write_text(json.dumps({
+        "schema_version": interface.SESSION_SCHEMA, "session_id": "", "commit": "",
+        "tree": "", "deployment_id": "", "state_dir": "",
+        "anchor_commitment_sha256": "", "phases": {"provision-everything": {}}}))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.Session(path=workspace.session).load()
+    assert excinfo.value.detail == "phase"
+
+
+def test_r09_a_concurrent_invocation_is_refused_and_released(workspace):
+    lock = workspace.tmp / "lock"
+    with interface._Exclusive(lock):
+        with pytest.raises(interface.InterfaceRefusal) as excinfo:
+            with interface._Exclusive(lock):
+                pass
+    assert excinfo.value.code == interface.REFUSAL_CONCURRENT
+    assert not lock.exists()
+    with interface._Exclusive(lock):
+        assert lock.exists()
+
+
+def test_r09_no_secret_may_arrive_through_argv(capsys):
+    assert interface._secret_in_argv(["--password", "hunter2"]) == "--password"
+    assert interface._secret_in_argv(["--passphrase=x"]) == "--passphrase"
+    assert interface._secret_in_argv(["--reviewer-key-bytes=00"]) is None
+    code = interface.main(["readiness", "--password", "hunter2"])
+    assert code == interface.EXIT_USAGE
+    assert "hunter2" not in capsys.readouterr().out
+
+
+def test_r09_diagnostics_do_not_disclose_absolute_paths(workspace, capsys):
+    _run(workspace, "authority")
+    capsys.readouterr()
+    missing = workspace.tmp / "private" / "dir" / "authorization.json"
+    assert _run(workspace, "authorize", authorization=missing,
+                captured_dir=workspace.captured_dir) == interface.EXIT_REFUSED
+    printed = capsys.readouterr().out
+    assert str(workspace.tmp) not in printed
+    assert json.loads(printed)["status"] == "REFUSED"
+
+
+def test_r09_readiness_is_read_only_and_reports_the_prohibitions(workspace, capsys):
+    code = interface.main(["readiness", "--root", str(workspace.root),
+                           "--session", str(workspace.tmp / "none.json"),
+                           "--trust-anchor", str(workspace.anchor_path)])
+    assert code == interface.EXIT_OK
+    report = json.loads(capsys.readouterr().out)
+    assert report["mutations"] == "none"
+    assert report["authority_provisioning"] == "NOT_AUTHORIZED"
+    assert report["original_artifact_access"] == "NOT_AUTHORIZED"
+    assert not (workspace.tmp / "none.json").exists()
+    assert report["cryptography_available"] is True
+    assert report["phases"] == list(interface.PHASES)

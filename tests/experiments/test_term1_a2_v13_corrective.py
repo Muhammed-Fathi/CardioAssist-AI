@@ -277,14 +277,34 @@ def test_f03_both_legs_go_through_the_same_ordered_steps():
         assert "site.reached_phase" in source
 
 
+def _reach_the_full_sequence(site):
+    """Declare every phase the accepted contract requires, in order.
+
+    OPR-01-R1/§13: the four failures this helper resolves were STALE EXPECTATIONS, not
+    implementation defects. They encoded the pre-R3 twelve-phase contract
+    ``... -> record_built``. V13-R3 (``b373cc0``) appended the three mandatory evidence
+    phases, and that is the contract the accepted 15/15 native campaign actually ran
+    against at ``3f14152`` (tree ``9988487c``). A ledger test that stops at
+    ``record_built`` now describes a BURN, which is the whole point of the change.
+    """
+    for phase in ledger.PHASES[1:]:
+        site.reached_phase(phase)
+
+
 def test_f03_the_ordered_phases_are_one_declared_sequence():
     assert ledger.PHASES[0] == "reserved"
-    assert ledger.PHASES[-1] == "record_built"
+    # the tail is the MANDATORY evidence, in the order the orchestrator produces it
+    assert ledger.PHASES[-len(ledger.MANDATORY_EVIDENCE_PHASES):] == \
+        ledger.MANDATORY_EVIDENCE_PHASES
+    assert ledger.MANDATORY_EVIDENCE_PHASES[-1] == "execution_declaration_built"
     # the record is built after cleanup, which is after continuity, which is after the
     # report -- the order V12 got wrong by completing before all of them
     order = list(ledger.PHASES)
     assert order.index("cleanup_verified") > order.index("continuity_verified")
-    assert order.index("record_built") == len(order) - 1
+    # ... and the record is no longer LAST: the mandatory evidence follows it, so a
+    # COMMITTED decision is a statement about validated evidence, not merely a record
+    assert order.index("record_built") < order.index("report_identity_verified")
+    assert order.index("record_built") == len(order) - 4
 
 
 def test_f03_a_stale_reservation_artefact_is_refused(tmp_path):
@@ -867,7 +887,10 @@ def test_f08_each_failure_burns_once_and_is_recorded_once(phase, name, tmp_path,
 def test_f08_success_commits_exactly_once(connected_run):
     completion = connected_run["outcome"]["completion"]
     assert completion["decision"] == ledger.COMMITTED
-    assert completion["phase"] == "record_built"
+    # OPR-01-R1/§13: the terminal phase is the LAST mandatory evidence phase. The
+    # assertion used to name ``record_built``, which V13-R3 made a BURN.
+    assert completion["phase"] == ledger.PHASES[-1]
+    assert completion["phase"] == "execution_declaration_built"
     entries = ledger.CompletionLedger(
         connected_run["state"].state_dir).entries()
     assert len(entries) == 1
@@ -884,7 +907,12 @@ def test_f08_a_premature_executed_flag_is_burned_not_committed(tmp_path):
     site.reached_phase("leg_executed")
     result = site.finish(executed=True)
     assert result["decision"] == ledger.BURNED
-    assert result["reason"].startswith("incomplete_sequence:")
+    # OPR-01-R1/§13: with the mandatory evidence phases in the contract, the burn is
+    # reported against THEM by name -- a strictly more specific refusal than the generic
+    # ``incomplete_sequence:`` this test used to expect, and it names what was missing.
+    assert result["reason"].startswith("mandatory_evidence_invalid:")
+    for phase in ledger.MANDATORY_EVIDENCE_PHASES:
+        assert phase in result["reason"]
     assert "e" * 32 in state.consumed()
 
 
@@ -908,11 +936,14 @@ def test_f08_a_second_process_cannot_re_decide(tmp_path):
                   now_utc="2026-12-02T12:00:00Z")
     first = ledger.CompletionSite(state=state, authorization_id="a" * 32,
                                   high_water_seq=1, state_dir=tmp_path / "state")
-    first.reached_phase("record_built")
-    first.finish(executed=True)
+    # OPR-01-R1/§13: reach the FULL declared sequence, so the first decision really is
+    # COMMITTED. The test used to stop at ``record_built``, which the accepted R3
+    # contract burns -- and then asserted the detail said "committed".
+    _reach_the_full_sequence(first)
+    assert first.finish(executed=True)["decision"] == ledger.COMMITTED
     second = ledger.CompletionSite(state=state, authorization_id="a" * 32,
                                    high_water_seq=1, state_dir=tmp_path / "state")
-    second.reached_phase("record_built")
+    _reach_the_full_sequence(second)
     with pytest.raises(ledger.LedgerRefusal) as excinfo:
         second.finish(executed=False)
     assert "already_committed" in excinfo.value.detail
