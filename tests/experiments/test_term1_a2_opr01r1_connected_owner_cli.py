@@ -348,9 +348,26 @@ def _argv(workspace, phase, **extra):
 
 
 def _printed(capsys) -> dict:
-    """The LAST document printed in this call: the phase's own report or refusal."""
-    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
-    return json.loads(lines[-1])
+    """The last JSON object printed in this call (the phase's own report or refusal).
+
+    ``readiness``/``authority`` print a pretty object; a refusal prints one line. The
+    raw text is scanned rather than split, because both shapes appear in one suite.
+    """
+    text = capsys.readouterr().out
+    decoder, objects, index = json.JSONDecoder(), [], 0
+    while index < len(text):
+        start = text.find("{", index)
+        if start < 0:
+            break
+        try:
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            index = start + 1
+            continue
+        objects.append(value)
+        index = end
+    assert objects, text
+    return objects[-1]
 
 
 def _run(workspace, phase, **extra):
@@ -743,6 +760,11 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         site.reached_phase(phase)
     completion = site.finish(executed=executed)
     assert completion["decision"] == decision, completion.get("reason")
+    if decision == "COMMITTED":
+        # a COMMITTED decision is one the ledger also records as EXECUTED; without that
+        # the issuance gate refuses as "not executed", which is a different refusal
+        queue = ledger.CompletionLedger(directory)
+        assert queue.decision_for(AUTHORIZATION_ID)["executed"] is True
     ticket_fields = _ticket()
     record = {
         "schema_version": "term1.a2.empirical-evidence-intermediate/v1",
@@ -771,7 +793,10 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
                                 "pid_binding": {"pid_observed_by_parent": 4242}},
         "intermediate_record": record,
         "execution_declaration": _declaration(**(declare or {})),
-        "completion": completion, "reservation": {"high_water_seq": 1},
+        "completion": completion,
+        "completion_ledger_entry": ledger.CompletionLedger(
+            directory).decision_for(AUTHORIZATION_ID) or {},
+        "reservation": {"high_water_seq": 1},
         "reservation_proof_present": True, "cleanup": {}, "cleanup_verified": True,
         "test_only_run": False,
     }, record
