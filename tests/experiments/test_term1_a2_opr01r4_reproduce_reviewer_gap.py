@@ -104,11 +104,15 @@ def test_r4_f01_the_r3_reviewer_contract_needs_the_producer_secret(workspace):
     assert outcome["status"] == "REFUSED"
     detail = outcome.get("detail", "")
     code_name = outcome.get("code", "")
-    # the exact R3 failure mode: authentication needed a key this process cannot have
-    assert code_name in (interface.REFUSAL_SESSION, interface.REFUSAL_PREREQUISITE,
-                         interface.REFUSAL_NOT_AUTHORIZED), (code_name, detail)
-    assert ("unauthenticated" in detail or "mac" in detail.lower()
-            or "review-prepare" in detail or "requires" in detail), detail
+    # The exact R3 failure chain, asserted frame by frame rather than by message:
+    #   phase_review -> session.facts("review-prepare") -> operational_mac_key()
+    #   -> candidate.operational_boundary() -> genuine_authority_not_provisioned
+    assert code_name == "genuine_authority_not_provisioned", (code_name, detail)
+    assert detail == "operational_boundary_installation_refused", detail
+    frames = outcome.get("traceback", "")
+    assert 'session.facts("review-prepare")' in frames, frames
+    assert "operational_mac_key()" in frames, frames
+    assert "operational_boundary()" in frames, frames
 
 
 def test_r4_f01_the_session_phase_review_does_not_exist_in_the_reviewer_path():
