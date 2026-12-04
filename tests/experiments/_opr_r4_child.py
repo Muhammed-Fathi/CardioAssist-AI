@@ -131,10 +131,12 @@ def main(argv: list[str]) -> int:
                 source_root=__import__("pathlib").Path(request["source_root"]))
             outcome.update({"status": "OK", "report": report})
         except Exception as error:                      # noqa: BLE001 - reported
+            import traceback as _tb
             outcome.update({"status": "REFUSED",
                             "code": str(getattr(error, "code", "") or ""),
                             "detail": str(getattr(error, "detail", "")
-                                          or type(error).__name__)})
+                                          or type(error).__name__),
+                            "traceback": _tb.format_exc()})
     elif role == "custodian-prepare":
         session = interface.Session(
             path=__import__("pathlib").Path(request["session"]),
@@ -177,6 +179,9 @@ def main(argv: list[str]) -> int:
                                           or type(error).__name__)})
     else:                                               # pragma: no cover - closed
         outcome.update({"status": "REFUSED", "detail": f"unknown_role:{role}"})
+    if request.get("traceback"):
+        import traceback as _tb
+        outcome["traceback"] = _tb.format_exc()
     sys.stderr.write(json.dumps({"child_pid": os.getpid(), "role": role}) + "\n")
     sys.stdout.write(json.dumps(outcome, sort_keys=True, default=str) + "\n")
     return 0 if outcome.get("status") == "OK" else 1
