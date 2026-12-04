@@ -79,7 +79,16 @@ def _boundary(*, test_only: bool = True):
         test_only=test_only,
         target_identity=(_fabricated_identity() if test_only
                          else dict(candidate.ORIGINAL_ARTIFACT)),
-        anchor_commitment_sha256=(None if test_only else "f" * 64))
+        anchor_commitment_sha256=(None if test_only else "f" * 64),
+        # R6/F02: a NON-test boundary must name its three approved role identities. A
+        # test-only one may leave them empty -- it is not bound to approved authority --
+        # so they are supplied only for the operational case here.
+        custodian_sid="" if test_only
+        else "S-1-5-21-1111111111-1111111111-1111111111-1001",
+        reviewer_sid="" if test_only
+        else "S-1-5-21-2222222222-2222222222-2222222222-1002",
+        issuer_sid="" if test_only
+        else "S-1-5-21-3333333333-3333333333-3333333333-1003")
 
 
 class _RecordingSite:
