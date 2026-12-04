@@ -62,18 +62,29 @@ def test_r2_f06_the_result_identity_is_keyed_not_a_plain_digest(workspace):
 
 
 def test_r2_f06_a_handoff_edited_without_the_key_is_refused(workspace):
-    """The substantive test: someone edits the file and its quoted digest, and fails."""
+    """An editor holding the FILES but not the ledger key is stopped at every layer.
+
+    R1 had one layer: a plain SHA256 quoted in a session file that the same editor can
+    write, so editing both was undetectable. There are now three, and the point is that
+    a keyless editor cannot pass ANY of them -- not that one particular message appears.
+    """
+    import hashlib
+
     package, record = _package(workspace)
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
     session = _authorize_and_execute(workspace, record=record, result_path=path)
     assert interface.load_result_package(session, anchor=workspace.anchor)
 
-    # the editor rewrites the document AND the session's plain digest, but holds no key
-    import hashlib
-
+    # (a) edit the document only -> the plain digest no longer matches
     edited = dict(package, report_bytes_len=999)
     path.write_text(json.dumps(edited, indent=2, sort_keys=True))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.load_result_package(session, anchor=workspace.anchor)
+    assert excinfo.value.detail == "result_digest"
+
+    # (b) edit the document AND rewrite the session's plain digest -> the session
+    #     record's KEYED mac no longer verifies, because that digest is one of its facts
     document = json.loads(session.path.read_text())
     document["phases"]["execute"]["result_sha256"] = hashlib.sha256(
         path.read_bytes()).hexdigest()
@@ -81,7 +92,15 @@ def test_r2_f06_a_handoff_edited_without_the_key_is_refused(workspace):
     session.load()
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.load_result_package(session, anchor=workspace.anchor)
-    # the KEYED identity is what refused: the plain digest agreed with the file
+    assert excinfo.value.detail == "tampered:execute"
+
+    # (c) force the session layer to agree, leaving ONLY the keyed result identity --
+    #     the layer R1 did not have, and the one that needs the key
+    from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import _resign
+    _resign(session, "execute")
+    session.load()
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.load_result_package(session, anchor=workspace.anchor)
     assert excinfo.value.detail == "result_identity"
 
 
