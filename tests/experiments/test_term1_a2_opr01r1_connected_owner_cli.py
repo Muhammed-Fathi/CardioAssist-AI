@@ -322,14 +322,20 @@ def _run(workspace, phase, **extra):
 
 
 def _recorded_session(workspace, facts_by_phase):
-    """A session written by the module itself, so its bindings are real."""
+    """A session written by the module itself, so its bindings are real.
+
+    ``authority`` and ``install`` are performed for real by ``operational()``: a session
+    whose early phase facts were INVENTED is refused as stale by the next invocation,
+    which is the R09 property, so inventing them would test nothing but the refusal.
+    Only the later phases (whose predecessors require artifact bytes this checkpoint may
+    not read) are recorded here, from the shapes those phases produce.
+    """
+    operational(workspace)                     # real authority + real install records
     session = interface.Session(path=workspace.session)
     session.load()
-    session.bind(anchor_commitment_sha256=workspace.commitment_sha,
-                 commit=workspace.commit, tree=workspace.tree,
-                 deployment_id=DEPLOYMENT,
-                 state_dir=str(workspace.state_dir))
     for phase, facts in facts_by_phase.items():
+        if phase in ("authority", "install") or session.has(phase):
+            continue
         session.record(phase, facts)
     return session
 
