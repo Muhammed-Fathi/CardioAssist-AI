@@ -272,7 +272,12 @@ def test_f02_an_operational_boundary_is_hard_wired_to_the_original_artifact():
         # anchor commitment. Without one the construction itself refuses (see
         # test_term1_a2_empirical_native_integration.py), so the only way to build one
         # here is to present a commitment -- which is what an owner's loader does.
-        anchor_commitment_sha256="f" * 64)
+        anchor_commitment_sha256="f" * 64,
+        # R6/F02: and it names its three approved role identities, which come from the
+        # verified authority in production and never from a caller argument.
+        custodian_sid="S-1-5-21-1111111111-1111111111-1111111111-1001",
+        reviewer_sid="S-1-5-21-2222222222-2222222222-2222222222-1002",
+        issuer_sid="S-1-5-21-3333333333-3333333333-3333333333-1003")
     assert dict(boundary.target_identity) == dict(candidate.ORIGINAL_ARTIFACT)
 
 
