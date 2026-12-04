@@ -515,9 +515,9 @@ def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectatio
         reviewed_at_utc=NOW, output=review_file, source_root=REPO)
 
     # the issuance inputs are reconstructed from the handoff, not passed in
-    package = interface.load_result_package(
-        interface.Session(path=workspace.session, root=workspace.root),
-        anchor=workspace.anchor)
+    reopened = interface.Session(path=workspace.session, root=workspace.root)
+    reopened.load()
+    package = interface.load_result_package(reopened, anchor=workspace.anchor)
     ticket = interface._rebuild_ticket(package, anchor=workspace.anchor)
     assert ticket.authorization_id == package["authorization_id"]
     assert ticket.policy_digest == package["ticket"]["policy_digest"]
