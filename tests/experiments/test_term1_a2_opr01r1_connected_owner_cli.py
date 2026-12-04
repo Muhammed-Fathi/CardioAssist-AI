@@ -819,6 +819,27 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     assert printed["code"] == "observed_dispatch"
 
 
+def test_r2_f01_a_recorded_execution_cannot_be_repeated(workspace, capsys):
+    """R2/F01+F06: the one-attempt rule, through the dispatcher, with real material.
+
+    The R1 version of this test lived in the fixture-free suite and could only assert the
+    closed-document refusal. Here the session is protected storage beside a real store,
+    its records carry the keyed identities the phases write, and the durable gates are
+    read fresh -- so the refusal is the ONE-ATTEMPT rule, not a parse error.
+    """
+    _recorded_session(workspace, {
+        "install": {"install_id": "install-1"},
+        "authorize": _authorize_facts(workspace),
+        "execute": {"authorization_id": AUTHORIZATION_ID, "attempts": 1}})
+    code = _run(workspace, "execute", captured_dir=workspace.captured_dir,
+                producer_key=workspace.producer_file,
+                state_dir=workspace.state_dir)
+    printed = _printed(capsys)
+    assert code == interface.EXIT_REFUSED
+    assert printed["code"] == interface.REFUSAL_ALREADY_EXECUTED
+    assert printed["detail"] == "session_records_execution"
+
+
 def test_r04_the_interface_has_no_second_orchestrator(workspace):
     """No injected callable, no hand-built leg: the phase CALLS production."""
     parameters = inspect.signature(interface.phase_execute).parameters

@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from term1_ai_worker import empirical_authority as authority
+
 from term1_ai_worker import operational_interface as interface
 
 
@@ -105,36 +105,38 @@ def test_f06_execute_runs_at_most_once(tmp_path, capsys):
 
 
 def test_r09_a_recorded_execution_cannot_be_repeated(tmp_path, capsys):
-    """The one-attempt rule, on a session THIS module wrote."""
+    """R2/F06: the one-attempt rule now sits BEHIND protected storage, by design.
+
+    R1 could write this session into an arbitrary directory and read it back, because a
+    session was an unauthenticated JSON file with an unkeyed digest. R2 requires the
+    session to be protected storage, judged under the custodian the protected STORE
+    establishes -- so a session with no store beside it is refused before any phase
+    logic runs, which is the stronger behaviour and what this asserts.
+
+    The behavioural one-attempt proof (a recorded execution refusing a second one,
+    through the real dispatcher, with the durable gates read fresh) needs the approved
+    material and lives where that material exists:
+    ``test_term1_a2_opr01r1_connected_owner_cli.py::test_r2_f01_a_recorded_execution_cannot_be_repeated``
+    and, durably, ``test_term1_a2_opr01r2_protected_storage.py::test_r2_f06_the_single_use_gate_is_the_durable_store_not_the_session``.
+    """
     deployment = "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11"
-    session = interface.Session(path=tmp_path / "session.json")
+    session = interface.Session(path=tmp_path / "session.json", root=tmp_path)
     session.load()
     session.bind(anchor_commitment_sha256="a" * 64, commit="a" * 40, tree="b" * 40,
                  deployment_id=deployment, state_dir=str(tmp_path / "state"))
-    session.record("install", {"install_id": "install-1"})
-    session.record("authorize", {"authorization_id": "id-1", "reserved": False})
-    session.record("execute", {"authorization_id": "id-1", "attempts": 1})
-    anchor = tmp_path / "anchor.json"
-    anchor.write_text(json.dumps({
-        "schema_version": interface.TRUST_ANCHOR_SCHEMA,
-        "expected_anchor_commitment_sha256": "a" * 64,
-        "commit": "a" * 40, "tree": "b" * 40, "deployment_id": deployment,
-        "artifact_identity": {key: "v" for key in
-                              authority.ARTIFACT_IDENTITY_KEYS},
-        "owner_id": "owner-01",
-        "reviewer_id": "reviewer-01", "state_dir": str(tmp_path / "state"),
-        "artifact_root": str(tmp_path), "approved_at_utc": "2026-12-02T00:00:00Z",
-        "approval_basis": "refusal suite"}))
-    code = interface.main(["execute", "--root", str(tmp_path),
-                           "--trust-anchor", str(anchor),
-                           "--captured-dir", str(tmp_path),
-                           "--session", str(tmp_path / "session.json"),
-                           "--state-dir", str(tmp_path / "state")])
-    assert code == interface.EXIT_REFUSED
-    printed = json.loads(capsys.readouterr().out)
-    assert printed["code"] == interface.REFUSAL_ALREADY_EXECUTED
-    assert printed["detail"] == "session_records_execution"
-
+    # the record itself is written; the REFUSAL is in reading it back
+    session.state["phases"]["install"] = {"install_id": "install-1",
+                                          "_authentication": "KEYED_OPERATIONAL_MAC",
+                                          "_binding_mac": "f" * 64}
+    session.path.write_text(json.dumps(session.state, indent=2, sort_keys=True))
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface.Session(path=tmp_path / "session.json",
+                          root=tmp_path).load()
+    # there is no protected store at this root, so the session's container cannot be
+    # judged, and "cannot be judged" is refused rather than assumed safe
+    assert excinfo.value.code in (interface.REFUSAL_TRUST_ANCHOR,
+                                  interface.REFUSAL_ACCESS,
+                                  interface.REFUSAL_SESSION)
 
 def test_f06_execute_refuses_without_the_accepted_runner(tmp_path, capsys):
     """The interface owns no second orchestrator, and no native context of its own.
