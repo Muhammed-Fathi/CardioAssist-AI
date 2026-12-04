@@ -1,0 +1,122 @@
+{
+  "artifact_bytes_read": false,
+  "checkpoint": "OPR_01_R4",
+  "claim": "TEST_ONLY_SUBSTITUTED_OS_SEAMS; REAL_A2=NOT_RUN",
+  "custodian_accept": {
+    "exit": 0,
+    "report": {
+      "accepted_by": "CUSTODIAN",
+      "record_digest": "4c430ea40278dbb5a657b30a19915b338e61d7d8cccd5760561f6a46b614cc3b",
+      "review_accepted": true,
+      "review_digest": "7b5c5259bfe02b4f2754ef8deca462f36b9e81436c030c178be69161db2a1544",
+      "signature_verified": true,
+      "verification_key": "APPROVED_REVIEW_PUBLIC_KEY"
+    },
+    "status": "OK"
+  },
+  "custodian_prepare": {
+    "exit": 0,
+    "report": {
+      "handoff_authenticated": true,
+      "record_digest": "4c430ea40278dbb5a657b30a19915b338e61d7d8cccd5760561f6a46b614cc3b",
+      "reviewer_needs_producer_key": false,
+      "signed": false,
+      "terminal_state_reconciled": true
+    },
+    "status": "OK"
+  },
+  "custodian_session": {
+    "accepted_by": "CUSTODIAN",
+    "record_digest_matches_preparation": true,
+    "review_digest_matches_signed_document": true,
+    "review_recorded": true,
+    "verified_against": "APPROVED_REVIEW_PUBLIC_KEY"
+  },
+  "distinct_processes": 3,
+  "documents": {
+    "expectation_bytes": 341,
+    "expectation_fields": [
+      "anchor_commitment_sha256",
+      "authorization_id",
+      "record_digest",
+      "reviewer_id",
+      "schema_version"
+    ],
+    "package_bytes": 5151,
+    "package_fields": [
+      "anchor_commitment_sha256",
+      "artifact_identity",
+      "authorization_id",
+      "commit",
+      "custody",
+      "deployment_id",
+      "issued_at_utc",
+      "marker_sha256",
+      "observation_classes",
+      "owner_id",
+      "record",
+      "record_digest",
+      "reference_evidence_sha256",
+      "reference_status",
+      "reviewer_id",
+      "schema_version",
+      "sibling_sha256s",
+      "tree"
+    ],
+    "package_has_producer_material": false,
+    "package_record_digest_matches_rehashed_record": true
+  },
+  "real_a2": "NOT_RUN",
+  "reviewer": {
+    "approval_is_protected": true,
+    "boundary_installed": false,
+    "exit": 0,
+    "operational_mac_key_obtained": false,
+    "producer_hmac_key_absent": true,
+    "producer_key_path_env_present": false,
+    "public_authority": "OK",
+    "report": {
+      "producer_secret_held": false,
+      "record_digest": "4c430ea40278dbb5a657b30a19915b338e61d7d8cccd5760561f6a46b614cc3b",
+      "review_digest": "7b5c5259bfe02b4f2754ef8deca462f36b9e81436c030c178be69161db2a1544",
+      "signature_verified": true
+    },
+    "status": "OK"
+  },
+  "role_processes": [
+    {
+      "exit": 0,
+      "pid": 71577,
+      "role": "custodian-prepare",
+      "status": "OK"
+    },
+    {
+      "exit": 0,
+      "pid": 71583,
+      "role": "reviewer",
+      "status": "OK"
+    },
+    {
+      "exit": 0,
+      "pid": 71589,
+      "role": "custodian-accept",
+      "status": "OK"
+    }
+  ],
+  "substitutions": [
+    "term1_ai_worker.empirical_authority._LEDGER",
+    "term1_ai_worker.empirical_authority._SEALED_FUNCTIONS",
+    "term1_ai_worker.empirical_authority.os",
+    "term1_ai_worker.windows_stage_security.ProtectedStagingError",
+    "term1_ai_worker.windows_stage_security.close_win32_handle",
+    "term1_ai_worker.windows_stage_security.evaluate_stage_handle_dacl_policy",
+    "term1_ai_worker.windows_stage_security.inspect_handle_security_descriptor",
+    "term1_ai_worker.windows_stage_security.open_pinned_readonly_handle",
+    "term1_ai_worker.windows_stage_security.verify_ntfs_volume_and_ancestors",
+    "security.close_win32_handle",
+    "security.evaluate_stage_handle_dacl_policy",
+    "security.inspect_handle_security_descriptor",
+    "security.open_pinned_readonly_handle",
+    "security.verify_ntfs_volume_and_ancestors"
+  ]
+}

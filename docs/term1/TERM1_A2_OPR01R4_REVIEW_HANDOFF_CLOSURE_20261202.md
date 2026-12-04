@@ -165,7 +165,8 @@ real `python -m` interpreter. Measured, not asserted
 
 `distinct_processes = 3`. Identity continuity: the preparation's `record_digest`, the
 reviewer's `record_digest` and the custodian's accepted `review` record all hold the same
-value (`4c430ea4…` in the captured run), and the review digest the custodian stores equals
+value (`4c430ea4…` in the captured run, artifact
+`docs/term1/TERM1_A2_OPR01R4_HANDOFF_EVIDENCE_20261202.json`), and the review digest the custodian stores equals
 the canonical digest of the signed document the reviewer wrote.
 
 Negative tests, each refused **by name**, in a real process:
@@ -239,9 +240,10 @@ Verified in the reviewer's own process: `approval_is_protected=true`.
 | selection | result |
 |---|---|
 | new decisive subprocess suites (R4 reproduction + three-process) | **15 passed / 0 failed** |
-| focused regressions (R1 connected, R2 fresh-process, R3 role gate, R4×2, owner interface, seam) | **168 passed / 0 failed** (155 s) |
+| focused regressions (R1 connected, R2 fresh-process + protected storage, R3 role gate, R4×2, owner interface, seam) | **177 passed / 0 failed** (170 s) |
 | wider qualification (carried forward, §6.1) | **8 failed, 2402 passed, 20 skipped, 35 errors** |
-| portable preservation | **15 / 14 / 0 / 1**, `REQUIRES_NATIVE_WINDOWS`=1, 15155 B, SHA256 `F7E668E8…F67CD9` |
+| portable preservation | **15 / 14 / 0 / 1**, `REQUIRES_NATIVE_WINDOWS`=1, 15155 B, SHA256 `EB591BFA…DB595F` |
+| sanitized artifacts | `…HANDOFF_EVIDENCE_20261202.json` `72b5670b…48E18EF`, `…CAMPAIGN_PORTABLE_20261202.json` `EB591BFA…DB595F` |
 | V13-R5 native acceptance | `PRESERVED_15_OF_15` — not re-run, not relabelled |
 
 ### 6.1 Wider qualification, carried forward honestly
@@ -283,7 +285,7 @@ counts           {'controls': 15, 'passed': 14, 'failed': 0, 'not_claimed': 1}
 classifications  {'EXECUTED_PASS': 3, 'EXECUTED_REFUSAL': 11, 'REQUIRES_NATIVE_WINDOWS': 1}
 fully_passed     False        failures  []
 bytes            15155
-SHA256           F7E668E8310CA461C75A5DD695294A1502AEA19D84D0965D4A6E83DD01F67CD9
+SHA256           EB591BFAFC77BBA711FF666BF8A0185D58BBE6DADEBA03251B094DE17EDB595F
 ```
 
 `15/14/0/1` with N3 = `REQUIRES_NATIVE_WINDOWS`, and `fully_passed=False` because one
