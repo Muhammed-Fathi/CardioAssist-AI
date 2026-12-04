@@ -133,10 +133,10 @@ def test_r09_a_recorded_execution_cannot_be_repeated(tmp_path, capsys):
         interface.Session(path=tmp_path / "session.json",
                           root=tmp_path).load()
     # there is no protected store at this root, so the session's container cannot be
-    # judged, and "cannot be judged" is refused rather than assumed safe
-    assert excinfo.value.code in (interface.REFUSAL_TRUST_ANCHOR,
-                                  interface.REFUSAL_ACCESS,
-                                  interface.REFUSAL_SESSION)
+    # judged, and "cannot be judged" is refused rather than assumed safe. The refusal
+    # is exact: a store is required, and its absence is named.
+    assert excinfo.value.code == interface.REFUSAL_TRUST_ANCHOR
+    assert excinfo.value.detail == "session_without_protected_store"
 
 def test_f06_execute_refuses_without_the_accepted_runner(tmp_path, capsys):
     """The interface owns no second orchestrator, and no native context of its own.
