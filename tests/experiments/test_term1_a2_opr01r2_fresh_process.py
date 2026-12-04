@@ -36,7 +36,7 @@ import pytest
 # the R1 workspace fixture is REUSED rather than re-invented: it is the same approved
 # material, and a second fixture would be a second thing to keep true
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
-    REVIEWER, _authorize_and_execute, _completed, operational)
+    AUTHORIZATION_ID, REVIEWER, _authorize_and_execute, _completed, operational)
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
     workspace as _r1_workspace)
 
