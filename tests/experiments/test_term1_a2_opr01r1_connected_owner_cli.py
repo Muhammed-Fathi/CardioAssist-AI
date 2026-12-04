@@ -370,7 +370,7 @@ def _printed(capsys) -> dict:
     return objects[-1]
 
 
-def _run(workspace, phase, **extra):
+def _run(workspace, phase, *, native=None, **extra):
     """One CLI invocation. Phases that read the installed gate install it first.
 
     ``install`` succeeding is a property of this host (a store committing to the ratified
@@ -379,7 +379,7 @@ def _run(workspace, phase, **extra):
     """
     if phase in ("authorize", "execute", "review", "issue", "verify"):
         operational(workspace)
-    return interface.main(_argv(workspace, phase, **extra))
+    return interface.main(_argv(workspace, phase, **extra), native=native)
 
 
 def _authorize_and_execute(workspace, *, record, result_path, completed_judgement=None):
@@ -662,7 +662,8 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
 
     monkeypatch.setattr(runner, "run_native_empirical_verification", fake)
     native = SUBSTITUTED_OS_SESSION()
-    code = _run(workspace, "execute", captured_dir=workspace.captured_dir,
+    code = _run(workspace, "execute", native=native,
+                captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir)
     printed = _printed(capsys)
 
@@ -699,10 +700,11 @@ def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
         "authorize": _authorize_facts()})
     assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir) == interface.EXIT_REFUSED
-    # the durable gate passed and the ticket is authentic, so the refusal is the context
+    # the durable gate passed and the ticket is authentic, so the refusal is the
+    # missing native context -- asked for only after the single-use checks
     printed = _printed(capsys)
     assert printed["code"] in (interface.REFUSAL_NOT_AUTHORIZED,
-                               runner.NOT_ISSUED_DOMAIN)
+                               "native_password_unavailable", "OSError")
 
 
 def test_r04_the_credential_is_not_requested_before_the_durable_gates(workspace):
@@ -944,7 +946,10 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
         root=workspace.root)
     assert report["signature_verified"] is True
     assert report["record_digest"] == interface._sha256(record)
-    assert report["test_boundary_substitution"] == interface.TEST_ONLY_BOUNDARY_SOURCE
+    # the ORDINARY path: the installed operational boundary, so no substitution is used
+    assert report["test_boundary_substitution"] == ""
+    # ... and the fallback is a labelled, bounded helper, not an invisible one
+    assert interface.TEST_ONLY_BOUNDARY_SOURCE.startswith("SUBSTITUTION")
     review = json.loads(review_file.read_text())
     assert set(review) == set(evidence.REVIEW_FIELDS)
     evidence.ea.verify_ed25519(public=workspace.review_key.public_key(),
