@@ -514,15 +514,19 @@ def test_r02_install_reaches_the_production_gate(workspace, capsys):
     printed = _printed(capsys)
     assert printed["phase"] == "install"
     assert printed["installed"] is True and printed["test_only"] is False
-    # the falsified-approval case is the one that never installs anything
+    # the falsified-approval case is the one that installs nothing new: the session is
+    # bound to the APPROVED commitment, so an approval naming another one is stale
     workspace.anchor_path.write_text(json.dumps(dict(
         workspace.anchor, expected_anchor_commitment_sha256="0" * 64)))
-    with pytest.raises(candidate.EmpiricalCandidateRefusal):
+    session = interface.Session(path=workspace.session)
+    session.load()
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_install(
-            root=workspace.root, session=interface.Session(path=workspace.session),
+            root=workspace.root, session=session,
             producer_key_file=workspace.producer_file,
             state_dir=workspace.state_dir,
             anchor_path=workspace.anchor_path)
+    assert excinfo.value.code == interface.REFUSAL_SESSION_STALE
 
 
 def test_r02_the_documented_substitution_refuses_to_describe_the_original_artifact(
@@ -676,8 +680,10 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     route = observed["route"]
     assert type(route).__name__ == "_ProductionRoute"
     assert route.boundary is candidate.operational_boundary()
-    assert set(route.authorization) == set(candidate.AUTHORIZATION_FIELDS) \
-        if hasattr(candidate, "AUTHORIZATION_FIELDS") else True
+    # the route's documents are the AUTHENTICATED ones, in their closed shapes
+    assert set(route.authorization) == set(candidate.AUTHORIZATION_FIELDS)
+    assert route.registry and route.policy and route.identity
+    assert route.authorization["authorization_id"] == AUTHORIZATION_ID
     # and the refusal is reported as a refusal, naming the gate that refused
     assert code == interface.EXIT_REFUSED
     assert printed["code"] == "observed_dispatch"
