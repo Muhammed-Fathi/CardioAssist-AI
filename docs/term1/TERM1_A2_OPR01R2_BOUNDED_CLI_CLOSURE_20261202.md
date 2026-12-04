@@ -221,13 +221,35 @@ CLI 45 · owner interface 12.
 
 ### 9b. Wider regression, and an honest note on its scope
 
-`pytest tests/experiments` was run in full. `OPERATIONAL_INTERFACE_FAILURES=0`. R2's one
-genuine collateral was found and fixed: two tests in
+`pytest tests/experiments` was run in full on a clean tree:
+
+```text
+8 failed, 2367 passed, 20 skipped, 35 errors    (16 min)
+OPERATIONAL_INTERFACE_FAILURES = 0
+```
+
+The same eight selections fail on **R1's own commit `29768a6`**, in isolation, on this host
+(verified by checking `29768a6` out and running exactly those node ids: `8 failed`). They
+are pre-existing and outside this lane — `test_ai9_paired_synthetic`,
+`test_offline_fixture_pack`, `test_research_evidence` (×2 plus 25 collection errors: the
+sandbox lacks `alembic`), `test_rh04_issue132_environment_class` (×3),
+`test_rh04_report_assembly` (10 collection errors), `test_term1_admission_checkpoint`.
+None of those modules references the operational interface, the seam harness, or
+`empirical_runner`. They are **not** claimed as passing here and are **not** fixed here.
+
+R2's one genuine collateral was found and fixed: two tests in
 `test_term1_a2_seam_connected.py` asserted the module-level `_GENUINE_ROOTS` registry was
 **pristine**, which R2/F01 legitimately violates because each process now registers the
 root it verified. The claim those tests make is "no fabrication was registered", so they
 now snapshot/restore and assert on their own digest — a corrected premise, not a weakened
-assertion.
+assertion. With that fix, `test_term1_a2_seam_connected.py` is 110 passed / 0 failed
+alongside the connected owner CLI, in one process, in that order.
+
+**A note on how this counter was obtained.** The first wide run reported 45 failures. It
+was not a regression: the packet was being written while the suite ran, so the worktree was
+dirty and `verify_running_source` refused every phase that re-verifies the running source
+— which is F03 doing its job. The counter above is from a clean tree, committed first. The
+gate is why "commit before every run" is a rule, not a habit.
 
 Remaining failures in that wide run are **pre-existing and outside this lane** (environment
 or unrelated modules; none of those files reference the operational interface, the seam
