@@ -1,3 +1,4 @@
+import json
 from tests.experiments.test_term1_a2_opr01r4_reproduce_reviewer_gap import (
     _child, _review_ready)
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
@@ -13,7 +14,8 @@ def test_dbg(workspace):
         "reviewer_key": workspace.reviewer_file, "reviewer_id": REVIEWER,
         "now_utc": NOW, "output": workspace.tmp / "r.json", "source_root": REPO,
         "traceback": True})
-    print("\n=== CODE", out.get("code"), "DETAIL", out.get("detail"))
-    import json as _j
-    print("=== KEYS", sorted(out))
-    print(out.get("traceback") or "NO-TRACEBACK")
+    print("\n=== CB", max((len(v) for v in out.get("traceback", "").splitlines()),
+                        default=0))
+    import traceback
+    print("=== raw tail")
+    print(out.get("traceback", "")[-3000:])
