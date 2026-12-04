@@ -36,6 +36,7 @@ from backend.app.term1_c2 import proposed_response as contract
 from backend.app.term1_c2 import lime_evidence as lime_policy
 from backend.app.term1_c2.worker import PANEL_HASH, validate_request
 from term1_ai_worker import d3_scientific_adapter as adapter
+from term1_ai_worker import d3_execution_binding as binding_mod
 from ai import diagnostic_inference as diag
 from ai import diagnostic_scope as scope_mod
 
@@ -265,10 +266,12 @@ def _uncertainty_block(missing: bool = False) -> dict:
         "homogeneous_model_family": True,
         "each_fold_calibrated_by_own_training_fold_calibrator": True,
         "fold_raw_score_dispersion": {"min": 0.20, "max": 0.26,
-                                      "mean": ORACLE_RAW_SCORE, "std": 0.014},
+                                      "mean": ORACLE_RAW_SCORE, "std": 0.014,
+                                      "iqr": 0.04, "range": 0.26 - 0.20},
         "fold_calibrated_score_dispersion": {
             "min": 0.21, "max": 0.27,
-            "mean": ORACLE_CAL_SCORE, "std": 0.015},
+            "mean": ORACLE_CAL_SCORE, "std": 0.015,
+            "iqr": 0.045, "range": 0.27 - 0.21},
         "input_completeness": completeness,
     }
 
@@ -374,10 +377,25 @@ def _observation(*, extra_missing_record: bool = False, tamper: str | None = Non
         envelope["bundle"]["producer_authenticated"] = False
     return envelope
 
-def _binding(**overrides) -> dict:
+def _execution_receipt(observation: dict, request: dict) -> dict:
+    """SIMULATED future execution wrapper — FABRICATED test material.
+
+    In the future operational educational path the execution process calls
+    ``d3_execution_binding.build_execution_receipt`` in-process, immediately
+    after the ratified runner returns, and persists the receipt WITH the
+    envelope. Here the same pure builder is driven by the fabricated
+    envelope + request so the fixture exercises the real chain logic.
+    """
+    return binding_mod.build_execution_receipt(
+        observation=observation, record_index=0, dispatch_request=request)
+
+
+def _binding(*, observation: dict | None = None, **overrides) -> dict:
+    request = _request()
+    obs = observation if observation is not None else _observation()
     binding = {
         "record_index": 0,
-        "request": _request(),
+        "request": request,
         "identity_pins": _identity_pins(),
         "trusted_sibling_sha256s": _trusted_siblings(),
         "trusted_calibration": _calibration_fixture(),
@@ -392,6 +410,7 @@ def _binding(**overrides) -> dict:
             "shap_synthetic_placeholder": False,
         },
         "fold_ensemble_count": ORACLE_FOLD_COUNT,
+        "execution_receipt": _execution_receipt(obs, request),
     }
     binding.update(overrides)
     return binding
@@ -419,10 +438,15 @@ def _admission(**overrides) -> dict:
     return record
 
 def _run(**kwargs):
-    observation = kwargs.pop("observation", None) or _observation(
-        **{k: v for k, v in kwargs.items() if k in ("extra_missing_record", "tamper")})
+    observation = kwargs.pop("observation", None)
+    if observation is None:
+        observation = _observation(
+            **{k: v for k, v in kwargs.items()
+               if k in ("extra_missing_record", "tamper")})
     admission = kwargs.pop("admission", _admission())
-    binding = kwargs.pop("execution_binding", None) or _binding()
+    # The default binding is built against the SAME observation being run, so
+    # its execution receipt binds the exact envelope (explicit bindings win).
+    binding = kwargs.pop("execution_binding", None) or _binding(observation=observation)
     return adapter.adapt_offline_observation(
         observation=observation, admission=admission, execution_binding=binding)
 
@@ -540,7 +564,11 @@ def test_existing_validator_is_the_enforcement():
 def test_score_calibration_consistency_enforced(mutation, expected):
     observation = _observation()
     observation["records"][0]["scores"][mutation] += 1e-6
-    assert _refusal_code(observation=observation) == expected
+    # The receipt binds the exact envelope, so the fixture binding is rebuilt
+    # against the (tampered) observation; the scientific enforcement under test
+    # is then reached and must refuse.
+    assert _refusal_code(observation=observation,
+                         execution_binding=_binding(observation=observation)) == expected
 
 
 def test_shap_scale_enforced():
@@ -554,7 +582,9 @@ def test_shap_additivity_enforced():
     # Break additivity beyond the wire's 1e-9 while the reported discrepancy
     # stays at the oracle 0.0: the existing validator must refuse.
     observation["records"][0]["shap"]["attributions"][0]["shap_value"] += 2e-9
-    assert _refusal_code(observation=observation) == "scientific_validator_refusal"
+    assert _refusal_code(observation=observation,
+                         execution_binding=_binding(observation=observation)) \
+        == "scientific_validator_refusal"
 
 
 def test_lime_untrusted_weights_never_published():
@@ -573,7 +603,9 @@ def test_lime_policy_cross_check():
 def test_lime_certified_thresholds_enforced():
     observation = _observation()
     observation["records"][0]["lime"]["fidelity"]["weighted_r2"] = 0.4
-    assert _refusal_code(observation=observation) == "scientific_validator_refusal"
+    assert _refusal_code(observation=observation,
+                         execution_binding=_binding(observation=observation)) \
+        == "scientific_validator_refusal"
 
 
 def test_withheld_quality_path_requires_verified_evidence_and_never_publishes_weights():
@@ -613,7 +645,8 @@ def test_withheld_quality_path_requires_verified_evidence_and_never_publishes_we
         "num_perturbations": 500,
     }
     report = _run(observation=observation,
-                  execution_binding=_binding(withheld_lime_evidence=withheld_evidence))
+                  execution_binding=_binding(observation=observation,
+                                             withheld_lime_evidence=withheld_evidence))
     stored = report["scientific_response"]["stored_mapping"]
     assert stored["lime_status"] == "WITHHELD_QUALITY_NOT_MET"
     assert stored["lime_json"] is None
@@ -661,6 +694,105 @@ def test_shap_attestation_required_never_defaulted():
 
 
 # --------------------------------------------------------------------------- #
+# D3-R1/F02 — execution-to-request binding negative controls.
+# --------------------------------------------------------------------------- #
+
+def test_receipt_input_mismatch_refused():
+    """NEGATIVE CONTROL 1: an observation/receipt from one execution cannot be
+    reused for DIFFERENT feature values — the request's normalized inputs must
+    reproduce the execution-time input digest."""
+    binding = _binding()
+    binding["request"] = {
+        **binding["request"],
+        "inputs": {**binding["request"]["inputs"], "age": 64},
+    }
+    assert _refusal_code(execution_binding=binding) == \
+        "execution_receipt_input_mismatch"
+
+
+def test_receipt_identity_relabel_refused():
+    """NEGATIVE CONTROL 2: a result from one execution cannot be relabeled as
+    another assessment or attempt — the identity echo is bound at execution
+    time from the validated dispatch request."""
+    binding = _binding()
+    binding["request"] = {
+        **binding["request"],
+        "assessment_id": str(uuid.uuid4()),
+        "attempt_id": str(uuid.uuid4()),
+    }
+    assert _refusal_code(execution_binding=binding) == \
+        "execution_receipt_identity_mismatch"
+
+
+def test_receipt_envelope_swap_refused():
+    """The receipt binds the EXACT emitted envelope; a different (even valid)
+    observation cannot consume it."""
+    assert _refusal_code(
+        observation=_observation(extra_missing_record=True),
+        execution_binding=_binding(),
+    ) == "execution_receipt_envelope_mismatch"
+
+
+def test_receipt_scope_pin_mismatch_refused():
+    binding = _binding()
+    binding["execution_receipt"] = {
+        **binding["execution_receipt"],
+        "scope_id": "CAI-SCOPE-OTHER",
+    }
+    assert _refusal_code(execution_binding=binding) == \
+        "execution_receipt_scope_mismatch"
+
+
+def test_missing_execution_receipt_refused():
+    """A historical binding without an execution-emitted receipt never maps
+    (negative control 3, structural layer — the genuine D2 observation is
+    covered in the separate compatibility module)."""
+    binding = _binding()
+    del binding["execution_receipt"]
+    assert _refusal_code(execution_binding=binding) == \
+        "execution_binding_missing_field"
+
+
+# --------------------------------------------------------------------------- #
+# D3-R1/F01+F04 — actual six-field dispersion schema regressions.
+# --------------------------------------------------------------------------- #
+
+def test_six_field_dispersion_projects_four_and_preserves_observation_side():
+    """The genuine producer emits {min,max,mean,std,iqr,range}; the 37-key
+    contract carries exactly the four. iqr/range ride in the report's
+    observation-side projection section only — the contract is unchanged."""
+    report = _run()
+    stored = report["scientific_response"]["stored_mapping"]
+    assert set(stored["fold_dispersion_json"]) == {"min", "max", "mean", "std"}
+    projection = report["observation_projection"]["fold_dispersion_observation_only"]
+    assert set(projection) == {"iqr", "range"}
+    assert abs(projection["range"] - (0.27 - 0.21)) <= 1e-12
+    assert projection["iqr"] == 0.045
+
+
+def test_dispersion_range_identity_enforced():
+    """range == max - min is the producer's own exact identity; a deviation
+    refuses (semantics preserved, never silently repaired)."""
+    observation = _observation()
+    observation["records"][0]["uncertainty"][
+        "fold_calibrated_score_dispersion"]["range"] = 0.9
+    assert _refusal_code(observation=observation,
+                         execution_binding=_binding(observation=observation)) \
+        == "fold_dispersion_range_inconsistent"
+
+
+def test_dispersion_six_field_schema_required():
+    """A fragment of the actual six-field producer schema is not an
+    observation: the exact key set is enforced."""
+    observation = _observation()
+    del observation["records"][0]["uncertainty"][
+        "fold_calibrated_score_dispersion"]["iqr"]
+    assert _refusal_code(observation=observation,
+                         execution_binding=_binding(observation=observation)) \
+        == "fold_dispersion_invalid"
+
+
+# --------------------------------------------------------------------------- #
 # Unauthorized-execution refusal (admission evaluated BEFORE anything else).
 # --------------------------------------------------------------------------- #
 
@@ -682,11 +814,16 @@ def test_admission_gate_refusals():
 
 
 def test_admission_is_evaluated_before_scientific_content():
-    # A garbage observation cannot matter while the admission is not structural.
+    # A garbage observation cannot matter while the admission is not
+    # structural: the admission gate refuses before the envelope, the binding
+    # or any scientific content is touched. (Called directly so the fixture
+    # builder never has to digest a non-finite envelope.)
     observation = _observation()
     observation["records"][0]["scores"]["raw_model_score"] = float("nan")
-    assert _refusal_code(observation=observation, admission=None) \
-        == "admission_record_invalid"
+    with pytest.raises(adapter.ScientificAdapterRefusal) as excinfo:
+        adapter.adapt_offline_observation(
+            observation=observation, admission=None, execution_binding={})
+    assert excinfo.value.code == "admission_record_invalid"
 
 
 def test_admission_classifier_is_verify_only():

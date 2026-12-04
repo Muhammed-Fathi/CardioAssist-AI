@@ -7,6 +7,18 @@ ratified ``offline_synthetic_input_diagnostic_inference`` scope) with the exact
 37-key application scientific contract (``RESULT_STORED_KEYS`` via
 ``backend.app.term1_c2.proposed_response``).
 
+D3-R1 revision (actual observation compatibility): validated against the
+GENUINE owner D2 observation — the producer emits SIX dispersion fields
+{min,max,mean,std,iqr,range}; the adapter now enforces that actual schema,
+projects the contract's four fields unchanged and preserves iqr/range in the
+report's observation-side section only (F01). The mapping path now requires an
+execution-time receipt binding the exact normalized inputs, the emitted
+envelope, the record index and the dispatch-request identity echo (F02,
+``d3_execution_binding``); historical envelopes without such a receipt can
+never be mapped. ``verify_observation_compatibility`` provides the read-only
+producer-shape compatibility verification that never emits a scientific
+response (F04). The application contract itself is UNCHANGED.
+
 What it is
 ----------
 * A VERIFY-AND-MAP adapter: it validates a caller-supplied observation against
@@ -137,6 +149,17 @@ UNCERTAINTY_SEMANTICS: Final[str] = (
     "DESCRIPTIVE_OUTER_FOLD_DISPERSION_NOT_VALIDATED_UNCERTAINTY"
 )
 
+#: The ACTUAL producer schema (D3-R1/F01, verified against the genuine owner
+#: observation of 20261202): the uncertainty block emits SIX dispersion
+#: fields. The 37-key application contract carries exactly four
+#: {min, max, mean, std}; the adapter validates all six, projects the four
+#: into the contract unchanged and carries {iqr, range} in the report's
+#: observation-side projection section only. The contract is never changed.
+DISPERSION_OBS_KEYS: Final[frozenset[str]] = frozenset(
+    {"min", "max", "mean", "std", "iqr", "range"})
+DISPERSION_CONTRACT_KEYS: Final[tuple[str, ...]] = ("min", "max", "mean", "std")
+DISPERSION_OBSERVATION_ONLY_KEYS: Final[tuple[str, ...]] = ("iqr", "range")
+
 #: The execution binding this candidate requires, with the provenance each
 #: field must have. The adapter never derives, defaults or invents any of it.
 BINDING_KEYS: Final[frozenset[str]] = frozenset({
@@ -159,6 +182,14 @@ BINDING_KEYS: Final[frozenset[str]] = frozenset({
                              # record, the adapter refuses to default them
     "fold_ensemble_count",   # int — the verified outer-fold ensemble count (5 for D2),
                              # cross-checked against the observation's uncertainty block
+    "execution_receipt",     # D3-R1/F02 — the execution-time receipt built by the SAME
+                             # trusted execution context that performed inference
+                             # (d3_execution_binding.build_execution_receipt): binds the
+                             # exact normalized inputs, the emitted envelope digest, the
+                             # record index and the dispatch-request identity echo
+                             # (assessment/attempt/snapshot/generation/snapshot digest).
+                             # A historical envelope without an execution-emitted receipt
+                             # cannot be mapped — see HISTORICAL_BINDING_LIMITATIONS.
 })
 
 #: Optional binding keys. ``withheld_lime_evidence`` is required ONLY on the
@@ -201,11 +232,21 @@ SCHEMA_DIFFERENCE_RESOLUTIONS: Final[tuple[str, ...]] = (
     "shap.faithful_to_model_family / synthetic_placeholder: not emitted by the "
     "sanitized producer; required as caller attestations from the verified "
     "execution (the shipped gate already enforces True/False for any passed "
-    "record). Absent attestation is a refusal, never a default.",
+    "record). Absent attestation is a refusal, never a default. The "
+    "attestation is code-gated and derivable from the bound envelope "
+    "(d3_execution_binding.shap_attestation_basis): the producer record gate "
+    "plus the frozen explainability constants, lineage byte-identical since "
+    "the approved execution commit.",
     "calibration_meta: not emitted by the observation (intercept/slope/"
     "development_prevalence live in the verified calibration.json). Bound from "
     "the caller-supplied trusted_calibration; the existing validator enforces "
-    "the intercept+slope*raw_log_odds identity and the pinned link/fit-scope.",
+    "the intercept+slope*raw_log_odds identity and the pinned link/fit-scope. "
+    "This is the ONLY owner-only material: extracted by the single read-only "
+    "PowerShell block and digest-bound to the observation's authenticated "
+    "calibration.json hash by "
+    "d3_execution_binding.verify_extracted_calibration; fabricated values are "
+    "never substituted — without genuine extraction the link stays PENDING "
+    "and no genuine mapping is claimed.",
     "source_sha256: deliberately not a bundle key of the producer; bound from "
     "the caller-supplied independently authenticated identity_pins and "
     "required to equal the pinned operational IDENTITY value.",
@@ -221,12 +262,24 @@ SCHEMA_DIFFERENCE_RESOLUTIONS: Final[tuple[str, ...]] = (
     "pins are contract constants cross-checked against the observation's "
     "quality.policy_sha256; the four numeric fields are bound from the "
     "verified execution binding. Every overlapping numeric is cross-checked "
-    "against the observation; any mismatch refuses.",
-    "fold_dispersion: mapped from observation uncertainty."
-    "fold_calibrated_score_dispersion (exact {min,max,mean,std}); the "
-    "uncertainty block's validated_epistemic_uncertainty=False, the "
-    "descriptive-semantics constant and fold_ensemble_count are "
-    "cross-checked; the wire bounds are enforced by the existing validator.",
+    "against the observation; any mismatch refuses. The four fields are also "
+    "DERIVABLE without any execution (d3_execution_binding."
+    "derive_lime_wire_evidence): the frozen default LimeConfig digest is "
+    "recomputed and must equal the observation's authenticated config_sha256; "
+    "the holdout row count follows the frozen code arithmetic and is "
+    "cross-checked against the run's own model_rows_scored and "
+    "holdout_weighted_r2; top_k comes from the observation's quality block; "
+    "model_prediction_at_instance is the record's calibrated log-odds.",
+    "fold_dispersion: the ACTUAL producer emits SIX fields "
+    "{min,max,mean,std,iqr,range} (verified against the genuine owner "
+    "observation, D3-R1/F01); the 37-key application contract carries exactly "
+    "four {min,max,mean,std}. The adapter validates all six (finite; range == "
+    "max - min within 1e-12; iqr >= 0), projects the four into the contract "
+    "through the existing validator unchanged, and carries iqr/range in the "
+    "report's observation-side projection section only — the contract is "
+    "never changed. The uncertainty block's "
+    "validated_epistemic_uncertainty=False, the descriptive-semantics "
+    "constant and fold_ensemble_count are cross-checked.",
     "status: the wire success status is PENDING_REVIEW with reason_code None "
     "(the completion-lifecycle landing state); the stored mapping carries no "
     "status of its own.",
@@ -235,6 +288,18 @@ SCHEMA_DIFFERENCE_RESOLUTIONS: Final[tuple[str, ...]] = (
     "request document is caller-supplied from the locally verified stored "
     "snapshot and echoed into the wire doc by the adapter; a missing or "
     "invalid request is a refusal.",
+    "execution-to-request binding (D3-R1/F02): matching panel identity alone "
+    "never proves the scientific result was computed from the request's exact "
+    "inputs. The future educational integration path binds it at execution "
+    "time: the execution wrapper emits an execution receipt from the SAME "
+    "trusted execution context that performs inference (digest of the emitted "
+    "envelope, digest of the exact normalized inputs, record index, panel "
+    "pins, and the dispatch-request identity echo — assessment, attempt, "
+    "snapshot id/digest, generation). The adapter verifies the full chain: "
+    "envelope digest, input digest recomputed from the request, identity "
+    "echo, record index and panel pins. Caller assertions alone are refused, "
+    "and a historical envelope without an execution-emitted receipt cannot be "
+    "mapped at all — D2 evidence can never become an application result.",
     "missingness: records with absent optional fields are NEVER mapped to a "
     "scientific response. They are collected into the report's abstention "
     "evidence, kept separate from the successful complete-input observation; "
@@ -375,6 +440,11 @@ def _validate_observation_envelope(observation: Any) -> tuple[list, list]:
     for section in OBSERVATION_SECTIONS:
         _require(section in observation, "observation_section_absent")
     _require(observation["status"] == "OK", "observation_status_not_ok")
+    _require(observation.get("command") == "offline-diagnostics",
+             "observation_command_mismatch")
+    _require(observation.get("interface_version")
+             == _scope_module().DIAGNOSTIC_INTERFACE_VERSION,
+             "observation_interface_version_mismatch")
 
     registry = _registry_entry()
     scope_mod = _scope_module()
@@ -421,6 +491,8 @@ def _validate_observation_envelope(observation: Any) -> tuple[list, list]:
              "observation_identity_mismatch")
     _require(bundle.get("execution_profile") == registry["expected_execution_profile"],
              "observation_identity_mismatch")
+    _require(bundle.get("selected_c") == registry["expected_selected_c"],
+             "observation_identity_mismatch")
     _require(bundle.get("producer_authenticated") is True,
              "observation_producer_not_authenticated")
     _require(bundle.get("post_run_acceptance_verified") is True,
@@ -458,6 +530,9 @@ def _validate_observation_envelope(observation: Any) -> tuple[list, list]:
     _require(governance.get("serving_eligibility") == "RESEARCH_ONLY"
              and governance.get("approved_for_serving") is False
              and governance.get("clinical_use_authorized") is False,
+             "observation_governance_not_refused")
+    _require(governance.get("governance_document")
+             == scope_mod.DIAGNOSTIC_GOVERNANCE_DOCUMENT_RELATIVE_PATH,
              "observation_governance_not_refused")
 
     diagnostic_limits = list(_diagnostic_module().DIAGNOSTIC_LIMITATIONS)
@@ -822,6 +897,35 @@ def _cross_check_withheld_evidence(withheld: Mapping, fidelity: Mapping,
              "lime_evidence_binding_inconsistent")
 
 
+def _project_dispersion(node: Any) -> tuple[dict, dict]:
+    """Validate the ACTUAL six-field producer dispersion schema and project the
+    contract's four fields (D3-R1/F01).
+
+    The genuine producer emits {min, max, mean, std, iqr, range}. Semantics
+    preserved: all six are finite numbers; ``range`` must equal ``max - min``
+    within 1e-12 (the producer's own exact identity); ``iqr`` must be
+    non-negative. The 37-key application contract carries exactly
+    {min, max, mean, std} — unchanged, enforced by the existing validator.
+    ``iqr``/``range`` are returned separately for the report's
+    observation-side projection section only; they NEVER enter the scientific
+    response.
+    """
+    dispersion = _exact_keys(node, DISPERSION_OBS_KEYS, "fold_dispersion_invalid")
+    values = {key: _finite(dispersion[key]) for key in DISPERSION_OBS_KEYS}
+    _require(abs(values["range"] - (values["max"] - values["min"])) <= 1e-12,
+             "fold_dispersion_range_inconsistent")
+    _require(values["iqr"] >= 0.0, "fold_dispersion_invalid")
+    fold_doc = {key: values[key] for key in DISPERSION_CONTRACT_KEYS}
+    observation_only = {key: values[key]
+                        for key in DISPERSION_OBSERVATION_ONLY_KEYS}
+    return fold_doc, observation_only
+
+
+def _execution_binding_module():
+    from term1_ai_worker import d3_execution_binding
+    return d3_execution_binding
+
+
 def adapt_offline_observation(
     *, observation: Any, admission: Any, execution_binding: Any,
 ) -> dict:
@@ -904,10 +1008,8 @@ def adapt_offline_observation(
              "uncertainty_semantics_mismatch")
     _require(uncertainty.get("fold_ensemble_count")
              == binding["fold_ensemble_count"], "fold_count_mismatch")
-    dispersion = _exact_keys(
-        uncertainty.get("fold_calibrated_score_dispersion"),
-        frozenset({"min", "max", "mean", "std"}), "fold_dispersion_invalid")
-    fold_doc = {key: _finite(dispersion[key]) for key in ("min", "max", "mean", "std")}
+    fold_doc, dispersion_observation_only = _project_dispersion(
+        uncertainty.get("fold_calibrated_score_dispersion"))
 
     # --- request: the application binding context, validated by the EXISTING
     # request validator; the adapter never invents binding values ---
@@ -924,6 +1026,20 @@ def adapt_offline_observation(
              and validated_request["panel_contract_sha256"]
              == observation["bundle"]["panel_contract_sha256"],
              "request_panel_mismatch")
+
+    # --- execution-to-request binding (D3-R1/F02): the full receipt chain ---
+    # The receipt must have been built at execution time by the same trusted
+    # execution context that performed inference; the consumer side re-verifies
+    # every link (envelope digest, recomputed input digest, identity echo,
+    # record index, panel pins). A historical envelope has no such receipt and
+    # is refused here — D2 evidence can never become an application result.
+    binding_mod = _execution_binding_module()
+    try:
+        binding_mod.verify_execution_receipt(
+            binding["execution_receipt"], observation=observation,
+            dispatch_request=validated_request, record_index=index)
+    except binding_mod.ExecutionBindingRefusal as exc:
+        raise ScientificAdapterRefusal(exc.code) from None
 
     # --- wire document assembly (exact SUCCESS_KEYS) ---
     doc: dict[str, Any] = {}
@@ -986,6 +1102,14 @@ def adapt_offline_observation(
             "missingness_evidence_separate_from_observation": True,
             "imputed_values": False,
         },
+        "observation_projection": {
+            "fold_dispersion_observation_only": dispersion_observation_only,
+            "note": (
+                "OBSERVATION-SIDE producer fields (iqr, range) of the "
+                "six-field fold dispersion: validated and preserved here, "
+                "deliberately NOT part of the 37-key application scientific "
+                "contract (which carries exactly min/max/mean/std)."),
+        },
         "schema_differences_resolved": list(SCHEMA_DIFFERENCE_RESOLUTIONS),
         "governance": dict(GOVERNANCE_CONSTANTS),
         "evidence_note": (
@@ -993,4 +1117,109 @@ def adapt_offline_observation(
             "persistence requires the separately authorized A3 activation/grant "
             "path and the atomic complete_success mechanism, unchanged."
         ),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# D3-R1/F01+F04 — read-only producer-shape compatibility verification.
+# --------------------------------------------------------------------------- #
+
+def verify_observation_compatibility(*, observation: Any) -> dict:
+    """VERIFY-ONLY producer-shape compatibility of a candidate observation.
+
+    Runs the full envelope/record schema enforcement (the same checks the
+    mapping path applies) and reports the GENUINE derived binding material:
+    the six-field dispersion validation + four-field contract projection, the
+    derived LIME wire evidence (frozen-config-digest authenticated), the
+    code-gated SHAP attestation basis and the verified fold-ensemble
+    metadata. It NEVER returns a scientific response, never accepts a request
+    and never reuses the observation as an application result; compatibility
+    is a producer-shape property, not an application outcome. Raises
+    ``ScientificAdapterRefusal`` on any schema deviation.
+    """
+    complete, abstentions = _validate_observation_envelope(observation)
+    binding_mod = _execution_binding_module()
+    ordered = list(observation["bundle"]["ordered_feature_names"])
+    per_record: list[dict] = []
+    for index, record in complete:
+        fold_doc, dispersion_observation_only = _project_dispersion(
+            record["uncertainty"].get("fold_calibrated_score_dispersion"))
+        faithful, placeholder = binding_mod.shap_attestation_basis(
+            record, observation)
+        per_record.append({
+            "record_index": index,
+            "fold_dispersion_projected_to_contract": fold_doc,
+            "fold_dispersion_observation_only": dispersion_observation_only,
+            "fold_ensemble_count": binding_mod.verify_fold_metadata(record),
+            "lime_wire_evidence_derived": binding_mod.derive_lime_wire_evidence(
+                record, ordered_feature_names=ordered),
+            "shap_attestation_derived": [faithful, placeholder],
+            "shap_attestation_basis": (
+                "CODE-GATED: the producer record gate in "
+                "ai/diagnostic_inference.py only passes records whose "
+                "explanation carries synthetic_placeholder=False and "
+                "faithful_to_model_family=True; the frozen constants in "
+                "ai/explainability.py construct exactly those values; both "
+                "files are byte-identical since the approved execution "
+                "commit."),
+        })
+    return {
+        "candidate": D3_ADAPTER_CANDIDATE,
+        "verification_only": True,
+        "scientific_response_emitted": False,
+        "operational_effect": OPERATIONAL_EFFECT,
+        "record_classification": {
+            "complete_input_indices": [index for index, _ in complete],
+            "abstention_records": abstentions,
+        },
+        "per_complete_record": per_record,
+        "binding_material_status": {
+            "artifact_identity_and_sibling_digests": (
+                "IN_OBSERVATION (producer-authenticated: 6/6 file digests; "
+                "bundle pins equal the registry)"),
+            "lime_configuration_and_holdout_evidence": (
+                "DERIVED (frozen default LimeConfig digest recomputed and "
+                "equal to the observation's authenticated config_sha256; "
+                "holdout rows from the frozen code arithmetic; the run's own "
+                "model_rows_scored cross-checked)"),
+            "shap_model_family_attestation": (
+                "DERIVED (code-gated; see per-record basis)"),
+            "fold_ensemble_metadata": (
+                "IN_OBSERVATION (producer-emitted; cross-checked)"),
+            "calibration_metadata": {
+                "status": "PENDING_OWNER_EXTRACTION",
+                "required_from_extraction": [
+                    "intercept", "slope", "input_link", "fit_scope",
+                    "development_prevalence", "schema_version", "method",
+                    "model_family", "status",
+                    "fitted_strictly_out_of_fold", "calibration_json_sha256",
+                ],
+                "authenticated_pin": observation["bundle"][
+                    "verified_artifact_hashes"]["calibration.json"],
+                "verification": (
+                    "d3_execution_binding.verify_extracted_calibration "
+                    "(digest-bound + frozen schema + record identity "
+                    "cross-check)"),
+            },
+            "execution_receipt": (
+                "UNAVAILABLE_FOR_HISTORICAL_OBSERVATIONS (the mechanism "
+                "postdates them; no original-model re-execution is "
+                "authorized)"),
+        },
+        "mapping_preconditions": [
+            "owner decision D3-ADMIT-1 ratified (educational admission)",
+            "a real dispatch request bound to a locally verified stored "
+            "snapshot (existing mechanism)",
+            "an execution receipt emitted by the future educational "
+            "execution wrapper for THIS exact envelope",
+            "owner-extracted digest-authenticated calibration metadata",
+        ],
+        "historical_binding_limitations": list(
+            binding_mod.HISTORICAL_BINDING_LIMITATIONS),
+        "governance": dict(GOVERNANCE_CONSTANTS),
+        "evidence_note": (
+            "READ-ONLY COMPATIBILITY VERIFICATION. This report is not an "
+            "application response and the observation is never reused as "
+            "one; no inference ran here; ADAPTER OUTPUT IS NOT OPERATIONAL "
+            "EVIDENCE."),
     }
