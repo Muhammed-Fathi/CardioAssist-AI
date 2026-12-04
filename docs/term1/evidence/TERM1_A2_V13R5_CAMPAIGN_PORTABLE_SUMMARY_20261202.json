@@ -1,0 +1,133 @@
+{
+  "campaign_id": "TERM1-A2-EMPIRICAL-CAMPAIGN-V13",
+  "checkpoint": "V13_R5",
+  "controls": {
+    "N0": {
+      "classification": "EXECUTED_PASS",
+      "observed": "observed",
+      "passed": true
+    },
+    "N1": {
+      "classification": "EXECUTED_PASS",
+      "observed": "observed",
+      "passed": true
+    },
+    "N10": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "issuance_domain_is_fabricated",
+      "passed": true
+    },
+    "N11": {
+      "classification": "EXECUTED_PASS",
+      "observed": "observed",
+      "passed": true
+    },
+    "N12": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "simulated_custody_insufficient",
+      "passed": true
+    },
+    "N13": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "issuance_cleanup_incomplete",
+      "passed": true
+    },
+    "N14": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "structural_claim_as_measurement",
+      "passed": true
+    },
+    "N2": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "issuance_sibling_set_wrong",
+      "passed": true
+    },
+    "N3": {
+      "classification": "REQUIRES_NATIVE_WINDOWS",
+      "observed": "not_claimed",
+      "passed": false
+    },
+    "N4": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "empirical_malformed",
+      "passed": true
+    },
+    "N5": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "issuance_controls_incomplete",
+      "passed": true
+    },
+    "N6": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "UserWarning",
+      "passed": true
+    },
+    "N7": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "empirical_authorization_already_consumed",
+      "passed": true
+    },
+    "N8": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "empirical_authorization_revoked",
+      "passed": true
+    },
+    "N9": {
+      "classification": "EXECUTED_REFUSAL",
+      "observed": "empirical_high_water_regressed",
+      "passed": true
+    }
+  },
+  "counts": {
+    "controls": 15,
+    "failed": 0,
+    "not_claimed": 1,
+    "passed": 14
+  },
+  "exit_code": 0,
+  "fully_passed": false,
+  "governance": {
+    "A3": "NOT_AUTHORIZED",
+    "B": "NOT_AUTHORIZED",
+    "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+    "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+    "HISTORICAL_ADMISSION": "CLOSED",
+    "MERGE": "HOLD",
+    "REAL_A2": "NOT_RUN",
+    "clinical_use_authorized": false,
+    "serving_eligibility": "RESEARCH_ONLY"
+  },
+  "mode": "portable",
+  "n1": {
+    "classification": "EXECUTED_PASS",
+    "passed": true,
+    "positive_leg_verified": true,
+    "refusal_raised_by": "the staged worker program",
+    "refusal_transport_status": "expected_refusal_observed",
+    "terminal": {
+      "consistent": true,
+      "consumed": true,
+      "decision": "BURNED",
+      "ledger_path": "<campaign_root>/n1/state/completion_ledger.json",
+      "phase": "spec_built",
+      "still_reserved": false
+    },
+    "worker_refusal": "anchor_manifest_digest_mismatch",
+    "workspace_parent_created_before_entry": true,
+    "workspace_parent_inside_campaign_root": true
+  },
+  "n3": {
+    "classification": "REQUIRES_NATIVE_WINDOWS",
+    "observed": "not_claimed",
+    "qualification": "not claimed: requires the owner's Windows host"
+  },
+  "no_required_control_failed": true,
+  "notes": [
+    "This is a PORTABLE campaign on Linux. It is contract evidence only.",
+    "N3 is NOT_CLAIMED here; the native N3 was an actual PASS at V13-R4.",
+    "The owner's failed V13-R4 N1 reservation is historical evidence and was not touched, burned, reconciled or re-decided by this run."
+  ],
+  "report_bytes": 15153,
+  "report_sha256": "2fe76839304be47f8e731429fc0d234f78a371a112d145bf9d1020973f0f522a",
+  "schema_version": "term1.a2.empirical-campaign-report/v13r1"
+}

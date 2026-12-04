@@ -158,12 +158,25 @@ def _expect_refusal(key: str, call: Callable[[], Any], *,
 
 
 def _observed_pass(key: str, call: Callable[[], Any]) -> Control:
-    """Run a positive observation; a claim that does not hold is a failure."""
+    """Run a positive observation; a claim that does not hold is a failure.
+
+    V13-R5/F02: when the failing call had already taken a TERMINAL DECISION before it
+    failed -- ``CompletionSite.finish`` was reached and the authorization was burned --
+    that decision travels in the failure's detail. It is read from the exception the
+    production code attached it to, never reconstructed: a control that burned its
+    authorization must say so, and a control that never reached the decision simply has
+    no such field.
+    """
     try:
         detail = call()
     except Exception as error:                          # noqa: BLE001 - normalized
+        burned = getattr(error, "n1_completion", None)
+        observed = {}
+        if isinstance(burned, dict) and burned:
+            observed["independent_terminal_state"] = dict(burned)
         return Control(key, EXECUTED_PASS, False,
-                       str(getattr(error, "code", "") or type(error).__name__))
+                       str(getattr(error, "code", "") or type(error).__name__),
+                       observed)
     return Control(key, EXECUTED_PASS, True, "observed", dict(detail or {}))
 
 
@@ -797,6 +810,185 @@ def _control_execution_is_real(*, executed: Mapping[str, Any], mode: str,
             "contract_keys": consumed["keys_present"]}
 
 
+#: V13-R5/F01 — the workspace parent N1 creates inside the authorized campaign root.
+#: The accepted session creates its own nonce-named ``cai_a1_stage_*`` run root inside
+#: it; this directory exists only so that parent EXISTS when the NTFS/ancestor guard,
+#: which requires ``p.exists()``, is asked about it.
+N1_WORKSPACE_DIR_NAME = "work"
+
+#: V13-R5/F02 — the ONE state directory N1's authorization is recorded in. It is
+#: ``<campaign root>/n1/state``, the same directory the consumption state uses, so the
+#: terminal decision and the reservation it disposes of are never in two places.
+N1_STATE_DIR_NAME = "state"
+
+#: V13-R5/F02 — the ledger's location, stated for the operator in the report. V13-R4
+#: used ``root / "n1"`` here while the state lived in ``root / "state"``, which put the
+#: ledger in ``<campaign root>/n1/n1/completion_ledger.json`` -- one level deeper than
+#: the path anyone would inspect, and absent from the path the owner checked.
+N1_LEDGER_PATH_NOTE = "<campaign_root>/n1/state/completion_ledger.json"
+
+#: V13-R5/F03 — the refusal a tampered anchor manifest must produce, from the
+#: production digest gate (``a2_seam_native_runner`` step 2 and the launcher's staged-
+#: digest proof). Declared once; the control reads it, never re-spells it.
+N1_EXPECTED_REFUSAL = "anchor_manifest_digest_mismatch"
+
+
+def _n1_workspace_parent(*, root: Path) -> Path:
+    """F01/R5: the EXISTING workspace parent N1 hands the accepted protected session.
+
+    V13-R4 passed ``root / "work"`` and never created it. The accepted
+    :func:`windows_stage_security.verify_ntfs_volume_and_ancestors` requires
+    ``p.exists()``, so on the owner's host N1 refused with
+    ``invalid_workspace_parent_path`` *before* the session was entered -- one failed
+    control in an otherwise passing campaign, and, because the refusal happened before
+    the terminal-decision site existed, a reserved authorization with no ledger entry.
+
+    The directory is created HERE, inside the authorized campaign root (which itself
+    lies under the owner's external workspace), with ``mkdir(parents=True,
+    exist_ok=True)``. Nothing about the guard is relaxed: the session still runs the
+    real NTFS volume check, the real reparse-point walk over every ancestor, the real
+    ``_assert_workspace_outside_repo`` containment check and the real handle pinning
+    against this directory. What changes is only that the path N1 offers is a path that
+    exists, which is exactly the precondition the guard documents.
+
+    ``exist_ok=True`` is deliberate rather than accidental: a retried N1 (a second
+    control run, a re-entered campaign) must reuse the parent it already made instead
+    of failing on its own earlier success. It is NOT a way to weaken the "fresh"
+    property of the session: freshness is the nonce-named ``cai_a1_stage_*`` run root
+    the session creates inside this parent, and the session owns that.
+    """
+    parent = Path(root) / N1_WORKSPACE_DIR_NAME
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        # a bounded, path-free statement: the caller reports code+diagnostic, never the
+        # owner's directory layout
+        raise CampaignRefusal("campaign_n1_workspace_parent_unavailable",
+                              type(error).__name__) from None
+    if not parent.is_dir():
+        raise CampaignRefusal("campaign_n1_workspace_parent_unavailable", "not_a_directory")
+    return parent
+
+
+def _n1_positive_leg_snapshot(*, campaign_state: Any, authorization_id: str) -> dict:
+    """F02/R5: the POSITIVE leg's durable position, read BEFORE N1 touches anything.
+
+    N1 shares one consumption state with the positive leg, so "N1's burn did not disturb
+    the positive leg" has to be a comparison against a reading taken beforehand, not an
+    assertion written from memory. Only durable values are read, and the position is
+    read from the store rather than carried in a module global.
+    """
+    authorization_id = str(authorization_id)
+    return {
+        "authorization_id": authorization_id,
+        "high_water": int(campaign_state.high_water()),
+        "positive_consumed": authorization_id in tuple(campaign_state.consumed()),
+        "positive_still_reserved": authorization_id in tuple(campaign_state.reserved()),
+    }
+
+
+def _n1_parse_worker_code(*, outcome: Mapping[str, Any]) -> str:
+    """F03/R5: the refusal code the WORKER PROGRAM itself published, if it published one.
+
+    Two transports carry it, and both belong to the production machinery:
+
+    * the launcher gate -- ``execute_protected_stage_session`` catches the refusal
+      raised inside the caller's staged program and re-raises it as a
+      ``ProtectedStagingError`` whose ``diagnostics["failure_code"]`` is that exact code
+      (see ``windows_protected_staging`` step 5-6, ``worker_process_nonzero_exit``);
+    * the worker's own ``campaign_probe.json`` report, when the worker exited on its own
+      terms and wrote one (the portable staged path reads it directly).
+
+    Nothing here maps, guesses or maps-in a code: an absent code stays absent, and a
+    different code stays different. The control's PASS depends on this value, so a
+    generic infrastructure failure can never be promoted into the expected refusal.
+    """
+    observed = str((outcome.get("report") or {}).get("code") or "")
+    if observed:
+        return observed
+    diagnostics = outcome.get("diagnostics")
+    if isinstance(diagnostics, Mapping):
+        return str(diagnostics.get("failure_code") or "")
+    return ""
+
+
+def _n1_refusal_transport(*, outcome: Mapping[str, Any], expected: str) -> dict:
+    """F03/R5: the end-to-end refusal TRANSPORT, stated exactly as observed.
+
+    ``accepted`` is true only for the one shape the control is allowed to accept: the
+    production mechanism produced the expected code, and every other fact agrees with
+    it. The three ways a run can fail to be that shape are named, never smoothed over:
+
+    * ``exit_zero`` -- no refusal at all;
+    * ``unexpected_code`` -- a refusal, but not this one (the original infrastructure
+      error keeps its own code; it is not overwritten by the expected string);
+    * ``no_observable_code`` -- a non-zero exit with no code on either transport.
+    """
+    returncode = outcome.get("returncode")
+    code = _n1_parse_worker_code(outcome=outcome)
+    if returncode == 0:
+        status = "exit_zero"
+    elif not code:
+        status = "no_observable_code"
+    elif code != expected:
+        status = "unexpected_code"
+    else:
+        status = "expected_refusal_observed"
+    return {"status": status, "exit_code": returncode, "code": code,
+            "expected_code": expected,
+            "accepted": status == "expected_refusal_observed",
+            "nonzero_exit_alone_is_not_acceptance": True,
+            "code_source": ("worker_report" if (outcome.get("report") or {}).get("code")
+                            else ("launcher_diagnostics"
+                                  if isinstance(outcome.get("diagnostics"), Mapping)
+                                  else "none"))}
+
+
+def _n1_terminal_from_ledger(*, state: Any, terminal: Mapping[str, Any],
+                             state_dir: Path) -> dict:
+    """F02/R5: the terminal decision, read back from the DURABLE ledger and store.
+
+    ``_burn_independent_authorization`` already re-reads the store. This re-reads the
+    LEDGER -- the file on disk, through a fresh handle -- so the decision the control
+    reports is the one a later reader will find, not the one the site returned.
+
+    The ledger is at the N1 state directory, documented in :data:`N1_LEDGER_PATH_NOTE`:
+    ``<campaign root>/n1/state/completion_ledger.json``, beside
+    ``consumption_state.json``, written by the ONE :class:`CompletionSite` N1 mints.
+    """
+    from term1_ai_worker import empirical_ledger as ledger
+
+    journal = ledger.CompletionLedger(Path(state_dir))
+    entry = journal.decision_for(str(terminal["authorization_id"])) or {}
+    reserved = str(terminal["authorization_id"]) in tuple(state.reserved())
+    consumed = str(terminal["authorization_id"]) in tuple(state.consumed())
+    problems: list[str] = []
+    if str(entry.get("decision") or "") != "BURNED":
+        problems.append("ledger_decision_not_burned")
+    if str(entry.get("phase") or "") not in ledger.PHASES:
+        problems.append("ledger_phase_not_a_known_phase")
+    if consumed is not True:
+        problems.append("authorization_not_consumed")
+    if reserved is not False:
+        problems.append("authorization_still_reserved")
+    return {
+        "decision": str(entry.get("decision") or "ABSENT"),
+        "phase": str(entry.get("phase") or ""),
+        "reason": str(entry.get("reason") or "")[:120],
+        "executed": entry.get("executed"),
+        "executor_ran": entry.get("executor_ran"),
+        "evidence_validated": entry.get("evidence_validated"),
+        "consumed": consumed,
+        "still_reserved": reserved,
+        "ledger_entries": len(journal.entries()),
+        "ledger_digest": ledger.ledger_digest(journal),
+        "ledger_path": N1_LEDGER_PATH_NOTE,
+        "consistent": not problems,
+        "problems": problems,
+        "atomicity": "NOT_CLAIMED",
+    }
+
+
 def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
                                       context: Any) -> dict:
     """N1: tamper the manifest of an INDEPENDENT fabricated session, and run it (R03).
@@ -808,16 +1000,24 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
 
     * a FRESH fabricated authority and a FRESH consumption state are built;
     * a FRESH authorization is reserved through the same durable state machine;
+    * the terminal-decision site is constructed IMMEDIATELY after that reservation, so
+      every later step -- including an unexpected failure -- reaches exactly one durable
+      decision (V13-R5/F02);
     * the session is assembled by the same spec/manifest/launch machinery the positive
-      run used, in the same mode;
+      run used, in the same mode, with an EXISTING workspace parent (V13-R5/F01);
     * the MANIFEST is tampered before launch, and the spec still names the untampered
       digest;
-    * the production worker is launched and must refuse with its own code.
+    * the production worker is launched and must refuse with its own code
+      (``anchor_manifest_digest_mismatch``), which is asserted from the transport the
+      production mechanism actually used (V13-R5/F03).
 
-    The positive run's artifact is never touched and never deserialized again.
+    The positive run's artifact is never touched and never deserialized again, and the
+    positive leg's durable position is snapshotted first so "N1 did not disturb it" is a
+    comparison rather than a claim.
     """
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_connected as connected
+    from term1_ai_worker import empirical_ledger as ledger
     from term1_ai_worker import empirical_runner as runner
     from term1_ai_worker import empirical_verification as verification
 
@@ -827,10 +1027,26 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
     # that authorizes a TEST-ONLY boundary is asserted here -- the same way
     # ``run_campaign`` asserts it, and never for an operational route.
     os.environ.setdefault("CARDIOASSIST_A2_ENGINEERING_HARNESS", "1")
-    route = verification.build_fabricated_route(root / "route",
-                                                high_water_seq=1)
+    route = verification.build_fabricated_route(root / "route", high_water_seq=1)
+    # V13-R5/F02: the state directory is ``root / "state"`` (``_campaign_state``), the
+    # ledger is written INTO that same directory, and neither may drift into
+    # ``root / "n1"`` / ``root / "n1" / "n1"`` again. Both are stated once, here.
     state = _campaign_state(root)
     from term1_ai_worker import empirical_candidate as candidate
+
+    # ---- the positive leg's durable position, BEFORE N1 touches anything -------- #
+    # NOTE the two different stores, deliberately: the POSITIVE leg's authorization lives
+    # in ``base/state`` (``_campaign_state(base)``), while N1's own authorization lives in
+    # ``base/n1/state``. Reading the baseline from N1's store found only N1's own fresh
+    # reservation and compared the wrong authorization entirely.
+    campaign_state = _campaign_state(Path(base))
+    positive_authorization_id = _positive_leg_authorization_id(
+        campaign_state=campaign_state)
+    baseline = (None if positive_authorization_id is None
+                else _n1_positive_leg_snapshot(
+                    campaign_state=campaign_state,
+                    authorization_id=positive_authorization_id))
+
     ticket = candidate.authorize_empirical_execution(
         expected_identity=route.identity, captured=route.captured,
         grant=route.authorization, registry_entry=route.registry,
@@ -839,79 +1055,246 @@ def _n1_tamper_manifest_fresh_session(*, base: Path, mode: str,
         custody=runner.CUSTODY_SIMULATED)
     state.reserve(authorization_id=ticket.authorization_id,
                   high_water_seq=ticket.high_water_seq, now_utc=route.now_utc)
-    proof = state.proof(authorization_id=ticket.authorization_id,
-                       high_water_seq=ticket.high_water_seq)
-    binding = state.binding(proof=proof,
-                           authorization_id=ticket.authorization_id,
-                           high_water_seq=ticket.high_water_seq)
-    # the ticket must travel WITH the route: the declared lane and the authorized
-    # identity are read from the TICKET (the material phase A authenticated), not from a
-    # mutable attribute a caller could set between authorization and staging
-    routed = connected._TicketRoute(route, ticket, proof=proof, binding=binding)
-    package = runner.build_candidate_source_package()
-    manifest = runner.build_anchor_manifest(route=routed, test_only=True)
-    operative = runner.build_operative_spec(
-        route=routed, now_utc=route.now_utc, workdir=root / "work",
-        package=package, anchor_manifest=manifest,
-        # R2/R04: N1 runs the same production machinery, so it declares the custody its
-        # own authorization established (a staged fabricated run: simulated)
-        authorized_custody=str(getattr(ticket, "custody", "") or ""))
-    # ---- the TAMPER: change the manifest, leave the spec's digest alone -------- #
-    tampered = dict(manifest, anchor_commitment_sha256="0" * 64)
-    tampered_raw = native.serialize_anchor_manifest(tampered)
-    declared_digest = operative["anchor_manifest_sha256"]
-    if hashlib.sha256(tampered_raw).hexdigest() == declared_digest:
-        raise CampaignRefusal("campaign_n1_tamper_did_not_change_digest")
-    manifest_raw = tampered_raw
 
-    # R1: the ACCEPTED wording for "the staged program refused" is kept, because the
-    # accepted corrective test pins it; the native launcher gate names itself.
-    refused_by = "the staged worker program"
-    if mode == MODE_NATIVE:
-        # the SAME protected-session mechanism, with a tampered fixture map. Whichever
-        # production component refuses -- the launcher's staged-digest gate or the worker
-        # itself -- its own code is the observation, and ``refused_by`` says which.
-        try:
-            native.execute_empirical_native_leg(
-                staging=native._staging_module(), workspace_parent=root / "work",
-                pair=context.pair, password_buffer=context.password_buffer,
-                spec=operative, spec_bytes=native.serialize_spec(operative),
-                candidate_package=package, anchor_manifest=manifest_raw,
-                entry_relative_path=operative["candidate_source_entry"])
-        except native.NativeRunnerRefusal as refusal:
-            outcome = {"returncode": 1,
-                       "report": {"code": str(refusal.code)},
-                       "stderr": str(refusal.detail)[:200]}
-            refused_by = "the production launcher gate"
+    # ---- V13-R5/F02: ONE terminal-decision site, minted immediately after reserve -- #
+    # V13-R4 minted it AFTER the refusal was validated, so a refusal (or any other
+    # failure) in the workspace check, the spec build, the staging, the launch or the
+    # report check skipped the ``finally`` entirely: the authorization stayed RESERVED
+    # with NO ledger at all. The site is created here and closed exactly once, in the
+    # ``finally`` below, for every outcome -- refusal, success, or unexpected failure.
+    site = ledger.CompletionSite(
+        state=state, authorization_id=ticket.authorization_id,
+        high_water_seq=ticket.high_water_seq, now_utc=route.now_utc,
+        state_dir=root / N1_STATE_DIR_NAME)
+    # the accepted session's error type is resolved BEFORE the enclosed attempt, so a
+    # module-import problem is not silently caught by the ``except`` clause below
+    staging_error = _accepted_staging_error()
+    refusal_codes: dict = {}
+    failure: BaseException | None = None
+    try:
+        site.reached_phase("authenticated")
+        site.reached_phase("reserve_durable")
+        proof = state.proof(authorization_id=ticket.authorization_id,
+                            high_water_seq=ticket.high_water_seq)
+        site.reached_phase("reservation_proof")
+        binding = state.binding(proof=proof,
+                                authorization_id=ticket.authorization_id,
+                                high_water_seq=ticket.high_water_seq)
+        site.reached_phase("reservation_binding")
+        # the ticket must travel WITH the route: the declared lane and the authorized
+        # identity are read from the TICKET (the material phase A authenticated), not
+        # from a mutable attribute a caller could set between authorization and staging
+        routed = connected._TicketRoute(route, ticket, proof=proof, binding=binding)
+        package = runner.build_candidate_source_package()
+        manifest = runner.build_anchor_manifest(route=routed, test_only=True)
+        # V13-R5/F01: an EXISTING workspace parent, created inside the authorized
+        # campaign root before the accepted session is entered.
+        workspace_parent = _n1_workspace_parent(root=root)
+        operative = runner.build_operative_spec(
+            route=routed, now_utc=route.now_utc, workdir=workspace_parent,
+            package=package, anchor_manifest=manifest,
+            # R2/R04: N1 runs the same production machinery, so it declares the custody
+            # its own authorization established (a staged fabricated run: simulated)
+            authorized_custody=str(getattr(ticket, "custody", "") or ""))
+        site.reached_phase("spec_built")
+        # ---- the TAMPER: change the manifest, leave the spec's digest alone ------- #
+        tampered = dict(manifest, anchor_commitment_sha256="0" * 64)
+        tampered_raw = native.serialize_anchor_manifest(tampered)
+        declared_digest = operative["anchor_manifest_sha256"]
+        if hashlib.sha256(tampered_raw).hexdigest() == declared_digest:
+            raise CampaignRefusal("campaign_n1_tamper_did_not_change_digest")
+        manifest_raw = tampered_raw
+
+        # R1: the ACCEPTED wording for "the staged program refused" is kept, because the
+        # accepted corrective test pins it; the native launcher gate names itself.
+        refused_by = "the staged worker program"
+        expected = N1_EXPECTED_REFUSAL
+        if mode == MODE_NATIVE:
+            # the SAME protected-session mechanism, with a tampered fixture map.
+            # Whichever production component refuses -- the launcher's staged-digest gate
+            # before the worker is created, or the worker itself -- its own code is the
+            # observation, and ``refused_by`` says which. The accepted session wraps a
+            # launcher refusal in a ``ProtectedStagingError`` whose ``diagnostics
+            # ['failure_code']`` is that exact code, so the code travels on a production
+            # channel rather than being reconstructed here.
+            try:
+                native.execute_empirical_native_leg(
+                    staging=native._staging_module(), workspace_parent=workspace_parent,
+                    pair=context.pair, password_buffer=context.password_buffer,
+                    spec=operative, spec_bytes=native.serialize_spec(operative),
+                    candidate_package=package, anchor_manifest=manifest_raw,
+                    entry_relative_path=operative["candidate_source_entry"])
+            except native.NativeRunnerRefusal as refusal:
+                outcome = {"returncode": 1,
+                           "report": {"code": str(refusal.code)},
+                           "stderr": str(refusal.detail)[:200]}
+                refused_by = "the production launcher gate"
+            except staging_error as refusal:
+                # the launcher refused INSIDE the accepted session: the session's own
+                # error carries the worker-program code it observed
+                outcome = {"returncode": _n1_diagnostic_int(refusal, "worker_exit_code"),
+                           "report": {},
+                           "diagnostics": dict(getattr(refusal, "diagnostics", {}) or {}),
+                           "stderr": str(getattr(refusal, "detail", ""))[:200]}
+                refused_by = "the accepted protected session"
+            else:
+                raise CampaignRefusal("campaign_n1_native_was_not_refused")
         else:
-            raise CampaignRefusal("campaign_n1_native_was_not_refused")
+            stage_layout = connected._materialize_stage(
+                stage_dir=workspace_parent / "stage",
+                spec_bytes=native.serialize_spec(operative),
+                manifest_bytes=manifest_raw, package=package)
+            outcome = _run_staged_worker_once(stage_dir=stage_layout["stage"])
+        refusal_codes = _n1_refusal_transport(outcome=outcome, expected=expected)
+    except BaseException as error:
+        # V13-R5/F02: the ORIGINAL failure is kept. It is not converted into the expected
+        # refusal and it is not replaced by one -- the burn below is attached to it, and
+        # then this same exception keeps propagating.
+        failure = error
+        raise
+    finally:
+        # ONE decision, whatever happened above. ``finish`` is called exactly once: on a
+        # real refusal it records BURNED at the phase actually reached; on an unexpected
+        # failure it records BURNED for the same reason. There is no success-only cleanup
+        # and no second terminal write.
+        #
+        # ``burn_error`` is captured rather than raised here: raising inside ``finally``
+        # would REPLACE the in-flight exception, which is precisely the "a misleading
+        # bookkeeping failure hides the real infrastructure failure" defect. On the
+        # failure path the original exception wins and the burn problem is attached to
+        # it; on the success path the burn problem is the refusal, because an
+        # authorization that cannot be disposed of is not an acceptable outcome.
+        burn_error: BaseException | None = None
+        burned: dict = {}
+        try:
+            burned = _burn_independent_authorization(site=site, ticket=ticket)
+        except BaseException as error:                  # noqa: BLE001 - reported below
+            burn_error = error
+        if failure is not None:
+            try:
+                setattr(failure, "n1_completion", dict(burned)
+                        if burned else {"decision": "UNREADABLE",
+                                        "reason": str(getattr(burn_error, "code", "")
+                                                      or type(burn_error).__name__)})
+            except (AttributeError, TypeError):         # pragma: no cover - read-only
+                pass
+        elif burn_error is not None:
+            raise CampaignRefusal(
+                "campaign_n1_terminal_decision_unavailable",
+                str(getattr(burn_error, "code", "") or type(burn_error).__name__)) \
+                from None
+
+    # ---- the durable re-read: the decision is what the LEDGER says --------------- #
+    if not burned:
+        raise CampaignRefusal("campaign_n1_terminal_decision_unavailable", "no_decision")
+    n1_state_dir = root / N1_STATE_DIR_NAME
+    terminal = _n1_terminal_from_ledger(state=state, terminal=burned,
+                                        state_dir=n1_state_dir)
+    if not refusal_codes.get("accepted"):
+        # the run did not produce the expected refusal, so N1 does not pass. The status
+        # names which of the three shapes it was, and the burn above still happened.
+        raise CampaignRefusal("campaign_n1_refusal_not_observed",
+                              str(refusal_codes.get("status") or "unknown"))
+    if not terminal["consistent"]:
+        raise CampaignRefusal("campaign_n1_terminal_state_incomplete",
+                              ",".join(terminal["problems"]))
+    # ---- F04/T08: the positive leg's position is compared, when there is one ----- #
+    if baseline is not None:
+        if int(campaign_state.high_water()) != baseline["high_water"]:
+            # a BURN does not advance the high-water mark; a movement here would mean
+            # N1's terminal decision touched the positive leg's position
+            raise CampaignRefusal("campaign_n1_disturbed_positive_leg", "high_water")
+        if not baseline["positive_consumed"] or baseline["positive_still_reserved"]:
+            raise CampaignRefusal("campaign_n1_disturbed_positive_leg",
+                                  "positive_not_terminal")
+        if baseline["authorization_id"] in tuple(campaign_state.reserved()):
+            raise CampaignRefusal("campaign_n1_disturbed_positive_leg", "positive_reserved")
+        unchanged: dict = {
+            "positive_leg_present": True,
+            "state_dir": "campaign_root/state (the positive leg)",
+            "high_water_before": baseline["high_water"],
+            "high_water_after": int(campaign_state.high_water()),
+            "positive_terminal_before": baseline["positive_consumed"],
+            "positive_still_reserved_after": (
+                baseline["authorization_id"] in tuple(campaign_state.reserved())),
+            "verified": True,
+        }
     else:
-        stage_layout = connected._materialize_stage(
-            stage_dir=Path(root) / "work" / "stage",
-            spec_bytes=native.serialize_spec(operative),
-            manifest_bytes=manifest_raw, package=package)
-        outcome = _run_staged_worker_once(stage_dir=stage_layout["stage"])
-    _require_worker_refusal(outcome, "anchor_manifest_digest_mismatch")
-    # R2/R06: the independent session's authorization must reach its TERMINAL state, and
-    # the only terminal state a refused run may reach is BURNED. V13-R1 reserved this
-    # authorization and never completed it, leaving a live reservation behind -- the very
-    # defect R07 closed for the positive run, present in the control. It is completed here,
-    # with ``executed=False`` (the worker refused), and the resulting state is read back
-    # and reported rather than assumed.
-    terminal = _burn_independent_authorization(
-        state=state, ticket=ticket, root=root, now=route.now_utc)
-    return {"worker_exit_code": outcome["returncode"],
-            "worker_refusal": outcome["report"]["code"],
+        # standalone N1: nothing to compare, and NOTHING is claimed about it
+        unchanged = {"positive_leg_present": False, "verified": False,
+                     "why": "no_consumed_positive_authorization_in_this_state"}
+    return {"worker_exit_code": refusal_codes["exit_code"],
+            "worker_refusal": refusal_codes["code"],
             "tamper": "anchor commitment replaced, spec digest untouched",
             "refusal_raised_by": refused_by,
+            "refusal_transport": dict(refusal_codes),
+            "workspace_parent_created_before_entry": workspace_parent.is_dir(),
+            # MEASURED, not declared: the directory N1 created must lie inside the
+            # authorized campaign root it was derived from
+            "workspace_parent_inside_campaign_root": (
+                workspace_parent.resolve().is_relative_to(Path(root).resolve())),
             "independent_session": True,
             "fresh_authorization": ticket.authorization_id,
-            "independent_terminal_state": terminal,
+            "independent_terminal_state": {
+                **{key: burned[key] for key in
+                   ("decision", "consumed", "still_reserved", "ledger_digest",
+                    "atomicity", "phase")},
+                **{key: terminal[key] for key in
+                   ("ledger_entries", "ledger_path", "consistent", "problems",
+                    "executed", "executor_ran", "evidence_validated", "reason")}},
+            "positive_leg_unchanged": unchanged,
             "mode": mode}
 
 
-def _burn_independent_authorization(*, state: Any, ticket: Any, root: Path,
-                                    now: str) -> dict:
+def _accepted_staging_error() -> type:
+    """The accepted staging error type, from its OWNING module (F03/R5).
+
+    Deliberately not read off the injected staging object: the type that describes a
+    session refusal is a production class, and it must be the same class whether the
+    campaign was handed the real module or a contract substitute. Reading it from the
+    module keeps the ``except`` clause about the PRODUCTION error rather than about
+    whatever attribute an injected double happens to carry.
+
+    The import is lazy because the module pulls in a large Windows-shaped surface; it is
+    imported here at the point of use rather than at campaign import time.
+    """
+    from term1_ai_worker import windows_protected_staging as staging
+
+    return staging.ProtectedStagingError
+
+
+def _n1_diagnostic_int(error: BaseException, name: str) -> int | None:
+    """A diagnostic integer the accepted session published, or ``None`` (F03/R5).
+
+    The accepted error carries bounded ``diagnostics``; the worker's exit status is one
+    of them. It is read when it is an ``int`` and reported as ``None`` when the session
+    never launched a worker -- never defaulted to a plausible number.
+    """
+    diagnostics = getattr(error, "diagnostics", None)
+    if not isinstance(diagnostics, Mapping):
+        return None
+    value = diagnostics.get(name)
+    return value if type(value) is int else None
+
+
+def _positive_leg_authorization_id(*, campaign_state: Any) -> str | None:
+    """The POSITIVE leg's authorization id, from the durable store (F02/R5).
+
+    Read from the consumption state rather than remembered in a module global: N1 may be
+    driven by the campaign or by a contract test, and the value it must not disturb is
+    the one on disk.
+
+    ``None`` is returned when no authorization has been consumed yet, which is the
+    standalone case (a contract test driving N1 alone on a fresh root). In that case
+    there is no positive leg to have disturbed, and the report says so explicitly rather
+    than claiming an unchanged position it never measured. Inside a campaign the positive
+    leg has always run by the time N1 executes, so the comparison is real there.
+    """
+    consumed = tuple(campaign_state.consumed())
+    return consumed[-1] if consumed else None
+
+
+def _burn_independent_authorization(*, site: Any, ticket: Any) -> dict:
     """Drive the N1 authorization to its only lawful terminal state: BURNED (R2/R06).
 
     A refused run did not execute, so the durable decision must be BURNED, and the store
@@ -919,19 +1302,28 @@ def _burn_independent_authorization(*, state: Any, ticket: Any, root: Path,
     back from the durable store afterwards -- the completion call is not evidence that the
     state moved, so the state is re-read and reported.
 
+    V13-R5/F02 changed TWO things here, both about placement rather than principle:
+
+    * the :class:`CompletionSite` is now CONSTRUCTED by the caller immediately after the
+      reservation and passed in, so this function is the ``finally`` action rather than
+      something a success path reaches. A failure before the refusal is validated (the
+      V13-R4 shape: missing workspace parent) therefore still ends the authorization.
+    * the ledger lives in the site's ``state_dir`` -- which N1 now sets to
+      ``<campaign root>/n1/state``, beside the consumption state -- instead of
+      ``<campaign root>/n1/n1``. The nested path was why the owner's inspection of
+      ``n1/state/completion_ledger.json`` found nothing: the ledger had been written, when
+      it was written at all, one level deeper than the state it describes. Both facts
+      come from the ONE ``CompletionSite``, so they cannot disagree.
+
     ``CompletionSite`` reports the phase it actually reached, and it is used rather than
     invented: the campaign asserts the BURN, not a phase name of its own choosing.
     """
     from term1_ai_worker import empirical_ledger as ledger
 
-    site = ledger.CompletionSite(
-        state=state, authorization_id=ticket.authorization_id,
-        high_water_seq=ticket.high_water_seq, now_utc=now,
-        state_dir=Path(root) / "n1")
     site.finish(executed=False, reason="campaign_n1_anchor_manifest_tampered")
     entry = site.ledger.decision_for(ticket.authorization_id)
-    reserved = str(ticket.authorization_id) in tuple(state.reserved())
-    consumed = str(ticket.authorization_id) in tuple(state.consumed())
+    reserved = str(ticket.authorization_id) in tuple(site.state.reserved())
+    consumed = str(ticket.authorization_id) in tuple(site.state.consumed())
     if (entry or {}).get("decision") != "BURNED":
         raise CampaignRefusal("campaign_n1_terminal_decision_not_burned",
                               str((entry or {}).get("decision")))
@@ -939,7 +1331,13 @@ def _burn_independent_authorization(*, state: Any, ticket: Any, root: Path,
         # the burn did not reach the durable consumption store: fail closed
         raise CampaignRefusal("campaign_n1_terminal_state_incomplete",
                               f"consumed={consumed} reserved={reserved}")
-    return {"decision": "BURNED", "consumed": True, "still_reserved": False,
+    # NOTE what is NOT returned: the ledger's absolute directory. It is a real path on
+    # the owner's disk, and the control's detail travels into the campaign report. The
+    # reader that re-opens the ledger is given the directory directly; the REPORT names
+    # it by constant (``N1_LEDGER_PATH_NOTE``).
+    return {"authorization_id": str(ticket.authorization_id),
+            "decision": "BURNED", "consumed": True, "still_reserved": False,
+            "phase": str((entry or {}).get("phase") or ""),
             "ledger_digest": ledger.ledger_digest(site.ledger),
             "atomicity": "NOT_CLAIMED"}
 
