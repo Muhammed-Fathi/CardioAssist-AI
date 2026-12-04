@@ -21,6 +21,8 @@ from pathlib import Path
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--checkpoint", default="OPR_01_R6",
+                        help="the checkpoint this capture belongs to (default R6)")
     arguments = parser.parse_args(argv)
 
     repository = Path(__file__).resolve().parents[1]
@@ -48,7 +50,7 @@ def main(argv: list[str]) -> int:
 
     built = r1_workspace.__wrapped__(tmp, MonkeyPatch())
     outcome: dict = {
-        "checkpoint": "OPR_01_R5",
+        "checkpoint": arguments.checkpoint,
         "role_processes": [],
         "substitutions": sorted(set(monkeypatch_pairs)) + sorted(
             {"security.verify_ntfs_volume_and_ancestors",
