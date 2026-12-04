@@ -173,6 +173,7 @@ def register_c2_routes(
             return error_response_json(error)
 
         audit_context: dict[str, str | None] = {"actor_user_id": None}
+        pending_dispatch: dict[str, str] = {}
 
         def run(session: Session, actor: Actor):
             audit_context["actor_user_id"] = actor.account.user_id
@@ -182,6 +183,7 @@ def register_c2_routes(
                 account=actor.account,
                 body=body,
                 document_service_provider=document_service_provider,
+                pending_dispatch=pending_dispatch,
             )
             return result, result, False
 
@@ -197,7 +199,7 @@ def register_c2_routes(
                 patient_id=profile.patient_id,
             )
 
-        return run_idempotent(
+        response = run_idempotent(
             handler,
             request,
             operation=constants.OP_ASSESSMENT_CREATE,
@@ -213,6 +215,18 @@ def register_c2_routes(
                 audit_context=audit_context,
             ),
         )
+        # The dispatch happens HERE: strictly after the submission transaction
+        # committed. The response body is unchanged either way — the assessment
+        # row itself reports the durable outcome, and a refusal leaves the
+        # attempt terminally unavailable with no result row.
+        if pending_dispatch:
+            assessments.finalize_educational_dispatch(
+                handler.database,
+                clock=handler.clock,
+                pointer=dict(pending_dispatch),
+                actor_user_id=str(audit_context["actor_user_id"] or ""),
+            )
+        return response
 
     @app.post("/v1/assessments", status_code=201)
     async def assessment_create(request: Request) -> JSONResponse:

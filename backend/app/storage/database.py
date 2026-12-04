@@ -401,11 +401,25 @@ class Database:
                         f"(expected {expected_primary_key}; found {actual_primary_key})"
                     )
 
+            from .integration_stage import GRANT_TABLE
+            from .integration_stage_verification import detect_stage
+
+            stage = detect_stage(connection) if connection.dialect.name == "sqlite" else None
             differences = compare_metadata(
                 MigrationContext.configure(connection, opts={"compare_type": True}),
                 Base.metadata,
             )
-            summaries.extend(_schema_change_label(change) for change in differences)
+            for change in differences:
+                # The ONE prepared integration stage adds exactly the reviewed
+                # grant table; every other difference still refuses below.
+                if (
+                    stage is not None
+                    and change
+                    and str(change[0]) == "remove_table"
+                    and getattr(change[1], "name", None) == GRANT_TABLE
+                ):
+                    continue
+                summaries.append(_schema_change_label(change))
             if summaries:
                 details = ", ".join(summaries[:10])
                 if len(summaries) > 10:
@@ -444,11 +458,11 @@ class Database:
                         f"(first violation: {tuple(foreign_key_violation)})."
                     )
 
-                self._verify_trigger_inventory(connection)
-                self._verify_dormant_activation_scaffold(connection)
+                self._verify_trigger_inventory(connection, stage=stage)
+                self._verify_dormant_activation_scaffold(connection, stage=stage)
 
     @staticmethod
-    def _verify_trigger_inventory(connection) -> None:
+    def _verify_trigger_inventory(connection, *, stage: str | None = None) -> None:
         """Fail closed unless the database carries exactly the reviewed triggers.
 
         The expected inventory is ONE reviewed mapping,
@@ -475,6 +489,12 @@ class Database:
         from .schema_triggers import observed_triggers, trigger_inventory_problems
 
         problems = trigger_inventory_problems(observed_triggers(connection))
+        if stage is not None:
+            from .integration_stage_verification import stage_problems
+
+            problems = stage_problems(
+                connection, head_trigger_problems=list(problems)
+            )
         if problems:
             details = ", ".join(problems)
             raise RuntimeError(
@@ -485,7 +505,7 @@ class Database:
             )
 
     @staticmethod
-    def _verify_dormant_activation_scaffold(connection) -> None:
+    def _verify_dormant_activation_scaffold(connection, *, stage: str | None = None) -> None:
         """Fail closed unless the dormant A1 scaffold is exactly as seeded.
 
         Runs only for sqlite. This is a bounded, exact verification of the
@@ -599,7 +619,17 @@ class Database:
         # subtraction, no per-verifier expectation, no allowlist.
         from .schema_triggers import observed_triggers, trigger_inventory_problems
 
-        problems.extend(trigger_inventory_problems(observed_triggers(connection)))
+        if stage is not None:
+            from .integration_stage_verification import stage_problems
+
+            problems = stage_problems(
+                connection,
+                head_trigger_problems=trigger_inventory_problems(
+                    observed_triggers(connection)
+                ),
+            )
+        else:
+            problems.extend(trigger_inventory_problems(observed_triggers(connection)))
 
         if problems:
             details = '; '.join(problems)

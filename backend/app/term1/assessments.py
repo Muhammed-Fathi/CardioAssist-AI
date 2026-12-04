@@ -20,7 +20,7 @@ import copy
 import json
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -47,6 +47,9 @@ from .models import (
 )
 from .panel import normalize_panel_fields, panel_contract_ok
 from .timeutil import Clock, from_iso
+
+if TYPE_CHECKING:  # import cycle: the storage layer imports the ORM models
+    from ..storage.database import Database
 
 __all__ = [
     "canonical_bytes",
@@ -626,80 +629,6 @@ def _latest_attempt_id(session: Session, assessment_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _dispatch_educational_if_enabled(
-    session: Session,
-    *,
-    clock: Clock,
-    assessment: Assessment,
-    attempt: Any,
-    actor_user_id: str,
-) -> bool:
-    """Hand this attempt to the isolated educational worker, if one is configured.
-
-    D4-R1 F03. Returns ``True`` only when the worker reported a persisted
-    ``PENDING_REVIEW`` result for THIS attempt; every other outcome returns
-    ``False`` and the caller keeps the pre-existing SAFE_SCOPE termination.
-
-    This function is ML-free by contract: the worker owns the ML dependencies and
-    this process never imports them. It also never writes a result itself — the
-    row is created by the existing atomic completion inside the worker, behind
-    the existing activation/grant double gate.
-    """
-    from . import educational_dispatch
-
-    if not educational_dispatch.educational_execution_enabled():
-        return False
-    try:
-        outcome = educational_dispatch.dispatch_educational_execution(
-            assessment=assessment, attempt=attempt
-        )
-    except educational_dispatch.EducationalDispatchUnavailable as error:
-        record(
-            session,
-            clock=clock,
-            event_type=constants.EVENT_ASSESSMENT_CREATED,
-            outcome=constants.OUTCOME_FAILURE,
-            subject_type=constants.SUBJECT_ASSESSMENT,
-            subject_id=assessment.assessment_id,
-            actor_user_id=actor_user_id,
-            payload={
-                "educational_dispatch": "refused",
-                "refusal_code": error.code,
-                "attempt_id": attempt.attempt_id,
-            },
-        )
-        return False
-
-    # The worker owns the persistence transaction; re-read the durable outcome
-    # in THIS transaction and refuse to report success unless the result row and
-    # the assessment state really exist.
-    session.expire_all()
-    refreshed = session.get(Assessment, assessment.assessment_id)
-    if (
-        refreshed is None
-        or refreshed.status != constants.ASSESSMENT_PENDING_REVIEW
-        or refreshed.current_result_id != outcome.result_id
-    ):
-        return False
-    record(
-        session,
-        clock=clock,
-        event_type=constants.EVENT_ASSESSMENT_CREATED,
-        outcome=constants.OUTCOME_SUCCESS,
-        subject_type=constants.SUBJECT_ASSESSMENT,
-        subject_id=assessment.assessment_id,
-        actor_user_id=actor_user_id,
-        payload={
-            "educational_dispatch": "completed",
-            "result_id": outcome.result_id,
-            "execution_id": outcome.execution_id,
-            "attempt_id": attempt.attempt_id,
-            "serving_eligibility": "RESEARCH_ONLY",
-        },
-    )
-    return True
-
-
 def submit_assessment(
     session: Session,
     *,
@@ -707,8 +636,16 @@ def submit_assessment(
     account: UserAccount,
     body: dict[str, Any],
     document_service_provider: Callable[[], Any] | None = None,
+    pending_dispatch: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Create snapshot + assessment + terminal attempt in one transaction."""
+    """Create snapshot + assessment + terminal attempt in one transaction.
+
+    ``pending_dispatch`` (D4-R1 F03) is an optional OUT-parameter: when an
+    educational worker is configured it receives the three dispatch identifiers,
+    and the CALLER must hand them to :func:`finalize_educational_dispatch` after
+    this transaction commits. Until then the attempt simply stays
+    ``INFERENCE_RUNNING``, exactly as a dispatched-but-unanswered attempt does.
+    """
     profile = require_clinical_patient(session, account=account)
     patient_id = profile.patient_id
 
@@ -914,22 +851,21 @@ def submit_assessment(
     # Durable attempt. Under SAFE_SCOPE the attempt is immediately terminated
     # ``INFERENCE_UNAVAILABLE`` and no artifact is ever touched. When the
     # operator has configured a local educational worker (D4-R1) the attempt is
-    # handed to that isolated process instead; a refusal anywhere still
-    # terminates the attempt exactly as before and persists NO result.
+    # left ``INFERENCE_RUNNING`` and handed to that isolated process — but only
+    # AFTER this transaction commits (see ``finalize_educational_dispatch``),
+    # because the worker owns its own write transaction and SQLite holds a
+    # single writer. A refusal anywhere still terminates the attempt exactly as
+    # before and persists NO result.
     attempt = inference_lifecycle.begin_attempt(
         session,
         clock=clock,
         assessment=assessment,
         snapshot_sha256=snapshot_sha256,
     )
-    dispatched = _dispatch_educational_if_enabled(
-        session,
-        clock=clock,
-        assessment=assessment,
-        attempt=attempt,
-        actor_user_id=account.user_id,
-    )
-    if not dispatched:
+    from . import educational_dispatch
+
+    dispatch_pointer: dict[str, str] | None = None
+    if not educational_dispatch.educational_execution_enabled():
         inference_lifecycle.complete_unavailable(
             session,
             clock=clock,
@@ -938,6 +874,10 @@ def submit_assessment(
             worker_id=attempt.worker_id,
             fence_token=attempt.fence_token,
             actor_user_id=account.user_id,
+        )
+    else:
+        dispatch_pointer = educational_dispatch.build_dispatch_pointer(
+            assessment=assessment, attempt=attempt
         )
 
     record(
@@ -957,6 +897,11 @@ def submit_assessment(
         },
     )
 
+    if pending_dispatch is not None and dispatch_pointer is not None:
+        # An OUT-parameter filled inside the caller's transaction and acted on
+        # only after it commits. No module-level state, so concurrent requests
+        # cannot observe each other's pointer.
+        pending_dispatch.update(dispatch_pointer)
     return {
         "contract_version": "v1",
         "assessment_id": assessment.assessment_id,
@@ -1169,3 +1114,121 @@ def list_assessments(
         "items": items,
         "next_cursor": next_cursor,
     }
+
+
+def finalize_educational_dispatch(
+    database: Database,
+    *,
+    clock: Clock,
+    pointer: dict[str, str],
+    actor_user_id: str,
+) -> dict[str, Any]:
+    """Hand a committed attempt to the isolated educational worker (D4-R1 F03).
+
+    Called AFTER the submission transaction commits, never inside it: the worker
+    opens its own write transaction and SQLite permits one writer, so dispatching
+    while the request transaction is open would deadlock.
+
+    Every outcome is honest:
+
+    * the worker persisted a ``PENDING_REVIEW`` result for THIS attempt -> report
+      it, and record a success audit row;
+    * anything else (no worker, refusal, invalid response) -> terminate the
+      attempt ``INFERENCE_UNAVAILABLE`` with the existing SAFE_SCOPE reason and
+      record a refusal audit row. No result row exists in that case.
+
+    This function is ML-free by contract: the worker owns the ML dependencies and
+    this process never imports them.
+    """
+    from . import educational_dispatch
+    from .inference_lifecycle import complete_unavailable
+    from .tx import write_transaction
+
+    outcome = None
+    refusal_code = "educational_worker_not_configured"
+    try:
+        outcome = educational_dispatch.dispatch_educational_execution(
+            assessment=_DispatchView(pointer), attempt=_DispatchView(pointer)
+        )
+    except educational_dispatch.EducationalDispatchUnavailable as error:
+        refusal_code = error.code
+
+    if outcome is None:
+        with write_transaction(database) as session:
+            attempt_row = session.execute(
+                select(InferenceAttempt).where(
+                    InferenceAttempt.attempt_id == pointer["attempt_id"]
+                )
+            ).scalar_one_or_none()
+            if attempt_row is not None and attempt_row.state == "INFERENCE_RUNNING":
+                complete_unavailable(
+                    session,
+                    clock=clock,
+                    attempt_id=pointer["attempt_id"],
+                    reason_code=constants.REASON_REAL_AI_NOT_AUTHORIZED,
+                    worker_id=attempt_row.worker_id,
+                    fence_token=attempt_row.fence_token,
+                    actor_user_id=actor_user_id,
+                )
+            record(
+                session,
+                clock=clock,
+                event_type=constants.EVENT_ASSESSMENT_CREATED,
+                outcome=constants.OUTCOME_FAILED,
+                subject_type=constants.SUBJECT_ASSESSMENT,
+                subject_id=pointer["assessment_id"],
+                actor_user_id=actor_user_id,
+                payload={
+                    "educational_dispatch": "refused",
+                    "refusal_code": refusal_code,
+                    "attempt_id": pointer["attempt_id"],
+                },
+            )
+        return {"dispatched": False, "refusal_code": refusal_code}
+
+    # Re-read the durable outcome in a fresh transaction: report success ONLY if
+    # the result row and the PENDING_REVIEW assessment really exist.
+    with write_transaction(database) as session:
+        assessment = session.get(Assessment, pointer["assessment_id"])
+        durable = (
+            assessment is not None
+            and assessment.status == constants.ASSESSMENT_PENDING_REVIEW
+            and assessment.current_result_id == outcome.result_id
+        )
+        record(
+            session,
+            clock=clock,
+            event_type=constants.EVENT_ASSESSMENT_CREATED,
+            outcome=constants.OUTCOME_SUCCESS if durable else constants.OUTCOME_FAILURE,
+            subject_type=constants.SUBJECT_ASSESSMENT,
+            subject_id=pointer["assessment_id"],
+            actor_user_id=actor_user_id,
+            payload={
+                "educational_dispatch": "completed" if durable else "unverified",
+                "result_id": outcome.result_id,
+                "execution_id": outcome.execution_id,
+                "attempt_id": pointer["attempt_id"],
+                "serving_eligibility": "RESEARCH_ONLY",
+            },
+        )
+    return {
+        "dispatched": durable,
+        "result_id": outcome.result_id,
+        "execution_id": outcome.execution_id,
+        "review_state": outcome.review_state,
+    }
+
+
+class _DispatchView:
+    """The three identifiers the worker needs, and nothing else."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, pointer: dict[str, str]) -> None:
+        self._values = dict(pointer)
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self._values[name]
+        except KeyError:
+            raise AttributeError(name) from None

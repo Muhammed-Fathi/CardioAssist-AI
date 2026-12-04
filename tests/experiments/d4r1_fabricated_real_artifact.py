@@ -40,7 +40,7 @@ from typing import Any
 #: approved Cleveland D-047 pins; a test asserts that.
 FABRICATED_BUNDLE_NAME = "fabricated_real_shaped_d4r1_v1"
 FABRICATED_SOURCE_SHA256 = "e" * 64
-FABRICATED_DEPLOYMENT_ID = "owner-local-educational-fabricated-test"
+FABRICATED_DEPLOYMENT_ID = "f1c7a0de-0000-4000-8000-00000000d4e1"
 
 _MANIFEST_KEYS_WITH_ATTESTATION = (
     "local_producer_attestation",

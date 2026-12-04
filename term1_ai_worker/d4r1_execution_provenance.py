@@ -177,8 +177,25 @@ class ProvenanceLedger:
             "scope_id": getattr(admission, "scope_id", ""),
             "deployment_id": getattr(admission, "deployment_id", ""),
         }
+        # The execution identity includes THIS execution's own realizations —
+        # its object identities, wall-clock projection instant and process — so
+        # two genuine executions of the same attempt (identical dispatch, same
+        # inputs, therefore an identical score) are still distinguishable
+        # events. Two executions can never share an execution_id, and re-running
+        # the same attempt is visible in the ledger rather than silently merged.
+        instant = time.monotonic_ns()
+        process_id = os.getpid()
+        execution_identity = {
+            **binding,
+            "result_object_id": id(result),
+            "projection_object_id": id(projection),
+            "projected_at_monotonic_ns": instant,
+            "process_id": process_id,
+        }
         execution_id = hashlib.sha256(
-            json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            json.dumps(
+                execution_identity, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")
         ).hexdigest()
 
         provenance = ExecutionProvenance(
@@ -203,8 +220,8 @@ class ProvenanceLedger:
             artifact_manifest_sha256=artifact_manifest_sha256,
             result_object_id=id(result),
             projection_object_id=id(projection),
-            projected_at_monotonic_ns=time.monotonic_ns(),
-            process_id=os.getpid(),
+            projected_at_monotonic_ns=instant,
+            process_id=process_id,
         )
         self._by_result_object[provenance.result_object_id] = provenance
         self._by_execution_id[execution_id] = provenance.result_object_id
@@ -247,10 +264,7 @@ def assert_not_historical_projection(projection: Any) -> None:
     other, cheap-forgery shape: a projection that was never produced by the
     scientific projection at all.
     """
-    from backend.app.term1_c2.proposed_response import (
-        LIME_PREDICTION_LIMITATION,
-        MANDATORY_LIMITATIONS,
-    )
+    from ai.inference import LIME_PREDICTION_LIMITATION, MANDATORY_LIMITATIONS
 
     _require(isinstance(projection, dict), "projection_invalid")
     limitations = projection.get("limitations")

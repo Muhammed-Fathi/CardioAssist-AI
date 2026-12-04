@@ -577,12 +577,35 @@ def test_the_fixture_helpers_still_exist_for_the_legacy_suites():
     assert "def _" + "activate(path: Path" in legacy
 
 
-def test_activation_is_written_only_through_the_owner_tool():
-    """No application/task module in the repo imports the activation writer."""
+def test_no_application_route_or_startup_path_can_activate():
+    """Activation is an OWNER action: nothing the running service can do reaches it.
+
+    The application verifies the activation row and consumes it; it never writes
+    it. So no route module, no startup path and no request handler may import or
+    call the activation writer.
+    """
+    # The invocation spelling is assembled at runtime so this guard never
+    # matches its own source text.
+    marker = "apply_" + "activation"
+    definition = ROOT / "term1_ai_worker" / "d4r1_educational_activation.py"
     offenders = []
-    for root in (ROOT / "backend", ROOT / "tests" / "experiments"):
+    for root in (ROOT / "backend", ROOT / "term1_ai_worker"):
         for path in root.rglob("*.py"):
-            text = path.read_text(encoding="utf-8")
-            if "apply_activation" in text and path.name != Path(__file__).name:
+            if path == definition:
+                continue  # the definition itself, by necessity
+            if marker in path.read_text(encoding="utf-8"):
                 offenders.append(path.relative_to(ROOT).as_posix())
     assert offenders == []
+
+
+def test_application_consumes_activation_but_never_writes_it():
+    """The ONE application reference is the read-only gate, never a writer."""
+    database_source = (ROOT / "backend" / "app" / "storage" / "database.py").read_text(
+        encoding="utf-8"
+    )
+    assert "apply_activation" not in database_source
+    assessment_docs = (ROOT / "backend" / "app" / "term1" / "assessments.py").read_text(
+        encoding="utf-8"
+    )
+    assert "apply_activation" not in assessment_docs
+    assert "finalize_educational_dispatch" in assessment_docs

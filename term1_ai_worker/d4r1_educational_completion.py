@@ -45,6 +45,22 @@ AUTHENTICATED_IDENTITY_KEYS: Final[tuple[str, ...]] = (
 )
 
 
+#: The exact identity surface the wire contract pins (``IDENTITY`` in the
+#: proposed-response contract). The stored/digested mapping is rebuilt from these
+#: keys, and the validator is handed exactly this set.
+IDENTITY_SURFACE_KEYS: Final[tuple[str, ...]] = (
+    "model_id",
+    "model_version",
+    "protocol_id",
+    "execution_profile",
+    "bundle_dir_name",
+    "manifest_sha256",
+    "source_sha256",
+    "serving_eligibility",
+    "clinical_use_authorized",
+)
+
+
 class CompletionBridgeRefused(Exception):
     """Fail-closed refusal with a stable code."""
 
@@ -97,8 +113,11 @@ def build_stored_mapping(
         name: execution.sibling_sha256s[name] for name in SIBLINGS
     }
 
+    # The wire document carries the FULL authenticated identity (including the
+    # two governance literals), plus the scientific projection. The validator is
+    # handed the exact IDENTITY surface it pins.
     wire_document = {key: binding.request[key] for key in BINDING_FIELDS}
-    wire_document.update({key: identity[key] for key in AUTHENTICATED_IDENTITY_KEYS})
+    wire_document.update({key: identity[key] for key in IDENTITY_SURFACE_KEYS})
     wire_document.update(dict(projection))
     wire_document["sibling_sha256s"] = dict(siblings)
     wire_document["status"] = EXPECTED_LANDING_STATUS
@@ -119,7 +138,7 @@ def build_stored_mapping(
         dict(binding.request), response_bytes,
         trusted_sibling_sha256s=dict(siblings),
         trusted_calibration=dict(execution.trusted_calibration),
-        expected_identity={key: identity[key] for key in AUTHENTICATED_IDENTITY_KEYS},
+        expected_identity={key: identity[key] for key in IDENTITY_SURFACE_KEYS},
     )
 
     # 5. re-derive the digest from the returned mapping
@@ -134,6 +153,8 @@ def build_stored_mapping(
         "stored_mapping": stored,
         "wire_result_sha256": digest,
         "authenticated_identity": {
+            # Exactly the existing 7-key authenticated boundary the completion
+            # gate verifies (the two governance literals stay on the wire).
             **{key: identity[key] for key in AUTHENTICATED_IDENTITY_KEYS},
             "sibling_sha256s": {
                 stored_key: siblings[source]
@@ -214,6 +235,7 @@ def doctor_projection(session: Any, *, assessment: Any) -> dict[str, Any] | None
 __all__ = [
     "AUTHENTICATED_IDENTITY_KEYS",
     "EXPECTED_LANDING_STATUS",
+    "IDENTITY_SURFACE_KEYS",
     "CompletionBridgeRefused",
     "ProvenanceRefused",
     "assert_result_is_research_only",

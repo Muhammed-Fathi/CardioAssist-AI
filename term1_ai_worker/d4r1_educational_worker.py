@@ -229,7 +229,13 @@ class _EducationalHandler(BaseHTTPRequestHandler):
             outcome = self.server.serve_execution(pointer)
         except EducationalWorkerRefused as error:
             self._send_json(503, getattr(error, "code", "refused"))
-        except Exception:  # noqa: BLE001 - never leak internals across the IPC
+        except Exception as error:  # noqa: BLE001 - never leak internals across the IPC
+            import logging
+
+            logging.getLogger("cardioassist.d4r1.worker").warning(
+                "educational execution failed: %s: %s",
+                type(error).__name__, error,
+            )
             self._send_json(503, "educational_execution_failed")
         else:
             data = json.dumps(outcome, sort_keys=True, separators=(",", ":")).encode()
