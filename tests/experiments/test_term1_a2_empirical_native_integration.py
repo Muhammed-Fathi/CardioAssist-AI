@@ -306,6 +306,11 @@ def _anchors(**overrides):
         "deployment_id": "9b2f0f6c-1d4a-4a2e-9a1b-6c3d7e5f0a11",
         "commit": "a" * 40, "tree": "b" * 40,
         "owner_id": "owner-01", "reviewer_id": "reviewer-01",
+        # R6/F02: the three approved role SIDs travel in the block. They are identities,
+        # not capabilities, and the worker's store reconstruction needs them.
+        "custodian_sid": "S-1-5-21-1111111111-1111111111-1111111111-1001",
+        "reviewer_sid": "S-1-5-21-2222222222-2222222222-2222222222-1002",
+        "issuer_sid": "S-1-5-21-3333333333-3333333333-3333333333-1003",
         # V12/F05: the domain flags are transported. The worker's own trust view cannot
         # be reconstructed without them; they carry no secret.
         "test_only": True,
@@ -513,7 +518,10 @@ def test_f02_a_consistent_store_reaches_the_boundary_constructor():
         test_only=False,
         # an operational boundary is hard-wired to the ratified original artifact
         target_identity=dict(store["artifact_identity"]),
-        anchor_commitment_sha256=digest)
+        anchor_commitment_sha256=digest,
+        # R6/F02: an operational boundary names its approved role identities
+        custodian_sid=store["custodian_sid"], reviewer_sid=store["reviewer_sid"],
+        issuer_sid=store["issuer_sid"])
     assert boundary.test_only is False
     # the reviewed code identity reached the constructor, not a default
     assert boundary.commit == store["commit"] and boundary.tree == store["tree"]
@@ -561,7 +569,10 @@ def test_f03_key_bytes_survive_store_serialisation_and_loader(tmp_path):
         anchor_commitment_sha256=authority_module.commitment_digest(loaded),
         root=tmp_path, owner_id=loaded["owner_id"],
         reviewer_id=loaded["reviewer_id"], deployment_id=loaded["deployment_id"],
-        artifact_identity=dict(loaded["artifact_identity"]))
+        artifact_identity=dict(loaded["artifact_identity"]),
+        # R6/F01: no defaults -- the approved role identities are required
+        custodian_sid=loaded["custodian_sid"], reviewer_sid=loaded["reviewer_sid"],
+        issuer_sid=loaded["issuer_sid"])
     keys = authority.public_keys()
     for name, _role in authority_module.OPERATIONAL_PUBLIC_KEYS:
         assert type(keys[name]) is bytes
@@ -1205,7 +1216,12 @@ def test_f04_the_operational_entry_refuses_a_route_that_is_not_the_install(
         commit="a" * 40, tree="b" * 40, state_dir=Path("."),
         owner_id="owner-01", reviewer_id="reviewer-01", test_only=False,
         target_identity=dict(candidate.ORIGINAL_ARTIFACT),
-        anchor_commitment_sha256="f" * 64)
+        anchor_commitment_sha256="f" * 64,
+        # R6/F02: a NON-test boundary names its three approved role identities, so this
+        # caller-built one must too -- it is still refused, and for the original reason.
+        custodian_sid="S-1-5-21-1111111111-1111111111-1111111111-1001",
+        reviewer_sid="S-1-5-21-2222222222-2222222222-2222222222-1002",
+        issuer_sid="S-1-5-21-3333333333-3333333333-3333333333-1003")
 
     class _Never:
         def __getattr__(self, name):
@@ -1233,7 +1249,12 @@ def test_f04_authorize_refuses_a_caller_supplied_operational_boundary():
         commit="a" * 40, tree="b" * 40, state_dir=Path("."),
         owner_id="owner-01", reviewer_id="reviewer-01", test_only=False,
         target_identity=dict(candidate.ORIGINAL_ARTIFACT),
-        anchor_commitment_sha256="f" * 64)
+        anchor_commitment_sha256="f" * 64,
+        # R6/F02: a NON-test boundary names its three approved role identities, so this
+        # caller-built one must too -- it is still refused, and for the original reason.
+        custodian_sid="S-1-5-21-1111111111-1111111111-1111111111-1001",
+        reviewer_sid="S-1-5-21-2222222222-2222222222-2222222222-1002",
+        issuer_sid="S-1-5-21-3333333333-3333333333-3333333333-1003")
 
     class _Never:
         def __getattr__(self, name):
