@@ -32,10 +32,19 @@ workspace = _r1_workspace
 def _child(role: str, request: dict, *, timeout: int = 300) -> tuple[int, dict]:
     request = {name: (str(value) if isinstance(value, Path) else value)
                for name, value in request.items()}
+    import os
+
+    environment = dict(os.environ)
+    # the reviewer may be TOLD where public authority lives; it is never told where the
+    # producer key is
+    environment["OPR_R4_ROOT"] = str(request.get("root", ""))
+    environment["OPR_R4_ANCHOR"] = str(request.get("anchor", ""))
+    environment.pop("OPR_R4_PRODUCER_KEY", None)
     completed = subprocess.run(
         [sys.executable, "-m", "tests.experiments._opr_r4_child", role,
          json.dumps(request)],
-        capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
+        capture_output=True, text=True, timeout=timeout, cwd=str(REPO),
+        env=environment)
     payload: dict = {}
     text = completed.stdout.strip()
     if text:
@@ -60,6 +69,9 @@ def test_r4_f01_a_separate_reviewer_process_cannot_reach_the_producer_secret(wor
     assert access["boundary_installed"] is False, access
     assert access["operational_mac_key_obtained"] is False, access
     assert access["producer_key_path_env_present"] is False, access
+    # and the PUBLIC authority it is entitled to is reachable with no secret at all
+    assert access["public_authority"] == "OK", access
+    assert access["producer_hmac_key_absent"] is True, access
     assert code == 1 and outcome["status"] == "REFUSED"
 
 

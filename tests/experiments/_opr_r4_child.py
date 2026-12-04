@@ -76,6 +76,26 @@ def _probe_mac_key_access() -> dict:
     except Exception as error:                          # noqa: BLE001 - measured
         result["error"] = str(getattr(error, "code", "") or type(error).__name__)
     result["operational_mac_key_callable"] = callable(interface.operational_mac_key)
+    # The same question about PUBLIC authority, which is what a reviewer is entitled to.
+    # If this also fails, the reviewer is not blocked by the producer secret alone.
+    try:
+        import pathlib as _p
+        root = _p.Path(os.environ["OPR_R4_ROOT"]) if "OPR_R4_ROOT" in os.environ \
+            else None
+        anchor_path = (_p.Path(os.environ["OPR_R4_ANCHOR"])
+                       if "OPR_R4_ANCHOR" in os.environ else None)
+        if root is not None and anchor_path is not None:
+            anchor = interface.load_trust_anchor(anchor_path)
+            public = interface.reopen_public_authority(root=root, anchor=anchor)
+            result["public_authority"] = "OK"
+            result["approval_is_protected"] = public["approval_is_protected"]
+            result["producer_hmac_key_absent"] = public["producer_hmac_key"] is None
+        else:
+            result["public_authority"] = "NOT_PROBED"
+    except Exception as error:                          # noqa: BLE001 - measured
+        result["public_authority"] = str(getattr(error, "code", "")
+                                         or type(error).__name__)
+        result["public_authority_detail"] = str(getattr(error, "detail", ""))
     return result
 
 
