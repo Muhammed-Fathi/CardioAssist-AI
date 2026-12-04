@@ -25,7 +25,7 @@ R6 encodes them.
 | `OWNER_NATIVE_QUALIFICATION` | `PREPARED_NOT_RUN` — real probe at a pinned path, §4 |
 | `OPERATIONAL_MATERIAL_INVENTORY` | `SUPERSEDED_BY_R6`, schema-only delta — §5 |
 | `THREE_PROCESS_REVIEW_CONTRACT` | `PRESERVED` — 3 distinct processes, §6 |
-| `FOCUSED_REGRESSIONS` | `PASS` — **409 passed, 1 skipped, 0 failed** |
+| `FOCUSED_REGRESSIONS` | `PASS` — **474 passed, 1 skipped, 0 failed** |
 | `PORTABLE_PRESERVATION` | `PASS` — 3 / 11 / 0 / 1, 15153 B, `5A473200…A8057` |
 | `ISSUANCE_ROLE_PURITY` | **`IMPOSSIBLE`** — recorded, not fixed; `.` below |
 | `REAL_A2` | `NOT_RUN` |
@@ -214,8 +214,8 @@ would be provisioned; it provisioned none.
 
 | selection | result |
 |---|---|
-| focused set, **17 modules** (R6 schema, R6 custody, R6 probe, R6 documents, OPR-01 owner interface, chain connectivity, R2, R1, R4×2, R5×2, storage policy, boundary installation, implementation, issuance, native runner) | **409 passed, 1 skipped, 0 failed** (216 s) |
-| R6 modules alone | **50 + 34 + 14 + 11 = 109 passed** |
+| focused set, **19 modules** (R6 schema, R6 custody, R6 probe, R6 documents, R6 packet, OPR-01 owner interface, chain connectivity, R2, R1, R4×2, R5×2, storage policy, boundary installation, implementation, issuance, native runner, empirical native integration) | **474 passed, 1 skipped, 0 failed** (210 s) |
+| R6 modules alone | **50 + 34 + 14 + 11 + 11 = 120 passed** |
 | portable campaign, this HEAD | **3 / 11 / 0 / 1**, 15153 B, `5A473200…A8057`, `terminal=COMMITTED` |
 | handoff evidence, this HEAD | **3 distinct processes**, `record_digest=4c430ea4…cc3b`, `review_digest=15f64d5c…7d57`, reviewer `boundary_installed=false`, `operational_mac_key_obtained=false`, `public_authority=OK` |
 | V13-R5 native acceptance | `PRESERVED_15_OF_15` — not re-run, not relabelled |
