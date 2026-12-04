@@ -100,22 +100,53 @@ def test_r2_f06_the_session_record_identity_is_keyed(workspace):
 # Protected storage, checked before private material is read
 # --------------------------------------------------------------------------- #
 
-def test_r2_f06_a_producer_key_is_refused_before_it_is_read(workspace):
-    """The protection check comes FIRST, and a file that cannot be judged is refused."""
-    from term1_ai_worker import empirical_authority as authority
+def test_r2_f06_a_producer_key_is_refused_before_it_is_read(workspace, monkeypatch):
+    """ORDER: the protection verdict is obtained before any byte of the key is read.
 
-    # on this host the DACL cannot be inspected, so the honest answer is a refusal that
-    # names the missing protection -- and it happens before ``read_bytes`` is reached
-    with pytest.raises(interface.InterfaceRefusal) as excinfo:
-        interface._read_key_file(workspace.producer_file, custodian="S-1-5-21-owner")
-    assert excinfo.value.code in (interface.REFUSAL_ACCESS,
-                                  interface.REFUSAL_PREREQUISITE)
-    # the same file with no custodian at all is refused by name, never read
+    The order is the claim, so it is MEASURED rather than inferred from a refusal code.
+    On this host the DACL check is substituted and succeeds, so a refusal-only test would
+    prove nothing; the interesting case is the succeeding one, where a read still must
+    not happen until the verdict exists.
+    """
+    calls: list[str] = []
+    real_verify = interface.verify_protected_file
+    real_read = Path.read_bytes
+
+    def spy_verify(path, *, custodian):
+        calls.append(f"verify:{Path(path).name}")
+        return real_verify(path, custodian=custodian)
+
+    def spy_read(self):
+        calls.append(f"read:{self.name}")
+        return real_read(self)
+
+    monkeypatch.setattr(interface, "verify_protected_file", spy_verify)
+    monkeypatch.setattr(Path, "read_bytes", spy_read)
+    material = interface._read_key_file(workspace.producer_file,
+                                       custodian="S-1-5-21-owner")
+    assert calls == [f"verify:{workspace.producer_file.name}",
+                     f"read:{workspace.producer_file.name}"], calls
+    assert len(material) > 0
+
+    # with NO custodian the verdict cannot be obtained at all, so nothing is read
+    calls.clear()
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface._read_key_file(workspace.producer_file)
     assert excinfo.value.detail.startswith("custodian_required:")
-    # and the bytes were not returned by either attempt
-    assert not hasattr(authority, "producer_hmac_key")
+    assert calls == [], calls
+
+    # and a FAILING verdict also stops before the read
+    def deny(path, *, custodian):
+        calls.append(f"verify:{Path(path).name}")
+        raise interface.InterfaceRefusal(interface.REFUSAL_ACCESS, "unprotected:test")
+
+    calls.clear()
+    monkeypatch.setattr(interface, "verify_protected_file", deny)
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        interface._read_key_file(workspace.producer_file,
+                                 custodian="S-1-5-21-owner")
+    assert excinfo.value.code == interface.REFUSAL_ACCESS
+    assert calls == [f"verify:{workspace.producer_file.name}"], calls
 
 
 def test_r2_f06_the_session_file_must_be_protected_storage(workspace):
