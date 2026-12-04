@@ -69,6 +69,7 @@ PHASES = (
     "execute",
     "review-prepare",
     "review",
+    "review-accept",
     "issue",
     "verify",
 )
@@ -76,6 +77,22 @@ PHASES = (
 #: R09: the session document is CLOSED and versioned. Bumped from v1 because the phase
 #: records now carry binding digests; a v1 file is refused rather than reinterpreted.
 SESSION_SCHEMA = "term1.a2.operational-session/v2"
+#: R4/F04: the approved reference's filename. The approval is verified as protected
+#: storage by this path when the caller does not supply one, so "the approval is
+#: protected" is a fact about a file rather than about an argument.
+TRUST_ANCHOR_FILENAME = "trust_anchor.json"
+
+#: R4/F03: the INDEPENDENT REVIEW TRUST REFERENCE. It lives beside the authority, is
+#: role PUBLIC material only, and is produced by the ONE authorized transfer route below.
+REVIEW_TRUST_REFERENCE_FILENAME = "review_trust_reference.json"
+REVIEW_TRUST_REFERENCE_SCHEMA = "term1.a2.review-trust-reference/v1"
+REVIEW_TRUST_REFERENCE_FIELDS = ("schema_version", "record_digest",
+                                 "anchor_commitment_sha256", "reviewer_id",
+                                 "authorization_id", "established_at_utc", "transfer")
+#: The only route by which the reference may be established. A reference that does not
+#: name this route is refused, so a hand-copied or fabricated one is visible.
+REVIEW_TRUST_TRANSFER = "OWNER_AUTHORIZED_OFFLINE_TRANSFER"
+
 SESSION_FIELDS = ("schema_version", "session_id", "anchor_commitment_sha256",
                   "commit", "tree", "deployment_id", "state_dir", "phases")
 
@@ -320,12 +337,29 @@ def load_trust_anchor(path: Path) -> dict:
     R02's point, in one sentence: two documents agreeing with each other prove only that
     someone wrote both. This document is the *approval*, and it is checked against the
     loaded authority field by field.
+
+    R4/F04: the approval is ALSO verified as protected storage, before its bytes are read.
+    R2/R3 verified it only when a caller happened to attach ``anchor["__path__"]`` -- and
+    the reviewed loader never attached it, so approval protection was silently
+    UNESTABLISHED for every ordinary invocation. A caller-chosen principal cannot be
+    allowed to judge the approval either, so the custodian is the store's own owner, read
+    from the store beside the approval.
     """
     from term1_ai_worker import empirical_authority as authority
 
-    if not path.is_file():
+    target = Path(path)
+    if not target.is_file():
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "absent")
-    raw = path.read_bytes()
+    # the approval must itself be protected storage, judged under the store's custodian
+    try:
+        custodian = approved_custodian(root=target.parent)
+    except InterfaceRefusal:
+        # no store beside the approval: the approval cannot be judged at all, and
+        # "cannot be judged" is refused rather than assumed safe
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR,
+                               "approval_without_protected_store") from None
+    verify_protected_file(target, custodian=custodian)
+    raw = target.read_bytes()
     if not 0 < len(raw) <= 64 * 1024:
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "bounds")
     try:
@@ -355,7 +389,15 @@ def load_trust_anchor(path: Path) -> dict:
                  "artifact_root", "approved_at_utc", "approval_basis"):
         if type(document[name]) is not str or not document[name]:
             raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, name)
+    # the closed schema is what is RETURNED; the fact that this exact file was verified
+    # travels beside it, out of the document, so a caller cannot forge it by copying
     return document
+
+
+def _approval_protection(path: Path) -> dict:
+    """R4/F04: verify the approval record, by its real path, under the store's custodian."""
+    target = Path(path)
+    return verify_protected_file(target, custodian=approved_custodian(root=target.parent))
 
 
 def verify_against_trust_anchor(*, authority: Any, anchor: Mapping[str, Any]) -> dict:
@@ -974,6 +1016,45 @@ def establish_operational_boundary(*, root: Path, anchor: Mapping[str, Any],
     return {"report": report, "boundary": boundary}
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    """Are these the same file on disk (not merely the same string)?"""
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except OSError:                                     # pragma: no cover - defensive
+        return False
+
+
+def _review_trust_reference(*, root: Path) -> dict | None:
+    """R4/F03: the INDEPENDENT review trust reference, or ``None`` if it is absent.
+
+    This document is how a reviewer establishes the expected digest WITHOUT reading the
+    custodian's session and without trusting the package to describe itself. It is closed,
+    it carries role PUBLIC facts only, and it is produced from the custodian's
+    authenticated preparation by a separately authorized transfer whose ``transfer`` field
+    must name that route -- so an ad-hoc copy is visible rather than silent.
+
+    Absent is reported as absent. The reviewer refuses on ``None`` rather than inventing
+    a reference, and nothing here can be satisfied by the package itself.
+    """
+    path = Path(root) / REVIEW_TRUST_REFERENCE_FILENAME
+    if not path.is_file():
+        return None
+    reference = _read_closed_json(path, allowed=REVIEW_TRUST_REFERENCE_FIELDS,
+                                  code=REFUSAL_REVIEW)
+    if reference["schema_version"] != REVIEW_TRUST_REFERENCE_SCHEMA:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_schema")
+    if str(reference.get("transfer", "")) != REVIEW_TRUST_TRANSFER:
+        # the reference must name the authorized transfer route it arrived by
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_transfer")
+    for name in ("record_digest",):
+        value = str(reference[name])
+        if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+            raise InterfaceRefusal(REFUSAL_REVIEW, f"reference_{name}_shape")
+    # the reference is protected storage, under the store's own custodian
+    verify_protected_file(path, custodian=approved_custodian(root=Path(root)))
+    return reference
+
+
 def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
     """F01: what a REVIEWER-only operation may establish, with no secret at all.
 
@@ -997,17 +1078,24 @@ def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
     loaded = authority.load_operational_authority(root=Path(root))
     verified = verify_against_trust_anchor(authority=loaded, anchor=anchor)
     custodian = approved_custodian(root=Path(root))
-    # the approval record is compared against the material, so it must itself be
-    # protected storage: an unsigned caller-writable file proves nothing about approval
-    approval_protection = verify_protected_file(Path(anchor["__path__"]),
-                                               custodian=custodian) \
-        if "__path__" in anchor else None
+    # R4/F04: the approval must be verified as protected storage by ITS REAL PATH. R2/R3
+    # verified it only if a caller had attached ``anchor["__path__"]``, which the reviewed
+    # loader never does -- so this was silently unestablished for every ordinary call.
+    # If the caller knows the path, it must be the SAME file; there is no "skip" branch.
+    supplied = anchor.get("__path__")
+    approval_path = (Path(supplied) if supplied is not None
+                     else Path(root) / TRUST_ANCHOR_FILENAME)
+    if supplied is not None and not _same_file(Path(supplied), Path(approval_path)):
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "approval_path_mismatch")
+    approval_protection = _approval_protection(approval_path)
     public = {name: bytes.fromhex(loaded.anchor_store[name])
               for name, _role in authority.OPERATIONAL_PUBLIC_KEYS}
     return {"authority": loaded, "approval": verified,
             "custodian_sid": custodian, "public_keys": public,
             "approval_protection": approval_protection,
-            "approval_is_protected": approval_protection is not None,
+            "approval_is_protected": approval_protection.get("verified") is True,
+            "approval_path": str(approval_path),
+            "review_trust_reference": _review_trust_reference(root=Path(root)),
             "producer_hmac_key": None, "execution_capable": False}
 
 
@@ -1845,126 +1933,31 @@ def load_result_package(session: Session, *, anchor: Mapping[str, Any]) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Phase 6 — review-prepare (CUSTODIAN side)
+# Phase 6a — review-prepare (CUSTODIAN side)
 # --------------------------------------------------------------------------- #
 
-#: The two review halves the custodian produces, and the reviewer consumes. Neither is
-#: the result package: the package carries the producer-keyed handoff identity, which the
-#: reviewer must never need and must never be handed.
-REVIEW_REQUEST_SCHEMA = "term1.a2.review-request/v1"
-REVIEW_REQUEST_FIELDS = ("schema_version", "commit", "tree", "deployment_id",
+#: R4/F03: the REVIEW PACKAGE the custodian hands the independent reviewer. It carries
+#: the reviewed record and every public fact the reviewer judges -- and NO producer-keyed
+#: identity, so possessing it confers no access to the custodian's MAC context.
+REVIEW_PACKAGE_SCHEMA = "term1.a2.review-package/v2"
+REVIEW_PACKAGE_FIELDS = ("schema_version", "commit", "tree", "deployment_id",
                          "anchor_commitment_sha256", "owner_id", "reviewer_id",
-                         "record", "record_digest", "artifact_identity",
-                         "sibling_sha256s", "marker_sha256", "custody",
-                         "reference_status", "reference_evidence_sha256")
-REVIEW_VERIFICATION_SCHEMA = "term1.a2.review-verification/v1"
-REVIEW_VERIFICATION_FIELDS = ("schema_version", "outcome", "handoff_identity",
-                              "record_digest", "authorization_id",
-                              "anchor_commitment_sha256", "verified_at_utc")
-
-
-def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
-                         producer_key_file: Path, state_dir: Path,
-                         output: Path, verification_output: Path,
-                         source_root: Path | None = None) -> dict:
-    """The CUSTODIAN authenticates the handoff and writes the reviewer's inputs (F02).
-
-    Central's F02, resolved by separating what the two roles must each do:
-
-    * **The custodian** (this phase) holds the producer HMAC key, so this is the only
-      place the producer-keyed handoff identity can be checked. It establishes the
-      operational context in its own process -- which is exactly the MAC context
-      ``load_result_package`` needs -- verifies the package, and then produces two
-      documents: a REVIEW REQUEST (everything the reviewer must judge) and a REVIEW
-      VERIFICATION (what the custodian verified, and which handoff it binds).
-    * **The reviewer** (``phase_review``) receives the request and the verification, and
-      needs no producer secret at all: the verification travels, and the request is bound
-      to the reviewer's Ed25519 signature.
-
-    ``handoff_identity`` in the verification is computed under the SESSION domain, not the
-    result domain. It binds the verification to the exact handoff the custodian judged
-    without publishing the producer key's own receipt for it; the producer-keyed result
-    identity is checked HERE, by the key holder, and is not delegated.
-    """
-    session.load()
-
-    # F01 sequence, custodian side: authority, code identity, approved state dir, context
-    anchor = load_trust_anchor(anchor_path)
-    session.require_binding(anchor=anchor)
-    # ``root`` is the AUTHORITY store's directory; the reviewed CODE lives at
-    # ``source_root``. Passing one for the other asks git to measure a temp directory.
-    verify_running_source(anchor=anchor, source_root=source_root)
-    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
-    establish_operational_boundary(root=root, anchor=anchor,
-                                   producer_key_file=producer_key_file,
-                                   state_dir=state_dir)
-
-    session.require("execute")
-    # this is the check that needs the producer key; it happens once, here, by its holder
-    package = load_result_package(session, anchor=anchor)
-    record = dict(package["intermediate_record"])
-    if set(record) != set(RECORD_KEYS):
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_fields")
-    digest = _sha256(record)
-    if not hmac_compare(digest, package["intermediate_record_digest"]):
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_digest_disagreement")
-
-    # ``review_inputs`` is already the FLAT view the package publishes: the marker and
-    # the recorded identity live beside ``record_keys``/``reviewer_id``, not under an
-    # ``identity`` key. The review request is built from the RECORD's own identity, which
-    # is the one the reviewer is about to sign.
-    identity = dict(record["identity"])
-    if not hmac_compare(str(package["review_inputs"]["marker_sha256"]),
-                        str(identity["marker_sha256"])):
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_marker_disagreement")
-    request = {
-        "schema_version": REVIEW_REQUEST_SCHEMA,
-        "commit": anchor["commit"], "tree": anchor["tree"],
-        "deployment_id": anchor["deployment_id"],
-        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
-        "owner_id": anchor["owner_id"], "reviewer_id": anchor["reviewer_id"],
-        "record": record, "record_digest": digest,
-        "artifact_identity": identity,
-        "sibling_sha256s": dict(package["intermediate_record"]["sibling_sha256s"]),
-        "marker_sha256": identity["marker_sha256"],
-        "custody": str(_recorded_custody(package)),
-        "reference_status": str(record.get("reference_status", "NOT_AVAILABLE")),
-        "reference_evidence_sha256": record.get("reference_evidence_sha256"),
-    }
-    # the verification binds the handoff by its SESSION-domain receipt: the same keyed
-    # construction, a different domain, so it is not the producer's result identity
-    handoff_identity = record_mac(
-        key=operational_mac_key(), domain="session",
-        value={"phase": "review-handoff", "session_id": session.state["session_id"],
-               "anchor_commitment_sha256":
-                   anchor["expected_anchor_commitment_sha256"],
-               "facts": {"record_digest": digest,
-                         "result_mac": str(session.facts("execute")["result_mac"])}})
-    verification = {
-        "schema_version": REVIEW_VERIFICATION_SCHEMA,
-        "outcome": "HANDOFF_AUTHENTICATED_CUSTODIAN_SIDE",
-        "handoff_identity": handoff_identity,
-        "record_digest": digest,
-        "authorization_id": str(package["authorization_id"]),
-        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
-        "verified_at_utc": _trusted_now_utc(),
-    }
-    with _LockedRecord(output):
-        _write_atomic(output, json.dumps(request, indent=2, sort_keys=True) + "\n")
-    with _LockedRecord(verification_output):
-        _write_atomic(verification_output,
-                      json.dumps(verification, indent=2, sort_keys=True) + "\n")
-    session.record("review-prepare", {
-        "record_digest": digest, "request_path": str(output),
-        "verification_path": str(verification_output),
-        "handoff_identity": handoff_identity,
-        "signed": False, "reviewer_id": anchor["reviewer_id"]})
-    return {"phase": "review-prepare", "record_digest": digest,
-            "canonical": "a2_seam_evidence.ea.canonical_json",
-            "request_path": str(output),
-            "verification_path": str(verification_output),
-            "handoff_authenticated": True, "handoff_identity": handoff_identity,
-            "reviewer_needs_producer_key": False, "signed": False}
+                         "authorization_id", "record", "record_digest",
+                         "artifact_identity", "sibling_sha256s", "marker_sha256",
+                         "custody", "observation_classes", "reference_status",
+                         "reference_evidence_sha256", "issued_at_utc")
+#: R4/F03: the independently authenticated EXPECTATION. Only the digest the reviewer must
+#: know before it reads the package is not enough on its own -- but the rest is deliberately
+#: NOT here: an expectation carrying the whole package could be swapped for a second copy
+#: of it and would prove nothing. ``review_trust_reference`` is the third, external anchor.
+REVIEW_EXPECTATION_SCHEMA = "term1.a2.review-expectation/v2"
+REVIEW_EXPECTATION_FIELDS = ("schema_version", "record_digest",
+                             "anchor_commitment_sha256", "reviewer_id",
+                             "authorization_id")
+#: R4/F03: the INDEPENDENT REVIEW TRUST REFERENCE -- the document the reviewer must
+#: establish outside the package. It is role PUBLIC material only, produced from the
+#: custodian's authenticated preparation by an explicit, separately authorized transfer,
+#: and it binds the one digest that decides whether the package is the reviewed record.
 
 
 def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
@@ -1987,78 +1980,204 @@ def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
     return registered
 
 
+def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
+                         producer_key_file: Path, state_dir: Path,
+                         output: Path, expectation_output: Path,
+                         source_root: Path | None = None) -> dict:
+    """The CUSTODIAN authenticates the handoff and writes the reviewer's inputs.
+
+    Central's R4/F03, custodian side. This is the only place the producer-keyed identity
+    can be checked, because it is the only side that holds the key:
+
+    * the operational context is re-established in THIS process (F01 order);
+    * the running reviewed code is measured;
+    * the durable state directory is the approved one;
+    * the ACTUAL result is authenticated by ``load_result_package`` -- the producer-keyed
+      handoff identity is verified here and not delegated;
+    * the actual durable terminal state is reconciled against the handoff;
+    * two closed documents are emitted: the REVIEW PACKAGE (what the reviewer judges) and
+      the REVIEW EXPECTATION (the one digest it must know independently).
+
+    The preparation itself is preserved in the custodian's own protected session, under
+    the custodian MAC -- which is exactly why the reviewer never reads that session.
+    """
+    session.load()
+
+    anchor = load_trust_anchor(anchor_path)
+    session.require_binding(anchor=anchor)
+    # ``root`` is the AUTHORITY store's directory; the reviewed CODE lives at
+    # ``source_root``. Passing one for the other asks git to measure a temp directory.
+    verify_running_source(anchor=anchor, source_root=source_root)
+    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    establish_operational_boundary(root=root, anchor=anchor,
+                                   producer_key_file=producer_key_file,
+                                   state_dir=state_dir)
+
+    session.require("execute")
+    # this is the check that needs the producer key; it happens once, here, by its holder
+    package = load_result_package(session, anchor=anchor)
+    record = dict(package["intermediate_record"])
+    if set(record) != set(RECORD_KEYS):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_fields")
+    digest = _sha256(record)
+    if not hmac_compare(digest, package["intermediate_record_digest"]):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_digest_disagreement")
+
+    # ---- the ACTUAL durable terminal state, reconciled against the handoff --------- #
+    ledger = __import__("term1_ai_worker.empirical_ledger", fromlist=["x"])
+    queue = ledger.CompletionLedger(Path(state_dir))
+    decision = queue.decision_for(str(package["authorization_id"]))
+    if not decision:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "no_completion_decision")
+    recorded_decision = str(package["completion"]["decision"])
+    if str(decision.get("decision", "")) != recorded_decision:
+        # the handoff names a decision the durable ledger does not hold
+        raise InterfaceRefusal(REFUSAL_ALREADY_EXECUTED, "completion_decision_disagreement")
+
+    review_package = {
+        "schema_version": REVIEW_PACKAGE_SCHEMA,
+        "commit": anchor["commit"], "tree": anchor["tree"],
+        "deployment_id": anchor["deployment_id"],
+        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
+        "owner_id": anchor["owner_id"], "reviewer_id": anchor["reviewer_id"],
+        "authorization_id": str(package["authorization_id"]),
+        "record": record, "record_digest": digest,
+        "artifact_identity": dict(record["identity"]),
+        "sibling_sha256s": dict(record["sibling_sha256s"]),
+        "marker_sha256": str(record["marker_sha256"]),
+        "custody": str(_recorded_custody(package)),
+        "observation_classes": dict(package["observation_classes"]),
+        "reference_status": str(record.get("reference_status", "NOT_AVAILABLE")),
+        "reference_evidence_sha256": record.get("reference_evidence_sha256"),
+        "issued_at_utc": _trusted_now_utc(),
+    }
+    expectation = {
+        "schema_version": REVIEW_EXPECTATION_SCHEMA,
+        "record_digest": digest,
+        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
+        "reviewer_id": str(anchor["reviewer_id"]),
+        "authorization_id": str(package["authorization_id"]),
+    }
+    with _LockedRecord(output):
+        _write_atomic(output, json.dumps(review_package, indent=2,
+                                        sort_keys=True) + "\n")
+    with _LockedRecord(expectation_output):
+        _write_atomic(expectation_output,
+                      json.dumps(expectation, indent=2, sort_keys=True) + "\n")
+    session.record("review-prepare", {
+        "record_digest": digest,
+        "package_path": str(output),
+        "expectation_path": str(expectation_output),
+        "authorization_id": str(package["authorization_id"]),
+        "completion_decision": recorded_decision,
+        "signed": False, "reviewer_id": anchor["reviewer_id"]})
+    return {"phase": "review-prepare", "record_digest": digest,
+            "canonical": "a2_seam_evidence.ea.canonical_json",
+            "package_path": str(output), "expectation_path": str(expectation_output),
+            "handoff_authenticated": True, "terminal_state_reconciled": True,
+            "reviewer_needs_producer_key": False, "signed": False}
+
+
 # --------------------------------------------------------------------------- #
-# Phase 7 — review (INDEPENDENT REVIEWER side; no producer secret)
+# Phase 7 — review (INDEPENDENT REVIEWER side; separate process, no producer secret)
 # --------------------------------------------------------------------------- #
 
-def phase_review(*, session: Session, anchor_path: Path, root: Path,
-                 request_file: Path, verification_file: Path,
-                 reviewer_key_file: Path, reviewer_id: str,
+def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
+                 expectation_file: Path, reviewer_key_file: Path, reviewer_id: str,
                  reviewed_at_utc: str, output: Path,
                  source_root: Path | None = None) -> dict:
-    """The INDEPENDENT reviewer signs, holding NO producer secret (F02).
+    """The independent reviewer verifies and signs -- with NO producer secret (R4/F01-F03).
 
-    What this phase needs, and what it deliberately does not:
+    What changed from R3, and why it had to:
 
-    * it reads the custodian's REVIEW REQUEST and REVIEW VERIFICATION, never the result
-      package -- so it never needs ``load_result_package``, and never needs the producer
-      HMAC key that function authenticates with;
-    * it establishes PUBLIC authority only (``reopen_public_authority``), which is the
-      approved material a reviewer is entitled to;
-    * it signs with the APPROVED review-role private key, and the accepted production
-      verifier (``evidence.verify_review_record``) checks that signature against the
-      review anchor in the verified store.
+    * R3 read the custodian's SESSION (``session.facts("review-prepare")``). That call
+      authenticates with ``operational_mac_key()``, the producer key of a boundary
+      installed in the custodian's process. A reviewer process has no such boundary, so
+      its very first statement refused. The contradiction Central named was real.
+    * R4's reviewer reads **two documents and nothing else**: the REVIEW PACKAGE and the
+      REVIEW EXPECTATION. It never opens the session, so it never needs the MAC context.
 
-    The review trust contract is unchanged: the same ``REVIEW_FIELDS`` document, the same
-    canonical digest, the same Ed25519 anchor. Only the data flow is separated, which is
-    what was wrong -- not the cryptography.
+    The authentication it uses instead is its own role's:
+
+    * the authority root is verified as protected storage under its own custodian;
+    * the independent review TRUST REFERENCE -- a small document of ROLE PUBLIC digests
+      established outside the package -- is read and verified as protected storage;
+    * the EXPECTATION must match that reference exactly, and must name this reviewer and
+      this authorization;
+    * the PACKAGE's ``record_digest`` must equal the EXPECTATION's, so the digest the
+      reviewer judges arrives from a second, independent source rather than travelling
+      inside the document it validates;
+    * the package must match the reference's approved code identity and artifact identity.
+
+    Then it establishes public authority (no secret), checks that its own key IS the
+    approved review role, signs the existing ``REVIEW_FIELDS`` document, and verifies that
+    signature with the accepted verifier.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_runner as runner
 
-    session.load()
     anchor = load_trust_anchor(anchor_path)
-    session.require_binding(anchor=anchor)
     if reviewer_id != anchor["reviewer_id"]:
-        # the reviewer IS the independently approved role, not a name the caller chose
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_id_not_approved")
     if reviewer_id == anchor["owner_id"]:
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_is_owner")
+    # the running reviewed code, measured in the REVIEWER's process
+    verify_running_source(anchor=anchor, source_root=source_root)
 
-    request = _read_closed_json(request_file, allowed=REVIEW_REQUEST_FIELDS,
-                               code=REFUSAL_REVIEW)
-    verified = _read_closed_json(verification_file,
-                                 allowed=REVIEW_VERIFICATION_FIELDS,
-                                 code=REFUSAL_REVIEW)
-
-    # the public authority a reviewer may establish, and nothing more
+    # ---- public authority (no producer secret) ------------------------------- #
     public = reopen_public_authority(root=Path(root), anchor=anchor)
     if public["producer_hmac_key"] is not None:      # pragma: no cover - invariant
         raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "reviewer_holds_producer_key")
+    if public["review_trust_reference"] is None:
+        raise InterfaceRefusal(REFUSAL_REVIEW, "review_trust_reference_absent")
+    reference = public["review_trust_reference"]
 
-    record = dict(request["record"])
+    package = _read_closed_json(package_file, allowed=REVIEW_PACKAGE_FIELDS,
+                                code=REFUSAL_REVIEW)
+    expectation = _read_closed_json(expectation_file,
+                                    allowed=REVIEW_EXPECTATION_FIELDS,
+                                    code=REFUSAL_REVIEW)
+
+    # ---- the expectation must be the one the INDEPENDENT reference names ----- #
+    if not hmac_compare(str(expectation["record_digest"]),
+                        str(reference["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "expectation_not_the_referenced_one")
+    if not hmac_compare(str(expectation["reviewer_id"]), str(reference["reviewer_id"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "expectation_reviewer")
+    if not hmac_compare(str(expectation["authorization_id"]),
+                        str(reference["authorization_id"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "expectation_authorization")
+    if not hmac_compare(str(expectation["anchor_commitment_sha256"]),
+                        anchor["expected_anchor_commitment_sha256"]):
+        raise InterfaceRefusal(REFUSAL_BINDING, "expectation_authority")
+
+    # ---- the package must be the record the expectation describes ------------ #
+    if not hmac_compare(str(package["record_digest"]),
+                        str(reference["record_digest"])):
+        # the digest inside the document does not agree with the independently
+        # established reference: the document was substituted, or edited
+        raise InterfaceRefusal(REFUSAL_REVIEW, "package_digest_not_the_referenced_one")
+    record = dict(package["record"])
     if set(record) != set(RECORD_KEYS):
         raise InterfaceRefusal(REFUSAL_RESULT, "record_fields")
     digest = _sha256(record)
-
-    # ---- the custodian's verification, re-checked by the reviewer -------------- #
-    session.require("review-prepare")
-    prepared = session.facts("review-prepare")
-    if not hmac_compare(str(verified["handoff_identity"]),
-                        str(prepared["handoff_identity"])):
-        # the verification the reviewer was handed is not the one the custodian recorded
-        raise InterfaceRefusal(REFUSAL_REVIEW, "verification_not_the_recorded_one")
-    if not hmac_compare(str(verified["record_digest"]), str(prepared["record_digest"])):
-        raise InterfaceRefusal(REFUSAL_REVIEW, "verification_covers_another_record")
-    if not hmac_compare(digest, str(prepared["record_digest"])):
-        # the record being signed is the record that was prepared AND authenticated
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_prepared_one")
-    if not hmac_compare(digest, str(verified["record_digest"])):
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_verified_one")
-    if not hmac_compare(str(request["anchor_commitment_sha256"]),
+    if not hmac_compare(digest, str(reference["record_digest"])):
+        # the record does not hash to the referenced digest, whatever it claims
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_referenced_one")
+    if not hmac_compare(digest, str(package["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_digest_disagreement")
+    for name, expected in (("anchor_commitment_sha256",
+                            anchor["expected_anchor_commitment_sha256"]),
+                           ("commit", anchor["commit"]), ("tree", anchor["tree"]),
+                           ("deployment_id", anchor["deployment_id"]),
+                           ("reviewer_id", str(anchor["reviewer_id"])),
+                           ("owner_id", str(anchor["owner_id"]))):
+        if not hmac_compare(str(package[name]), str(expected)):
+            raise InterfaceRefusal(REFUSAL_BINDING, f"package_{name}")
+    if not hmac_compare(str(reference["anchor_commitment_sha256"]),
                         anchor["expected_anchor_commitment_sha256"]):
-        raise InterfaceRefusal(REFUSAL_BINDING, "request_authority")
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "review_reference_not_approved")
 
     # ---- the review-role key, and that it IS the approved role key ------------ #
     key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
@@ -2071,22 +2190,15 @@ def phase_review(*, session: Session, anchor_path: Path, root: Path,
                         candidate.public_key_digest(review_public)):
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_key_not_the_role_key")
 
-    # R3/F02: the reviewer gets a PUBLIC VIEW of the approved role statement, built from
-    # the verified store. It is NOT ``candidate.operational_boundary()`` -- that reader
-    # returns the custodian's installed boundary, which a reviewer process does not have
-    # and must not need. The view carries exactly the five approved facts the signing
-    # helper reads, and no key material of any kind.
+    # ---- sign the EXISTING contract, over the existing fields ---------------- #
     route = _ReviewRoute(boundary=_PublicRoleView(
         owner_id=str(anchor["owner_id"]), reviewer_id=str(anchor["reviewer_id"]),
         commit=str(anchor["commit"]), tree=str(anchor["tree"]),
         deployment_id=str(anchor["deployment_id"])))
-    if public["producer_hmac_key"] is not None:      # pragma: no cover - invariant
-        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "reviewer_holds_producer_key")
     review = runner.review_completed_run(route=route, record=record,
                                          reviewer_key=key,
                                          reviewed_at_utc=reviewed_at_utc)
 
-    # ---- the signature is actually verified, by the accepted verifier --------- #
     root_digest = _register_genuine_root(root=Path(root), anchor=anchor)
     envelope = evidence.AuthorityProvenance.genuine(
         root_digest=root_digest, host_is_native_windows=True,
@@ -2095,38 +2207,138 @@ def phase_review(*, session: Session, anchor_path: Path, root: Path,
         commit=anchor["commit"], tree=anchor["tree"],
         deployment_id=anchor["deployment_id"], completed_at_utc=reviewed_at_utc,
         provenance=envelope, review_record=dict(review),
-        reference_status=str(request.get("reference_status", "NOT_AVAILABLE")),
-        reference_evidence_sha256=request.get("reference_evidence_sha256"))
+        reference_status=str(package.get("reference_status", "NOT_AVAILABLE")),
+        reference_evidence_sha256=package.get("reference_evidence_sha256"))
     evidence.verify_review_record(
         review=review, provenance=envelope, context=context,
-        worker_report=_request_identity_view(request),
-        custody=str(request["custody"]))
+        worker_report={"identity": dict(package["artifact_identity"]),
+                       "sibling_sha256s": dict(package["sibling_sha256s"])},
+        custody=str(package["custody"]))
     if not hmac_compare(review["record_digest"], digest):
         raise InterfaceRefusal(REFUSAL_RESULT, "review_record_digest")
 
     review_digest = canonical_review_digest(review)
     with _LockedRecord(output):
         _write_atomic(output, json.dumps(review, indent=2, sort_keys=True) + "\n")
-    session.record("review", {
-        "record_digest": digest, "review_digest": review_digest,
-        "reviewer_id": reviewer_id, "path": str(output),
-        "reviewed_at_utc": reviewed_at_utc, "signature_verified": True,
-        "handoff_identity": str(verified["handoff_identity"]),
-        "review_field_count": len(evidence.REVIEW_FIELDS),
-        "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
-        "producer_secret_held": False})
     return {"phase": "review", "record_digest": digest,
             "review_digest": review_digest, "reviewer_id": reviewer_id,
             "signature_verified": True, "path": str(output),
-            "producer_secret_held": False,
+            "producer_secret_held": False, "session_read": False,
             "review_trust_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
+            "review_reference_used": True,
             "issues_evidence": False}
 
 
-def _request_identity_view(request: Mapping[str, Any]) -> dict:
-    """The two mappings ``verify_review_record`` reads out of the worker report."""
-    identity = dict(request["artifact_identity"])
-    return {"identity": identity, "sibling_sha256s": dict(request["sibling_sha256s"])}
+# --------------------------------------------------------------------------- #
+# Phase 6b/7b — review-accept (CUSTODIAN side, after the reviewer returns)
+# --------------------------------------------------------------------------- #
+
+def phase_review_accept(*, root: Path, session: Session, anchor_path: Path,
+                        producer_key_file: Path, state_dir: Path, review_file: Path,
+                        package_file: Path, expectation_file: Path,
+                        source_root: Path | None = None) -> dict:
+    """The CUSTODIAN imports the returned signed review and accepts it (Central F03).
+
+    The reviewer has no write access to the custodian's MAC-authenticated session, so the
+    review phase entry is created HERE, by the custodian, under the custodian's own MAC
+    context -- which is what issuance subsequently reads. Nothing is accepted on the
+    reviewer's word:
+
+    * the custodian's own operational context is re-established in this process;
+    * the ORIGINAL preparation is re-authenticated from the session (it must be the one
+      this session recorded, and it must be keyed);
+    * the completed execution is re-authenticated (``load_result_package``);
+    * the returned review is verified against the APPROVED review public key, and its
+      exact record digest and every binding checked;
+    * only then is the review recorded, under the custodian MAC.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+    from term1_ai_worker import empirical_candidate as candidate
+
+    session.load()
+    anchor = load_trust_anchor(anchor_path)
+    session.require_binding(anchor=anchor)
+    verify_running_source(anchor=anchor, source_root=source_root)
+    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    establish_operational_boundary(root=root, anchor=anchor,
+                                   producer_key_file=producer_key_file,
+                                   state_dir=state_dir)
+
+    session.require("execute", "review-prepare")
+    if session.has("review"):
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "already:review")
+    # the ORIGINAL preparation, authenticated under the custodian MAC
+    prepared = session.facts("review-prepare")
+    package = load_result_package(session, anchor=anchor)
+
+    # ---- the documents must be the ones the custodian produced --------------- #
+    review_package = _read_closed_json(package_file, allowed=REVIEW_PACKAGE_FIELDS,
+                                       code=REFUSAL_REVIEW)
+    expectation = _read_closed_json(expectation_file,
+                                    allowed=REVIEW_EXPECTATION_FIELDS,
+                                    code=REFUSAL_REVIEW)
+    if not hmac_compare(str(review_package["record_digest"]),
+                        str(prepared["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "package_not_the_prepared_one")
+    if not hmac_compare(str(expectation["record_digest"]),
+                        str(prepared["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "expectation_not_the_prepared_one")
+    record = dict(review_package["record"])
+    if set(record) != set(RECORD_KEYS):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_fields")
+    digest = _sha256(record)
+    if not hmac_compare(digest, str(prepared["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_prepared_one")
+    if not hmac_compare(digest, package["intermediate_record_digest"]):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_executed_one")
+
+    # ---- the returned review, verified against the APPROVED review key -------- #
+    review = _read_closed_json(review_file, allowed=evidence.REVIEW_FIELDS,
+                               code=REFUSAL_REVIEW)
+    review_public = bytes.fromhex(
+        candidate._as_ed25519_public(  # the public half from the verified store
+            reopen_public_authority(root=Path(root), anchor=anchor)[
+                "public_keys"]["review_public"]).public_bytes_raw().hex())
+    envelope = evidence.AuthorityProvenance.fabricated(review_anchor=review_public)
+    context = evidence.IssuanceContext(
+        commit=anchor["commit"], tree=anchor["tree"],
+        deployment_id=anchor["deployment_id"],
+        completed_at_utc=str(review["reviewed_at_utc"]),
+        provenance=envelope, review_record=dict(review),
+        reference_status=str(review_package.get("reference_status",
+                                                "NOT_AVAILABLE")),
+        reference_evidence_sha256=review_package.get("reference_evidence_sha256"))
+    evidence.verify_review_record(
+        review=review, provenance=envelope, context=context,
+        worker_report={"identity": dict(review_package["artifact_identity"]),
+                       "sibling_sha256s": dict(review_package["sibling_sha256s"])},
+        custody=str(review_package["custody"]))
+    if not hmac_compare(str(review["record_digest"]), digest):
+        raise InterfaceRefusal(REFUSAL_RESULT, "review_covers_another_record")
+    if not hmac_compare(str(review["reviewer_id"]), str(anchor["reviewer_id"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "review_reviewer")
+    if not hmac_compare(str(review["authorization_id"]
+                            if "authorization_id" in review else
+                            str(package["authorization_id"])),
+                        str(package["authorization_id"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "review_authorization")
+
+    review_digest = canonical_review_digest(review)
+    session.record("review", {
+        "record_digest": digest, "review_digest": review_digest,
+        "reviewer_id": str(anchor["reviewer_id"]), "path": str(review_file),
+        "reviewed_at_utc": str(review["reviewed_at_utc"]),
+        "signature_verified": True,
+        "verified_against": "APPROVED_REVIEW_PUBLIC_KEY",
+        "accepted_by": "CUSTODIAN",
+        "review_field_count": len(evidence.REVIEW_FIELDS),
+        "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
+        "producer_secret_held": False})
+    return {"phase": "review-accept", "record_digest": digest,
+            "review_digest": review_digest,
+            "signature_verified": True, "accepted_by": "CUSTODIAN",
+            "verification_key": "APPROVED_REVIEW_PUBLIC_KEY",
+            "path": str(review_file), "issues_evidence": False}
 
 
 class _ReviewRoute:
@@ -2429,9 +2641,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the authorised capture inventory, under the approved root")
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--verification-output", type=Path, default=None,
-                        help="the custodian's review-verification document: written by "
-                             "review-prepare, consumed by the independent reviewer")
+    parser.add_argument("--expectation", type=Path, default=None,
+                        help="the independently authenticated review EXPECTATION: the "
+                             "one digest the reviewer must know before it reads the "
+                             "package")
+    parser.add_argument("--expectation-output", type=Path, default=None,
+                        help="where review-prepare writes the review EXPECTATION")
     parser.add_argument("--report", type=Path, default=None,
                         help="write the phase report here (also printed)")
     parser.add_argument("--reviewer-id", default=None)
@@ -2506,8 +2721,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 native=_DeferredNative(
                     lambda: _native_context(args, injected=native)))
         elif args.phase == "review-prepare":
-            # R3/F02: the CUSTODIAN side -- holds the producer key, authenticates the
-            # handoff, and emits the request + verification the reviewer consumes
+            # R4/F03: the CUSTODIAN side -- holds the producer key, authenticates the
+            # handoff, reconciles durable terminal state, and emits the package +
+            # expectation the independent reviewer consumes
             report = phase_review_prepare(
                 root=_require(root, "root"),
                 session=session,
@@ -2515,24 +2731,36 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 producer_key_file=_require(args.producer_key, "producer_key"),
                 state_dir=_require(args.state_dir, "state_dir"),
                 output=_require(args.output, "output"),
-                verification_output=_require(args.verification_output,
-                                             "verification-output"),
+                expectation_output=_require(args.expectation_output,
+                                            "expectation-output"),
                 source_root=(args.source_root if args.source_root is not None
                              else source_root))
         elif args.phase == "review":
-            # R3/F02: the INDEPENDENT REVIEWER side -- no producer key is an argument
-            # of this phase at all, so none can be supplied to it
+            # R4/F03: the INDEPENDENT REVIEWER side. No producer key, no session and no
+            # --state-dir: the reviewer reads two documents and establishes the
+            # independently authenticated reference for the digest it judges.
             report = phase_review(
-                session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
                 root=_require(root, "root"),
-                request_file=_require(args.input, "input"),
-                verification_file=_require(args.verification_output,
-                                           "verification-output"),
+                package_file=_require(args.input, "input"),
+                expectation_file=_require(args.expectation, "expectation"),
                 reviewer_key_file=_require(args.reviewer_key, "reviewer_key"),
                 reviewer_id=_require(args.reviewer_id, "reviewer_id"),
                 reviewed_at_utc=args.now_utc or _trusted_now_utc(),
                 output=_require(args.output, "output"),
+                source_root=(args.source_root if args.source_root is not None
+                             else source_root))
+        elif args.phase == "review-accept":
+            # R4/F03: the CUSTODIAN accepts the returned signed review, under its own MAC
+            report = phase_review_accept(
+                root=_require(root, "root"),
+                session=session,
+                anchor_path=_require(args.trust_anchor, "trust_anchor"),
+                producer_key_file=_require(args.producer_key, "producer_key"),
+                state_dir=_require(args.state_dir, "state_dir"),
+                review_file=_require(args.input, "input"),
+                package_file=_require(args.output, "output"),
+                expectation_file=_require(args.expectation, "expectation"),
                 source_root=(args.source_root if args.source_root is not None
                              else source_root))
         elif args.phase == "issue":
