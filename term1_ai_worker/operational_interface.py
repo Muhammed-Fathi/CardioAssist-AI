@@ -88,7 +88,18 @@ REVIEW_TRUST_REFERENCE_FILENAME = "review_trust_reference.json"
 REVIEW_TRUST_REFERENCE_SCHEMA = "term1.a2.review-trust-reference/v1"
 REVIEW_TRUST_REFERENCE_FIELDS = ("schema_version", "record_digest",
                                  "anchor_commitment_sha256", "reviewer_id",
-                                 "authorization_id", "established_at_utc", "transfer")
+                                 "authorization_id", "established_at_utc", "transfer",
+                                 # R5/F03: the digest alone bound nothing but itself. The
+                                 # reference now also binds the EVIDENCE SET the reviewer
+                                 # must be able to re-derive independently.
+                                 "evidence_sha256", "artifact_identity",
+                                 "deployment_id", "reference_status", "custody",
+                                 "completion_decision",
+                                 # R5/F03 §5: the evidence set also binds the OBSERVATION
+                                 # provenance, so a package that reclassifies what was
+                                 # observed cannot pass as the referenced run.
+                                 "observation_classes", "sibling_sha256s",
+                                 "marker_sha256")
 #: The only route by which the reference may be established. A reference that does not
 #: name this route is refused, so a hand-copied or fabricated one is visible.
 REVIEW_TRUST_TRANSFER = "OWNER_AUTHORIZED_OFFLINE_TRANSFER"
@@ -1052,7 +1063,34 @@ def _review_trust_reference(*, root: Path) -> dict | None:
             raise InterfaceRefusal(REFUSAL_REVIEW, f"reference_{name}_shape")
     # the reference is protected storage, under the store's own custodian
     verify_protected_file(path, custodian=approved_custodian(root=Path(root)))
+    # and its evidence digest is re-derived here, from the document, so a reference whose
+    # stated digest was edited is refused rather than trusted
+    if not hmac_compare(str(reference["evidence_sha256"]),
+                        review_evidence_digest(reference)):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "reference_evidence_digest")
     return reference
+
+
+#: The fields of the reference that constitute the EVIDENCE the reviewer may re-derive.
+REVIEW_EVIDENCE_FIELDS = ("record_digest", "anchor_commitment_sha256", "reviewer_id",
+                          "authorization_id", "artifact_identity", "deployment_id",
+                          "reference_status", "custody", "completion_decision",
+                          "observation_classes", "sibling_sha256s", "marker_sha256")
+
+
+def review_evidence_digest(document: Mapping[str, Any]) -> str:
+    """R5/F03: ONE canonical digest over the reviewer-relevant evidence.
+
+    Both sides compute it: the operator's reference states it, the reviewer re-derives it
+    from the same fields and refuses a mismatch. It is deliberately NOT the package digest
+    -- a digest copied out of the document being judged proves only that one author wrote
+    both, which is the property Central asked to remove.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    view = {name: document.get(name) for name in REVIEW_EVIDENCE_FIELDS}
+    return hashlib.sha256(
+        evidence.ea.canonical_json(view).encode("utf-8")).hexdigest()
 
 
 def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
@@ -2213,6 +2251,38 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
     if not hmac_compare(str(package["authorization_id"]),
                         str(reference["authorization_id"])):
         raise InterfaceRefusal(REFUSAL_BINDING, "package_authorization")
+
+    # ---- R5/F03: the reference binds the EVIDENCE, and the package must match it ---- #
+    # Every reviewer-relevant fact the reference names is compared against the package and
+    # against the record inside it. This is what makes the reference an independent
+    # statement about the run rather than a copy of one digest: a package whose artifact
+    # identity, deployment, reference status, custody or terminal decision differs from
+    # the reference is refused, whichever of them was edited.
+    for name, expected in (("artifact_identity", dict(package["artifact_identity"])),
+                           ("deployment_id", str(package["deployment_id"])),
+                           ("reference_status", str(package["reference_status"])),
+                           ("custody", str(package["custody"])),
+                           ("completion_decision", str(package["completion_decision"])),
+                           ("observation_classes",
+                            dict(package["observation_classes"])),
+                           ("sibling_sha256s", dict(package["sibling_sha256s"])),
+                           ("marker_sha256", str(package["marker_sha256"]))):
+        actual = reference.get(name)
+        if isinstance(expected, dict):
+            if dict(actual or {}) != expected:
+                raise InterfaceRefusal(REFUSAL_BINDING, f"reference_{name}")
+        elif not hmac_compare(str(actual), expected):
+            raise InterfaceRefusal(REFUSAL_BINDING, f"reference_{name}")
+    # the record's own internal facts must agree with what the reference bound
+    if dict(record.get("identity", {})) != dict(reference["artifact_identity"] or {}):
+        raise InterfaceRefusal(REFUSAL_BINDING, "reference_record_artifact_identity")
+    if str(record.get("custody", "")) != str(reference["custody"]):
+        raise InterfaceRefusal(REFUSAL_BINDING, "reference_record_custody")
+    if dict(record.get("sibling_sha256s", {})) != dict(reference["sibling_sha256s"] or {}):
+        raise InterfaceRefusal(REFUSAL_BINDING, "reference_record_siblings")
+    if not hmac_compare(str(record.get("marker_sha256", "")),
+                        str(reference["marker_sha256"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "reference_record_marker")
 
     # ---- the review-role key, and that it IS the approved role key ------------ #
     key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
