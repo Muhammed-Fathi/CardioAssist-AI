@@ -610,25 +610,15 @@ def _review_ready(workspace, *, with_session: bool = False):
         output=package_file, expectation_output=expectation_file,
         source_root=REPO)
     # R4/F03: the INDEPENDENT trust reference, established by the authorized transfer
-    _establish_reference(workspace, record_digest=prepared["record_digest"])
+    _establish_reference(workspace, package=json.loads(Path(package_file).read_text()))
     return (prepared, session) if with_session else prepared
 
 
-def _establish_reference(workspace, *, record_digest, transfer=None):
-    """Write the independent review trust reference beside the authority (R4/F03)."""
-    reference = {
-        "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
-        "record_digest": record_digest,
-        "anchor_commitment_sha256":
-            workspace.anchor["expected_anchor_commitment_sha256"],
-        "reviewer_id": REVIEWER,
-        "authorization_id": AUTHORIZATION_ID,
-        "established_at_utc": NOW,
-        "transfer": interface.REVIEW_TRUST_TRANSFER if transfer is None else transfer,
-    }
-    path = workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME
-    path.write_text(json.dumps(reference, indent=2, sort_keys=True))
-    return path
+def _establish_reference(workspace, *, package, transfer=None):
+    """The independent review reference, from the one shared builder (R5/F03)."""
+    from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
+        _establish_review_reference)
+    return _establish_review_reference(workspace, package=package, transfer=transfer)
 
 
 def _session_with(workspace, *, record, result_path) -> interface.Session:

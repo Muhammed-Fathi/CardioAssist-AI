@@ -36,7 +36,7 @@ import pytest
 # the R1 workspace fixture is REUSED rather than re-invented: it is the same approved
 # material, and a second fixture would be a second thing to keep true
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
-    AUTHORIZATION_ID, REVIEWER, _authorize_and_execute, _completed, operational)
+    REVIEWER, _authorize_and_execute, _completed, operational)
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
     workspace as _r1_workspace)
 
@@ -394,16 +394,8 @@ def _review_ready_with(workspace, *, boundary):
         output=package_file, expectation_output=expectation_file,
         source_root=REPO)
     # R4/F03: the INDEPENDENT reference, established by the authorized transfer route
-    reference = {
-        "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
-        "record_digest": prepared["record_digest"],
-        "anchor_commitment_sha256":
-            workspace.anchor["expected_anchor_commitment_sha256"],
-        "reviewer_id": REVIEWER,
-        "authorization_id": AUTHORIZATION_ID,
-        "established_at_utc": "2026-12-02T00:00:00Z",
-        "transfer": interface.REVIEW_TRUST_TRANSFER,
-    }
-    (workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME).write_text(
-        json.dumps(reference, indent=2, sort_keys=True))
+    from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
+        _establish_review_reference)
+    _establish_review_reference(
+        workspace, package=json.loads(Path(package_file).read_text()))
     return session, record, package_file, expectation_file, prepared

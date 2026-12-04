@@ -1121,8 +1121,8 @@ def _review_ready(workspace):
     _REVIEW_EXPECTATIONS[workspace.tmp] = expectation_file
     # R4/F03: the INDEPENDENT reference the reviewer checks the package against. It is
     # written here by the authorized transfer route, beside the authority it describes.
-    _establish_review_reference(workspace, record_digest=prepared["record_digest"],
-                                authorization_id=AUTHORIZATION_ID)
+    _establish_review_reference(
+        workspace, package=json.loads(Path(package_file).read_text()))
     return session, record, package_file, prepared
 
 
@@ -1135,19 +1135,39 @@ def _verification_for(workspace):
     return _REVIEW_EXPECTATIONS[workspace.tmp]
 
 
-def _establish_review_reference(workspace, *, record_digest, authorization_id,
-                                reviewer_id=None):
-    """The authorized transfer of the independent review trust reference (R4/F03)."""
+def review_reference(workspace, *, package, transfer=None, reviewer_id=None):
+    """R5/F03: the INDEPENDENT reference, built from the package's evidence set.
+
+    One builder for every suite, so the reference cannot drift from the contract. The
+    operator is the only party that can write this file: it is protected storage under the
+    store's custodian, and the reviewer only ever reads it.
+    """
     reference = {
         "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
-        "record_digest": record_digest,
+        "record_digest": package["record_digest"],
         "anchor_commitment_sha256":
             workspace.anchor["expected_anchor_commitment_sha256"],
         "reviewer_id": reviewer_id or REVIEWER,
-        "authorization_id": authorization_id,
+        "authorization_id": package["authorization_id"],
         "established_at_utc": NOW,
-        "transfer": interface.REVIEW_TRUST_TRANSFER,
+        "transfer": interface.REVIEW_TRUST_TRANSFER if transfer is None else transfer,
+        "artifact_identity": dict(package["artifact_identity"]),
+        "deployment_id": str(package["deployment_id"]),
+        "reference_status": str(package["reference_status"]),
+        "custody": str(package["custody"]),
+        "completion_decision": str(package["completion_decision"]),
+        "observation_classes": dict(package["observation_classes"]),
+        "sibling_sha256s": dict(package["sibling_sha256s"]),
+        "marker_sha256": str(package["marker_sha256"]),
     }
+    reference["evidence_sha256"] = interface.review_evidence_digest(reference)
+    return reference
+
+
+def _establish_review_reference(workspace, *, package, transfer=None, reviewer_id=None):
+    """Write the authorized transfer of the independent reference beside the authority."""
+    reference = review_reference(workspace, package=package, transfer=transfer,
+                                 reviewer_id=reviewer_id)
     path = workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME
     path.write_text(json.dumps(reference, indent=2, sort_keys=True))
     return path

@@ -83,20 +83,17 @@ def _custodian_prepare(workspace, *, result_path: Path) -> dict:
             "expectation": expectation_file, "pid": outcome["pid"]}
 
 
-def _establish_reference(workspace, *, digest: str, transfer: str | None = None,
-                         reviewer_id: str = REVIEWER,
-                         authorization_id: str = AUTHORIZATION_ID) -> Path:
-    """The authorized transfer of the independent review trust reference."""
-    reference = {
-        "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
-        "record_digest": digest,
-        "anchor_commitment_sha256":
-            workspace.anchor["expected_anchor_commitment_sha256"],
-        "reviewer_id": reviewer_id,
-        "authorization_id": authorization_id,
-        "established_at_utc": NOW,
-        "transfer": interface.REVIEW_TRUST_TRANSFER if transfer is None else transfer,
-    }
+def _establish_reference(workspace, *, package: Path, transfer: str | None = None,
+                         reviewer_id: str = REVIEWER, **overrides) -> Path:
+    """The authorized transfer of the independent reference, from the shared builder."""
+    from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
+        review_reference)
+    document = json.loads(Path(package).read_text())
+    reference = review_reference(workspace, package=document, transfer=transfer,
+                                 reviewer_id=reviewer_id)
+    if overrides:
+        reference.update(overrides)
+        reference["evidence_sha256"] = interface.review_evidence_digest(reference)
     path = workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME
     path.write_text(json.dumps(reference, indent=2, sort_keys=True))
     return path
@@ -112,7 +109,7 @@ def _prepared_run(workspace) -> dict:
     result_path.write_text(json.dumps(result_package, indent=2, sort_keys=True))
     _recorded_session(workspace, _execution_facts(workspace, result_path))
     prepared = _custodian_prepare(workspace, result_path=result_path)
-    _establish_reference(workspace, digest=prepared["report"]["record_digest"])
+    _establish_reference(workspace, package=prepared["package"])
     return {"record": record, "result_path": result_path, **prepared}
 
 
@@ -175,7 +172,7 @@ def test_r4_f05_three_processes_complete_the_authenticated_review_handoff(worksp
     # ---- process 1: the custodian prepares ------------------------------- #
     prepared = _custodian_prepare(workspace, result_path=result_path)
     digest = prepared["report"]["record_digest"]
-    _establish_reference(workspace, digest=digest)
+    _establish_reference(workspace, package=prepared["package"])
     package = json.loads(Path(prepared["package"]).read_text())
     assert set(package) == set(interface.REVIEW_PACKAGE_FIELDS)
     assert package["record_digest"] == digest
@@ -356,7 +353,7 @@ def test_r4_f05_a_wrong_reviewer_key_is_refused(workspace):
 def test_r4_f05_a_foreign_authorization_is_refused(workspace):
     """A review prepared under another authorization is refused at acceptance."""
     prepared = _prepared_run(workspace)
-    _establish_reference(workspace, digest=prepared["report"]["record_digest"],
+    _establish_reference(workspace, package=prepared["package"],
                          authorization_id="some-other-authorization")
     package = json.loads(Path(prepared["package"]).read_text())
     assert package["authorization_id"] != "some-other-authorization"
@@ -391,7 +388,7 @@ def test_r4_f05_fabricated_evidence_is_refused(workspace):
     result_path.write_text(json.dumps(result_package, indent=2, sort_keys=True))
     _recorded_session(workspace, _execution_facts(workspace, result_path))
     prepared = _custodian_prepare(workspace, result_path=result_path)
-    _establish_reference(workspace, digest=prepared["report"]["record_digest"])
+    _establish_reference(workspace, package=prepared["package"])
     code, outcome = _review_in_its_own_process(workspace, prepared)
     assert code == 1 and outcome["status"] == "REFUSED", outcome
     assert outcome["code"] == "NOT_ISSUABLE_TECHNICAL_ONLY", outcome
@@ -424,7 +421,7 @@ def test_r4_f05_a_missing_authenticated_transfer_reference_is_refused(workspace)
     assert outcome["detail"] == "review_trust_reference_absent", outcome
 
     # (b) a reference that does not name the authorized transfer
-    _establish_reference(workspace, digest=prepared["report"]["record_digest"],
+    _establish_reference(workspace, package=prepared["package"],
                          transfer="COPIED_BY_HAND")
     code, outcome = _review_in_its_own_process(workspace, prepared)
     assert code == 1 and outcome["status"] == "REFUSED", outcome
