@@ -1113,7 +1113,8 @@ def _review_ready(workspace):
     prepared = interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=request_file, verification_output=verification_file)
+        output=request_file, verification_output=verification_file,
+        source_root=REPO)
     _REVIEW_VERIFICATIONS[workspace.tmp] = verification_file
     return session, record, request_file, prepared
 
@@ -1256,7 +1257,8 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=record_file, verification_output=verification_file)
+        output=record_file, verification_output=verification_file,
+        source_root=REPO)
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_review(
             session=session, anchor_path=workspace.anchor_path,
@@ -1281,7 +1283,7 @@ def _issued_ready(workspace):
         verification_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
         reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
-        root=workspace.root)
+        root=workspace.root, source_root=REPO)
     return session, record, review_file
 
 
@@ -1294,7 +1296,8 @@ def test_r07_issuance_reaches_the_domain_gate_with_real_dependencies(workspace):
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_issue(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            review_file=review_file, producer_key_file=workspace.producer_file,
+            issuance_key_file=workspace.issuance_file,
             state_dir=workspace.state_dir)
     assert excinfo.value.code == runner.NOT_ISSUED_DOMAIN
     # the declaration's OWN words: the authority domain, not a missing argument
@@ -1306,7 +1309,8 @@ def test_r07_a_wrong_issuance_key_is_refused_before_anything_is_signed(workspace
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_issue(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-            review_file=review_file, issuance_key_file=workspace.wrong_issuance_file,
+            review_file=review_file, producer_key_file=workspace.producer_file,
+            issuance_key_file=workspace.wrong_issuance_file,
             state_dir=workspace.state_dir)
     assert excinfo.value.code == "issuance_key_identity_mismatch"
 
@@ -1319,7 +1323,8 @@ def test_r07_a_substituted_review_document_is_refused(workspace):
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_issue(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            review_file=review_file, producer_key_file=workspace.producer_file,
+            issuance_key_file=workspace.issuance_file,
             state_dir=workspace.state_dir)
     assert excinfo.value.detail == "review_document_substituted"
 
@@ -1350,7 +1355,8 @@ def test_r07_a_burned_authorization_cannot_be_issued(workspace):
     with pytest.raises((runner.EmpiricalRunRefusal, interface.InterfaceRefusal)):
         interface.phase_issue(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            review_file=review_file, producer_key_file=workspace.producer_file,
+            issuance_key_file=workspace.issuance_file,
             state_dir=workspace.state_dir)
 
 
@@ -1399,7 +1405,8 @@ def test_r08_a_self_consistent_but_unexpected_document_is_refused(workspace):
     with pytest.raises(Exception) as excinfo:
         interface.phase_verify(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-            issued_file=issued_file, issuance_key_file=workspace.issuance_file,
+            issued_file=issued_file, producer_key_file=workspace.producer_file,
+            issuance_key_file=workspace.issuance_file,
             state_dir=workspace.state_dir)
     assert getattr(excinfo.value, "code", "") or True
 
@@ -1411,6 +1418,7 @@ def test_r08_the_issuance_chain_stops_before_verify_without_an_envelope(workspac
         interface.phase_verify(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             issued_file=workspace.tmp / "absent.json",
+            producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
             state_dir=workspace.state_dir)
     assert excinfo.value.code == interface.REFUSAL_PREREQUISITE

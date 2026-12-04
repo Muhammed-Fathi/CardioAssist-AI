@@ -1865,7 +1865,8 @@ REVIEW_VERIFICATION_FIELDS = ("schema_version", "outcome", "handoff_identity",
 
 def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
                          producer_key_file: Path, state_dir: Path,
-                         output: Path, verification_output: Path) -> dict:
+                         output: Path, verification_output: Path,
+                         source_root: Path | None = None) -> dict:
     """The CUSTODIAN authenticates the handoff and writes the reviewer's inputs (F02).
 
     Central's F02, resolved by separating what the two roles must each do:
@@ -1890,7 +1891,9 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
     # F01 sequence, custodian side: authority, code identity, approved state dir, context
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
-    verify_running_source(anchor=anchor, source_root=root)
+    # ``root`` is the AUTHORITY store's directory; the reviewed CODE lives at
+    # ``source_root``. Passing one for the other asks git to measure a temp directory.
+    verify_running_source(anchor=anchor, source_root=source_root)
     state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
     establish_operational_boundary(root=root, anchor=anchor,
                                    producer_key_file=producer_key_file,
@@ -1984,7 +1987,8 @@ def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
 def phase_review(*, session: Session, anchor_path: Path, root: Path,
                  request_file: Path, verification_file: Path,
                  reviewer_key_file: Path, reviewer_id: str,
-                 reviewed_at_utc: str, output: Path) -> dict:
+                 reviewed_at_utc: str, output: Path,
+                 source_root: Path | None = None) -> dict:
     """The INDEPENDENT reviewer signs, holding NO producer secret (F02).
 
     What this phase needs, and what it deliberately does not:
@@ -2503,7 +2507,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 state_dir=_require(args.state_dir, "state_dir"),
                 output=_require(args.output, "output"),
                 verification_output=_require(args.verification_output,
-                                             "verification-output"))
+                                             "verification-output"),
+                source_root=(args.source_root if args.source_root is not None
+                             else source_root))
         elif args.phase == "review":
             # R3/F02: the INDEPENDENT REVIEWER side -- no producer key is an argument
             # of this phase at all, so none can be supplied to it
@@ -2517,7 +2523,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 reviewer_key_file=_require(args.reviewer_key, "reviewer_key"),
                 reviewer_id=_require(args.reviewer_id, "reviewer_id"),
                 reviewed_at_utc=args.now_utc or _trusted_now_utc(),
-                output=_require(args.output, "output"))
+                output=_require(args.output, "output"),
+                source_root=(args.source_root if args.source_root is not None
+                             else source_root))
         elif args.phase == "issue":
             report = phase_issue(
                 session=session,
