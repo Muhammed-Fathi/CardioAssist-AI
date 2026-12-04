@@ -2295,10 +2295,15 @@ def phase_review_accept(*, root: Path, session: Session, anchor_path: Path,
     # ---- the returned review, verified against the APPROVED review key -------- #
     review = _read_closed_json(review_file, allowed=evidence.REVIEW_FIELDS,
                                code=REFUSAL_REVIEW)
-    review_public = bytes.fromhex(
-        candidate._as_ed25519_public(  # the public half from the verified store
-            reopen_public_authority(root=Path(root), anchor=anchor)[
-                "public_keys"]["review_public"]).public_bytes_raw().hex())
+    approved_authorization_id = str(session.facts("execute")["authorization_id"])
+
+    # the APPROVED review public key, straight from the verified store: the raw 32-byte
+    # public half, which is the form the accepted verifier takes. No round trip through a
+    # key object, and nothing derived from the returned review itself.
+    review_public = bytes(reopen_public_authority(
+        root=Path(root), anchor=anchor)["public_keys"]["review_public"])
+    if len(review_public) != 32:
+        raise InterfaceRefusal(REFUSAL_PREREQUISITE, "review_key_shape")
     envelope = evidence.AuthorityProvenance.fabricated(review_anchor=review_public)
     context = evidence.IssuanceContext(
         commit=anchor["commit"], tree=anchor["tree"],
@@ -2317,11 +2322,17 @@ def phase_review_accept(*, root: Path, session: Session, anchor_path: Path,
         raise InterfaceRefusal(REFUSAL_RESULT, "review_covers_another_record")
     if not hmac_compare(str(review["reviewer_id"]), str(anchor["reviewer_id"])):
         raise InterfaceRefusal(REFUSAL_BINDING, "review_reviewer")
-    if not hmac_compare(str(review["authorization_id"]
-                            if "authorization_id" in review else
-                            str(package["authorization_id"])),
-                        str(package["authorization_id"])):
-        raise InterfaceRefusal(REFUSAL_BINDING, "review_authorization")
+    # ``REVIEW_FIELDS`` does NOT carry an authorization id -- and it must not be changed
+    # here (the review signature contract is frozen). The authorization is therefore bound
+    # through the two documents the custodian produced and re-read: the package names the
+    # authorization this review was prepared under, the expectation names the same one,
+    # and the reference the reviewer verified names it a third time. All three must agree
+    # with the approved authority, so a review of a foreign authorization cannot be
+    # accepted by pointing at a package that agrees with itself.
+    for label, document in (("package", review_package), ("expectation", expectation)):
+        if not hmac_compare(str(document.get("authorization_id", "")),
+                            str(approved_authorization_id)):
+            raise InterfaceRefusal(REFUSAL_BINDING, f"{label}_authorization")
 
     review_digest = canonical_review_digest(review)
     session.record("review", {
