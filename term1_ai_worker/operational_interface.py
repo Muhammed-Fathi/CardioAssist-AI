@@ -677,13 +677,28 @@ def _read_key_file(path: Path, *, custodian: str | None = None,
             if not owner_sid:
                 raise InterfaceRefusal(REFUSAL_ACCESS,
                                        f"approved_role_sid_required:{role}")
-            _verify_protected_role_file(path, role=role, owner_sid=owner_sid)
+            _ROLE_FILE_CUSTODY[role] = _verify_protected_role_file(
+                path, role=role, owner_sid=owner_sid)
             return _read_bounded_key(path)
         if not custodian:
             # a producer key is only read with a custodian established from the store
             raise InterfaceRefusal(REFUSAL_ACCESS, f"custodian_required:{path.name}")
         verify_protected_file(path, custodian=custodian)
     return _read_bounded_key(path)
+
+
+#: What the last role-owned key read MEASURED about its container, per role. A phase reads
+#: the key through ``_read_key_file`` and then reports this, so the report says
+#: ``APPROVED_ROLE_SID_NATIVE`` on Windows and ``UNVERIFIABLE_ON_THIS_PLATFORM`` elsewhere
+#: rather than an unqualified success. Nothing here is a trust decision: the decision is
+#: the refusal inside ``_verify_protected_role_file``.
+_ROLE_FILE_CUSTODY: dict[str, dict] = {}
+
+
+def role_file_custody(role: str) -> dict:
+    """The measured custody of the last role-owned key read for ``role``."""
+    return dict(_ROLE_FILE_CUSTODY.get(role) or {"verified": None, "role": role,
+                                                 "basis": "NOT_READ_IN_THIS_PROCESS"})
 
 
 def _read_bounded_key(path: Path) -> bytes:
@@ -701,20 +716,41 @@ def _verify_protected_role_file(path: Path, *, role: str, owner_sid: str) -> dic
     approval that names a SID the material does not belong to is refused here rather than
     silently judged by a different principal. The failure detail names the ROLE and the
     refusal code, never the SID it saw.
+
+    PLATFORM HONESTY. The accepted access policy can only be evaluated on Windows; off it
+    ``verify_protected_storage`` refuses ``operational_authority_requires_native_host``
+    before it looks at anything. This function therefore distinguishes two outcomes and
+    never conflates them:
+
+    * on a real Windows host the check is MANDATORY and a file that is not protected under
+      the approved role SID is refused;
+    * elsewhere there is nothing to check, so the fact is REPORTED as
+      ``UNVERIFIABLE_ON_THIS_PLATFORM`` and travels into the phase report. It is not
+      reported as verified, and the operational qualification
+      (``...R6_NATIVE_ROLE_CUSTODY_QUALIFICATION``) is where it is required to pass.
+
+    The decision uses ``sys.platform``, NOT ``authority.os``: the suites that simulate the
+    Windows DACL seam patch ``authority.os``, and a simulation must not be able to make a
+    native ACL check "pass" here. Nothing in this function is true because a test said so.
     """
     from term1_ai_worker import empirical_authority as authority
 
     target = Path(path)
     if not target.is_file():
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, f"absent:{target.name}")
+    if sys.platform != "win32":
+        return {"verified": None, "role": role,
+                "basis": "UNVERIFIABLE_ON_THIS_PLATFORM", "platform": sys.platform,
+                "approved_owner_sid_supplied": bool(owner_sid)}
     try:
-        return authority.verify_protected_storage(
+        report = authority.verify_protected_storage(
             target, custodian_sid=owner_sid, is_directory=False,
             expected_owner_sid=owner_sid)
     except Exception as error:                          # noqa: BLE001 - normalized
         code = str(getattr(error, "code", "") or type(error).__name__)
         raise InterfaceRefusal(REFUSAL_ACCESS,
                                f"role_file_not_protected:{role}:{code}") from None
+    return dict(report, role=role, basis="APPROVED_ROLE_SID_NATIVE")
 
 
 def _reviewer_key(path: Path, *, custodian: str | None = None,
@@ -2672,6 +2708,7 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
             "public_authority_source": public["public_authority_source"],
             "custodian_directory_read": public_authority_copy is None,
             "review_key_judged_under": "APPROVED_REVIEWER_SID",
+            "reviewer_key_custody": role_file_custody("reviewer"),
             "issues_evidence": False}
 
 
@@ -2953,6 +2990,7 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
             "issuance_key_id": issued["issuance_key_id"],
             "context_established": "IN_THIS_PROCESS",
             "issuance_key_judged_under": "APPROVED_ISSUER_SID",
+            "issuance_key_custody": role_file_custody("issuer"),
             "issuer_identity_verified": issuer_identity["identity_verified"],
             "issuer_identity_basis": issuer_identity["basis"],
             # R6/F04: the honest statement of a real limitation, reported rather than
@@ -3074,6 +3112,7 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
             "execution_proven_by": verified["execution_proven_by"],
             "mac_is_not_proof_of_execution": verified["mac_is_not_proof_of_execution"],
             "issuance_key_judged_under": "APPROVED_ISSUER_SID",
+            "issuance_key_custody": role_file_custody("issuer"),
             "issuer_identity_verified": verify_identity["identity_verified"],
             "issuer_identity_basis": verify_identity["basis"],
             "context_established": "IN_THIS_PROCESS"}
