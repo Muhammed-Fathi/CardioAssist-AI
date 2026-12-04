@@ -2268,7 +2268,6 @@ def phase_review_accept(*, root: Path, session: Session, anchor_path: Path,
     * only then is the review recorded, under the custodian MAC.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
-    from term1_ai_worker import empirical_candidate as candidate
 
     session.load()
     anchor = load_trust_anchor(anchor_path)

@@ -18,8 +18,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from term1_ai_worker import operational_interface as interface
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
     AUTHORIZATION_ID, NOW, REPO, REVIEWER, SUBSTITUTED_OS_SESSION,
