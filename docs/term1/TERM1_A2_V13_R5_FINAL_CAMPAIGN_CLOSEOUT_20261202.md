@@ -533,8 +533,15 @@ hash in the next checkpoint. Until then this closeout's status is
 ## 13. Changed paths in this checkpoint
 
 Documentation only. The accepted executable source is **byte-identical** to
-`3f14152` (`git status --porcelain` was empty before these files were written, and no
-file under `term1_ai_worker/` or `tests/` was touched).
+`3f14152`. This is proven at the subtree level, which is stronger than a file diff:
+
+| subtree | tree hash at `3f14152` | tree hash at the documentation HEAD |
+|---|---|---|
+| `term1_ai_worker/` | `b540ccd91014311e11739bc28c02022b30f03f58` | `b540ccd91014311e11739bc28c02022b30f03f58` |
+| `tests/` | `56d8899e1b20fb6605e1f4ceb5b5ee18076ebb65` | `56d8899e1b20fb6605e1f4ceb5b5ee18076ebb65` |
+
+The full-tree diff between the accepted executable commit and this documentation commit
+contains exactly four added paths, all under `docs/`:
 
 | path | change |
 |---|---|
