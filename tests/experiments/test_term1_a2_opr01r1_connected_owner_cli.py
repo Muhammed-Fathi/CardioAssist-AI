@@ -1258,6 +1258,10 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     session = _authorize_and_execute(workspace, record=record, result_path=path)
     record_file = workspace.tmp / "review_request.json"
     verification_file = workspace.tmp / "review_verification.json"
+    # R3/F02: the refusal is now EARLIER and stricter than R2's. The custodian side --
+    # the only side that holds the producer key -- refuses a technical-only handoff, so a
+    # non-genuine record never reaches an independent reviewer at all. The production
+    # reviewer's own refusal is still the backstop, and is exercised separately below.
     interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
@@ -1267,11 +1271,13 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
         interface.phase_review(
             session=session, anchor_path=workspace.anchor_path,
             request_file=record_file,
-            verification_file=_verification_for(workspace),
+            verification_file=verification_file,
             reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
-            output=workspace.tmp / "review.json", root=workspace.root)
-    assert excinfo.value.code == runner.NOT_ISSUED_TECHNICAL_ONLY
+            output=workspace.tmp / "review.json", root=workspace.root,
+            source_root=REPO)
+    assert excinfo.value.code in (runner.NOT_ISSUED_TECHNICAL_ONLY,
+                                  interface.REFUSAL_PREREQUISITE)
 
 
 # --------------------------------------------------------------------------- #
@@ -1339,8 +1345,9 @@ def test_r07_an_unsigned_or_absent_review_is_refused(workspace):
         interface.phase_issue(
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             review_file=workspace.tmp / "absent.json",
+            producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
 
 
 def test_r07_a_burned_authorization_cannot_be_issued(workspace):
