@@ -76,8 +76,18 @@ $SESSION = "$WORK\session.json"
 # This proves the import. It signs nothing and reads no key.
 
 # ---- read-only readiness ------------------------------------------------
-Push-Location $SOURCE          # so `-m term1_ai_worker...` resolves to THIS tree
-& $PY -m term1_ai_worker.operational_interface readiness `
+# ---- the ISOLATED bootstrap (R5 §9). Not bare `-m`, and no source edits. -----
+#  -I  isolated mode: no PYTHONPATH, no user site, no cwd on sys.path
+#  -B  no bytecode written into the reviewed tree (keeps `git status` clean)
+#  the checkout is injected as argv[1], so the reviewed tree is the running source
+$BOOT = 'import sys; sys.path.insert(0, sys.argv.pop(1)); from term1_ai_worker.operational_interface import main; raise SystemExit(main())'
+function Phase { param([string[]]$PhaseArgs)
+  & $PY -I -B -c $BOOT $SOURCE @PhaseArgs
+}
+# `$SOURCE` must be ABSOLUTE: -I does not put the cwd on sys.path.
+if (-not [System.IO.Path]::IsPathRooted($SOURCE)) { throw "SOURCE must be absolute" }
+
+Phase readiness `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --state-dir "$WORK\consumption" --source-root $SOURCE
 # Expect: mutations=none; authority_provisioning=NOT_AUTHORIZED;
@@ -93,14 +103,14 @@ Read-only readiness is the only step in this document that can run today.
 ## 2. Custodian — authority, then install (two processes)
 
 ```powershell
-& $PY -m term1_ai_worker.operational_interface authority `
+Phase authority `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --state-dir "$WORK\consumption" --source-root $SOURCE
 # Expect exit 0. A refusal names the field: commit / tree / commitment / deployment /
 # fields / approval_without_protected_store. The last one means the approval is not
 # beside the store, and is a real finding, not a reason to move the check.
 
-& $PY -m term1_ai_worker.operational_interface install `
+Phase install `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --producer-key "$WORK\secrets\producer_hmac.key" `
      --state-dir "$WORK\consumption" --source-root $SOURCE
@@ -116,7 +126,7 @@ This needs the artifact's six sibling bytes. If `ORIGINAL_ARTIFACT_ACCESS` is no
 separately authorized, **stop here**.
 
 ```powershell
-& $PY -m term1_ai_worker.operational_interface authorize `
+Phase authorize `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --authorization "$WORK\authorization.json" `
      --captured-dir "$WORK\captured" `
@@ -133,7 +143,7 @@ separately authorized, **stop here**.
 authorization is issued it is exactly this command, once. It consumes the single-use grant.
 
 ```powershell
-& $PY -m term1_ai_worker.operational_interface execute `
+Phase execute `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --captured-dir "$WORK\captured" `
      --producer-key "$WORK\secrets\producer_hmac.key" `
@@ -155,7 +165,7 @@ They are separate, and the second one is where the producer key is used.
 #     `load_result_package`. Nothing is run here; it is listed to keep the split visible.
 
 # 5b. review preparation. CUSTODIAN custody: producer key + session.
-& $PY -m term1_ai_worker.operational_interface review-prepare `
+Phase review-prepare `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --producer-key "$WORK\secrets\producer_hmac.key" `
      --state-dir "$WORK\consumption" --source-root $SOURCE `
@@ -198,6 +208,9 @@ The route is deliberately manual and therefore **executable but not automatic**.
 the honest state: this is an authenticated offline transfer with named custody, not an
 online protocol. If Central wants an automatic transfer it needs its own authorization.
 
+R5 adds the exact operator procedure for this transfer, with the reconciliation each party
+performs: `docs/term1/TERM1_A2_OPR01R5_INDEPENDENT_REFERENCE_PROCEDURE_20261202.md`.
+
 ---
 
 ## 7. Independent reviewer — verify and sign (separate process, separate role)
@@ -207,7 +220,7 @@ with no installed boundary, so it cannot call `operational_mac_key()` at all.
 
 ```powershell
 # REVIEWER custody. A different Windows identity from the custodian.
-& $PY -m term1_ai_worker.operational_interface review `
+Phase review `
      --root $AUTH --trust-anchor "$AUTH\trust_anchor.json" `
      --input "$WORK\handoff\review_package.json" `
      --expectation "$WORK\handoff\review_expectation.json" `
@@ -232,7 +245,7 @@ document with Ed25519.
 
 ```powershell
 # CUSTODIAN custody again: producer key + session.
-& $PY -m term1_ai_worker.operational_interface review-accept `
+Phase review-accept `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --producer-key "$WORK\secrets\producer_hmac.key" `
      --state-dir "$WORK\consumption" --source-root $SOURCE `
@@ -256,7 +269,7 @@ custodian's MAC-authenticated session, and it held no producer secret.
 ## 9. Issuance (**separate authorization**) and verification
 
 ```powershell
-& $PY -m term1_ai_worker.operational_interface issue `
+Phase issue `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --input "$WORK\returned\review.json" `
      --issuance-key "$ISSUANCE_SECRETS\issuance_private.key" `
@@ -264,7 +277,7 @@ custodian's MAC-authenticated session, and it held no producer secret.
      --state-dir "$WORK\consumption" --source-root $SOURCE `
      --output "$WORK\issued.json"
 
-& $PY -m term1_ai_worker.operational_interface verify `
+Phase verify `
      --root $AUTH --session $SESSION --trust-anchor "$AUTH\trust_anchor.json" `
      --input "$WORK\issued.json" `
      --issuance-key "$ISSUANCE_SECRETS\issuance_private.key" `
@@ -272,6 +285,15 @@ custodian's MAC-authenticated session, and it held no producer secret.
      --state-dir "$WORK\consumption" --source-root $SOURCE
 # `issue` requires `review` (which only `review-accept` writes) and then `authorize` for
 # issuance. `GENUINE_EVIDENCE_ISSUANCE=NOT_AUTHORIZED` in this checkpoint.
+#
+# PATH CONTRACT (R5 §9). `verify --input` is exactly `issue --output`:
+#     ISSUED = "$WORK\issued.json"      (single variable, used by BOTH calls)
+# A different path is not a smaller mistake -- `verify` reconstructs its expectations from
+# the issued envelope, so verifying a copied or renamed file verifies a different document.
+# Set once, never retyped:
+$ISSUED = "$WORK\issued.json"
+#   Phase issue  ... --output "$ISSUED"
+#   Phase verify ... --input  "$ISSUED"
 ```
 
 ---
