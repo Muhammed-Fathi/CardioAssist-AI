@@ -778,7 +778,8 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         "marker_sha256": ticket_fields["marker_sha256"],
         "sibling_sha256s": dict(ticket_fields["sibling_sha256s"]),
         "custody": declaration.CUSTODY_NATIVE, "qualification": "PINS_MATCH",
-        "runtime": _pins(), "cleanup": {}, "completed_at_utc": NOW,
+        "runtime": _pins(), "cleanup": {"processes": [], "verified": True},
+        "completed_at_utc": NOW,
         "native_observations": {}, "test_only_run": False,
     }
     built = ticket or _ticket_object(ticket_fields)
@@ -799,7 +800,8 @@ def _completed(workspace, *, decision="COMMITTED", executed=True, state_dir=None
         "completion_ledger_entry": ledger.CompletionLedger(
             directory).decision_for(AUTHORIZATION_ID) or {},
         "reservation": {"high_water_seq": 1},
-        "reservation_proof_present": True, "cleanup": {}, "cleanup_verified": True,
+        "reservation_proof_present": True,
+        "cleanup": {"processes": [], "verified": True}, "cleanup_verified": True,
         "test_only_run": False,
     }, record
 
@@ -952,9 +954,34 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
     assert interface.TEST_ONLY_BOUNDARY_SOURCE.startswith("SUBSTITUTION")
     review = json.loads(review_file.read_text())
     assert set(review) == set(evidence.REVIEW_FIELDS)
-    evidence.ea.verify_ed25519(public=workspace.review_key.public_key(),
-                               payload=evidence.review_payload(review),
-                               signature_b64=review["signature_b64"])
+    # the ACCEPTED verifier performs the Ed25519 check itself (key_id + signature over
+    # the canonical payload), so a positive result here is the real verification
+    evidence.verify_review_record(
+        review=review,
+        provenance=evidence.AuthorityProvenance.fabricated(
+            review_anchor=workspace.review_key.public_key()),
+        context=evidence.IssuanceContext(
+            commit=workspace.commit, tree=workspace.tree,
+            deployment_id=DEPLOYMENT, completed_at_utc=NOW,
+            provenance=evidence.AuthorityProvenance.fabricated(
+                review_anchor=workspace.review_key.public_key())),
+        worker_report={"identity": dict(review["identity"]),
+                       "sibling_sha256s": dict(review["sibling_sha256s"])},
+        custody=declaration.CUSTODY_NATIVE)
+    # a WRONG key is refused by the same verifier, on the key_id
+    with pytest.raises(evidence.EvidenceRefusal):
+        evidence.verify_review_record(
+            review=review,
+            provenance=evidence.AuthorityProvenance.fabricated(
+                review_anchor=_key(31).public_key()),
+            context=evidence.IssuanceContext(
+                commit=workspace.commit, tree=workspace.tree,
+                deployment_id=DEPLOYMENT, completed_at_utc=NOW,
+                provenance=evidence.AuthorityProvenance.fabricated(
+                    review_anchor=_key(31).public_key())),
+            worker_report={"identity": dict(review["identity"]),
+                           "sibling_sha256s": dict(review["sibling_sha256s"])},
+            custody=declaration.CUSTODY_NATIVE)
     assert review["reviewer_id"] == REVIEWER and review["owner_id"] == OWNER
     assert review["custody"] == declaration.CUSTODY_NATIVE
     assert review["key_id"] == hashlib.sha256(
