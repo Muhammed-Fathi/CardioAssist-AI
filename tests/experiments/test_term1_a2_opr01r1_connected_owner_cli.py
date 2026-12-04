@@ -249,6 +249,9 @@ def workspace(tmp_path, monkeypatch):
         state_dir=state_dir, owner_id=OWNER, reviewer_id=REVIEWER,
         test_only=True, target_identity=dict(fabricated_identity))
 
+    marker_sha256, siblings = candidate.authenticate_capture(
+        captured=captured, boundary=fixture_boundary)
+
     captured_dir = tmp_path / "captured"
     captured_dir.mkdir()
     for name, data in captured.items():
@@ -272,7 +275,8 @@ def workspace(tmp_path, monkeypatch):
         wrong_issuance_file=tmp_path / "wrong_issuance.key",
         commitment_sha=commitment_sha, session=tmp_path / "session.json",
         commit=commit, tree=tree, captured=captured, review_key=review_key,
-        fixture_boundary=fixture_boundary,
+        fixture_boundary=fixture_boundary, marker_sha256=marker_sha256,
+        siblings=dict(siblings),
         execution_key=execution_key, issuance_key=issuance_key,
         producer_hmac=producer_hmac, execution_pin=execution_pin,
         issuance_pin=issuance_pin, review_pin=review_pin,
@@ -476,6 +480,7 @@ def test_r03_authenticate_capture_accepts_the_real_inventory(workspace):
         captured=workspace.captured, boundary=workspace.fixture_boundary)
     assert marker == workspace.marker_sha256
     assert siblings == workspace.siblings
+    assert len(marker) == 64 and len(siblings) == 6
 
 
 def test_r03_authenticate_capture_refuses_a_changed_byte(workspace):
@@ -483,7 +488,8 @@ def test_r03_authenticate_capture_refuses_a_changed_byte(workspace):
     broken = dict(workspace.captured)
     broken["calibration.json"] = broken["calibration.json"] + b" "
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
-        candidate.authenticate_capture(captured=broken, boundary=workspace.boundary)
+        candidate.authenticate_capture(captured=broken,
+                                       boundary=workspace.fixture_boundary)
     assert excinfo.value.code == candidate.REFUSAL_CAPTURE_UNAUTHENTICATED
 
 
@@ -497,7 +503,8 @@ def test_r03_authenticate_capture_refuses_a_foreign_artifact(workspace):
         deployment_id=DEPLOYMENT, commit=workspace.commit, tree=workspace.tree,
         state_dir=workspace.state_dir, owner_id=OWNER, reviewer_id=REVIEWER,
         test_only=True,
-        target_identity=dict(workspace.identity, protocol_id="SOME-OTHER-PROTOCOL"))
+        target_identity=dict(workspace.fabricated_identity,
+                             protocol_id="SOME-OTHER-PROTOCOL"))
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
         candidate.authenticate_capture(captured=workspace.captured, boundary=other)
     assert excinfo.value.code == candidate.REFUSAL_ARTIFACT_FOREIGN
