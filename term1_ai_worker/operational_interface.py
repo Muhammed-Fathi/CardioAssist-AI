@@ -1259,6 +1259,26 @@ def phase_review_prepare(*, session: Session, anchor_path: Path,
 # Phase 7 — review (R06)
 # --------------------------------------------------------------------------- #
 
+def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
+    """Register the VERIFIED operational root, from the loader's own object (R06/R07).
+
+    An ``AuthorityProvenance`` can only be minted genuine for a root that was registered
+    from verified operational material -- a module global or a typed digest is not
+    material. This is that registration: the loader re-derives the commitment from the
+    store it carries, and only then is the digest registered. Nothing here can be
+    supplied by a caller.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+    from term1_ai_worker import empirical_authority as authority
+
+    loaded = authority.load_operational_authority(root=Path(root))
+    verify_against_trust_anchor(authority=loaded, anchor=anchor)
+    registered = evidence.register_verified_operational_root(loaded)
+    if not hmac_compare(registered, anchor["expected_anchor_commitment_sha256"]):
+        raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "registered_commitment_not_approved")
+    return registered
+
+
 def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
                  reviewer_key_file: Path, reviewer_id: str,
                  reviewed_at_utc: str, output: Path,
@@ -1321,8 +1341,13 @@ def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
                                          reviewer_key=key,
                                          reviewed_at_utc=reviewed_at_utc)
     # ---- the signature is actually checked, not merely produced ------------- #
+    # the root is registered from the VERIFIED material in this process; a substitute
+    # boundary (no operational install) cannot register one and this refuses by name
+    if root is None:
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "review_requires_verified_root")
+    root_digest = _register_genuine_root(root=Path(root), anchor=anchor)
     envelope = evidence.AuthorityProvenance.genuine(
-        root_digest=boundary.anchor_commitment_sha256,
+        root_digest=root_digest,
         host_is_native_windows=True, review_anchor=boundary.review_public)
     context = evidence.IssuanceContext(
         commit=boundary.commit, tree=boundary.tree,
@@ -1411,6 +1436,7 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
                         package["intermediate_record_digest"]):
         raise InterfaceRefusal(REFUSAL_BINDING, "review_covers_another_record")
 
+    _register_genuine_root(root=root, anchor=anchor)
     state = candidate.LocalConsumptionState(state_dir=Path(state_dir))
     queue = ledger.CompletionLedger(Path(state_dir))
     ticket = _rebuild_ticket(package, anchor=anchor)
@@ -1515,6 +1541,7 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
     state = candidate.LocalConsumptionState(state_dir=Path(state_dir))
     queue = ledger.CompletionLedger(Path(state_dir))
 
+    _register_genuine_root(root=root, anchor=anchor)
     expected = runner.expected_facts(
         boundary=boundary, ticket=ticket, state=state, queue=queue,
         completion=dict(package["completion"]),

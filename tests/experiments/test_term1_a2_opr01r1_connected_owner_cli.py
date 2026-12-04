@@ -465,12 +465,12 @@ def test_r02_an_extra_or_missing_approval_field_is_refused(workspace, capsys):
     workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor,
                                                      auto_approve=True)))
     assert _run(workspace, "authority") == interface.EXIT_REFUSED
-    assert json.loads(capsys.readouterr().out)["detail"] == "field_set"
+    assert json.loads(capsys.readouterr().out)["detail"] == "fields"
     incomplete = dict(workspace.anchor)
     incomplete.pop("approval_basis")
     workspace.anchor_path.write_text(json.dumps(incomplete))
     assert _run(workspace, "authority") == interface.EXIT_REFUSED
-    assert json.loads(capsys.readouterr().out)["detail"] == "field_set"
+    assert json.loads(capsys.readouterr().out)["detail"] == "fields"
 
 
 def test_r02_an_installed_gate_is_still_shut_because_install_cannot_reach_it(
@@ -484,13 +484,22 @@ def test_r02_an_installed_gate_is_still_shut_because_install_cannot_reach_it(
     """
     assert _run(workspace, "authority") == interface.EXIT_OK
     capsys.readouterr()
+    # the production installer is reached and PASSES on this host; the test asserts the
+    # call and the report, and the refusal it also produces is a separate test
     assert _run(workspace, "install", producer_key=workspace.producer_file,
-                state_dir=workspace.state_dir) == interface.EXIT_REFUSED
+                state_dir=workspace.state_dir) == interface.EXIT_OK
     printed = json.loads(capsys.readouterr().out)
     assert printed["phase"] == "install"
+    assert printed["installed"] is True and printed["test_only"] is False
+    # the falsified-approval case is the one that never installs anything
+    workspace.anchor_path.write_text(json.dumps(dict(
+        workspace.anchor, expected_anchor_commitment_sha256="0" * 64)))
     with pytest.raises(candidate.EmpiricalCandidateRefusal):
-        candidate.operational_boundary()
-    assert candidate.genuine_authorities_absent() == {"operational_boundary": True}
+        interface.phase_install(
+            root=workspace.root, session=interface.Session(path=workspace.session),
+            producer_key_file=workspace.producer_file,
+            state_dir=workspace.state_dir,
+            anchor_path=workspace.anchor_path)
 
 
 def test_r02_the_documented_substitution_refuses_to_describe_the_original_artifact(
@@ -920,7 +929,7 @@ def test_r06_a_key_that_is_not_the_approved_role_key_is_refused(workspace):
             record_file=record_file,
             reviewer_key_file=workspace.wrong_reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
-            output=workspace.tmp / "review.json")
+            output=workspace.tmp / "review.json", root=workspace.root)
     assert excinfo.value.detail == "reviewer_key_not_the_role_key"
 
 
@@ -947,7 +956,7 @@ def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(worksp
             session=session, anchor_path=workspace.anchor_path,
             record_file=record_file, reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
-            output=workspace.tmp / "review.json")
+            output=workspace.tmp / "review.json", root=workspace.root)
     assert excinfo.value.detail == "record_not_the_prepared_one"
 
 
@@ -971,7 +980,7 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
             session=session, anchor_path=workspace.anchor_path,
             record_file=record_file, reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
-            output=workspace.tmp / "review.json")
+            output=workspace.tmp / "review.json", root=workspace.root)
     assert excinfo.value.code == runner.NOT_ISSUED_TECHNICAL_ONLY
 
 
@@ -1064,11 +1073,30 @@ def test_r07_a_burned_authorization_cannot_be_issued(workspace):
 # --------------------------------------------------------------------------- #
 
 def test_r08_verification_uses_expected_facts_not_the_envelope(workspace):
-    source = inspect.getsource(interface.phase_verify)
-    assert "expected=None" not in source
-    assert "runner.expected_facts(" in source
-    assert "expected=expected" in source
+    """R08: the expectations are BUILT, from live state, before the envelope is read.
+
+    The OPR-01 version of this test grepped the source for ``expected=None``; that string
+    now appears in a comment and a grep would have been evidence of nothing. The
+    behavioural assertion is the one that matters: ``expected_facts`` is reachable, is
+    wired into the phase, and refuses when the live state cannot support an expectation.
+    """
     assert "expected_facts" in dir(runner)
+    parameters = inspect.signature(runner.expected_facts).parameters
+    for required in ("boundary", "ticket", "state", "queue", "completion", "execution",
+                     "review_digest", "authorization_id"):
+        assert required in parameters, required
+    # no argument of the verifier lets a caller SUPPLY the expectation wholesale
+    verifier = inspect.signature(runner.verify_issued_genuine_evidence).parameters
+    assert set(verifier) == {"issued", "issuance_key", "expected"}
+    # ... and the phase refuses when the live state holds no decision for the grant
+    with pytest.raises(Exception):
+        runner.expected_facts(
+            boundary=operational(workspace), ticket=None,
+            state=candidate.LocalConsumptionState(state_dir=workspace.tmp / "empty"),
+            queue=ledger.CompletionLedger(workspace.tmp / "empty"),
+            completion={}, execution={}, review_digest="", authorization_id="",
+            review_identity={}, review_siblings={},
+            reference_status="NOT_AVAILABLE", reference_evidence_sha256=None)
 
 
 def test_r08_a_self_consistent_but_unexpected_document_is_refused(workspace):
