@@ -109,6 +109,32 @@ def main(argv: list[str]) -> int:
                             "code": str(getattr(error, "code", "") or ""),
                             "detail": str(getattr(error, "detail", "")
                                           or type(error).__name__)})
+    elif role == "reviewer-r3":
+        # The R3 CONTRACT, called exactly as R3 defines it: it takes the custodian's
+        # session, and authenticates that session's preparation record. This exists to
+        # document the defect precisely; it is not the R4 reviewer.
+        outcome["producer_secret_access"] = _probe_mac_key_access()
+        try:
+            report = interface.phase_review(
+                session=interface.Session(
+                    path=__import__("pathlib").Path(request["session"]),
+                    root=__import__("pathlib").Path(request["root"])),
+                anchor_path=__import__("pathlib").Path(request["anchor"]),
+                root=__import__("pathlib").Path(request["root"]),
+                request_file=__import__("pathlib").Path(request["package"]),
+                verification_file=__import__("pathlib").Path(request["expectation"]),
+                reviewer_key_file=__import__("pathlib").Path(
+                    request["reviewer_key"]),
+                reviewer_id=request["reviewer_id"],
+                reviewed_at_utc=request["now_utc"],
+                output=__import__("pathlib").Path(request["output"]),
+                source_root=__import__("pathlib").Path(request["source_root"]))
+            outcome.update({"status": "OK", "report": report})
+        except Exception as error:                      # noqa: BLE001 - reported
+            outcome.update({"status": "REFUSED",
+                            "code": str(getattr(error, "code", "") or ""),
+                            "detail": str(getattr(error, "detail", "")
+                                          or type(error).__name__)})
     elif role == "custodian-prepare":
         session = interface.Session(
             path=__import__("pathlib").Path(request["session"]),

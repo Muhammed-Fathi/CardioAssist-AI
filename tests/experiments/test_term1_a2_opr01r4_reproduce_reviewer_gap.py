@@ -74,8 +74,9 @@ def test_r4_f01_the_r3_reviewer_contract_needs_the_producer_secret(workspace):
     operational(workspace)                          # custodian side, in THIS process
     prepared, session = _review_ready(workspace, with_session=True)
 
-    code, outcome = _child("reviewer", {
+    code, outcome = _child("reviewer-r3", {
         "anchor": workspace.anchor_path, "root": workspace.root,
+        "session": workspace.session,
         "package": prepared["request_path"],
         "expectation": prepared["verification_path"],
         "reviewer_key": workspace.reviewer_file, "reviewer_id": REVIEWER,
