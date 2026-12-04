@@ -2165,7 +2165,8 @@ class _PublicRoleView:
 
 def phase_issue(*, session: Session, anchor_path: Path, root: Path,
                 review_file: Path, issuance_key_file: Path,
-                producer_key_file: Path, state_dir: Path) -> dict:
+                producer_key_file: Path, state_dir: Path,
+                source_root: Path | None = None) -> dict:
     """Genuine issuance with the REAL state, ledger and authenticated ticket.
 
     R07: the OPR-01 version passed no consumption state and no route, so it could never
@@ -2188,7 +2189,7 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
 
     # R3/F03: the sequence, in the order the phase actually needs it.
     # (2) the running reviewed code, measured in THIS process
-    verify_running_source(anchor=anchor, source_root=root)
+    verify_running_source(anchor=anchor, source_root=source_root)
     # (3) the durable state directory is the approved one, checked before the state,
     # the ledger or any credential is touched -- the same rule as execution
     state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
@@ -2295,7 +2296,8 @@ def _issued_path(session: Session) -> Path:
 
 def phase_verify(*, session: Session, anchor_path: Path, root: Path,
                  issued_file: Path, issuance_key_file: Path,
-                 producer_key_file: Path, state_dir: Path) -> dict:
+                 producer_key_file: Path, state_dir: Path,
+                 source_root: Path | None = None) -> dict:
     """Independent verification against INDEPENDENTLY constructed expectations.
 
     R08: the OPR-01 version passed ``expected=None``, which cannot work. The
@@ -2316,7 +2318,7 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
     # in ITS OWN process, then establishes the operational context it needs. R2 reopened
     # public authority, then asked for the installed boundary: a fresh verification
     # process has neither, so the ordinary command could never reach the check.
-    verify_running_source(anchor=anchor, source_root=root)
+    verify_running_source(anchor=anchor, source_root=source_root)
     state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
     establish_operational_boundary(root=Path(root), anchor=anchor,
                                    producer_key_file=producer_key_file,
@@ -2541,7 +2543,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 review_file=_require(args.input, "input"),
                 issuance_key_file=_require(args.issuance_key, "issuance_key"),
                 producer_key_file=_require(args.producer_key, "producer_key"),
-                state_dir=_require(args.state_dir, "state_dir"))
+                state_dir=_require(args.state_dir, "state_dir"),
+                source_root=(args.source_root if args.source_root is not None
+                             else source_root))
         elif args.phase == "verify":
             report = phase_verify(
                 session=session,
@@ -2550,7 +2554,9 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 issued_file=_require(args.input, "input"),
                 issuance_key_file=_require(args.issuance_key, "issuance_key"),
                 producer_key_file=_require(args.producer_key, "producer_key"),
-                state_dir=_require(args.state_dir, "state_dir"))
+                state_dir=_require(args.state_dir, "state_dir"),
+                source_root=(args.source_root if args.source_root is not None
+                             else source_root))
         else:                                            # pragma: no cover - closed
             raise InterfaceRefusal(REFUSAL_UNKNOWN_PHASE, args.phase)
     except InterfaceRefusal as refusal:

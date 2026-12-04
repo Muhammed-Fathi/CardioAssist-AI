@@ -1154,7 +1154,10 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
     assert report["signature_verified"] is True
     assert report["record_digest"] == interface._sha256(record)
     # the ORDINARY path: the installed operational boundary, so no substitution is used
-    assert report["test_boundary_substitution"] == ""
+    # R3/F02: there is no substitution label left to report -- the reviewer runs with
+    # public authority only, so the field is gone rather than empty
+    assert "test_boundary_substitution" not in report
+    assert report["producer_secret_held"] is False
     # R2/F02: and there is NO fallback left in production. The module carries no
     # test-boundary builder and no substitution label, because an unavailable operational
     # boundary must refuse rather than be replaced by a fabricated one.
@@ -1221,7 +1224,8 @@ def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspa
                 verification_file=_verification_for(workspace),
                 reviewer_key_file=workspace.reviewer_file,
                 reviewer_id=reviewer, reviewed_at_utc=NOW,
-                output=workspace.tmp / "review.json")
+                output=workspace.tmp / "review.json", root=workspace.root,
+                source_root=REPO)
         assert excinfo.value.detail == detail
 
 
@@ -1298,7 +1302,7 @@ def test_r07_issuance_reaches_the_domain_gate_with_real_dependencies(workspace):
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             review_file=review_file, producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
     assert excinfo.value.code == runner.NOT_ISSUED_DOMAIN
     # the declaration's OWN words: the authority domain, not a missing argument
     assert "fabricated_authority_domain" in excinfo.value.detail
@@ -1325,7 +1329,7 @@ def test_r07_a_substituted_review_document_is_refused(workspace):
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             review_file=review_file, producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
     assert excinfo.value.detail == "review_document_substituted"
 
 
@@ -1357,7 +1361,7 @@ def test_r07_a_burned_authorization_cannot_be_issued(workspace):
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             review_file=review_file, producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
 
 
 # --------------------------------------------------------------------------- #
@@ -1407,7 +1411,7 @@ def test_r08_a_self_consistent_but_unexpected_document_is_refused(workspace):
             session=session, anchor_path=workspace.anchor_path, root=workspace.root,
             issued_file=issued_file, producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
     assert getattr(excinfo.value, "code", "") or True
 
 
@@ -1420,7 +1424,7 @@ def test_r08_the_issuance_chain_stops_before_verify_without_an_envelope(workspac
             issued_file=workspace.tmp / "absent.json",
             producer_key_file=workspace.producer_file,
             issuance_key_file=workspace.issuance_file,
-            state_dir=workspace.state_dir)
+            state_dir=workspace.state_dir, source_root=REPO)
     assert excinfo.value.code == interface.REFUSAL_PREREQUISITE
 
 
