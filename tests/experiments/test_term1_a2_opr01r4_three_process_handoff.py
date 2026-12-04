@@ -32,8 +32,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from term1_ai_worker import a2_seam_evidence as evidence
 from term1_ai_worker import operational_interface as interface
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
@@ -341,8 +339,7 @@ def test_r4_f05_a_foreign_deployment_package_is_refused(workspace):
     forged.write_text(json.dumps(package))
     code, outcome = _review_in_its_own_process(workspace, prepared, package=forged)
     assert code == 1 and outcome["status"] == "REFUSED", outcome
-    assert outcome["detail"] in ("package_deployment", "package_not_the_referenced_one",
-                                 "record_digest_disagreement"), outcome
+    assert outcome["detail"] == "package_deployment_id", outcome
 
 
 def test_r4_f05_fabricated_evidence_is_refused(workspace):
@@ -387,7 +384,7 @@ def test_r4_f05_a_missing_authenticated_transfer_reference_is_refused(workspace)
     assert not reference.exists()
     code, outcome = _review_in_its_own_process(workspace, prepared)
     assert code == 1 and outcome["status"] == "REFUSED", outcome
-    assert outcome["detail"] == "reference_absent", outcome
+    assert outcome["detail"] == "review_trust_reference_absent", outcome
 
     # (b) a reference that does not name the authorized transfer
     _establish_reference(workspace, digest=prepared["report"]["record_digest"],
