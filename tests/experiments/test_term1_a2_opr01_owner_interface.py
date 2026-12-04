@@ -221,13 +221,13 @@ def test_f06_the_reviewer_may_not_be_the_owner(tmp_path, capsys):
     record.write_text(json.dumps({"qualification": "PINS_MATCH"}))
     key = tmp_path / "reviewer.key"
     key.write_bytes(b"r" * 32)
-    boundary = SimpleNamespace(reviewer_id="reviewer-01", owner_id="owner-01",
-                               commit="a" * 40, tree="b" * 40,
-                               deployment_id="d")
+    # R3/F03: the dispatcher no longer accepts a caller-supplied boundary at all --
+    # there is no substitute to inject, so the refusal is reached on the real path
     code = interface.main(["review", "--input", str(record), "--reviewer-key",
                            str(key), "--reviewer-id", "owner-01",
-                           "--session", str(session)], boundary=boundary)
+                           "--session", str(session)])
     assert code == interface.EXIT_REFUSED
+    assert not hasattr(interface.main, "__wrapped__")
 
 
 def test_f06_verify_refuses_before_issuance(tmp_path, capsys):
