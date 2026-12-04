@@ -626,6 +626,80 @@ def _latest_attempt_id(session: Session, assessment_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _dispatch_educational_if_enabled(
+    session: Session,
+    *,
+    clock: Clock,
+    assessment: Assessment,
+    attempt: Any,
+    actor_user_id: str,
+) -> bool:
+    """Hand this attempt to the isolated educational worker, if one is configured.
+
+    D4-R1 F03. Returns ``True`` only when the worker reported a persisted
+    ``PENDING_REVIEW`` result for THIS attempt; every other outcome returns
+    ``False`` and the caller keeps the pre-existing SAFE_SCOPE termination.
+
+    This function is ML-free by contract: the worker owns the ML dependencies and
+    this process never imports them. It also never writes a result itself — the
+    row is created by the existing atomic completion inside the worker, behind
+    the existing activation/grant double gate.
+    """
+    from . import educational_dispatch
+
+    if not educational_dispatch.educational_execution_enabled():
+        return False
+    try:
+        outcome = educational_dispatch.dispatch_educational_execution(
+            assessment=assessment, attempt=attempt
+        )
+    except educational_dispatch.EducationalDispatchUnavailable as error:
+        record(
+            session,
+            clock=clock,
+            event_type=constants.EVENT_ASSESSMENT_CREATED,
+            outcome=constants.OUTCOME_FAILURE,
+            subject_type=constants.SUBJECT_ASSESSMENT,
+            subject_id=assessment.assessment_id,
+            actor_user_id=actor_user_id,
+            payload={
+                "educational_dispatch": "refused",
+                "refusal_code": error.code,
+                "attempt_id": attempt.attempt_id,
+            },
+        )
+        return False
+
+    # The worker owns the persistence transaction; re-read the durable outcome
+    # in THIS transaction and refuse to report success unless the result row and
+    # the assessment state really exist.
+    session.expire_all()
+    refreshed = session.get(Assessment, assessment.assessment_id)
+    if (
+        refreshed is None
+        or refreshed.status != constants.ASSESSMENT_PENDING_REVIEW
+        or refreshed.current_result_id != outcome.result_id
+    ):
+        return False
+    record(
+        session,
+        clock=clock,
+        event_type=constants.EVENT_ASSESSMENT_CREATED,
+        outcome=constants.OUTCOME_SUCCESS,
+        subject_type=constants.SUBJECT_ASSESSMENT,
+        subject_id=assessment.assessment_id,
+        actor_user_id=actor_user_id,
+        payload={
+            "educational_dispatch": "completed",
+            "result_id": outcome.result_id,
+            "execution_id": outcome.execution_id,
+            "attempt_id": attempt.attempt_id,
+            "serving_eligibility": "RESEARCH_ONLY",
+        },
+    )
+    return True
+
+
 def submit_assessment(
     session: Session,
     *,
@@ -837,22 +911,34 @@ def submit_assessment(
     persisted_snapshot = _verify_snapshot_integrity(session, assessment)
     snapshot_sha256 = persisted_snapshot.snapshot_sha256
 
-    # SAFE_SCOPE: durable attempt -> terminal unavailable, no dispatch.
+    # Durable attempt. Under SAFE_SCOPE the attempt is immediately terminated
+    # ``INFERENCE_UNAVAILABLE`` and no artifact is ever touched. When the
+    # operator has configured a local educational worker (D4-R1) the attempt is
+    # handed to that isolated process instead; a refusal anywhere still
+    # terminates the attempt exactly as before and persists NO result.
     attempt = inference_lifecycle.begin_attempt(
         session,
         clock=clock,
         assessment=assessment,
         snapshot_sha256=snapshot_sha256,
     )
-    inference_lifecycle.complete_unavailable(
+    dispatched = _dispatch_educational_if_enabled(
         session,
         clock=clock,
-        attempt_id=attempt.attempt_id,
-        reason_code=constants.REASON_REAL_AI_NOT_AUTHORIZED,
-        worker_id=attempt.worker_id,
-        fence_token=attempt.fence_token,
+        assessment=assessment,
+        attempt=attempt,
         actor_user_id=account.user_id,
     )
+    if not dispatched:
+        inference_lifecycle.complete_unavailable(
+            session,
+            clock=clock,
+            attempt_id=attempt.attempt_id,
+            reason_code=constants.REASON_REAL_AI_NOT_AUTHORIZED,
+            worker_id=attempt.worker_id,
+            fence_token=attempt.fence_token,
+            actor_user_id=account.user_id,
+        )
 
     record(
         session,

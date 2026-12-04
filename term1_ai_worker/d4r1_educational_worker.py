@@ -1,0 +1,293 @@
+"""D4-R1 F03 — the isolated educational worker (real-artifact, loopback IPC).
+
+The FastAPI application must never import numpy/scipy/sklearn/joblib. This worker
+is a SEPARATE process that owns the ML dependencies; the application reaches it
+over the same authenticated loopback protocol the accepted synthetic worker
+already uses (``/internal/ai/v1/infer``, bearer token, no Origin, no
+Transfer-Encoding, explicit Content-Length, single execution claim, one-shot
+shutdown).
+
+Differences from the synthetic worker, all deliberate:
+
+* the request is validated by the SAME application wire validator, then turned
+  into a :class:`DispatchBinding` **by re-reading the persisted application
+  database** — the request body is only a pointer (assessment_id + attempt_id);
+  inputs, units, fence token and snapshot digest all come from persisted rows;
+* execution goes through the admitted real artifact (F01) and the D4-R1
+  executor (F03), with the durable activation gate (F02) as the authorization;
+* the response carries the scientific projection, the execution receipt, the
+  execution provenance and the authenticated identity, all produced by the
+  execution itself;
+* the completion bridge persists the result **in this worker process**, so the
+  live result object never has to cross a process boundary for provenance to
+  hold; the application only ever learns the outcome.
+
+The worker refuses to start unless an admission document authenticates and the
+activation gate is ACTIVE at startup; each request re-checks the gate.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+MAX_BODY = 64 * 1024
+RESPONSE_CAP = 768 * 1024
+DEADLINE_SECONDS = 60
+INFER_PATH = "/internal/ai/v1/educational-infer"
+
+
+class EducationalWorkerRefused(Exception):
+    """Fail-closed startup/request refusal."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _require(condition: Any, code: str) -> None:
+    if not condition:
+        raise EducationalWorkerRefused(code)
+
+
+class EducationalWorker(ThreadingHTTPServer):
+    """One-shot loopback worker owning the ML dependencies."""
+
+    daemon_threads = True
+    allow_reuse_address = False
+    request_queue_size = 4
+
+    def __init__(self, port: int, token: str, context: dict[str, Any]) -> None:
+        _require(isinstance(token, str) and len(token) == 64, "token_invalid")
+        self.token = token
+        self.context = dict(context)
+        self.handled = 0
+        self.execution_lock = threading.Lock()
+        self.single_execution_claimed = False
+        self.execution_entries = 0
+        super().__init__(("127.0.0.1", port), _EducationalHandler)
+
+    # -- the request path --------------------------------------------------- #
+
+    def serve_execution(self, request_pointer: dict[str, Any]) -> dict[str, Any]:
+        """Read persisted state, execute, persist, and return the outcome."""
+        from backend.app.storage.database import Database
+        from backend.app.term1.timeutil import Clock
+        from backend.app.term1.tx import read_transaction, write_transaction
+        from term1_ai_worker.d4r1_dispatch_binding import read_dispatch_binding
+        from term1_ai_worker.d4r1_educational_completion import complete_educational
+        from term1_ai_worker.d4r1_educational_executor import (
+            execute_educational_from_binding,
+        )
+
+        database: Database = self.context["database"]
+        clock: Clock = self.context["clock"]
+        admitted = self.context["admitted"]
+        activation = self.context["activation"]
+
+        # 1. the request is ONLY a pointer; the truth comes from persisted rows
+        with read_transaction(database) as session:
+            binding = read_dispatch_binding(
+                session,
+                assessment_id=request_pointer["assessment_id"],
+                attempt_id=request_pointer["attempt_id"],
+            )
+        _require(
+            request_pointer.get("snapshot_id") == binding.request["snapshot_id"],
+            "request_pointer_mismatch",
+        )
+
+        # 2. genuine execution against the admitted real artifact
+        execution = execute_educational_from_binding(
+            binding=binding, admitted=admitted, activation=activation
+        )
+
+        # 3. atomic persistence through the existing completion
+        with write_transaction(database) as session:
+            outcome = complete_educational(
+                session=session, clock=clock, execution=execution,
+                activation=activation,
+                expected_identity=self.context["expected_identity"],
+            )
+
+        from term1_ai_worker.d4r1_educational_executor import projection_summary
+
+        return {
+            "status": outcome.get("status"),
+            "result_id": outcome.get("result_id"),
+            "assessment_id": outcome.get("assessment_id"),
+            "attempt_id": outcome.get("attempt_id"),
+            "review_state": outcome.get("review_state"),
+            "result_sha256": outcome.get("result_sha256"),
+            "projection": projection_summary(execution),
+            "provenance": execution.provenance.as_dict(),
+            "execution_id": execution.provenance.execution_id,
+        }
+
+
+class _EducationalHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "CardioAssistEducationalIpcWorker"
+
+    def log_message(self, *args: Any) -> None:
+        pass  # no request data, credentials or identity in logs
+
+    def _send_json(self, status: int, code: str) -> None:
+        self._write(200 if status == 200 else status,
+                    json.dumps({"code": code}, separators=(",", ":")).encode())
+
+    def _write(self, status: int, data: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+        self.close_connection = True
+
+    def handle_expect_100(self) -> bool:
+        self._send_json(417, "expectation_failed")
+        return False
+
+    def do_GET(self) -> None:
+        self._send_json(404, "not_found")
+
+    def _read_body(self, length: int) -> bytes:
+        deadline = time.monotonic() + DEADLINE_SECONDS
+        body = bytearray()
+        try:
+            while len(body) < length:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read(1)
+                if not chunk:
+                    raise ValueError("truncated")
+                body.extend(chunk)
+        except (ValueError, TimeoutError, OSError):
+            raise EducationalWorkerRefused("malformed_request") from None
+        return bytes(body)
+
+    def do_POST(self) -> None:
+        if self.path != INFER_PATH:
+            self._send_json(404, "not_found")
+            return
+        auth = self.headers.get_all("Authorization", [])
+        if len(auth) != 1 or not auth[0].isascii() or not hmac.compare_digest(
+            auth[0], "Bearer " + self.server.token
+        ):
+            self._send_json(401, "authentication_required")
+            return
+        if (
+            self.headers.get_all("Origin", [])
+            or self.headers.get_all("Transfer-Encoding", [])
+            or self.headers.get_all("Content-Type", []) != ["application/json"]
+        ):
+            self._send_json(400, "malformed_request")
+            return
+        lengths = self.headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isdigit() or len(lengths[0]) > 5:
+            self._send_json(400, "malformed_request")
+            return
+        length = int(lengths[0])
+        if length > MAX_BODY:
+            self._send_json(413, "payload_too_large")
+            return
+        try:
+            body = self._read_body(length)
+        except EducationalWorkerRefused:
+            self._send_json(400, "malformed_request")
+            return
+        try:
+            pointer = json.loads(body.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            self._send_json(400, "malformed_request")
+            return
+        if type(pointer) is not dict or set(pointer) != {
+            "assessment_id", "attempt_id", "snapshot_id"
+        }:
+            self._send_json(400, "malformed_request")
+            return
+
+        with self.server.execution_lock:
+            if self.server.single_execution_claimed:
+                self._send_json(409, "single_execution_claimed")
+                return
+            self.server.single_execution_claimed = True
+            self.server.execution_entries += 1
+
+        try:
+            outcome = self.server.serve_execution(pointer)
+        except EducationalWorkerRefused as error:
+            self._send_json(503, getattr(error, "code", "refused"))
+        except Exception:  # noqa: BLE001 - never leak internals across the IPC
+            self._send_json(503, "educational_execution_failed")
+        else:
+            data = json.dumps(outcome, sort_keys=True, separators=(",", ":")).encode()
+            if len(data) > RESPONSE_CAP:
+                self._send_json(500, "response_too_large")
+            else:
+                self._write(200, data)
+        finally:
+            threading.Timer(0.25, self.server.shutdown).start()
+
+
+def admitted_context(
+    *, database: Any, clock: Any, admission_path: Path, signing_key: bytes,
+    bundle_dir: Path, trusted_local_root: Path, deployment_id: str,
+    expected_identity: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the worker context: admission -> activation gate -> admission of the artifact.
+
+    Order matters: the authorization document and the durable activation gate are
+    both satisfied BEFORE the artifact is opened, so an unauthorized worker never
+    touches bundle bytes.
+    """
+    from term1_ai_worker.d4r1_educational_activation import ActivationGate
+    from term1_ai_worker.d4r1_educational_admission import (
+        ADMISSION_CONFIRMATION,
+        admit_educational_artifact,
+        load_admission,
+    )
+
+    admission = load_admission(
+        admission_path, signing_key=signing_key,
+        operator_confirmation=ADMISSION_CONFIRMATION,
+    )
+    gate = ActivationGate(database=database, deployment_id=deployment_id)
+    gate.assert_active()
+    admitted = admit_educational_artifact(
+        bundle_dir=bundle_dir, trusted_local_root=trusted_local_root,
+        signing_key=signing_key, admission=admission, activation=gate,
+    )
+    return {
+        "database": database,
+        "clock": clock,
+        "admitted": admitted,
+        "activation": gate,
+        "expected_identity": expected_identity,
+    }
+
+
+def request_sha256(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+__all__ = [
+    "INFER_PATH",
+    "EducationalWorker",
+    "EducationalWorkerRefused",
+    "admitted_context",
+    "request_sha256",
+]
