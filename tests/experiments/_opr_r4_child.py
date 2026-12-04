@@ -199,9 +199,6 @@ def main(argv: list[str]) -> int:
                                           or type(error).__name__)})
     else:                                               # pragma: no cover - closed
         outcome.update({"status": "REFUSED", "detail": f"unknown_role:{role}"})
-    if request.get("traceback"):
-        import traceback as _tb
-        outcome["traceback"] = _tb.format_exc()
     sys.stderr.write(json.dumps({"child_pid": os.getpid(), "role": role}) + "\n")
     sys.stdout.write(json.dumps(outcome, sort_keys=True, default=str) + "\n")
     return 0 if outcome.get("status") == "OK" else 1
