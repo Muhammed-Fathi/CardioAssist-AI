@@ -311,14 +311,15 @@ def test_r2_f04_review_producer_consumer_round_trip(workspace, monkeypatch):
     # domain exists only for the obligations the ratified artifact blocks, and it refuses
     # to be built over the ratified identity at all (F02's guard, asserted separately).
     boundary = operational(workspace)
-    session, record, record_file, prepared = _review_ready_with(
+    session, record, request_file, verification_file, prepared = _review_ready_with(
         workspace, boundary=boundary)
     review_file = workspace.tmp / "review.json"
     report = interface.phase_review(
         session=session, anchor_path=workspace.anchor_path,
-        record_file=record_file, reviewer_key_file=workspace.reviewer_file,
+        request_file=request_file, verification_file=verification_file,
+        reviewer_key_file=workspace.reviewer_file,
         reviewer_id=REVIEWER, reviewed_at_utc="2026-12-02T00:00:00Z",
-        output=review_file, root=workspace.root, boundary=boundary)
+        output=review_file, root=workspace.root, source_root=REPO)
     assert report["signature_verified"] is True
     review = json.loads(review_file.read_text())
     assert set(review) == set(evidence.REVIEW_FIELDS)
@@ -377,7 +378,11 @@ def _review_ready_with(workspace, *, boundary):
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
     session = _authorize_and_execute(workspace, record=record, result_path=path)
-    record_file = workspace.tmp / "record.json"
+    request_file = workspace.tmp / "review_request.json"
+    verification_file = workspace.tmp / "review_verification.json"
     prepared = interface.phase_review_prepare(
-        session=session, anchor_path=workspace.anchor_path, output=record_file)
-    return session, record, record_file, prepared
+        root=workspace.root, session=session, anchor_path=workspace.anchor_path,
+        producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
+        output=request_file, verification_output=verification_file,
+        source_root=REPO)
+    return session, record, request_file, verification_file, prepared
