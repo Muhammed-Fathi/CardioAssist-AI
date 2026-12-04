@@ -112,7 +112,6 @@ def main(argv: list[str]) -> int:
         assert "producer_key" not in request, "reviewer was handed a producer key path"
         try:
             report = interface.phase_review(
-                session=None,
                 anchor_path=__import__("pathlib").Path(request["anchor"]),
                 root=__import__("pathlib").Path(request["root"]),
                 package_file=__import__("pathlib").Path(request["package"]),
@@ -164,7 +163,7 @@ def main(argv: list[str]) -> int:
                 producer_key_file=__import__("pathlib").Path(request["producer_key"]),
                 state_dir=__import__("pathlib").Path(request["state_dir"]),
                 output=__import__("pathlib").Path(request["package"]),
-                verification_output=__import__("pathlib").Path(
+                expectation_output=__import__("pathlib").Path(
                     request["expectation"]),
                 source_root=__import__("pathlib").Path(request["source_root"]))
             outcome.update({"status": "OK", "report": report})
