@@ -8,8 +8,8 @@ anything else:
 
 | value | source |
 |---|---|
-| `EXPECTED_HEAD` | the 40-hex HEAD published with this checkpoint (§2 of the packet) |
-| `EXPECTED_TREE` | the 40-hex tree published with this checkpoint (§2 of the packet) |
+| `EXPECTED_HEAD` | `9109261e85cc320e8d374c0d27aa6f547d66a4e5` |
+| `EXPECTED_TREE` | `8f29d1e14226df6dfb793efcbdf8ebc6b80959f3` |
 
 R3 pinned an **earlier executable commit** and the executable content moved under it. This
 document is pinned to the tree that contains `operational_interface.py` as this checkpoint
@@ -42,8 +42,8 @@ being complete**, and this document does not call it complete.
 
 ```powershell
 # ---- 0. the one candidate. Stop if either value differs. ------------------
-$EXPECTED_HEAD = "<40-hex HEAD published with this checkpoint>"
-$EXPECTED_TREE = "<40-hex tree published with this checkpoint>"
+$EXPECTED_HEAD = "9109261e85cc320e8d374c0d27aa6f547d66a4e5"
+$EXPECTED_TREE = "8f29d1e14226df6dfb793efcbdf8ebc6b80959f3"
 
 cd "<the isolated checkout>"
 git rev-parse HEAD                 # must equal $EXPECTED_HEAD

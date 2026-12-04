@@ -47,14 +47,14 @@ is described in §3, and it does **not** hand the reviewer the producer secret.
 ## 1. Identity
 
 ```text
-HEAD    <published with this document>
-TREE    <published with this document>
-PARENT  <published with this document>
+HEAD    9109261e85cc320e8d374c0d27aa6f547d66a4e5
+TREE    8f29d1e14226df6dfb793efcbdf8ebc6b80959f3
+PARENT  aed678e72cf3afb1b16fc987c7b2c27711419ce2
 BASE    d92471e0c420c9f7128832f9f79c649c50c9c4db   (R3 HEAD, authorized start)
 ```
 
-The exact values are in §2 of the return message; the tree is the one every §4/§6
-measurement was taken on. The owner procedure (§9 of the instruction) pins **this** HEAD and
+This is the tree every §4/§6 measurement was taken on. The HEAD differs from the tree's
+own commit only by this document's identity block — the artifact commit is its parent. The owner procedure (§9 of the instruction) pins **this** HEAD and
 tree, not R3's `6005448`, whose executable content had already moved.
 
 ---
