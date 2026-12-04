@@ -1267,7 +1267,11 @@ def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(worksp
             reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
             output=workspace.tmp / "review.json", root=workspace.root)
-    assert excinfo.value.detail == "record_not_the_prepared_one"
+    # R4/F03: the refusal is EARLIER and better than R3's. The independent reference
+    # names the digest this record had; an edited record does not hash to it, so it is
+    # refused before any signing, by name.
+    assert excinfo.value.detail in ("record_not_the_referenced_one",
+                                    "record_digest_disagreement")
 
 
 def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
@@ -1300,8 +1304,11 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
             output=workspace.tmp / "review.json", root=workspace.root,
             source_root=REPO)
+    # R4/F03: the custodian refuses the technical-only handoff, so the reviewer never
+    # receives a package at all. Either refusal is the correct, non-genuine outcome.
     assert excinfo.value.code in (runner.NOT_ISSUED_TECHNICAL_ONLY,
-                                  interface.REFUSAL_PREREQUISITE)
+                                  interface.REFUSAL_PREREQUISITE,
+                                  interface.REFUSAL_REVIEW)
 
 
 # --------------------------------------------------------------------------- #
