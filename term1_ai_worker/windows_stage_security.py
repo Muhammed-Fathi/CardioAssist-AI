@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+import sys
 import time
 from typing import Any, Final, Mapping, Sequence
 
@@ -1178,6 +1179,22 @@ def _win32() -> dict[str, Any]:
         ctypes.POINTER(PROCESS_INFORMATION),
     ]
     advapi32.CreateProcessWithLogonW.restype = wintypes.BOOL
+    # V13-R4/F01: the N3 control's CREATE_SUSPENDED child. Without these declarations
+    # ctypes would guess every argument and the return type, which is how a real defect
+    # hides behind a plausible-looking call.
+    kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR,          # lpApplicationName
+        wintypes.LPWSTR,           # lpCommandLine (mutable buffer)
+        ctypes.c_void_p,           # lpProcessAttributes
+        ctypes.c_void_p,           # lpThreadAttributes
+        wintypes.BOOL,             # bInheritHandles
+        wintypes.DWORD,            # dwCreationFlags
+        ctypes.c_void_p,           # lpEnvironment
+        wintypes.LPCWSTR,          # lpCurrentDirectory
+        ctypes.POINTER(STARTUPINFOW),
+        ctypes.POINTER(PROCESS_INFORMATION),
+    ]
+    kernel32.CreateProcessW.restype = wintypes.BOOL
 
     _STAGE_WIN32_CACHE = {
         "wintypes": wintypes,
@@ -2524,24 +2541,49 @@ def spawn_suspended_in_job(job_handle: Any, *,
     running when the job handle closes, or the control has nothing to observe. Suspended
     creation plus assignment before resume is the same protocol the accepted launcher
     uses, so the child never executes an instruction outside the job.
+
+    V13-R4/F01: two defects lived on this path, and both are corrected here.
+
+    * ``executable or sys.executable`` raised ``NameError`` on the default path -- the
+      module never imported ``sys``. That default is the one N3 actually uses, so the
+      owner's native campaign died here instead of producing direct termination
+      evidence. ``sys`` is imported at module scope now, and
+      :func:`_isolated_worker_argv` states the interpreter invocation once, as a value
+      that can be asserted rather than a string built inline at the call site.
+    * every handle had an implicit owner. The process and thread handles belong to the
+      returned mapping and the caller closes them (:func:`terminate_child_if_alive`);
+      on the ASSIGN and RESUME failure paths this function closes both itself before
+      raising, so a failure cannot leave one of them open.
     """
     api = _win32()
     kernel32 = api["kernel32"]
-    exe = Path(executable or sys.executable)
-    child_code = "import time; time.sleep(600)"
-    cmd_str = " ".join(_quote_win32_arg(x) for x in
-                       [str(exe), "-I", "-c", child_code])
+    exe = Path(executable) if executable is not None else Path(sys.executable)
+    application_name, command_line, argv = _isolated_worker_argv(exe)
     si = api["STARTUPINFOW"]()
     si.cb = ctypes.sizeof(api["STARTUPINFOW"])
     pi = api["PROCESS_INFORMATION"]()
-    cmd_buf = ctypes.create_unicode_buffer(cmd_str)
+    # CreateProcessW may MODIFY the command line, so it must be a private mutable buffer
+    # (the binding declares lpCommandLine as LPWSTR for exactly this reason)
+    cmd_buf = ctypes.create_unicode_buffer(command_line)
     if not kernel32.CreateProcessW(
-            ctypes.c_wchar_p(str(exe)), cmd_buf, None, None, False,
+            application_name, cmd_buf, None, None, False,
             CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             None, None, ctypes.byref(si), ctypes.byref(pi)):
         err = _last_winerror()
         raise ProtectedStagingError(
             "n3_child_create_failed", f"CreateProcessW failed (winerr={err}).",
+            winerrors=(err,))
+    process = {"process": pi.hProcess, "thread": pi.hThread,
+               "pid": int(pi.dwProcessId), "argv": list(argv),
+               "executable": str(exe)}
+    if not pi.hProcess or not pi.hThread or process["pid"] <= 0:
+        # a "successful" call that produced no usable handle pair is not a child
+        err = _last_winerror()
+        close_win32_handle(pi.hThread)
+        close_win32_handle(pi.hProcess)
+        raise ProtectedStagingError(
+            "n3_child_create_failed",
+            f"CreateProcessW returned no usable handles (winerr={err}).",
             winerrors=(err,))
     try:
         if not kernel32.AssignProcessToJobObject(job_handle, pi.hProcess):
@@ -2550,18 +2592,40 @@ def spawn_suspended_in_job(job_handle: Any, *,
             raise ProtectedStagingError(
                 "n3_child_job_assign_failed",
                 f"AssignProcessToJobObject failed (winerr={err}).", winerrors=(err,))
-        if int(kernel32.ResumeThread(pi.hThread)) == RESUME_THREAD_FAILED_DWORD:
+        # the previous suspend count must be exactly 1: the child was created suspended
+        # and nothing else resumed it, so a different count means the protocol is not the
+        # one this function claims to have run
+        previous_count = int(kernel32.ResumeThread(pi.hThread))
+        if previous_count == RESUME_THREAD_FAILED_DWORD:
             err = _last_winerror()
             kernel32.TerminateProcess(pi.hProcess, 126)
             raise ProtectedStagingError(
                 "n3_child_resume_failed", f"ResumeThread failed (winerr={err}).",
                 winerrors=(err,))
+        if previous_count != 1:
+            kernel32.TerminateProcess(pi.hProcess, 126)
+            raise ProtectedStagingError(
+                "n3_child_resume_unexpected_suspend_count",
+                f"ResumeThread returned {previous_count}, expected 1.")
     except BaseException:
         close_win32_handle(pi.hThread)
         close_win32_handle(pi.hProcess)
         raise
-    return {"process": pi.hProcess, "thread": pi.hThread,
-            "pid": int(pi.dwProcessId)}
+    return process
+
+
+def _isolated_worker_argv(executable: Path) -> tuple[str, str, tuple[str, ...]]:
+    """The child's invocation: ``<python> -I -c "<sleep loop>"``, isolated.
+
+    Returned as ``(application_name, command_line, argv)`` so the exact interpreter
+    invocation is a testable value. ``-I`` (isolated) is the accepted convention for a
+    child that must not inherit ``PYTHON*`` environment or user site-packages; ``-c``
+    keeps the child argument-free, which is what makes the quoting below sufficient.
+    """
+    child_code = "import time; time.sleep(600)"
+    argv = (str(executable), "-I", "-c", child_code)
+    command_line = " ".join(_quote_win32_arg(item) for item in argv)
+    return str(executable), command_line, argv
 
 
 def job_child_is_active(process: Mapping[str, Any]) -> bool:

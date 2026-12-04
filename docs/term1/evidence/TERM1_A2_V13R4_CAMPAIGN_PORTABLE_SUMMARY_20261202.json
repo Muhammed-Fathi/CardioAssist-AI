@@ -1,0 +1,62 @@
+{
+  "artifact": "TERM1_A2_V13R4_CAMPAIGN_PORTABLE_20261202.json",
+  "artifact_bytes": 13989,
+  "artifact_sha256": "3874B5488D2469428AF6717F1AC6CF4A093EC2DF83F4F36567F3F4AAEA3D6058",
+  "completion": {
+    "authorization_id": "3f1c9d20-7b4e-4c8a-9d51-0e2a6b7c8d91",
+    "campaign_accepted": false,
+    "committed": true,
+    "decision": "COMMITTED",
+    "evidence_validated": true,
+    "executed": true,
+    "executor_ran": true,
+    "high_water_seq": 1,
+    "now_utc": "2026-12-02T12:00:00Z",
+    "phase": "execution_declaration_built",
+    "phase_index": 14,
+    "reason": ""
+  },
+  "counts": {
+    "controls": 15,
+    "failed": 0,
+    "not_claimed": 1,
+    "passed": 14
+  },
+  "exit_code": 0,
+  "fully_passed": false,
+  "generated_by": "python -m term1_ai_worker.empirical_campaign --mode portable",
+  "governance": {
+    "A3": "NOT_AUTHORIZED",
+    "B": "NOT_AUTHORIZED",
+    "GENUINE_AUTHORITY_PROVISIONING": "NOT_AUTHORIZED",
+    "GENUINE_EVIDENCE_ISSUANCE": "NOT_AUTHORIZED",
+    "HISTORICAL_ADMISSION": "CLOSED",
+    "MERGE": "HOLD",
+    "REAL_A2": "NOT_RUN",
+    "clinical_use_authorized": false,
+    "serving_eligibility": "RESEARCH_ONLY"
+  },
+  "n3": {
+    "classification": "REQUIRES_NATIVE_WINDOWS",
+    "control": "N3",
+    "detail": {
+      "why": "not observable in this execution: execution_mode_not_native,simulated_values_present"
+    },
+    "meaning": "direct Job-Object kill-on-close",
+    "observed": "not_claimed",
+    "passed": false
+  },
+  "no_required_control_failed": true,
+  "not_claimed_controls": [
+    "N3"
+  ],
+  "note": "Linux contract evidence, portable mode only. N3 is NOT CLAIMED here by design: this host cannot execute a Job Object. Not native Windows evidence.",
+  "packet": "V13-R4",
+  "terminal_state": {
+    "atomicity": "NOT_CLAIMED",
+    "consistent": true,
+    "consumed": true,
+    "ledger_decision": "COMMITTED",
+    "still_reserved": false
+  }
+}

@@ -289,10 +289,50 @@ FAILURE_CONTEXT: dict[str, str] = {"phase": "not_started"}
 LAST_COMPLETION: dict = {}
 
 
+#: V13-R4/F03 — the CONTROL the campaign is inside, and the last one it completed. A
+#: failure that happens outside a control (the execution leg, the prerequisite probe)
+#: leaves ``current_control`` empty rather than guessing an owner for it.
+CONTROL_CONTEXT: dict[str, dict] = {"current": {}, "last_completed": {}}
+
+
 def _phase(name: str) -> None:
     """Record how far the campaign got. Bounded: only the names below are accepted."""
     if name in FAILURE_PHASES:
         FAILURE_CONTEXT["phase"] = name
+
+
+def _begin_control(key: str, description: str) -> None:
+    CONTROL_CONTEXT["current"] = {"key": key, "description": description}
+
+
+def _end_control(control: "Control") -> None:
+    CONTROL_CONTEXT["current"] = {}
+    CONTROL_CONTEXT["last_completed"] = {
+        "key": control.key,
+        "classification": control.classification,
+        "passed": bool(control.passed),
+        "detail": str(control.detail)[:120],
+    }
+
+
+def _tracked(key: str, call: Callable[[], Any], *, description: str) -> "Control":
+    """Run one control with the campaign's control context pointing at it.
+
+    F03: an unexpected exception inside a control escapes ``_observed_pass`` /
+    ``_expect_refusal`` (they catch ``Exception``, and a bug that raises inside the
+    reporting path itself must not be swallowed), so the failure report needs to know
+    which control was running. It is recorded HERE, once, instead of at fourteen call
+    sites.
+    """
+    _begin_control(key, description)
+    try:
+        control = call()
+    except BaseException:
+        # the context STAYS pointing at the control that failed: a report written from
+        # the raising frame must still name it (F03)
+        raise
+    _end_control(control)
+    return control
 
 
 def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
@@ -310,6 +350,8 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
     # report a decision that belonged to an earlier campaign in the same process
     FAILURE_CONTEXT["phase"] = "prerequisite_check"
     LAST_COMPLETION.clear()
+    CONTROL_CONTEXT["current"] = {}
+    CONTROL_CONTEXT["last_completed"] = {}
 
     from term1_ai_worker import a2_seam_native_runner as native
     from term1_ai_worker import empirical_connected as connected
@@ -389,63 +431,109 @@ def run_campaign(*, root: Path | None = None, mode: str = MODE_PORTABLE,
     ticket = executed["ticket"]
     completion = dict(executed["completion"])
 
-    controls.append(_observed_pass("N0", lambda: _control_execution_is_real(
-        executed=executed, mode=mode, host_native=host_native, consumed=consumed)))
+    controls.append(_tracked(
+        "N0",
+        lambda: _observed_pass("N0", lambda: _control_execution_is_real(
+            executed=executed, mode=mode, host_native=host_native, consumed=consumed)),
+        description="the execution leg really ran in this mode"))
 
     # ---- N1: an INDEPENDENT fabricated session, tampered, then executed ------- #
     # R03: the positive run's stage has already been cleaned and its artifact must never
     # be deserialized again. N1 therefore builds a FRESH fabricated authority, reserves
     # its own authorization, runs its own protected session with a tampered manifest and
     # records the production worker's refusal.
-    controls.append(_observed_pass("N1", lambda: _n1_tamper_manifest_fresh_session(
-        base=base, mode=mode, context=context)))
+    controls.append(_tracked(
+        "N1",
+        lambda: _observed_pass("N1", lambda: _n1_tamper_manifest_fresh_session(
+            base=base, mode=mode, context=context)),
+        description="a tampered manifest is refused by a fresh protected session"))
 
     # ---- N2: a substituted sibling digest cannot enter the envelope --------------
-    controls.append(_expect_refusal("N2", lambda: _n2_sibling_substitution(
-        ticket=ticket, issuance=issuance)))
+    controls.append(_tracked(
+        "N2",
+        lambda: _expect_refusal("N2", lambda: _n2_sibling_substitution(
+            ticket=ticket, issuance=issuance)),
+        description="a substituted sibling digest cannot enter the envelope"))
 
     # ---- N3: the DIRECT kernel-backed control, on THIS execution ---------------
-    controls.append(_n3_kill_on_close(executed=executed, consumed=consumed))
+    controls.append(_tracked(
+        "N3",
+        lambda: _n3_kill_on_close(executed=executed, consumed=consumed),
+        description="kill-on-close is observed directly, on a live child"))
 
     # ---- N4: quarantine must refuse ---------------------------------------------
-    controls.append(_expect_refusal("N4", lambda: _n4_quarantine(route=route)))
+    controls.append(_tracked(
+        "N4",
+        lambda: _expect_refusal("N4", lambda: _n4_quarantine(route=route)),
+        description="quarantine refuses a malformed artifact"))
 
     # ---- N5: a second deserialization is refused --------------------------------
-    controls.append(_expect_refusal("N5", lambda: _n5_second_deserialization(
-        executed=executed, ticket=ticket, route=route, issuance=issuance)))
+    controls.append(_tracked(
+        "N5",
+        lambda: _expect_refusal("N5", lambda: _n5_second_deserialization(
+            executed=executed, ticket=ticket, route=route, issuance=issuance)),
+        description="a second deserialization is refused"))
 
     # ---- N6: an unexpected warning is refused -----------------------------------
-    controls.append(_expect_refusal("N6", _n6_unexpected_warning))
+    controls.append(_tracked(
+        "N6",
+        lambda: _expect_refusal("N6", _n6_unexpected_warning),
+        description="an unexpected warning is refused"))
 
     # ---- N7: the authorization cannot be replayed --------------------------------
-    controls.append(_expect_refusal("N7", lambda: _n7_replay(
-        state=state, ticket=ticket)))
+    controls.append(_tracked(
+        "N7",
+        lambda: _expect_refusal("N7", lambda: _n7_replay(
+            state=state, ticket=ticket)),
+        description="the authorization cannot be replayed"))
 
     # ---- N8: revocation before issuance stops the ISSUANCE entry ----------------
-    controls.append(_expect_refusal("N8", lambda: _n8_revocation_at_issuance(
-        executed=executed, route=route, base=base)))
+    controls.append(_tracked(
+        "N8",
+        lambda: _expect_refusal("N8", lambda: _n8_revocation_at_issuance(
+            executed=executed, route=route, base=base)),
+        description="a revoked authorization cannot reach issuance"))
 
     # ---- N9: the high-water mark cannot go backwards -----------------------------
-    controls.append(_expect_refusal("N9", lambda: _n9_high_water(state_dir=base / "state_n9")))
+    controls.append(_tracked(
+        "N9",
+        lambda: _expect_refusal(
+            "N9", lambda: _n9_high_water(state_dir=base / "state_n9")),
+        description="a regressed high-water mark is refused"))
 
     # ---- N10: fabricated evidence cannot be used as genuine ----------------------
-    controls.append(_expect_refusal("N10", lambda: _n10_relabelled_envelope(
-        executed=executed, route=route, issuance=issuance)))
+    controls.append(_tracked(
+        "N10",
+        lambda: _expect_refusal("N10", lambda: _n10_relabelled_envelope(
+            executed=executed, route=route, issuance=issuance)),
+        description="fabricated evidence is refused for genuine use"))
 
     # ---- N11: off-pin runtime cannot become evidence -----------------------------
-    controls.append(_n11_off_pin(route=route, executed=executed))
+    controls.append(_tracked(
+        "N11",
+        lambda: _n11_off_pin(route=route, executed=executed),
+        description="an off-pin runtime cannot be qualified as pinned"))
 
     # ---- N12: simulated custody cannot be presented as native -------------------
-    controls.append(_expect_refusal("N12", lambda: _n12_simulated_custody(
-        executed=executed, evidence=evidence_ref(), runner=runner)))
+    controls.append(_tracked(
+        "N12",
+        lambda: _expect_refusal("N12", lambda: _n12_simulated_custody(
+            executed=executed, evidence=evidence_ref(), runner=runner)),
+        description="simulated custody cannot be presented as native"))
 
     # ---- N13: a surviving process blocks issuance -------------------------------
-    controls.append(_expect_refusal("N13", lambda: _n13_cleanup(
-        executed=executed, issuance=issuance)))
+    controls.append(_tracked(
+        "N13",
+        lambda: _expect_refusal("N13", lambda: _n13_cleanup(
+            executed=executed, issuance=issuance)),
+        description="a surviving process blocks issuance"))
 
     # ---- N14: a structural claim is not a measurement ---------------------------
-    controls.append(_expect_refusal("N14", lambda: _n14_structural_claim(
-        executed=executed, evidence=evidence_ref())))
+    controls.append(_tracked(
+        "N14",
+        lambda: _expect_refusal("N14", lambda: _n14_structural_claim(
+            executed=executed, evidence=evidence_ref())),
+        description="a structural claim is not a measurement"))
 
     # ---- operational-only controls: named, never claimed -----------------------
     operational = [
@@ -1374,26 +1462,114 @@ FORBIDDEN_REPORT_FIELDS = ("password", "passwd", "private_key", "issuance_key",
                            "api_key", "token", "credential")
 
 
+#: V13-R4/F03 — the stable diagnostic codes a refusal report may carry. Closed on
+#: purpose: ``NAME_ERROR`` has a stable meaning, and a reader never has to parse prose.
+DIAGNOSTIC_CODES = {
+    "NameError": "refusal_name_error",
+    "ModuleNotFoundError": "refusal_missing_module",
+    "ImportError": "refusal_import_error",
+    "AttributeError": "refusal_attribute_error",
+    "TypeError": "refusal_type_error",
+    "KeyError": "refusal_key_error",
+    "IndexError": "refusal_index_error",
+    "ValueError": "refusal_value_error",
+    "OSError": "refusal_os_error",
+    "PermissionError": "refusal_permission_error",
+    "FileNotFoundError": "refusal_file_not_found",
+    "MemoryError": "refusal_memory_error",
+    "RecursionError": "refusal_recursion_error",
+}
+REFUSAL_UNEXPECTED_EXCEPTION = "refusal_unexpected_exception"
+REFUSAL_NO_SOURCE_LOCATION = "refusal_source_location_unavailable"
+
+#: The repository's own source root, so a reported frame is a RELATIVE module path and
+#: never an absolute one from the owner's disk.
+_REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _relative_source_module(filename: str) -> str:
+    """``term1_ai_worker/x.py`` for a frame inside the repository, else ``<external>``.
+
+    F03: an absolute path can disclose the owner's directory layout, a drive letter, a
+    user name or a campaign root. Only a repository-relative module path is published,
+    and anything outside the repository is reduced to a constant.
+    """
+    if not filename or (filename.startswith("<") and filename.endswith(">")):
+        # "<string>", "<stdin>", "<frozen ...>": not a file, so not a location
+        return "<unknown>"
+    try:
+        resolved = Path(filename).resolve()
+    except (OSError, ValueError):                       # pragma: no cover - exotic paths
+        return "<unknown>"
+    try:
+        relative = resolved.relative_to(_REPOSITORY_ROOT)
+    except ValueError:
+        return "<external>"
+    return relative.as_posix()
+
+
+def _innermost_repository_frame(error: BaseException) -> dict:
+    """The innermost traceback frame that belongs to THIS repository.
+
+    Traced from the exception's own traceback, innermost first, keeping only frames whose
+    file is inside the repository. Nothing else from the frame is read: no locals, no
+    globals, no source line -- only the file's repository-relative path and the line
+    number, which is enough to find the defect and says nothing about the values.
+    """
+    traceback = error.__traceback__
+    last: dict = {}
+    while traceback is not None:
+        code = traceback.tb_frame.f_code
+        module = _relative_source_module(code.co_filename)
+        if module not in ("<unknown>", "<external>"):
+            last = {"module": module, "line": int(traceback.tb_lineno),
+                    "function": str(code.co_name)[:80]}
+        traceback = traceback.tb_next
+    return last
+
+
 def _sanitized_detail(error: BaseException) -> str:
     """A bounded, path-free, secret-free description of what went wrong.
 
-    Only the exception TYPE and its refusal code/detail are reported, and the code and
-    detail are reduced to an allowlisted shape (``[A-Za-z0-9_:,.=-]``, 120 chars). A
-    traceback is never published and never written into the report: it can contain
-    absolute paths and, in some paths, the values that caused the failure.
+    Only the exception TYPE, its refusal code/detail, a STABLE diagnostic code, the
+    identifier a ``NameError`` names, and the innermost repository-relative frame are
+    reported. A traceback is never published and never written into the report: it can
+    contain absolute paths and, in some paths, the values that caused the failure.
+    ``str(error)`` is deliberately NOT published -- a message can quote the value that
+    caused the failure, and a refusal report must be safe to send.
     """
     import re as _re
 
     code = str(getattr(error, "code", "") or "")
     detail = str(getattr(error, "detail", "") or "")
     scrub = lambda text: _re.sub(r"[^A-Za-z0-9_:,.=\[\]/-]", "?", text)[:120]
-    # the missing MODULE is named (it is a public module name, never a value) so an
-    # operator can act on the refusal instead of guessing
-    if isinstance(error, ModuleNotFoundError):
-        detail = f"missing_module:{getattr(error, 'name', '')}"
-    return json.dumps({"exception": type(error).__name__,
-                       "code": scrub(code),
-                       "detail": scrub(detail)}, sort_keys=True)
+    name = type(error).__name__
+    # the missing MODULE / NAME is published: both are public identifiers, and they are
+    # precisely what the operator needs. The VALUE a NameError would have resolved to is
+    # unknowable from the error, so nothing about it can leak.
+    if isinstance(error, NameError):
+        missing_name = str(getattr(error, "name", "") or "")[:80]
+        detail = f"undefined_name:{missing_name}" if missing_name else "undefined_name"
+    elif isinstance(error, ModuleNotFoundError):
+        detail = f"missing_module:{str(getattr(error, 'name', '') or '')[:80]}"
+    frame = _innermost_repository_frame(error)
+    diagnostic = DIAGNOSTIC_CODES.get(name, REFUSAL_UNEXPECTED_EXCEPTION)
+    return json.dumps({
+        "exception": name,
+        "diagnostic": diagnostic,
+        "code": scrub(code),
+        "detail": scrub(detail),
+        "location": {
+            "module": frame.get("module") or "<uncharacterised>",
+            "line": frame.get("line"),
+            "function": frame.get("function", ""),
+        },
+        # the frame is named only when it could be; a missing location is reported as a
+        # stable code, never as an empty field the operator has to interpret
+        "location_code": (REFUSAL_NO_SOURCE_LOCATION if not frame
+                          else "refusal_source_location_identified"),
+        "traceback_published": False,
+    }, sort_keys=True)
 
 
 def _failure_report(*, error: BaseException, mode: str,
@@ -1455,6 +1631,7 @@ def _failure_report(*, error: BaseException, mode: str,
             "high_water_seq": carried.get("high_water_seq"),
             "source": "completion_site_in_process",
         }
+    diagnostics = json.loads(_sanitized_detail(error))
     report = {
         "campaign": CAMPAIGN_ID,
         "schema_version": CAMPAIGN_SCHEMA,
@@ -1462,12 +1639,35 @@ def _failure_report(*, error: BaseException, mode: str,
         "claim": "NOT_A_CLAIM",
         "mode": str(mode),
         "failure_phase": phase,
-        "refusal": json.loads(_sanitized_detail(error)),
+        "refusal": diagnostics,
+        # F03: the identifier a NameError named, at the top level as well as inside the
+        # refusal, because that is the one field an operator greps for
+        "missing_identifier": (
+            diagnostics["detail"].split("undefined_name:", 1)[1]
+            if diagnostics["detail"].startswith("undefined_name:") else ""),
+        # F03: WHERE the campaign was, in its own vocabulary
+        "current_control": dict(CONTROL_CONTEXT.get("current") or {}),
+        "last_completed_control": dict(CONTROL_CONTEXT.get("last_completed") or {}),
         "worker_execution_observed": bool(
             disposition.get("executor_ran") is True),
         "mandatory_evidence_validated": bool(
             disposition.get("evidence_validated") is True),
         "terminal_authorization_disposition": disposition,
+        # V13-R4/F04: the FOUR claims, kept apart. The owner's V13-R3 run had a
+        # successful execution leg and a refused campaign; that combination is legal and
+        # must be readable as such, not flattened into "the run failed".
+        "claims": {
+            "worker_execution": bool(disposition.get("executor_ran") is True),
+            "mandatory_execution_leg_evidence": bool(
+                disposition.get("evidence_validated") is True),
+            "terminal_authorization_disposition": str(
+                disposition.get("state") or "UNKNOWN"),
+            "overall_campaign_acceptance": False,
+        },
+        "leg_outcome": ("EXECUTION_LEG_COMPLETED"
+                        if disposition.get("evidence_validated") is True
+                        else "EXECUTION_LEG_NOT_COMPLETED"),
+        "campaign_outcome": "CAMPAIGN_REFUSED",
         # a refusal report is a diagnostic artifact, not evidence, and it says so
         "evidence_decisive": False,
         "evidence_preserved": "NOTHING_WAS_ISSUED",
