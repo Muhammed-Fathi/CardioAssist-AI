@@ -1089,8 +1089,10 @@ def review_evidence_digest(document: Mapping[str, Any]) -> str:
     from term1_ai_worker import a2_seam_evidence as evidence
 
     view = {name: document.get(name) for name in REVIEW_EVIDENCE_FIELDS}
-    return hashlib.sha256(
-        evidence.ea.canonical_json(view).encode("utf-8")).hexdigest()
+    canonical = evidence.ea.canonical_json(view)
+    if isinstance(canonical, str):
+        canonical = canonical.encode("utf-8")
+    return hashlib.sha256(bytes(canonical)).hexdigest()
 
 
 def reopen_public_authority(*, root: Path, anchor: Mapping[str, Any]) -> dict:
