@@ -1111,24 +1111,46 @@ def _review_ready(workspace):
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
     session = _authorize_and_execute(workspace, record=record, result_path=path)
-    request_file = workspace.tmp / "review_request.json"
-    verification_file = workspace.tmp / "review_verification.json"
+    package_file = workspace.tmp / "review_package.json"
+    expectation_file = workspace.tmp / "review_expectation.json"
     prepared = interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=request_file, verification_output=verification_file,
+        output=package_file, expectation_output=expectation_file,
         source_root=REPO)
-    _REVIEW_VERIFICATIONS[workspace.tmp] = verification_file
-    return session, record, request_file, prepared
+    _REVIEW_EXPECTATIONS[workspace.tmp] = expectation_file
+    # R4/F03: the INDEPENDENT reference the reviewer checks the package against. It is
+    # written here by the authorized transfer route, beside the authority it describes.
+    _establish_review_reference(workspace, record_digest=prepared["record_digest"],
+                                authorization_id=AUTHORIZATION_ID)
+    return session, record, package_file, prepared
 
 
-#: The custodian's verification document per workspace, so the review tests can hand the
+#: The custodian's expectation document per workspace, so the review tests can hand the
 #: reviewer exactly what the custodian produced (and tamper with it deliberately).
-_REVIEW_VERIFICATIONS = {}
+_REVIEW_EXPECTATIONS = {}
 
 
 def _verification_for(workspace):
-    return _REVIEW_VERIFICATIONS[workspace.tmp]
+    return _REVIEW_EXPECTATIONS[workspace.tmp]
+
+
+def _establish_review_reference(workspace, *, record_digest, authorization_id,
+                                reviewer_id=None):
+    """The authorized transfer of the independent review trust reference (R4/F03)."""
+    reference = {
+        "schema_version": interface.REVIEW_TRUST_REFERENCE_SCHEMA,
+        "record_digest": record_digest,
+        "anchor_commitment_sha256":
+            workspace.anchor["expected_anchor_commitment_sha256"],
+        "reviewer_id": reviewer_id or REVIEWER,
+        "authorization_id": authorization_id,
+        "established_at_utc": NOW,
+        "transfer": interface.REVIEW_TRUST_TRANSFER,
+    }
+    path = workspace.root / interface.REVIEW_TRUST_REFERENCE_FILENAME
+    path.write_text(json.dumps(reference, indent=2, sort_keys=True))
+    return path
 
 
 def test_r06_review_prepare_uses_the_canonical_digest(workspace):
@@ -1137,9 +1159,9 @@ def test_r06_review_prepare_uses_the_canonical_digest(workspace):
     assert prepared["record_digest"] == canonical
     # R3/F02: the reviewer's input is a REQUEST document; the record it carries is the
     # one that was executed, byte for byte
-    request = json.loads(record_file.read_text())
-    assert set(request) == set(interface.REVIEW_REQUEST_FIELDS)
-    assert interface._sha256(dict(request["record"])) == canonical
+    package_doc = json.loads(record_file.read_text())
+    assert set(package_doc) == set(interface.REVIEW_PACKAGE_FIELDS)
+    assert interface._sha256(dict(package_doc["record"])) == canonical
     assert prepared["canonical"] == "a2_seam_evidence.ea.canonical_json"
 
 
@@ -1149,8 +1171,8 @@ def test_r06_the_review_signature_is_real_and_verified(workspace):
     review_file = workspace.tmp / "review.json"
     report = interface.phase_review(
         session=session, anchor_path=workspace.anchor_path,
-        request_file=record_file,
-        verification_file=_verification_for(workspace),
+        package_file=record_file,
+        expectation_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
         reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
         root=workspace.root)
@@ -1209,7 +1231,7 @@ def test_r06_a_key_that_is_not_the_approved_role_key_is_refused(workspace):
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_review(
             session=session, anchor_path=workspace.anchor_path,
-            request_file=record_file, verification_file=_verification_for(workspace),
+            package_file=record_file, expectation_file=_verification_for(workspace),
             reviewer_key_file=workspace.wrong_reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
             output=workspace.tmp / "review.json", root=workspace.root)
@@ -1223,8 +1245,8 @@ def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspa
         with pytest.raises(interface.InterfaceRefusal) as excinfo:
             interface.phase_review(
                 session=session, anchor_path=workspace.anchor_path,
-                request_file=record_file,
-                verification_file=_verification_for(workspace),
+                package_file=record_file,
+                expectation_file=_verification_for(workspace),
                 reviewer_key_file=workspace.reviewer_file,
                 reviewer_id=reviewer, reviewed_at_utc=NOW,
                 output=workspace.tmp / "review.json", root=workspace.root,
@@ -1234,14 +1256,14 @@ def test_r06_the_reviewer_id_must_be_the_approved_role_and_not_the_owner(workspa
 
 def test_r06_a_substituted_record_cannot_be_reviewed_under_another_digest(workspace):
     session, _record, record_file, _prepared = _review_ready(workspace)
-    request = json.loads(record_file.read_text())
-    request["record"]["completed_at_utc"] = "2026-12-02T23:00:00Z"
-    record_file.write_text(json.dumps(request))
+    package_doc = json.loads(record_file.read_text())
+    package_doc["record"]["completed_at_utc"] = "2026-12-02T23:00:00Z"
+    record_file.write_text(json.dumps(package_doc))
     with pytest.raises(interface.InterfaceRefusal) as excinfo:
         interface.phase_review(
             session=session, anchor_path=workspace.anchor_path,
-            request_file=record_file,
-            verification_file=_verification_for(workspace),
+            package_file=record_file,
+            expectation_file=_verification_for(workspace),
             reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
             output=workspace.tmp / "review.json", root=workspace.root)
@@ -1259,22 +1281,21 @@ def test_r06_a_technical_only_record_cannot_be_reviewed(workspace):
     path = workspace.tmp / "result.json"
     path.write_text(json.dumps(package, indent=2, sort_keys=True))
     session = _authorize_and_execute(workspace, record=record, result_path=path)
-    record_file = workspace.tmp / "review_request.json"
-    verification_file = workspace.tmp / "review_verification.json"
-    # R3/F02: the refusal is now EARLIER and stricter than R2's. The custodian side --
-    # the only side that holds the producer key -- refuses a technical-only handoff, so a
-    # non-genuine record never reaches an independent reviewer at all. The production
-    # reviewer's own refusal is still the backstop, and is exercised separately below.
+    record_file = workspace.tmp / "review_package.json"
+    expectation_file = workspace.tmp / "review_expectation.json"
+    # R3/F02, kept in R4: the refusal is EARLIER and stricter than R2's. The custodian
+    # side -- the only side that holds the producer key -- refuses a technical-only
+    # handoff, so a non-genuine record never reaches an independent reviewer at all.
     interface.phase_review_prepare(
         root=workspace.root, session=session, anchor_path=workspace.anchor_path,
         producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
-        output=record_file, verification_output=verification_file,
+        output=record_file, expectation_output=expectation_file,
         source_root=REPO)
     with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
         interface.phase_review(
-            session=session, anchor_path=workspace.anchor_path,
-            request_file=record_file,
-            verification_file=verification_file,
+            anchor_path=workspace.anchor_path,
+            package_file=record_file,
+            expectation_file=expectation_file,
             reviewer_key_file=workspace.reviewer_file,
             reviewer_id=REVIEWER, reviewed_at_utc=NOW,
             output=workspace.tmp / "review.json", root=workspace.root,
@@ -1292,8 +1313,8 @@ def _issued_ready(workspace):
     review_file = workspace.tmp / "review.json"
     interface.phase_review(
         session=session, anchor_path=workspace.anchor_path,
-        request_file=record_file,
-        verification_file=_verification_for(workspace),
+        package_file=record_file,
+        expectation_file=_verification_for(workspace),
         reviewer_key_file=workspace.reviewer_file,
         reviewer_id=REVIEWER, reviewed_at_utc=NOW, output=review_file,
         root=workspace.root, source_root=REPO)
