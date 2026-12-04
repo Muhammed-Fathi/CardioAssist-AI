@@ -1983,7 +1983,8 @@ REVIEW_PACKAGE_FIELDS = ("schema_version", "commit", "tree", "deployment_id",
                          "authorization_id", "record", "record_digest",
                          "artifact_identity", "sibling_sha256s", "marker_sha256",
                          "custody", "observation_classes", "reference_status",
-                         "reference_evidence_sha256", "issued_at_utc")
+                         "reference_evidence_sha256", "completion_decision",
+                         "issued_at_utc")
 #: R4/F03: the independently authenticated EXPECTATION. Only the digest the reviewer must
 #: know before it reads the package is not enough on its own -- but the rest is deliberately
 #: NOT here: an expectation carrying the whole package could be swapped for a second copy
@@ -2106,6 +2107,9 @@ def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
         "observation_classes": dict(package["observation_classes"]),
         "reference_status": str(record.get("reference_status", "NOT_AVAILABLE")),
         "reference_evidence_sha256": record.get("reference_evidence_sha256"),
+        # R5/F03: the terminal decision travels in the package, so the reference can bind
+        # it and the reviewer can compare the two without reading the custodian's ledger
+        "completion_decision": recorded_decision,
         "issued_at_utc": _trusted_now_utc(),
     }
     expectation = {
