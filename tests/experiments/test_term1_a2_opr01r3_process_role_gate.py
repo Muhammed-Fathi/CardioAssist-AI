@@ -427,6 +427,137 @@ def test_r3_f05_the_custodian_side_phases_reach_their_own_boundary_in_fresh_proc
 
 
 # --------------------------------------------------------------------------- #
+# F05 — the explicit POSITIVE artifact-independent chain
+# --------------------------------------------------------------------------- #
+
+def test_r3_f05_mac_context_is_established_before_it_is_used(workspace, capsys):
+    """Positive: a fresh process INSTALLS the context, then authenticates with it.
+
+    Not a refusal: ``install`` in its own process writes a KEYED session record, which is
+    only possible if the MAC context existed when the record was made.
+    """
+    assert _child("authority", _arguments(workspace))[0] == interface.EXIT_OK
+    code, report, err = _child("install", _arguments(workspace))
+    assert code == interface.EXIT_OK, (report, err)
+    document = json.loads(workspace.session.read_text())
+    assert document["phases"]["install"]["_authentication"] == "KEYED_OPERATIONAL_MAC"
+    assert len(document["phases"]["install"]["_binding_mac"]) == 64
+
+
+def test_r3_f05_custodian_prepares_and_the_reviewer_verifies_and_signs(workspace):
+    """Positive: the whole review leg, with the roles separated.
+
+    Custodian side prepares (holds the producer key); the reviewer verifies the
+    custodian's verification, signs with the review-role key, and the ACCEPTED verifier
+    checks the signature against the review anchor in the verified store.
+    """
+    from term1_ai_worker import a2_seam_evidence as evidence
+
+    operational(workspace)
+    prepared = _review_ready(workspace)
+    assert prepared["handoff_authenticated"] is True
+
+    public = interface.reopen_public_authority(root=workspace.root,
+                                               anchor=workspace.anchor)
+    review_public = public["public_keys"]["review_public"]
+    # the reviewer's key IS the approved review role, and the reviewer holds no producer
+    # secret at any point
+    session = interface.Session(path=workspace.session, root=workspace.root)
+    session.load()
+    review_file = workspace.tmp / "review.json"
+    report = interface.phase_review(
+        session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+        request_file=Path(prepared["request_path"]),
+        verification_file=Path(prepared["verification_path"]),
+        reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
+        reviewed_at_utc=NOW, output=review_file, source_root=REPO)
+    assert report["signature_verified"] is True
+    assert report["producer_secret_held"] is False
+
+    # the signature verifies against the store's review anchor, independently
+    review = json.loads(review_file.read_text())
+    provenance = evidence.AuthorityProvenance.fabricated(review_anchor=review_public)
+    evidence.verify_review_record(
+        review=review, provenance=provenance,
+        context=evidence.IssuanceContext(
+            commit=workspace.commit, tree=workspace.tree,
+            deployment_id=str(workspace.anchor["deployment_id"]),
+            completed_at_utc=NOW, provenance=provenance, review_record=review,
+            reference_status="NOT_AVAILABLE", reference_evidence_sha256=None),
+        worker_report={"identity": dict(review["identity"]),
+                       "sibling_sha256s": dict(review["sibling_sha256s"])},
+        custody=review["custody"])
+    # and the ONE digest contract agrees with what the review phase recorded
+    facts = session.facts("review")
+    assert facts["review_digest"] == interface.canonical_review_digest(review)
+    assert facts["handoff_identity"] == prepared["handoff_identity"]
+
+
+def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectations(
+        workspace):
+    """Positive: issuance's inputs and verification's expectations are RECONSTRUCTED.
+
+    Both are built from recorded facts -- the ticket from the digest-bound handoff, the
+    expectations from ``expected_facts`` -- never from the document under judgement. The
+    genuine gate still refuses, because the execution is in the fabricated domain; that
+    is the correct stop, and it is checked here rather than assumed.
+    """
+    from term1_ai_worker import empirical_runner as runner
+
+    operational(workspace)
+    prepared = _review_ready(workspace)
+    session = interface.Session(path=workspace.session, root=workspace.root)
+    review_file = workspace.tmp / "review.json"
+    interface.phase_review(
+        session=session, anchor_path=workspace.anchor_path, root=workspace.root,
+        request_file=Path(prepared["request_path"]),
+        verification_file=Path(prepared["verification_path"]),
+        reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
+        reviewed_at_utc=NOW, output=review_file, source_root=REPO)
+
+    # the issuance inputs are reconstructed from the handoff, not passed in
+    package = interface.load_result_package(
+        interface.Session(path=workspace.session, root=workspace.root),
+        anchor=workspace.anchor)
+    ticket = interface._rebuild_ticket(package, anchor=workspace.anchor)
+    assert ticket.authorization_id == package["authorization_id"]
+    assert ticket.policy_digest == package["ticket"]["policy_digest"]
+
+    # and the genuine gate is what refuses issuance -- not a missing argument
+    with pytest.raises(runner.EmpiricalRunRefusal) as excinfo:
+        interface.phase_issue(
+            session=interface.Session(path=workspace.session, root=workspace.root),
+            anchor_path=workspace.anchor_path, root=workspace.root,
+            review_file=review_file, issuance_key_file=workspace.issuance_file,
+            producer_key_file=workspace.producer_file,
+            state_dir=workspace.state_dir, source_root=REPO)
+    assert excinfo.value.code == runner.NOT_ISSUED_DOMAIN
+    assert "fabricated_authority_domain" in str(excinfo.value.detail)
+
+
+def test_r3_f05_concurrent_session_updates_keep_the_completed_phase(workspace):
+    """Positive: two sequential updates both survive, and a duplicate is refused."""
+    operational(workspace)
+    first = interface.Session(path=workspace.session, root=workspace.root)
+    first.load()
+    second = interface.Session(path=workspace.session, root=workspace.root)
+    second.load()                                    # the SAME snapshot as the first
+    first.record("review-prepare", {"record_digest": "a" * 64, "signed": False})
+    # the second object's snapshot does not know about it, and must not overwrite it
+    with pytest.raises(interface.InterfaceRefusal) as excinfo:
+        second.record("review-prepare", {"record_digest": "b" * 64, "signed": False})
+    assert excinfo.value.detail == "already:review-prepare"
+    survivor = interface.Session(path=workspace.session, root=workspace.root)
+    survivor.load()
+    assert survivor.facts("review-prepare")["record_digest"] == "a" * 64
+    # a genuinely new phase from the stale object still lands, and both are present
+    second.record("review", {"record_digest": "a" * 64, "reviewer_id": REVIEWER})
+    final = interface.Session(path=workspace.session, root=workspace.root)
+    final.load()
+    assert {"install", "review-prepare", "review"} <= set(final.state["phases"])
+
+
+# --------------------------------------------------------------------------- #
 # helpers used above (kept at the bottom so the claims read first)
 # --------------------------------------------------------------------------- #
 
