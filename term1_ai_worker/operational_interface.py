@@ -623,6 +623,12 @@ class Session:
                           "anchor_commitment_sha256": "", "commit": "", "tree": "",
                           "deployment_id": "", "state_dir": "", "phases": {}}
             return self.state
+        # F06: the protection verdict is established BEFORE the bytes are read, and it
+        # is the subject of the DOCUMENT ON DISK -- not of whatever this object happened
+        # to hold before. Keying the gate off ``self.state`` meant it fired only on an
+        # in-process reload and never in a fresh process, which is exactly the process
+        # that matters: the file is edited between phases, by someone else.
+        unverified = self._verify_before_read()
         raw = self.path.read_bytes()
         if not 0 < len(raw) <= 256 * 1024:
             raise InterfaceRefusal(REFUSAL_SESSION, "bounds")
@@ -640,11 +646,30 @@ class Session:
             if name not in PHASES or not isinstance(facts, dict):
                 raise InterfaceRefusal(REFUSAL_SESSION, "phase")
         # F06: the session file must BE protected storage, verified under the custodian
-        # established from the protected store -- not under a principal the caller names
-        if self.state.get("anchor_commitment_sha256"):
-            verify_protected_file(self.path, custodian=self._custodian())
+        # established from the protected store -- not under a principal the caller names.
+        if document["anchor_commitment_sha256"] and unverified:
+            # a bound session with no store beside it cannot be judged at all, and
+            # "cannot be judged" is refused rather than assumed safe
+            raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR,
+                                   "session_without_protected_store")
         self.state = document
         return document
+
+    def _verify_before_read(self) -> bool:
+        """F06: verify the session file, in place, before its bytes are read.
+
+        Returns True when the file was verified as protected storage, False when there
+        is no protected store at this root to establish a custodian from. The store is
+        consulted first, so a caller cannot nominate the principal that judges its own
+        session file.
+        """
+        from term1_ai_worker import empirical_authority as authority
+
+        store = Path(self.root) / authority.ANCHOR_STORE_FILENAME
+        if not store.is_file():
+            return False
+        verify_protected_file(self.path, custodian=self._custodian())
+        return True
 
     def _custodian(self) -> str:
         """The custodian is the store's own owner, read from the store (F03/F06)."""
