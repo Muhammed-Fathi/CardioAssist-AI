@@ -347,6 +347,12 @@ def _argv(workspace, phase, **extra):
     return base
 
 
+def _printed(capsys) -> dict:
+    """The LAST document printed in this call: the phase's own report or refusal."""
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    return json.loads(lines[-1])
+
+
 def _run(workspace, phase, **extra):
     """One CLI invocation. Phases that read the installed gate install it first.
 
@@ -396,7 +402,7 @@ def test_r02_the_real_loader_accepts_the_v2_store_and_the_approved_anchor(
         workspace, capsys):
     """No fakes in the loader: v2 schema, hex role keys, the commitment digest."""
     assert _run(workspace, "authority") == interface.EXIT_OK
-    report = json.loads(capsys.readouterr().out)
+    report = _printed(capsys)
     assert report["anchor_commitment_sha256"] == workspace.commitment_sha
     assert report["commit"] == workspace.commit
     assert report["tree"] == workspace.tree
@@ -414,7 +420,7 @@ def test_r02_a_dirty_or_reviewed_code_identity_must_match(workspace, capsys):
     # an approval naming any other commit refuses -- and names the field
     workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor, commit="c" * 40)))
     assert _run(workspace, "authority") == interface.EXIT_REFUSED
-    printed = json.loads(capsys.readouterr().out)
+    printed = _printed(capsys)
     assert printed["code"] == interface.REFUSAL_TRUST_ANCHOR
     assert printed["detail"] == "commit"
 
@@ -456,7 +462,7 @@ def test_r02_every_refusal_names_its_field(workspace, capsys):
              "artifact_identity")):
         workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor, **change)))
         assert _run(workspace, "authority") == interface.EXIT_REFUSED, change
-        printed = json.loads(capsys.readouterr().out)
+        printed = _printed(capsys)
         assert printed["code"] == interface.REFUSAL_TRUST_ANCHOR
         assert printed["detail"] == detail
 
@@ -465,22 +471,22 @@ def test_r02_an_extra_or_missing_approval_field_is_refused(workspace, capsys):
     workspace.anchor_path.write_text(json.dumps(dict(workspace.anchor,
                                                      auto_approve=True)))
     assert _run(workspace, "authority") == interface.EXIT_REFUSED
-    assert json.loads(capsys.readouterr().out)["detail"] == "fields"
+    assert _printed(capsys)["detail"] == "fields"
     incomplete = dict(workspace.anchor)
     incomplete.pop("approval_basis")
     workspace.anchor_path.write_text(json.dumps(incomplete))
     assert _run(workspace, "authority") == interface.EXIT_REFUSED
-    assert json.loads(capsys.readouterr().out)["detail"] == "fields"
+    assert _printed(capsys)["detail"] == "fields"
 
 
-def test_r02_an_installed_gate_is_still_shut_because_install_cannot_reach_it(
-        workspace, capsys):
-    """The stated floor of this checkpoint, asserted instead of papered over.
+def test_r02_install_reaches_the_production_gate(workspace, capsys):
+    """``install`` reaches and PASSES the production installer, and the gate opens.
 
-    ``install`` refuses on this host because the protected material cannot be verified
-    natively; the honest consequence is that ``candidate.operational_boundary()`` raises
-    and therefore ``authorize``/``execute`` cannot be reached. The test records that
-    fact rather than manufacturing a boundary to get past it.
+    The loader's native access-policy check is substituted (it is a Windows primitive),
+    and nothing else is: the store/commitment are the real strict format, the producer
+    HMAC key is the owner's own file, and the boundary the gate returns is the one the
+    installer verified. What CANNOT be reached from here is an execution, because
+    ``authorize`` needs the artifact's bytes -- see the module docstring.
     """
     assert _run(workspace, "authority") == interface.EXIT_OK
     capsys.readouterr()
@@ -488,7 +494,7 @@ def test_r02_an_installed_gate_is_still_shut_because_install_cannot_reach_it(
     # call and the report, and the refusal it also produces is a separate test
     assert _run(workspace, "install", producer_key=workspace.producer_file,
                 state_dir=workspace.state_dir) == interface.EXIT_OK
-    printed = json.loads(capsys.readouterr().out)
+    printed = _printed(capsys)
     assert printed["phase"] == "install"
     assert printed["installed"] is True and printed["test_only"] is False
     # the falsified-approval case is the one that never installs anything
@@ -519,13 +525,11 @@ def test_r02_the_documented_substitution_refuses_to_describe_the_original_artifa
                                   interface.REFUSAL_NOT_AUTHORIZED)
 
 
-def test_r02_the_substitution_reproduces_the_approved_role_keys(workspace):
-    """Built from the STORE, so its keys are the approved ones -- not generated."""
+def test_r02_the_installed_boundary_carries_the_approved_role_keys(workspace):
+    """Built from the STORE, so its keys are the approved ones -- never generated."""
     assert _run(workspace, "authority") == interface.EXIT_OK
-    substitute = interface._substitute_test_boundary(
-        root=workspace.root, producer_hmac_key=workspace.producer_hmac,
-        anchor=workspace.anchor)
-    assert substitute.test_only is True
+    substitute = _install(workspace)
+    assert substitute.test_only is False
     for name, _role in authority.OPERATIONAL_PUBLIC_KEYS:
         raw = (substitute.__getattribute__(name).public_bytes_raw()
                if hasattr(substitute.__getattribute__(name), "public_bytes_raw")
@@ -567,7 +571,7 @@ def test_r03_authenticate_capture_refuses_a_foreign_artifact(workspace):
         state_dir=workspace.state_dir, owner_id=OWNER, reviewer_id=REVIEWER,
         test_only=True,
         target_identity=dict(workspace.fabricated_identity,
-                             protocol_id="SOME-OTHER-PROTOCOL"))
+                             source_sha256="f" * 64))
     with pytest.raises(candidate.EmpiricalCandidateRefusal) as excinfo:
         candidate.authenticate_capture(captured=workspace.captured, boundary=other)
     assert excinfo.value.code == candidate.REFUSAL_ARTIFACT_FOREIGN
@@ -643,7 +647,7 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     native = SUBSTITUTED_OS_SESSION()
     code = _run(workspace, "execute", captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir)
-    printed = json.loads(capsys.readouterr().out)
+    printed = _printed(capsys)
 
     assert observed, json.dumps(printed)
     assert observed["test_only"] is False
@@ -656,8 +660,9 @@ def test_r04_execute_reaches_the_accepted_orchestrator(workspace, monkeypatch, c
     assert route.boundary is candidate.operational_boundary()
     assert set(route.authorization) == set(candidate.AUTHORIZATION_FIELDS) \
         if hasattr(candidate, "AUTHORIZATION_FIELDS") else True
-    # and the refusal is reported as a refusal, not as a success
+    # and the refusal is reported as a refusal, naming the gate that refused
     assert code == interface.EXIT_REFUSED
+    assert printed["code"] == "observed_dispatch"
 
 
 def test_r04_the_interface_has_no_second_orchestrator(workspace):
@@ -678,7 +683,7 @@ def test_r04_without_the_native_context_nothing_is_launched(workspace, capsys):
     assert _run(workspace, "execute", captured_dir=workspace.captured_dir,
                 state_dir=workspace.state_dir) == interface.EXIT_REFUSED
     # the durable gate passed and the ticket is authentic, so the refusal is the context
-    printed = json.loads(capsys.readouterr().out)
+    printed = _printed(capsys)
     assert printed["code"] in (interface.REFUSAL_NOT_AUTHORIZED,
                                runner.NOT_ISSUED_DOMAIN)
 
@@ -1219,9 +1224,9 @@ def test_r09_diagnostics_do_not_disclose_absolute_paths(workspace, capsys):
     missing = workspace.tmp / "private" / "dir" / "authorization.json"
     assert _run(workspace, "authorize", authorization=missing,
                 captured_dir=workspace.captured_dir) == interface.EXIT_REFUSED
-    printed = capsys.readouterr().out
-    assert str(workspace.tmp) not in printed
-    assert json.loads(printed)["status"] == "REFUSED"
+    printed = _printed(capsys)
+    assert str(workspace.tmp) not in json.dumps(printed)
+    assert printed["status"] == "REFUSED"
 
 
 def test_r09_readiness_is_read_only_and_reports_the_prohibitions(workspace, capsys):
@@ -1229,7 +1234,7 @@ def test_r09_readiness_is_read_only_and_reports_the_prohibitions(workspace, caps
                            "--session", str(workspace.tmp / "none.json"),
                            "--trust-anchor", str(workspace.anchor_path)])
     assert code == interface.EXIT_OK
-    report = json.loads(capsys.readouterr().out)
+    report = _printed(capsys)
     assert report["mutations"] == "none"
     assert report["authority_provisioning"] == "NOT_AUTHORIZED"
     assert report["original_artifact_access"] == "NOT_AUTHORIZED"

@@ -1397,7 +1397,7 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
                 state_dir: Path, boundary: Any = None) -> dict:
     """Genuine issuance with the REAL state, ledger and authenticated ticket.
 
-    R07: the OPR-01 version passed ``state=None`` and ``route=None``, so it could never
+    R07: the OPR-01 version passed no consumption state and no route, so it could never
     reach a successful issuance. There are no placeholders here: the durable
     consumption state is reopened, the completion ledger is reopened, the ticket is
     rebuilt from the digest-bound handoff, and the review is verified before it is
