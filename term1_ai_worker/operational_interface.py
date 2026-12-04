@@ -1845,21 +1845,59 @@ def load_result_package(session: Session, *, anchor: Mapping[str, Any]) -> dict:
 
 
 # --------------------------------------------------------------------------- #
-# Phase 6 — review-prepare
+# Phase 6 — review-prepare (CUSTODIAN side)
 # --------------------------------------------------------------------------- #
 
-def phase_review_prepare(*, session: Session, anchor_path: Path,
-                         output: Path) -> dict:
-    """Write the reviewer's INPUT with the CANONICAL digest (R06).
+#: The two review halves the custodian produces, and the reviewer consumes. Neither is
+#: the result package: the package carries the producer-keyed handoff identity, which the
+#: reviewer must never need and must never be handed.
+REVIEW_REQUEST_SCHEMA = "term1.a2.review-request/v1"
+REVIEW_REQUEST_FIELDS = ("schema_version", "commit", "tree", "deployment_id",
+                         "anchor_commitment_sha256", "owner_id", "reviewer_id",
+                         "record", "record_digest", "artifact_identity",
+                         "sibling_sha256s", "marker_sha256", "custody",
+                         "reference_status", "reference_evidence_sha256")
+REVIEW_VERIFICATION_SCHEMA = "term1.a2.review-verification/v1"
+REVIEW_VERIFICATION_FIELDS = ("schema_version", "outcome", "handoff_identity",
+                              "record_digest", "authorization_id",
+                              "anchor_commitment_sha256", "verified_at_utc")
 
-    R06 found this phase digesting with plain ``json.dumps``. The production reviewer
-    signs ``sha256(canonical_json(record))``; if preparation reports a different number
-    the two disagree on the one value the whole review is about.
+
+def phase_review_prepare(*, root: Path, session: Session, anchor_path: Path,
+                         producer_key_file: Path, state_dir: Path,
+                         output: Path, verification_output: Path) -> dict:
+    """The CUSTODIAN authenticates the handoff and writes the reviewer's inputs (F02).
+
+    Central's F02, resolved by separating what the two roles must each do:
+
+    * **The custodian** (this phase) holds the producer HMAC key, so this is the only
+      place the producer-keyed handoff identity can be checked. It establishes the
+      operational context in its own process -- which is exactly the MAC context
+      ``load_result_package`` needs -- verifies the package, and then produces two
+      documents: a REVIEW REQUEST (everything the reviewer must judge) and a REVIEW
+      VERIFICATION (what the custodian verified, and which handoff it binds).
+    * **The reviewer** (``phase_review``) receives the request and the verification, and
+      needs no producer secret at all: the verification travels, and the request is bound
+      to the reviewer's Ed25519 signature.
+
+    ``handoff_identity`` in the verification is computed under the SESSION domain, not the
+    result domain. It binds the verification to the exact handoff the custodian judged
+    without publishing the producer key's own receipt for it; the producer-keyed result
+    identity is checked HERE, by the key holder, and is not delegated.
     """
     session.load()
-    session.require("execute")
+
+    # F01 sequence, custodian side: authority, code identity, approved state dir, context
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
+    verify_running_source(anchor=anchor, source_root=root)
+    state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
+    establish_operational_boundary(root=root, anchor=anchor,
+                                   producer_key_file=producer_key_file,
+                                   state_dir=state_dir)
+
+    session.require("execute")
+    # this is the check that needs the producer key; it happens once, here, by its holder
     package = load_result_package(session, anchor=anchor)
     record = dict(package["intermediate_record"])
     if set(record) != set(RECORD_KEYS):
@@ -1867,18 +1905,57 @@ def phase_review_prepare(*, session: Session, anchor_path: Path,
     digest = _sha256(record)
     if not hmac_compare(digest, package["intermediate_record_digest"]):
         raise InterfaceRefusal(REFUSAL_RESULT, "record_digest_disagreement")
-    _write_atomic(output, json.dumps(record, indent=2, sort_keys=True) + "\n")
-    facts = {"record_digest": digest, "path": str(output),
-             "signed": False, "reviewer_id": package["review_inputs"]["reviewer_id"]}
-    session.record("review-prepare", facts)
+
+    identity = dict(package["review_inputs"]["identity"])
+    request = {
+        "schema_version": REVIEW_REQUEST_SCHEMA,
+        "commit": anchor["commit"], "tree": anchor["tree"],
+        "deployment_id": anchor["deployment_id"],
+        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
+        "owner_id": anchor["owner_id"], "reviewer_id": anchor["reviewer_id"],
+        "record": record, "record_digest": digest,
+        "artifact_identity": identity,
+        "sibling_sha256s": dict(package["intermediate_record"]["sibling_sha256s"]),
+        "marker_sha256": identity["marker_sha256"],
+        "custody": str(_recorded_custody(package)),
+        "reference_status": str(record.get("reference_status", "NOT_AVAILABLE")),
+        "reference_evidence_sha256": record.get("reference_evidence_sha256"),
+    }
+    # the verification binds the handoff by its SESSION-domain receipt: the same keyed
+    # construction, a different domain, so it is not the producer's result identity
+    handoff_identity = record_mac(
+        key=operational_mac_key(), domain="session",
+        value={"phase": "review-handoff", "session_id": session.state["session_id"],
+               "anchor_commitment_sha256":
+                   anchor["expected_anchor_commitment_sha256"],
+               "facts": {"record_digest": digest,
+                         "result_mac": str(session.facts("execute")["result_mac"])}})
+    verification = {
+        "schema_version": REVIEW_VERIFICATION_SCHEMA,
+        "outcome": "HANDOFF_AUTHENTICATED_CUSTODIAN_SIDE",
+        "handoff_identity": handoff_identity,
+        "record_digest": digest,
+        "authorization_id": str(package["authorization_id"]),
+        "anchor_commitment_sha256": anchor["expected_anchor_commitment_sha256"],
+        "verified_at_utc": _trusted_now_utc(),
+    }
+    with _LockedRecord(output):
+        _write_atomic(output, json.dumps(request, indent=2, sort_keys=True) + "\n")
+    with _LockedRecord(verification_output):
+        _write_atomic(verification_output,
+                      json.dumps(verification, indent=2, sort_keys=True) + "\n")
+    session.record("review-prepare", {
+        "record_digest": digest, "request_path": str(output),
+        "verification_path": str(verification_output),
+        "handoff_identity": handoff_identity,
+        "signed": False, "reviewer_id": anchor["reviewer_id"]})
     return {"phase": "review-prepare", "record_digest": digest,
             "canonical": "a2_seam_evidence.ea.canonical_json",
-            "path": str(output), "signed": False}
+            "request_path": str(output),
+            "verification_path": str(verification_output),
+            "handoff_authenticated": True, "handoff_identity": handoff_identity,
+            "reviewer_needs_producer_key": False, "signed": False}
 
-
-# --------------------------------------------------------------------------- #
-# Phase 7 — review (R06)
-# --------------------------------------------------------------------------- #
 
 def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
     """Register the VERIFIED operational root, from the loader's own object (R06/R07).
@@ -1887,7 +1964,7 @@ def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
     from verified operational material -- a module global or a typed digest is not
     material. This is that registration: the loader re-derives the commitment from the
     store it carries, and only then is the digest registered. Nothing here can be
-    supplied by a caller.
+    supplied by a caller, and nothing here needs a secret: it reads PUBLIC material.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import empirical_authority as authority
@@ -1900,117 +1977,175 @@ def _register_genuine_root(*, root: Path, anchor: Mapping[str, Any]) -> str:
     return registered
 
 
-def phase_review(*, session: Session, anchor_path: Path, record_file: Path,
-                 reviewer_key_file: Path, reviewer_id: str,
-                 reviewed_at_utc: str, output: Path,
-                 root: Path | None = None, boundary: Any = None) -> dict:
-    """The INDEPENDENT reviewer signs, and the signature is VERIFIED here.
+# --------------------------------------------------------------------------- #
+# Phase 7 — review (INDEPENDENT REVIEWER side; no producer secret)
+# --------------------------------------------------------------------------- #
 
-    R06's three defects are closed: the route object has the ``.boundary`` attribute the
-    production function reads; the key is turned into an Ed25519 private key rather than
-    handed over as bytes; and the SIGNED document is written out for issuance.
+def phase_review(*, session: Session, anchor_path: Path, root: Path,
+                 request_file: Path, verification_file: Path,
+                 reviewer_key_file: Path, reviewer_id: str,
+                 reviewed_at_utc: str, output: Path) -> dict:
+    """The INDEPENDENT reviewer signs, holding NO producer secret (F02).
+
+    What this phase needs, and what it deliberately does not:
+
+    * it reads the custodian's REVIEW REQUEST and REVIEW VERIFICATION, never the result
+      package -- so it never needs ``load_result_package``, and never needs the producer
+      HMAC key that function authenticates with;
+    * it establishes PUBLIC authority only (``reopen_public_authority``), which is the
+      approved material a reviewer is entitled to;
+    * it signs with the APPROVED review-role private key, and the accepted production
+      verifier (``evidence.verify_review_record``) checks that signature against the
+      review anchor in the verified store.
+
+    The review trust contract is unchanged: the same ``REVIEW_FIELDS`` document, the same
+    canonical digest, the same Ed25519 anchor. Only the data flow is separated, which is
+    what was wrong -- not the cryptography.
     """
     from term1_ai_worker import a2_seam_evidence as evidence
     from term1_ai_worker import empirical_candidate as candidate
     from term1_ai_worker import empirical_runner as runner
 
     session.load()
-    session.require("execute", "review-prepare")
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
-
     if reviewer_id != anchor["reviewer_id"]:
         # the reviewer IS the independently approved role, not a name the caller chose
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_id_not_approved")
     if reviewer_id == anchor["owner_id"]:
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_is_owner")
 
-    package = load_result_package(session, anchor=anchor)
-    record = _read_document(record_file)
+    request = _read_closed_json(request_file, allowed=REVIEW_REQUEST_FIELDS,
+                               code=REFUSAL_REVIEW)
+    verified = _read_closed_json(verification_file,
+                                 allowed=REVIEW_VERIFICATION_FIELDS,
+                                 code=REFUSAL_REVIEW)
+
+    # the public authority a reviewer may establish, and nothing more
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    if public["producer_hmac_key"] is not None:      # pragma: no cover - invariant
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "reviewer_holds_producer_key")
+
+    record = dict(request["record"])
     if set(record) != set(RECORD_KEYS):
         raise InterfaceRefusal(REFUSAL_RESULT, "record_fields")
     digest = _sha256(record)
-    if not hmac_compare(digest, session.facts("review-prepare")["record_digest"]):
-        # the record being signed is the record that was prepared
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_prepared_one")
-    if not hmac_compare(digest, package["intermediate_record_digest"]):
-        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_executed_one")
 
-    # F01: a REVIEWER-only phase establishes the PUBLIC authority in this process and
-    # needs no producer secret. F02: there is no substitute -- when the operational
-    # boundary is unavailable this refuses, and a test that wants the fabricated domain
-    # must pass one in code, which the command line cannot do.
-    public = reopen_public_authority(root=Path(root), anchor=anchor)
-    if boundary is None:
-        boundary = candidate.operational_boundary()
-        substitution = ""
-    else:
-        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
+    # ---- the custodian's verification, re-checked by the reviewer -------------- #
+    session.require("review-prepare")
+    prepared = session.facts("review-prepare")
+    if not hmac_compare(str(verified["handoff_identity"]),
+                        str(prepared["handoff_identity"])):
+        # the verification the reviewer was handed is not the one the custodian recorded
+        raise InterfaceRefusal(REFUSAL_REVIEW, "verification_not_the_recorded_one")
+    if not hmac_compare(str(verified["record_digest"]), str(prepared["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_REVIEW, "verification_covers_another_record")
+    if not hmac_compare(digest, str(prepared["record_digest"])):
+        # the record being signed is the record that was prepared AND authenticated
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_prepared_one")
+    if not hmac_compare(digest, str(verified["record_digest"])):
+        raise InterfaceRefusal(REFUSAL_RESULT, "record_not_the_verified_one")
+    if not hmac_compare(str(request["anchor_commitment_sha256"]),
+                        anchor["expected_anchor_commitment_sha256"]):
+        raise InterfaceRefusal(REFUSAL_BINDING, "request_authority")
+
+    # ---- the review-role key, and that it IS the approved role key ------------ #
     key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
-    # the key must be the APPROVED reviewer role's private half
     try:
         derived = key.public_key().public_bytes_raw()
     except Exception:                                   # noqa: BLE001 - normalized
         raise InterfaceRefusal(REFUSAL_PREREQUISITE, "reviewer_key_unusable") from None
+    review_public = public["public_keys"]["review_public"]
     if not hmac_compare(hashlib.sha256(derived).hexdigest(),
-                        candidate.public_key_digest(boundary.review_public)):
+                        candidate.public_key_digest(review_public)):
         raise InterfaceRefusal(REFUSAL_BINDING, "reviewer_key_not_the_role_key")
 
-    route = _ReviewRoute(boundary=boundary)
+    # R3/F02: the reviewer gets a PUBLIC VIEW of the approved role statement, built from
+    # the verified store. It is NOT ``candidate.operational_boundary()`` -- that reader
+    # returns the custodian's installed boundary, which a reviewer process does not have
+    # and must not need. The view carries exactly the five approved facts the signing
+    # helper reads, and no key material of any kind.
+    route = _ReviewRoute(boundary=_PublicRoleView(
+        owner_id=str(anchor["owner_id"]), reviewer_id=str(anchor["reviewer_id"]),
+        commit=str(anchor["commit"]), tree=str(anchor["tree"]),
+        deployment_id=str(anchor["deployment_id"])))
+    if public["producer_hmac_key"] is not None:      # pragma: no cover - invariant
+        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "reviewer_holds_producer_key")
     review = runner.review_completed_run(route=route, record=record,
                                          reviewer_key=key,
                                          reviewed_at_utc=reviewed_at_utc)
-    # ---- the signature is actually checked, not merely produced ------------- #
-    # the root is registered from the VERIFIED material in this process; a substitute
-    # boundary (no operational install) cannot register one and this refuses by name
-    if root is None:
-        raise InterfaceRefusal(REFUSAL_NOT_AUTHORIZED, "review_requires_verified_root")
+
+    # ---- the signature is actually verified, by the accepted verifier --------- #
     root_digest = _register_genuine_root(root=Path(root), anchor=anchor)
     envelope = evidence.AuthorityProvenance.genuine(
-        root_digest=root_digest,
-        host_is_native_windows=True, review_anchor=boundary.review_public)
+        root_digest=root_digest, host_is_native_windows=True,
+        review_anchor=review_public)
     context = evidence.IssuanceContext(
-        commit=boundary.commit, tree=boundary.tree,
-        deployment_id=boundary.deployment_id, completed_at_utc=reviewed_at_utc,
+        commit=anchor["commit"], tree=anchor["tree"],
+        deployment_id=anchor["deployment_id"], completed_at_utc=reviewed_at_utc,
         provenance=envelope, review_record=dict(review),
-        reference_status=str(package["intermediate_record"].get(
-            "reference_status", "NOT_AVAILABLE")),
-        reference_evidence_sha256=package["intermediate_record"].get(
-            "reference_evidence_sha256"))
+        reference_status=str(request.get("reference_status", "NOT_AVAILABLE")),
+        reference_evidence_sha256=request.get("reference_evidence_sha256"))
     evidence.verify_review_record(
         review=review, provenance=envelope, context=context,
-        # F05: the reviewer signed the RECORD's identity and sibling set, so those are
-        # the values the accepted verifier compares. R1 handed it the worker report's
-        # identity, which carries ``marker_sha256`` on top of the ticket projection, so a
-        # correctly signed review was refused with ``review_record_conflict``.
-        worker_report=_record_identity_view(package),
-        custody=candidate.CUSTODY_NATIVE)
+        worker_report=_request_identity_view(request),
+        custody=str(request["custody"]))
     if not hmac_compare(review["record_digest"], digest):
         raise InterfaceRefusal(REFUSAL_RESULT, "review_record_digest")
 
     review_digest = canonical_review_digest(review)
     with _LockedRecord(output):
         _write_atomic(output, json.dumps(review, indent=2, sort_keys=True) + "\n")
-    facts = {"record_digest": digest, "review_digest": review_digest,
-             "reviewer_id": reviewer_id, "path": str(output),
-             "reviewed_at_utc": reviewed_at_utc, "signature_verified": True,
-             "review_field_count": len(evidence.REVIEW_FIELDS),
-             "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE"}
-    session.record("review", facts)
+    session.record("review", {
+        "record_digest": digest, "review_digest": review_digest,
+        "reviewer_id": reviewer_id, "path": str(output),
+        "reviewed_at_utc": reviewed_at_utc, "signature_verified": True,
+        "handoff_identity": str(verified["handoff_identity"]),
+        "review_field_count": len(evidence.REVIEW_FIELDS),
+        "digest_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
+        "producer_secret_held": False})
     return {"phase": "review", "record_digest": digest,
             "review_digest": review_digest, "reviewer_id": reviewer_id,
             "signature_verified": True, "path": str(output),
-            "test_boundary_substitution": substitution,
+            "producer_secret_held": False,
+            "review_trust_contract": "REVIEW_FIELDS_INCLUDING_SIGNATURE",
             "issues_evidence": False}
 
 
+def _request_identity_view(request: Mapping[str, Any]) -> dict:
+    """The two mappings ``verify_review_record`` reads out of the worker report."""
+    identity = dict(request["artifact_identity"])
+    return {"identity": identity, "sibling_sha256s": dict(request["sibling_sha256s"])}
+
+
 class _ReviewRoute:
-    """The two attributes ``review_completed_run`` reads (R06)."""
+    """The attribute ``review_completed_run`` reads (R06)."""
 
     __slots__ = ("boundary",)
 
     def __init__(self, *, boundary: Any) -> None:
         self.boundary = boundary
+
+
+class _PublicRoleView:
+    """The approved ROLE STATEMENT, and nothing else (R3/F02).
+
+    ``review_completed_run`` reads exactly these five facts to decide whose review this
+    is. All five are public: they come from the protected store and the approved
+    expectation, both of which a reviewer is entitled to verify. This object deliberately
+    has no ``producer_hmac_key``, no private key and no ``boundary`` semantics -- it is a
+    view, not an authority, and it cannot be used to execute anything.
+    """
+
+    __slots__ = ("owner_id", "reviewer_id", "commit", "tree", "deployment_id")
+
+    def __init__(self, *, owner_id: str, reviewer_id: str, commit: str, tree: str,
+                 deployment_id: str) -> None:
+        self.owner_id = owner_id
+        self.reviewer_id = reviewer_id
+        self.commit = commit
+        self.tree = tree
+        self.deployment_id = deployment_id
 
 
 # --------------------------------------------------------------------------- #
@@ -2019,7 +2154,7 @@ class _ReviewRoute:
 
 def phase_issue(*, session: Session, anchor_path: Path, root: Path,
                 review_file: Path, issuance_key_file: Path,
-                state_dir: Path, boundary: Any = None) -> dict:
+                producer_key_file: Path, state_dir: Path) -> dict:
     """Genuine issuance with the REAL state, ledger and authenticated ticket.
 
     R07: the OPR-01 version passed no consumption state and no route, so it could never
@@ -2040,20 +2175,25 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
 
-    # F01: the PUBLIC authority is re-established in THIS issuance process
-    public = reopen_public_authority(root=Path(root), anchor=anchor)
-    # F03: the durable state directory is the approved one, checked before the state,
+    # R3/F03: the sequence, in the order the phase actually needs it.
+    # (2) the running reviewed code, measured in THIS process
+    verify_running_source(anchor=anchor, source_root=root)
+    # (3) the durable state directory is the approved one, checked before the state,
     # the ledger or any credential is touched -- the same rule as execution
     state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
-    # F03: the running reviewed code is re-verified in THIS process
-    verify_running_source(anchor=anchor)
-    if boundary is None:
-        # the gate is consulted even though this phase holds the ticket already: an
-        # issuance that does not ask the installed boundary is the defect R07 named
-        boundary = candidate.operational_boundary()
-        substitution = ""
-    else:
-        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
+    # (4) the operational context. R2 reopened PUBLIC authority here and then asked for
+    # the installed boundary a few lines later: a fresh issuance process holds neither,
+    # so the phase could not run through the ordinary dispatcher at all. The custodian
+    # establishes the boundary in its own process -- it is the execution-authorization
+    # role, so holding the producer key is its own custody, not the reviewer's.
+    establish_operational_boundary(root=Path(root), anchor=anchor,
+                                   producer_key_file=producer_key_file,
+                                   state_dir=state_dir)
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    # the boundary the accepted gate consults: an issuance that does not ask the
+    # installed boundary is the defect R07 named
+    candidate.operational_boundary()
+    # (5) the authenticated handoff, now that the MAC context exists
     package = load_result_package(session, anchor=anchor)
 
     review_doc = _read_document(review_file)
@@ -2123,7 +2263,7 @@ def phase_issue(*, session: Session, anchor_path: Path, root: Path,
             "envelope_sha256": issued["verification"]["envelope_sha256"],
             "supplemental_sha256": issued["verification"]["supplemental_sha256"],
             "issuance_key_id": issued["issuance_key_id"],
-            "test_boundary_substitution": substitution,
+            "context_established": "IN_THIS_PROCESS",
             "genuine_issuance": "NOT_AUTHORIZED"}
 
 
@@ -2144,7 +2284,7 @@ def _issued_path(session: Session) -> Path:
 
 def phase_verify(*, session: Session, anchor_path: Path, root: Path,
                  issued_file: Path, issuance_key_file: Path,
-                 state_dir: Path, boundary: Any = None) -> dict:
+                 producer_key_file: Path, state_dir: Path) -> dict:
     """Independent verification against INDEPENDENTLY constructed expectations.
 
     R08: the OPR-01 version passed ``expected=None``, which cannot work. The
@@ -2161,17 +2301,17 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
     anchor = load_trust_anchor(anchor_path)
     session.require_binding(anchor=anchor)
 
-    # F01: the PUBLIC authority is re-established in THIS verification process; no
-    # producer secret is needed to verify what an independent issuer signed
-    public = reopen_public_authority(root=Path(root), anchor=anchor)
-    # F03: approved state directory and running-source identity, in this process
+    # R3/F03: verification re-checks the running code and the approved state directory
+    # in ITS OWN process, then establishes the operational context it needs. R2 reopened
+    # public authority, then asked for the installed boundary: a fresh verification
+    # process has neither, so the ordinary command could never reach the check.
+    verify_running_source(anchor=anchor, source_root=root)
     state_dir = _approved_or_refuse(anchor=anchor, supplied=state_dir)
-    verify_running_source(anchor=anchor)
-    if boundary is None:
-        boundary = candidate.operational_boundary()
-        substitution = ""
-    else:
-        substitution = "CALLER_SUPPLIED_BOUNDARY_IN_PROCESS"
+    establish_operational_boundary(root=Path(root), anchor=anchor,
+                                   producer_key_file=producer_key_file,
+                                   state_dir=state_dir)
+    public = reopen_public_authority(root=Path(root), anchor=anchor)
+    boundary = candidate.operational_boundary()   # the same installed authority
     package = load_result_package(session, anchor=anchor)
 
     raw = issued_file.read_bytes()
@@ -2226,7 +2366,7 @@ def phase_verify(*, session: Session, anchor_path: Path, root: Path,
             "supplemental_fields_verified": verified["supplemental_fields_verified"],
             "execution_proven_by": verified["execution_proven_by"],
             "mac_is_not_proof_of_execution": verified["mac_is_not_proof_of_execution"],
-            "test_boundary_substitution": substitution}
+            "context_established": "IN_THIS_PROCESS"}
 
 
 # --------------------------------------------------------------------------- #
@@ -2276,6 +2416,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="the authorised capture inventory, under the approved root")
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--verification-output", type=Path, default=None,
+                        help="the custodian's review-verification document: written by "
+                             "review-prepare, consumed by the independent reviewer")
     parser.add_argument("--report", type=Path, default=None,
                         help="write the phase report here (also printed)")
     parser.add_argument("--reviewer-id", default=None)
@@ -2293,7 +2436,7 @@ def _require(value: Any, name: str) -> Any:
 
 
 def main(argv: list[str] | None = None, *, native: Any = None,
-         source_root: Path | None = None, boundary: Any = None) -> int:
+         source_root: Path | None = None) -> int:
     """Dispatch ONE phase. Exit codes: 0 done, 1 refused, 2 usage/secret."""
     raw = list(sys.argv[1:] if argv is None else argv)
     offending = _secret_in_argv(raw)
@@ -2350,34 +2493,40 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 native=_DeferredNative(
                     lambda: _native_context(args, injected=native)))
         elif args.phase == "review-prepare":
+            # R3/F02: the CUSTODIAN side -- holds the producer key, authenticates the
+            # handoff, and emits the request + verification the reviewer consumes
             report = phase_review_prepare(
+                root=_require(root, "root"),
                 session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
-                output=_require(args.output, "output"))
+                producer_key_file=_require(args.producer_key, "producer_key"),
+                state_dir=_require(args.state_dir, "state_dir"),
+                output=_require(args.output, "output"),
+                verification_output=_require(args.verification_output,
+                                             "verification-output"))
         elif args.phase == "review":
+            # R3/F02: the INDEPENDENT REVIEWER side -- no producer key is an argument
+            # of this phase at all, so none can be supplied to it
             report = phase_review(
                 session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
-                record_file=_require(args.input, "input"),
+                root=_require(root, "root"),
+                request_file=_require(args.input, "input"),
+                verification_file=_require(args.verification_output,
+                                           "verification-output"),
                 reviewer_key_file=_require(args.reviewer_key, "reviewer_key"),
                 reviewer_id=_require(args.reviewer_id, "reviewer_id"),
                 reviewed_at_utc=args.now_utc or _trusted_now_utc(),
-                output=_require(args.output, "output"),
-                root=_require(root, "root"),
-                # F02: an unavailable operational boundary is a REFUSAL, never a
-                # substitution. The fabricated domain is reachable only through the
-                # explicit ``boundary=`` argument a test passes in code; the production
-                # command line has no way to ask for it.
-                boundary=boundary)
+                output=_require(args.output, "output"))
         elif args.phase == "issue":
             report = phase_issue(
                 session=session,
                 anchor_path=_require(args.trust_anchor, "trust_anchor"),
                 root=_require(root, "root"),
-                review_file=_require(args.output, "output"),
+                review_file=_require(args.input, "input"),
                 issuance_key_file=_require(args.issuance_key, "issuance_key"),
-                state_dir=_require(args.state_dir, "state_dir"),
-                boundary=boundary)
+                producer_key_file=_require(args.producer_key, "producer_key"),
+                state_dir=_require(args.state_dir, "state_dir"))
         elif args.phase == "verify":
             report = phase_verify(
                 session=session,
@@ -2385,6 +2534,7 @@ def main(argv: list[str] | None = None, *, native: Any = None,
                 root=_require(root, "root"),
                 issued_file=_require(args.input, "input"),
                 issuance_key_file=_require(args.issuance_key, "issuance_key"),
+                producer_key_file=_require(args.producer_key, "producer_key"),
                 state_dir=_require(args.state_dir, "state_dir"))
         else:                                            # pragma: no cover - closed
             raise InterfaceRefusal(REFUSAL_UNKNOWN_PHASE, args.phase)
