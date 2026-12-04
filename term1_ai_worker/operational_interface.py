@@ -628,7 +628,7 @@ class Session:
         # to hold before. Keying the gate off ``self.state`` meant it fired only on an
         # in-process reload and never in a fresh process, which is exactly the process
         # that matters: the file is edited between phases, by someone else.
-        unverified = self._verify_before_read()
+        verified = self._verify_before_read()
         raw = self.path.read_bytes()
         if not 0 < len(raw) <= 256 * 1024:
             raise InterfaceRefusal(REFUSAL_SESSION, "bounds")
@@ -647,7 +647,7 @@ class Session:
                 raise InterfaceRefusal(REFUSAL_SESSION, "phase")
         # F06: the session file must BE protected storage, verified under the custodian
         # established from the protected store -- not under a principal the caller names.
-        if document["anchor_commitment_sha256"] and unverified:
+        if document["anchor_commitment_sha256"] and not verified:
             # a bound session with no store beside it cannot be judged at all, and
             # "cannot be judged" is refused rather than assumed safe
             raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR,
