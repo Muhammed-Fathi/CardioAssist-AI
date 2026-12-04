@@ -31,7 +31,6 @@ import pytest
 
 from term1_ai_worker import d4r1_educational_admission as admission
 from term1_ai_worker.d4r1_educational_admission import (
-    ADMISSION_CONFIRMATION,
     APPROVED_EDUCATIONAL_ARTIFACT,
     EducationalAdmissionRefused,
     admit_educational_artifact,
@@ -191,7 +190,7 @@ def test_no_deserialization_happens_when_identity_is_wrong(artifact, admission_d
     model_file = artifact.bundle_dir / "model.joblib"
     mtime_before = model_file.stat().st_mtime_ns
 
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - the assertion is the mtime
         admit_educational_artifact(
             bundle_dir=artifact.bundle_dir,
             trusted_local_root=artifact.trusted_root,
@@ -217,10 +216,10 @@ def test_admission_refuses_when_the_activation_gate_refuses(artifact, admission_
     assert gate.calls == 1  # authorization is checked FIRST, before the bundle
 
 
-def test_admission_refuses_a_wrong_signing_key(artifact, admission_doc):
+def test_admission_refuses_a_substituted_artifact_signing_key(artifact, admission_doc):
     path, _document = admission_doc
     scope = load_admission(path, signing_key=artifact.signing_key)
-    with pytest.raises(Exception):
+    with pytest.raises(Exception):  # noqa: B017 - refusal type is the oracle
         admit_educational_artifact(
             bundle_dir=artifact.bundle_dir,
             trusted_local_root=artifact.trusted_root,
