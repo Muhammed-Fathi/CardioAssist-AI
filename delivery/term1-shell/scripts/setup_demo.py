@@ -206,6 +206,45 @@ def write_state(values: dict[str, str]) -> None:
     print(f"wrote {STATE_FILE.relative_to(ROOT)} (no secrets in it)")
 
 
+def prepare_private_doc_root(path: Path) -> Path:
+    """Create the demo private-document root and PROVE it is private (D4-E).
+
+    The document service opens this directory with ``PrivateDocStore`` in writer
+    mode, which fails closed unless the root is a real directory (not a reparse
+    point) and, on Windows, its DACL is *protected against inheritance* with no
+    broad principal holding sensitive read/write rights. A plain
+    ``mkdir(parents=True)`` produces an EMPTY, current-user-owned directory that
+    INHERITS its parent's permissive DACL, so on Windows ``GET /v1/me/documents``
+    used to fail (an unhandled 500 before the API fix; now a documented 503) until
+    an operator fixed the DACL by hand.
+
+    This uses the existing storage-security primitives rather than a new policy:
+    ``ensure_private_directory`` creates-or-hardens and then verifies, and it
+    refuses symlinks/reparse points. On POSIX it applies the same ``0700`` mode
+    the demo already relied on, so Linux behaviour is unchanged.
+
+    Only THIS directory is touched: no parent, no shared directory, no path that
+    already contains data is re-permissioned (``ensure_private_directory`` is
+    called on exactly the demo root, which this script owns and which is
+    disposable).
+    """
+    from ai.filesystem_security import ensure_private_directory
+
+    try:
+        root = ensure_private_directory(path)
+    except OSError as error:
+        raise SystemExit(
+            "Cannot prepare the private document root "
+            f"{path}: {error}\n"
+            "The document routes would fail closed. Remove the directory (it "
+            "holds only disposable demo documents) and re-run this script, or "
+            "fixed by an administrator following "
+            "backend/app/term1_c2_documents/WINDOWS_OCR_WORKER_RUNBOOK.md."
+        ) from error
+    print(f"private document root ready and verified: {root}")
+    return root
+
+
 def warn_if_worker_absent() -> None:
     with socket.socket() as probe:
         probe.settimeout(0.2)
@@ -239,7 +278,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"removed {path.relative_to(ROOT)}")
 
     DEMO_DIR.mkdir(parents=True, exist_ok=True)
-    DOC_STORE_DIR.mkdir(parents=True, exist_ok=True)
+    prepare_private_doc_root(DOC_STORE_DIR)
     values = write_env_file(force=args.reset)
     migrate(environment(values))
     bootstrap(values)

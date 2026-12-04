@@ -31,6 +31,31 @@ settings validator (`settings._validate_doc_root`) refuses a root inside the rep
 or overlapping a configured AI/web root; keep the OCR worker's
 `CARDIOASSIST_PRIVATE_DOC_DIR` pointing at the SAME root (read-only for it).
 
+## 0. Why a bare `New-Item` / `mkdir` is not enough (D4-E)
+
+Windows creates a new directory with an **inherited** DACL: it receives the parent's ACEs,
+so a folder under `%TEMP%` or a profile root typically ends up with `BUILTIN\Users` and
+`Authenticated Users` holding read access, and the DACL is **not** marked protected. An
+*empty, current-user-owned* directory therefore looks harmless and is still refused by
+`PrivateDocStore.verify_access_policy()` — `SE_DACL_PROTECTED` is absent.
+
+Seen on the owner's machine: `GET /v1/me/documents` returned **500** until the DACL of the
+(empty) demo document root was protected by hand. Two things changed:
+
+* `delivery/term1-shell/scripts/setup_demo.py` now calls
+  `ai.filesystem_security.ensure_private_directory(...)` on exactly that demo root — it
+  creates the directory if missing, applies the private DACL **on Windows** (`D:PAI…`
+  user-only SDDL, reusing the existing primitive), verifies it, and stops with an
+  actionable message if verification fails. It touches no other path, never rewrites
+  permissions on a parent or a shared directory, refuses reparse points, and leaves POSIX
+  behaviour as it was (`0700`).
+* `backend/app/term1_c2_documents/api.py` now catches `StorageError` and answers the
+  documented `503 worker_unavailable`, so an unverified root can never surface as an
+  unhandled 500 again. The store is still never opened.
+
+Run order for a fresh machine: `setup_demo.py` (creates + verifies the demo root) →
+`run_demo_backend.py`. For a real deployment root, use §1 below.
+
 ## 1. NTFS DACL — backend writer, OCR reader-only (OWNER RUN)
 
 The POSIX model is directories `0750` / files `0640` (backend owner rw, OCR group

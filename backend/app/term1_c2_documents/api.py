@@ -35,7 +35,7 @@ from .errors import doc_api_error
 from .fixture_manifest import ManifestError, load_manifest
 from .service import Actor, DocumentService
 from .settings import DocumentSettingsError, load_document_settings
-from .storage import PrivateDocStore
+from .storage import PrivateDocStore, StorageError
 from .worker_client import HttpOcrWorkerClient
 
 NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -73,6 +73,14 @@ class DocumentHandler:
             worker = HttpOcrWorkerClient(settings.ocr_worker_url, settings.ocr_ipc_token)
             pepper = self.term1.settings().pepper
         except (DocumentSettingsError, ManifestError) as error:
+            raise doc_api_error("worker_unavailable") from error
+        except StorageError as error:
+            # D4-E: an UNSAFE or unverifiable private-document root (e.g. an
+            # empty current-user-owned demo directory whose DACL is not
+            # protected against inheritance, or a reparse point) is an
+            # operator-configuration condition, not a server defect. It must
+            # fail CLOSED with the documented 503 instead of escaping as an
+            # unhandled 500. The store is still never opened.
             raise doc_api_error("worker_unavailable") from error
         self._service = DocumentService(
             database=self.database, clock=self.clock, pepper=pepper,

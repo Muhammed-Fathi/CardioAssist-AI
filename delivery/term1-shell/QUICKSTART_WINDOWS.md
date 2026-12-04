@@ -50,6 +50,32 @@ Creates, all locally:
 The temporary document store is created in `%TEMP%\cardioassist-demo-docs` because the
 document service refuses a private store inside the repository working tree.
 
+### The demo document directory must be a *protected* directory
+
+`setup_demo.py` now creates that directory **and proves it is private** (D4-E), using the
+same storage-security primitives the backend uses (`ai/filesystem_security.py`): a real
+directory (never a junction/reparse point) whose DACL is **protected against inheritance**
+with no broad principal holding read or write rights. You should see:
+
+```text
+private document root ready and verified: ...\Temp\cardioassist-demo-docs
+```
+
+If the directory cannot be verified the script stops and tells you, rather than leaving a
+backend that fails every document route. Remove the directory (it holds only disposable
+demo documents), or fix the DACL manually as an administrator:
+
+```powershell
+icacls "$env:TEMP\cardioassist-demo-docs" /inheritance:r
+icacls "$env:TEMP\cardioassist-demo-docs" /grant:r "$($env:USERNAME):(OI)(CI)F"
+icacls "$env:TEMP\cardioassist-demo-docs" /remove "Everyone" "BUILTIN\Users" "Authenticated Users"
+```
+
+Only that one directory is touched. A plain `mkdir` is **not** enough: a new folder
+inherits its parent's ACEs, so it keeps `BUILTIN\Users` / `Authenticated Users` read
+access and `PrivateDocStore` refuses it. On Linux the equivalent `0700` mode is applied by
+the script and the backend verifies it; nothing about Linux behaviour changed.
+
 `note: no OCR worker is listening on 127.0.0.1:8077` is expected — see
 `LIMITATIONS_AND_PENDING_AI.md` §1.
 
@@ -156,7 +182,8 @@ noisy diff for everyone else.
 | `503 identity_key_configuration_error` on every `/v1` route | backend started without `.env.demo` | start with `run_demo_backend.py` |
 | `administrator bootstrap refused` | admin already exists in that DB | keep it, or `--reset` |
 | `error: address already in use` | port taken | `--port 8010` |
-| Smoke test: `BLOCKED GET /v1/me/documents :: HTTP 503` | no OCR worker | expected without the worker |
+| Smoke test: `BLOCKED GET /v1/me/documents :: HTTP 503` | no OCR worker **or** an unverified private-document root | start an OCR worker; otherwise follow §1 "protected directory" above — `setup_demo.py` now verifies the root and stops if it cannot be protected |
+| `GET /v1/me/documents` returns **500** | pre-D4-E build with an inherited, unprotected DACL on the demo document root | update the branch; `setup_demo.py` now creates and verifies the root, and an unverifiable root is refused with `503 worker_unavailable` instead of a 500 |
 | `Private document root must be outside the repository working tree` | a hand-set `CARDIOASSIST_PRIVATE_DOC_DIR` points inside the repo | delete it from `.env.demo` and `--reset` |
 | Firewall prompt | first bind | allow **private** networks only, never public |
 
