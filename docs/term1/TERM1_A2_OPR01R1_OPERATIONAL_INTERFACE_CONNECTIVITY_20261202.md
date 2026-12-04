@@ -356,6 +356,29 @@ that generates them; the runtime secret-bearing consumption state
 (`consumption_state.json`) is **not** published, and the campaign artifact is the portable
 report only. `signature_b64` appears only as a field *name* in schema definitions.
 
+## 15b. Static checks
+
+```text
+$ python -m pyflakes term1_ai_worker/operational_interface.py \
+      tests/experiments/test_term1_a2_opr01r1_connected_owner_cli.py \
+      tests/experiments/test_term1_a2_opr01_owner_interface.py
+(no output)   exit 0
+
+$ python -m pyflakes tests/experiments/test_term1_a2_v13_corrective.py
+543:5  local variable 'built' is assigned to but never used
+973:33 undefined name 'Any'
+1016:31 undefined name 'Any'
+```
+
+**All three are pre-existing at the published OPR-01 tree.** Running the same check on
+`git show 9935690:tests/experiments/test_term1_a2_v13_corrective.py` reports the identical
+three findings at lines 523/942/985 (shifted only by the ~20-line helper this checkpoint
+inserted). They are dead locals and annotation-only `Any` references under
+`from __future__ import annotations`; none is an undefined name at runtime. **No new
+static finding was introduced**, and the corrected module itself is clean.
+
+---
+
 ## 16. Dependency probe (owner host, copy-paste; nothing below was run here)
 
 ```powershell
