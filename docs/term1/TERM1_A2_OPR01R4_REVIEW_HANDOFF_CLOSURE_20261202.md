@@ -240,25 +240,37 @@ Verified in the reviewer's own process: `approval_is_protected=true`.
 |---|---|
 | new decisive subprocess suites (R4 reproduction + three-process) | **15 passed / 0 failed** |
 | focused regressions (R1 connected, R2 fresh-process, R3 role gate, R4×2, owner interface, seam) | **168 passed / 0 failed** (155 s) |
-| wider qualification (carried forward, §6.1) | **9 failed, 2401 passed, 20 skipped, 35 errors** |
+| wider qualification (carried forward, §6.1) | **8 failed, 2402 passed, 20 skipped, 35 errors** |
 | portable preservation | **15 / 14 / 0 / 1**, `REQUIRES_NATIVE_WINDOWS`=1, 15155 B, SHA256 `F7E668E8…F67CD9` |
 | V13-R5 native acceptance | `PRESERVED_15_OF_15` — not re-run, not relabelled |
 
 ### 6.1 Wider qualification, carried forward honestly
 
-R3's baseline was `8 failed, 2387 passed, 20 skipped, 35 errors`. R4's is **`9 failed,
-2401 passed, 20 skipped, 35 errors`**. The eight pre-existing failures and all 35 errors are
-the same nodes as R3 (environment-class: missing `yaml`/`jsonschema` at collection; LIME and
-research-evidence fixtures; RH04 echo tests; the admission checkpoint).
+R3's baseline was `8 failed, 2387 passed, 20 skipped, 35 errors`. R4's measured result is
+**`8 failed, 2402 passed, 20 skipped, 35 errors`**: the **same eight** failure nodes and the
+same 35 errors, and **+15 passes** — exactly the fifteen new R4 tests (4 reproduction,
+11 three-process). No failure was added, and none was removed or re-labelled.
 
-The ninth is **new and is mine**: `test_r2_f04_review_producer_consumer_round_trip` fails in
-the full-suite order while passing in isolation — the R2 test prepares its own reference,
-and the wider run's ordering leaves a second `review_trust_reference.json` beside the
-shared authority root. It is reported as a failure rather than papered over; it is an
-ordering artefact of a test that writes into the shared authority directory, not a
-production defect, and closing it is a follow-up for whoever takes the next bounded round.
+The eight carried-forward failures are environment-class, not interface defects: missing
+`yaml`/`jsonschema` at collection for two directories outside this selection, the LIME and
+research-evidence fixtures, the RH04 untrusted-echo tests, the offline golden replay, the
+AI9 synthetic CLI, and the admission checkpoint. They are recorded as failures, unchanged
+from R3, and this checkpoint did not touch their code paths.
+
+**Two contaminated runs were discarded and are named here so the number above is not
+mistaken for luck.** An earlier campaign reported `9 failed` and a later one `70 failed`;
+both were caused by me committing source changes *while* the campaign was running, which
+tripped `verify_running_source`'s `worktree_dirty` refusal in the tests that invoke the
+dispatcher. The run reported above was made on a clean worktree at a frozen commit, with no
+edit in flight, and re-confirmed at the published HEAD (§6.2).
 
 The full repository is **not** green and is not described as green.
+
+### 6.2 Reproduced at the published HEAD
+
+The focused selection, the evidence capture and the portable campaign were all re-run on
+the final worktree (clean, nothing in flight) and are the numbers in the tables above.
+Identity of that worktree is in §1 / the return message.
 
 ---
 
