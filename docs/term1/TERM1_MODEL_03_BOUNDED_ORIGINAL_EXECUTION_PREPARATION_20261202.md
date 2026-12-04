@@ -20,7 +20,9 @@ account-isolation redesign. No signing infrastructure.**
 | `BOUNDED_EXECUTION_AUTHORIZATION` | `PREPARED` — §5 |
 | `SCIENTIFIC_OUTPUT_CONTRACT` | `READY` — `term1_ai_worker/model03_scientific_contract.py`, §6 |
 | `OWNER_PROCEDURE` | `EXECUTABLE` — §7, with one prerequisite only the owner can satisfy |
-| `ORIGINAL_MODEL_EXECUTION` | **`NOT_RUN`** |
+| `OPERATIONAL_AUTHORITY_PROVISIONING` | `NOT_AUTHORIZED` — this route does not use the operational authority at all |
+| `ORIGINAL_MODEL_EXECUTION` | **`NOT_RUN`** — `ORIGINAL_ARTIFACT_ACCESS` remains `NOT_AUTHORIZED` from Arena |
+| `ORIGINAL_ARTIFACT_EXECUTION` | `REQUIRES_SEPARATE_AUTHORIZATION` — §5 is that authorization, and only the owner can give it |
 | `GENUINE_EVIDENCE_ISSUANCE` | `DEFERRED_NOT_AUTHORIZED` |
 | `FULL_OPERATIONAL_A2` | `NOT_ACCEPTED` |
 | `MERGE` | `HOLD` |
