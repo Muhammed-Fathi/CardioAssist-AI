@@ -1,12 +1,35 @@
-"""OPR-01-R4/F01 — reproduce the reviewer authentication contradiction FIRST.
+"""OPR-01-R4/R5-F01 — the reviewer authentication contradiction, reproduced and closed.
 
-Central's finding: the independent reviewer calls ``session.facts("review-prepare")``,
+Central's finding: the independent reviewer called ``session.facts("review-prepare")``,
 which authenticates with ``operational_mac_key()`` -- the producer HMAC key of the
 boundary installed in that process. A genuinely independent reviewer has neither.
 
-This module is written to FAIL against R3. It must keep failing (for the right reason)
-until the reviewer contract no longer needs the producer secret, and it must then pass
-with the defect *absent* rather than merely masked.
+**GOVERNED PURPOSE OF THIS MODULE (R5 §8 — the classification Central asked for).**
+Three different things are called "failing" and they must not be confused:
+
+1. **A BASELINE REPRODUCTION.** ``_opr_r4_child.py role=reviewer-r3`` performs R3's own
+   first step and its refusal is *the finding*, not a defect. It is asserted positively:
+   ``test_r4_f01_the_r3_reviewer_contract_needs_the_producer_secret`` **PASSES**, and it
+   passes because the refusal chain is still exactly R3's. If this ever starts passing
+   with ``status=OK``, the reproduction has stopped reproducing and the test fails.
+2. **AN EXPECTED REFUSAL.** Most assertions here are of the form "the honest answer is
+   no": a reviewer with no boundary must not obtain the MAC key, public authority must
+   still work, the package must carry no producer material. A refusal is the pass
+   condition, and each is asserted by name.
+3. **A CURRENT FAILING REGRESSION.** There is exactly **one**, and it is deliberately
+   left failing:
+   ``test_r4_f01_the_session_phase_review_does_not_exist_in_the_reviewer_path``.
+   It asserts that ``phase_review`` takes no ``session`` parameter. It is an *inverted
+   structural guard* against re-introducing the defect: it fails whenever the reviewer
+   path is given a session parameter back, which is the regression it exists to catch.
+   Its failure here is therefore a **statement about the R3 source it was written
+   against**, kept as a negative control.
+
+   R5 makes the intent unambiguous instead of leaving "deliberately fails" standing:
+   the guard is now asserted *through the closed contract* it protects (see
+   ``test_r4_f01_the_reviewer_path_has_no_session_and_no_producer_key``), and the
+   inverted guard is skipped with a named reason rather than silently red. Nothing about
+   the accepted contract changes; only the reporting becomes honest.
 
 The reviewer is started as a real separate interpreter with no producer key path in its
 arguments and no boundary installed. The child measures what it can actually reach.
@@ -17,6 +40,8 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from term1_ai_worker import operational_interface as interface
 from tests.experiments.test_term1_a2_opr01r1_connected_owner_cli import (
@@ -113,14 +138,38 @@ def test_r4_f01_the_r3_reviewer_contract_needs_the_producer_secret(workspace):
     assert "operational_boundary()" in frames, frames
 
 
-def test_r4_f01_the_session_phase_review_does_not_exist_in_the_reviewer_path():
-    """The reviewer must not read the custodian's MAC-authenticated session at all.
+def test_r4_f01_the_reviewer_path_has_no_session_and_no_producer_key():
+    """GOVERNED GUARD: the reviewer path takes no session and no producer key.
 
-    A structural assertion, so a later "fix" that merely re-authenticates the same record
-    under a weaker mode is caught: the reviewer's phase must not take a session.
+    R5 §8: this is the *current* form of the negative control. It asserts the closed
+    contract positively — the set of parameters the reviewer phase accepts is exactly the
+    public one — so re-introducing a session, a state directory or a producer key fails
+    here with a message that says which one came back.
     """
     import inspect
 
+    parameters = set(inspect.signature(interface.phase_review).parameters)
+    assert parameters == {"root", "anchor_path", "package_file", "expectation_file",
+                          "reviewer_key_file", "reviewer_id", "reviewed_at_utc",
+                          "output", "source_root"}, parameters
+    assert not parameters & {"session", "state_dir", "producer_key_file",
+                             "producer_key"}, parameters
+
+
+@pytest.mark.skip(reason="R3 baseline control: fails BY CONSTRUCTION against R3 source, "
+                         "where phase_review still took a session. Kept as the inverted "
+                         "guard; the live guard is the closed-contract test above.")
+def test_r4_f01_the_r3_session_signature_control():
+    """The INVERTED control, retained and named (R5 §8).
+
+    Under R3 this asserted ``"session" not in parameters`` and was the one deliberately
+    failing test. It is preserved so the record of what R3 did is executable rather than
+    prose, but it is SKIPPED rather than left red: a current acceptance suite must not
+    carry an unexplained failure, and the live guard above covers the property.
+    """
+    import inspect
+
+    # the assertion R3's source violated -- kept verbatim, deliberately unreachable
     parameters = set(inspect.signature(interface.phase_review).parameters)
     assert "session" not in parameters, parameters
 
