@@ -2178,6 +2178,21 @@ def phase_review(*, root: Path, anchor_path: Path, package_file: Path,
     if not hmac_compare(str(reference["anchor_commitment_sha256"]),
                         anchor["expected_anchor_commitment_sha256"]):
         raise InterfaceRefusal(REFUSAL_TRUST_ANCHOR, "review_reference_not_approved")
+    # R4/F03: the reviewer re-derives the record's INTERNAL bindings itself. The package
+    # carries the record and the artifact identity as separate fields, so a package whose
+    # identity was edited no longer agrees with the record it encloses -- and the reviewer
+    # refuses it here rather than signing a record whose own digest it never re-checked.
+    if dict(package["artifact_identity"]) != dict(record.get("identity", {})):
+        raise InterfaceRefusal(REFUSAL_BINDING, "package_artifact_identity")
+    if dict(package["sibling_sha256s"]) != dict(record.get("sibling_sha256s", {})):
+        raise InterfaceRefusal(REFUSAL_BINDING, "package_sibling_sha256s")
+    if not hmac_compare(str(package["marker_sha256"]), str(record["marker_sha256"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "package_marker_sha256")
+    if str(package["custody"]) != str(record.get("custody", "")):
+        raise InterfaceRefusal(REFUSAL_BINDING, "package_custody")
+    if not hmac_compare(str(package["authorization_id"]),
+                        str(reference["authorization_id"])):
+        raise InterfaceRefusal(REFUSAL_BINDING, "package_authorization")
 
     # ---- the review-role key, and that it IS the approved role key ------------ #
     key = _reviewer_key(reviewer_key_file, custodian=public["custodian_sid"])
