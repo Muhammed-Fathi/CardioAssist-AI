@@ -171,7 +171,9 @@ def test_r3_f02_the_reviewer_never_receives_the_producer_key(workspace):
     dispatcher = Path(interface.__file__).read_text()
     block = dispatcher[dispatcher.index('elif args.phase == "review":'):]
     block = block[:block.index('elif args.phase == "issue":')]
-    assert "producer_key" not in block.replace('"--producer-key"', "")
+    # R4/F03: the reviewer's dispatcher branch names no producer argument at all -- it
+    # takes the package, the expectation and the reviewer's own key, nothing else
+    assert "producer_key" not in block
     # the authority a reviewer may establish holds no producer secret, by construction
     public = interface.reopen_public_authority(root=workspace.root,
                                                anchor=workspace.anchor)
@@ -190,7 +192,9 @@ def test_r3_f02_review_prepare_is_custodian_side_and_checks_the_handoff(workspac
     prepared = _review_ready(workspace)
     assert prepared["handoff_authenticated"] is True
     assert prepared["reviewer_needs_producer_key"] is False
-    assert len(prepared["handoff_identity"]) == 64
+    # R4/F03: the producer-keyed identity is checked by its holder and NOT published --
+    # the reviewer judges the record's own digest against an independent reference
+    assert "handoff_identity" not in prepared
     package = json.loads(Path(prepared["package_path"]).read_text())
     expectation = json.loads(Path(prepared["expectation_path"]).read_text())
     assert set(package) == set(interface.REVIEW_PACKAGE_FIELDS)
@@ -290,8 +294,7 @@ def test_r3_f02_a_substituted_verification_is_refused(workspace):
             source_root=REPO)
     # the independent reference still names the real digest, so a forged expectation
     # cannot redirect the reviewer onto a record the custodian never approved
-    assert excinfo.value.detail in ("expectation_not_the_reference",
-                                    "expectation_digest_disagreement")
+    assert excinfo.value.detail == "expectation_not_the_referenced_one"
 
 
 def test_r3_f02_a_public_role_view_is_not_an_authority(workspace):
@@ -404,8 +407,8 @@ def test_r3_f05_each_phase_refuses_without_the_installation_it_needs(phase, work
     arguments = _arguments(workspace)
     arguments.pop("producer_key", None)
     if phase == "review":
-        arguments["input"] = workspace.tmp / "absent_request.json"
-        arguments["verification_output"] = workspace.tmp / "absent_verification.json"
+        arguments["input"] = workspace.tmp / "absent_package.json"
+        arguments["expectation"] = workspace.tmp / "absent_expectation.json"
         arguments["reviewer_key"] = workspace.reviewer_file
         arguments["reviewer_id"] = REVIEWER
         arguments["output"] = workspace.tmp / "review.json"
@@ -467,13 +470,13 @@ def test_r3_f05_custodian_prepares_and_the_reviewer_verifies_and_signs(workspace
     review_public = public["public_keys"]["review_public"]
     # the reviewer's key IS the approved review role, and the reviewer holds no producer
     # secret at any point
-    session = interface.Session(path=workspace.session, root=workspace.root)
-    session.load()
     review_file = workspace.tmp / "review.json"
+    # R4/F03: the reviewer is handed NO session and NO --state-dir. It reads two
+    # documents; everything else it needs it establishes from public authority.
     report = interface.phase_review(
-        session=session, anchor_path=workspace.anchor_path, root=workspace.root,
-        request_file=Path(prepared["request_path"]),
-        verification_file=Path(prepared["verification_path"]),
+        anchor_path=workspace.anchor_path, root=workspace.root,
+        package_file=Path(prepared["package_path"]),
+        expectation_file=Path(prepared["expectation_path"]),
         reviewer_key_file=workspace.reviewer_file, reviewer_id=REVIEWER,
         reviewed_at_utc=NOW, output=review_file, source_root=REPO)
     assert report["signature_verified"] is True
@@ -492,10 +495,22 @@ def test_r3_f05_custodian_prepares_and_the_reviewer_verifies_and_signs(workspace
         worker_report={"identity": dict(review["identity"]),
                        "sibling_sha256s": dict(review["sibling_sha256s"])},
         custody=review["custody"])
-    # and the ONE digest contract agrees with what the review phase recorded
+    # R4/F03: ``review-accept`` is where the custodian records the acceptance, under its
+    # own MAC context. The reviewer wrote nothing -- and the ONE digest contract still
+    # holds across the role separation.
+    accepted = interface.phase_review_accept(
+        root=workspace.root,
+        session=interface.Session(path=workspace.session, root=workspace.root),
+        anchor_path=workspace.anchor_path,
+        producer_key_file=workspace.producer_file, state_dir=workspace.state_dir,
+        review_file=review_file, package_file=Path(prepared["package_path"]),
+        expectation_file=Path(prepared["expectation_path"]), source_root=REPO)
+    assert accepted["review_accepted"] is True
+    assert accepted["signature_verified"] is True
+    session = interface.Session(path=workspace.session, root=workspace.root)
     facts = session.facts("review")
     assert facts["review_digest"] == interface.canonical_review_digest(review)
-    assert facts["handoff_identity"] == prepared["handoff_identity"]
+    assert facts["_authentication"] == "KEYED_OPERATIONAL_MAC"
 
 
 def test_r3_f05_issuance_reconstructs_its_inputs_and_verification_its_expectations(
