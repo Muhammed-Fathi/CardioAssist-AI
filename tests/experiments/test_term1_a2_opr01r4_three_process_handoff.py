@@ -266,6 +266,43 @@ def test_r4_f05_the_reviewer_process_has_no_write_access_to_the_custodian_sessio
 # F05 NEGATIVE -- each substitution is refused, in a real process
 # --------------------------------------------------------------------------- #
 
+def test_r5_f03_a_burned_run_cannot_be_prepared_for_review(workspace):
+    """R5/F03 (Central): agreement is not disposition.
+
+    A run whose durable ledger and handoff BOTH say ``BURNED`` agree perfectly, and R4
+    would have prepared a review request for it. The custodian now requires the mandatory
+    disposition -- COMMITTED, recorded EXECUTED, CONSUMED, no longer RESERVED -- so a
+    burned run is refused by name and no package is written for it.
+    """
+    result, record = _completed(workspace, decision="BURNED", executed=False)
+    result_package = interface._build_result_package(
+        result=result, boundary=operational(workspace),
+        launch=SUBSTITUTED_OS_SESSION(), state_dir=workspace.state_dir)
+    result_path = workspace.tmp / "burned.json"
+    result_path.write_text(json.dumps(result_package, indent=2, sort_keys=True))
+    _recorded_session(workspace, _execution_facts(workspace, result_path))
+
+    package_file = workspace.tmp / "burned_package.json"
+    expectation_file = workspace.tmp / "burned_expectation.json"
+    code, outcome = _child("custodian-prepare", {
+        "root": workspace.root, "anchor": workspace.anchor_path,
+        "session": workspace.session, "producer_key": workspace.producer_file,
+        "state_dir": workspace.state_dir,
+        "package": package_file, "expectation": expectation_file,
+        "source_root": REPO})
+    assert code == 1 and outcome["status"] == "REFUSED", outcome
+    assert outcome["detail"] in ("completion_decision_not_committed",
+                                 "completion_decision_disagreement"), outcome
+    assert not package_file.exists(), "a review package was written for a burned run"
+
+
+def test_r5_f03_a_committed_run_reports_the_disposition_it_required(workspace):
+    """The positive direction, stated as a fact the preparation reports."""
+    prepared = _prepared_run(workspace)
+    assert prepared["report"]["terminal_disposition"] == "COMMITTED_EXECUTED_CONSUMED"
+    assert prepared["report"]["terminal_state_reconciled"] is True
+
+
 def test_r4_f05_a_substituted_request_package_is_refused(workspace):
     """A package the custodian did not produce is refused by the reviewer."""
     prepared = _prepared_run(workspace)
