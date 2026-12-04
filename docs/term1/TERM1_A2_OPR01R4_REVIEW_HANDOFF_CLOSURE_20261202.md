@@ -47,16 +47,20 @@ is described in §3, and it does **not** hand the reviewer the producer secret.
 ## 1. Identity
 
 ```text
-HEAD    ceb4fc3dd6701c53ef8673751cf49d1f6ffb4f10   (published, clean worktree)
-TREE    b02f298a3e537bb4161eb4463695bf1a897eb4bd
-PARENT  9109261e85cc320e8d374c0d27aa6f547d66a4e5
+MEASURED_COMMIT  9109261e85cc320e8d374c0d27aa6f547d66a4e5
+MEASURED_TREE    8f29d1e14226df6dfb793efcbdf8ebc6b80959f3
+BASE             d92471e0c420c9f7128832f9f79c649c50c9c4db   (R3 HEAD, authorized start)
+PUBLISHED_HEAD   reported in the return message, not here
 BASE    d92471e0c420c9f7128832f9f79c649c50c9c4db   (R3 HEAD, authorized start)
 ```
 
-The measured tree is `8f29d1e1…959f3` at commit `9109261`; this HEAD adds **only** this
-document's identity block and the owner procedure's pinned values, which touch no
-executable file. Every §4/§6 number was taken on `8f29d1e1…` with a clean worktree, and
-`git diff 9109261 ceb4fc3 --stat` is two `docs/term1` files. The owner procedure (§9 of the instruction) pins **this** HEAD and
+A document cannot contain the hash of the commit that writes it: stating the final HEAD
+here would change the tree that HEAD names, and the number would be wrong on arrival. So
+the identity is stated the only way it stays true — **the measured commit and tree**, which
+are the ones every §4/§6 number was taken on, with a clean worktree and nothing in flight.
+The published HEAD is reported in the return message and differs from `MEASURED_COMMIT`
+**only** by `docs/term1/` files: `git diff MEASURED_COMMIT <published> --stat` lists this
+packet and the owner procedure, and no executable file. The owner procedure (§9 of the instruction) pins **this** HEAD and
 tree, not R3's `6005448`, whose executable content had already moved.
 
 ---

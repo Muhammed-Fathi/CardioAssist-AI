@@ -8,12 +8,20 @@ anything else:
 
 | value | source |
 |---|---|
-| `EXPECTED_HEAD` | `ceb4fc3dd6701c53ef8673751cf49d1f6ffb4f10` |
-| `EXPECTED_TREE` | `b02f298a3e537bb4161eb4463695bf1a897eb4bd` |
+| `EXPECTED_HEAD` | `9109261e85cc320e8d374c0d27aa6f547d66a4e5` — the **measured** commit |
+| `EXPECTED_TREE` | `8f29d1e14226df6dfb793efcbdf8ebc6b80959f3` — the **measured** tree |
 
 R3 pinned an **earlier executable commit** and the executable content moved under it. This
 document is pinned to the tree that contains `operational_interface.py` as this checkpoint
 describes it, which is the tree the evidence in the packet was measured on.
+
+**Pinning caveat, stated so it cannot be missed.** `MEASURED_COMMIT` is the commit the
+measurements were taken on. The branch HEAD published with this checkpoint is *later*
+than it and differs **only** by `docs/term1/` files — no executable file. If the owner
+pins `EXPECTED_HEAD` to the published HEAD instead, `git status --porcelain` will still be
+empty and `verify_running_source` will still accept it, because it compares the running
+tree to the **anchor**'s commit, not to this variable. Verify with
+`git diff 9109261 HEAD --stat` that the only changed paths are under `docs/term1/`.
 
 ---
 
@@ -42,8 +50,8 @@ being complete**, and this document does not call it complete.
 
 ```powershell
 # ---- 0. the one candidate. Stop if either value differs. ------------------
-$EXPECTED_HEAD = "ceb4fc3dd6701c53ef8673751cf49d1f6ffb4f10"
-$EXPECTED_TREE = "b02f298a3e537bb4161eb4463695bf1a897eb4bd"
+$EXPECTED_HEAD = "9109261e85cc320e8d374c0d27aa6f547d66a4e5"
+$EXPECTED_TREE = "8f29d1e14226df6dfb793efcbdf8ebc6b80959f3"
 
 cd "<the isolated checkout>"
 git rev-parse HEAD                 # must equal $EXPECTED_HEAD
