@@ -24,6 +24,7 @@ from __future__ import annotations
 import inspect
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from alembic import command
@@ -33,6 +34,7 @@ from backend.app.storage.database import Database
 from backend.app.term1 import actual_integration as ai
 from backend.app.term1 import ocr_inference_authorization as ocr_auth
 from backend.app.term1.tx import read_transaction, write_transaction
+from tests.backend.c3 import ocr_scope_support as scope_support
 
 ROOT = Path(__file__).resolve().parents[3]
 CANDIDATE_DELTA = (
@@ -43,6 +45,43 @@ CANDIDATE_DELTA = (
     / "20261202_11_a3_actual_integration_candidate.py"
 )
 NOW = "2026-12-05T12:00:00Z"
+
+
+def _executable_source(source: str, ast) -> str:
+    """The module source with docstrings/comments removed.
+
+    Prose that explains a fixed defect is not a code reference to it. Scanning
+    executed code instead of raw text keeps the guard meaningful without forcing
+    the documentation to forget why the change was made.
+    """
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(
+            node,
+            (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef),
+        ):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(
+                body[0].value, ast.Constant
+            ) and isinstance(body[0].value.value, str):
+                body.pop(0)
+    return ast.unparse(tree)
+
+
+def _synthetic_activation():
+    """A pin set to bind against when no activation row exists.
+
+    A head database has no activation row at all, which is exactly the point of
+    the test: a scope row that nothing can be cross-bound to must not authorize.
+    """
+    return SimpleNamespace(
+        grant_id="00000000-0000-4000-8000-000000000001",
+        grant_sha256="a" * 64,
+        reviewed_commit="b" * 40,
+        reviewed_tree="c" * 40,
+        deployment_id="00000000-0000-4000-8000-000000000002",
+        revocation_epoch=1,
+    )
 
 pytestmark = pytest.mark.skipif(
     not CANDIDATE_DELTA.exists(),
@@ -91,7 +130,10 @@ def test_ratified_scope_without_publication_grant_does_not_authorize(head_db):
     """The scope row alone is insufficient: the A3 grant is still required."""
     database = head_db
     with write_transaction(database) as session:
-        ocr_auth._bind_test_only_ocr_scope(session)
+        scope_support.create_scope_table(session)
+        # No activation row exists on a head database, so the scope cannot be
+        # cross-bound to one; bind it against a synthetic pin set instead.
+        scope_support.bind_scope(session, activation=_synthetic_activation())
     with read_transaction(database) as session:
         decision = ocr_auth.ocr_inference_decision(session)
     assert decision == ocr_auth.OCR_NOT_AUTHORIZED_NO_PUBLICATION_GRANT
@@ -102,7 +144,10 @@ def test_both_conditions_together_authorize(bound_grant_db):
     """Only grant + ratified scope together yield AUTHORIZED."""
     database = bound_grant_db
     with write_transaction(database) as session:
-        ocr_auth._bind_test_only_ocr_scope(session)
+        scope_support.create_scope_table(session)
+        scope_support.bind_scope(
+            session, activation=ai._activation_pinned_row(session)
+        )
     with read_transaction(database) as session:
         decision = ocr_auth.ocr_inference_decision(session)
     assert decision == ocr_auth.OCR_AUTHORIZED
@@ -113,13 +158,16 @@ def test_revoked_scope_refuses_again(bound_grant_db):
     """A revoked scope returns the deployment to refusal."""
     database = bound_grant_db
     with write_transaction(database) as session:
-        ocr_auth._bind_test_only_ocr_scope(session)
+        scope_support.create_scope_table(session)
+        scope_support.bind_scope(
+            session, activation=ai._activation_pinned_row(session)
+        )
     assert _decision(database) == ocr_auth.OCR_AUTHORIZED
 
     db = sqlite3.connect(_db_path(database))
     try:
         db.execute(
-            f"UPDATE {ocr_auth.TEST_ONLY_SCOPE_TABLE} SET state='REVOKED' "
+            f"UPDATE {scope_support.SCOPE_TABLE} SET state='REVOKED' "
             "WHERE singleton=1"
         )
         db.commit()
@@ -134,13 +182,63 @@ def test_revoked_scope_refuses_again(bound_grant_db):
 
 
 def test_gate_reads_no_environment_settings_or_caller_assertion():
-    """The decision function's only parameter is the session.
+    """The decision function accepts no parameter that could grant authority.
 
     Guards Central's requirement that OCR authority never comes from a request
     flag, UI switch, environment-only override or arbitrary caller assertion.
+
+    D5-C added three keyword arguments so the intake path can pass the request's
+    DECLARED OCR binding. They are narrow-only: naming a document/extraction can
+    turn a permitting decision into a refusal, never the reverse. So the guard is
+    not "one parameter" but "no authority-bearing parameter": there can be no
+    ``force``, ``override``, ``authorized`` or similar, and the binding arguments
+    must be keyword-only with no default that suppresses the check.
     """
     signature = inspect.signature(ocr_auth.ocr_inference_decision)
-    assert list(signature.parameters) == ["session"]
+    parameters = signature.parameters
+    assert next(iter(parameters)) == "session"
+    binding_parameters = set(parameters) - {"session"}
+    assert all(
+        parameters[name].kind is inspect.Parameter.KEYWORD_ONLY
+        for name in binding_parameters
+    )
+    assert set(parameters) == {
+        "session",
+        "document_id",
+        "extraction_id",
+        "extraction_version",
+    }
+    forbidden = {
+        "force",
+        "override",
+        "authorized",
+        "authorized_by",
+        "assume_authorized",
+        "skip_authorization",
+        "flag",
+        "enabled",
+        "allow",
+    }
+    assert not (set(parameters) & forbidden)
+
+
+def test_caller_binding_can_only_narrow_never_widen(bound_grant_db):
+    """The keyword arguments must not be able to fabricate a permitting answer.
+
+    On a database where the scope is NOT granted, every combination of binding
+    arguments still refuses. This is the property that makes the added arguments
+    safe.
+    """
+    database = bound_grant_db
+    for kwargs in (
+        {},
+        {"document_id": "d", "extraction_id": "e", "extraction_version": 1},
+        {"document_id": None, "extraction_id": None, "extraction_version": None},
+        {"document_id": "x", "extraction_id": None, "extraction_version": 0},
+    ):
+        with read_transaction(database) as session:
+            decision = ocr_auth.ocr_inference_decision(session, **kwargs)
+        assert not ocr_auth.is_permitted(decision), kwargs
 
 
 def test_gate_imports_no_environment_or_configuration(monkeypatch):
@@ -168,15 +266,42 @@ def test_only_one_permitting_decision_exists():
         assert not ocr_auth.is_permitted(decision)
 
 
-def test_test_only_binding_is_unreachable_from_production_code():
-    """The test-only scope writer is referenced by no production call path."""
+def test_production_module_contains_no_scope_writer_at_all():
+    """D5-C: the production module must not be able to create its own authority.
+
+    Central's finding was that the same production module shipped a writer able to
+    create and ratify ``ocr_scope_test_only``. The correct fix is not a rename: the
+    module must contain no scope writer whatsoever, so test support lives outside
+    ``backend/app`` entirely.
+    """
+    import ast
+
     production_hits = []
     for path in (ROOT / "backend" / "app").rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        if "_bind_test_only_ocr_scope" in text:
-            production_hits.append(path.name)
-    # only the definition module itself may mention it
-    assert production_hits == ["ocr_inference_authorization.py"], production_hits
+        source = path.read_text(encoding="utf-8")
+        code = _executable_source(source, ast)
+        for marker in (
+            "_bind_test_only_ocr_scope",
+            "ocr_scope_test_only",
+            f"INSERT INTO {ocr_auth.SCOPE_GRANT_TABLE}",
+            f"CREATE TABLE IF NOT EXISTS {ocr_auth.SCOPE_GRANT_TABLE}",
+        ):
+            if marker in code:
+                production_hits.append(f"{path.name}:{marker}")
+    assert production_hits == [], production_hits
+
+
+def test_the_decision_function_reads_only_the_durable_scope_table():
+    """The authority path names the prepared table, never the old test table."""
+    source = (ROOT / "backend" / "app" / "term1" / "ocr_inference_authorization.py").read_text(
+        encoding="utf-8"
+    )
+    import ast
+
+    assert ocr_auth.SCOPE_GRANT_TABLE == "a3_ocr_scope_grant"
+    # The module may *describe* the defect it replaced in its docstring; what it
+    # must not do is reference the old table in executable code.
+    assert "ocr_scope_test_only" not in _executable_source(source, ast)
 
 
 # --------------------------------------------------------------------------- #

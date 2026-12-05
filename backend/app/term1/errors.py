@@ -128,6 +128,13 @@ ERROR_CATALOGUE: dict[str, tuple[int, str]] = {
         403,
         "OCR-confirmed demo intake is not currently authorized for model inference.",
     ),
+    # D5-C: a *permitted* OCR submission may still name an OCR source that is not
+    # the exact confirmed extraction the scope covers. Non-enumerating on purpose:
+    # it never reveals whether the document exists or which check failed.
+    "ocr_source_not_acceptable": (
+        422,
+        "The referenced OCR extraction cannot be used for this assessment.",
+    ),
     "health_profile_not_found": (404, "The health profile was not found."),
     "assessment_not_found": (404, "The assessment was not found."),
     "document_not_found": (404, "The document was not found."),

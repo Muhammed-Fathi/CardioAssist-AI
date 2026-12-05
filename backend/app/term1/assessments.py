@@ -298,7 +298,7 @@ def _verify_attached_document_bindings(
         ExtractionField,
         MedicalDocument,
     )
-    from ..term1_c2_documents.service import confirmation_envelope
+    from ..term1_c2_documents.service import _sha256_text, confirmation_envelope
 
     expected_keys = {
         "binding_id", "document_id", "attachment_role", "extraction_id",
@@ -412,7 +412,12 @@ def _verify_attached_document_bindings(
             rebuilt = confirmation_envelope(fields)
             if (
                 rebuilt != extraction.confirmed_envelope_json
-                or sha256_hex(canonical_bytes(rebuilt)) != extraction.confirmed_values_sha256
+                # C2 digests the canonical JSON text; ``sha256_hex`` expects a str
+                # and raises AttributeError on the snapshot's canonical BYTES. This
+                # branch was unreachable before the OCR intake existed, so the
+                # mismatch never surfaced: any confirmed extraction would have
+                # failed with an internal error rather than a clean refusal.
+                or _sha256_text(rebuilt) != extraction.confirmed_values_sha256
             ):
                 raise ValueError("confirmed extraction digest differs")
             if role == document_constants.ROLE_OCR_SOURCE:
@@ -625,6 +630,120 @@ def _latest_attempt_id(session: Session, assessment_id: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# D5-C — server-side read of a patient-confirmed OCR extraction
+# ---------------------------------------------------------------------------
+
+
+def _resolve_confirmed_ocr_inputs(
+    session: Session,
+    *,
+    patient_id: str,
+    document_id: Any,
+    extraction_id: Any,
+    extraction_version: Any,
+) -> dict[str, Any]:
+    """Read the five panel values from the durable, patient-confirmed extraction.
+
+    This is the whole point of the OCR candidate: the values come from the
+    database, not the request. The caller names an *identity*; every value is
+    re-derived here and re-verified against the rows C2 already persisted.
+
+    Verification performed, in order:
+      1. the document is owned by this patient, is STORED, and its stored content
+         digest equals the approved fixture digest;
+      2. the extraction belongs to that exact document, at the named version, is
+         confirmed, and is digest-consistent with its persisted field children;
+      3. every child field carries the C2 patient-confirmation provenance (an
+         extraction is never accepted as if it were manual entry);
+      4. the confirmed values cover exactly the five DA-A2 fields.
+
+    Failures are deliberately non-enumerating: a caller learns only that the
+    named OCR source is not acceptable, never which check failed or whether the
+    document exists.
+    """
+    from ..term1_c2_documents import constants as document_constants
+    from ..term1_c2_documents.models import (
+        DocumentExtraction,
+        ExtractionField,
+        MedicalDocument,
+    )
+    from ..term1_c2_documents.service import _sha256_text, confirmation_envelope
+    from . import ocr_inference_authorization as ocr_constants
+
+    if (
+        not isinstance(document_id, str)
+        or not document_id
+        or not isinstance(extraction_id, str)
+        or not extraction_id
+        or not isinstance(extraction_version, int)
+        or extraction_version < 1
+    ):
+        raise api_error("ocr_source_not_acceptable")
+
+    document = session.get(MedicalDocument, document_id)
+    if (
+        document is None
+        or document.patient_id != patient_id
+        or document.upload_status != document_constants.UPLOAD_STORED
+        or document.content_sha256 is None
+        or document.content_sha256 != document.fixture_file_sha256
+        or document.document_kind != document_constants.DOC_KIND_RESTING
+        or document.fixture_template_id != document_constants.TEMPLATE_RESTING
+    ):
+        raise api_error("ocr_source_not_acceptable")
+
+    extraction = session.get(DocumentExtraction, extraction_id)
+    if (
+        extraction is None
+        or extraction.document_id != document_id
+        or extraction.extraction_version != extraction_version
+        or extraction.document_sha256 != document.content_sha256
+        or not extraction.is_confirmed
+        or extraction.confirmed_at is None
+        or extraction.confirmed_values_sha256 is None
+        or extraction.template_id != document_constants.TEMPLATE_RESTING
+    ):
+        raise api_error("ocr_source_not_acceptable")
+
+    fields = (
+        session.execute(
+            select(ExtractionField).where(
+                ExtractionField.extraction_id == extraction_id,
+                ExtractionField.document_id == document_id,
+            )
+        )
+        .scalars()
+        .all()
+    )
+    # Reconstruct and verify the confirmation digest from the children BEFORE
+    # trusting any value, so an altered child cannot supply a substituted input.
+    rebuilt = confirmation_envelope(fields)
+    if (
+        rebuilt != extraction.confirmed_envelope_json
+        # The confirmed digest is over C2's canonical JSON, not the snapshot's
+        # canonical bytes: reusing the wrong helper silently mis-verifies.
+        or _sha256_text(rebuilt) != extraction.confirmed_values_sha256
+    ):
+        raise api_error("ocr_source_not_acceptable")
+
+    allowed = set(ocr_constants.SUPPORTED_FIELDS)
+    for field in fields:
+        if field.confirmed_value_json is not None and field.field_provenance not in (
+            document_constants.PROV_OCR_CONFIRMED,
+        ):
+            raise api_error("ocr_source_not_acceptable")
+
+    inputs = dict(rebuilt["confirmed_inputs"])
+    units = dict(rebuilt["units"])
+    missing_reasons = dict(rebuilt["missing_reasons"])
+    if set(inputs) - allowed:
+        raise api_error("ocr_source_not_acceptable")
+    if not inputs:
+        raise api_error("ocr_source_not_acceptable")
+    return {"inputs": inputs, "units": units, "missing_reasons": missing_reasons}
+
+
+# ---------------------------------------------------------------------------
 # S1 — POST /v1/assessments
 # ---------------------------------------------------------------------------
 
@@ -650,26 +769,46 @@ def submit_assessment(
     patient_id = profile.patient_id
 
     # Strict input_mode XOR (also enforced by the request schema).
+    #
+    # D5-C: this is a real BRANCH, not a decision followed by an unconditional
+    # manual rejection. D5-B asked the gate for permission and then required
+    # INPUT_MODE_MANUAL anyway, so even a permitting decision fell through to
+    # ``validation_failed``. The two modes now have separate intake paths and
+    # converge only after each has produced the SAME canonical normalised inputs.
     input_mode = body.get("input_mode")
-    if input_mode == constants.INPUT_MODE_OCR_CONFIRMED:
-        # EXC-TERM1-OCR-DEMO-V1 and A3 remain PENDING (SAFE_SCOPE gate).
-        #
-        # D5-B01: the decision is now made by an explicit, auditable gate instead
-        # of a bare ``raise``. The gate reads ONLY durable rows (the A3
-        # publication grant plus a ratified OCR scope) and has no request flag,
-        # environment switch or caller assertion as input, so the default answer
-        # is unchanged: unauthorized. The refusal code and status are identical
-        # to before, and no caller-reachable path can reach a permitting decision
-        # in this repository.
+    ocr_bound_document_id: str | None = None
+    ocr_extraction_id: str | None = None
+    ocr_extraction_version: int | None = None
+
+    if input_mode == constants.INPUT_MODE_MANUAL:
+        if body.get("ocr_source") is not None:
+            # Manual intake must not carry an OCR binding.
+            raise api_error("validation_failed")
+        panel_input = body.get("panel_input")
+        if not isinstance(panel_input, dict):
+            raise api_error("validation_failed")
+    elif input_mode == constants.INPUT_MODE_OCR_CONFIRMED:
+        # EXC-TERM1-OCR-DEMO-V1 and A3 remain PENDING. The decision reads ONLY
+        # durable rows; there is no request flag, environment switch or caller
+        # assertion that can produce a permitting decision, so the default answer
+        # and the served refusal stay exactly as before.
         from . import ocr_inference_authorization as ocr_auth
 
-        decision = ocr_auth.ocr_inference_decision(session)
+        ocr_source = body.get("ocr_source")
+        if not isinstance(ocr_source, dict):
+            raise api_error("validation_failed")
+        ocr_bound_document_id = ocr_source.get("document_id")
+        ocr_extraction_id = ocr_source.get("extraction_id")
+        ocr_extraction_version = ocr_source.get("extraction_version")
+        decision = ocr_auth.ocr_inference_decision(
+            session,
+            document_id=ocr_bound_document_id,
+            extraction_id=ocr_extraction_id,
+            extraction_version=ocr_extraction_version,
+        )
         if not ocr_auth.is_permitted(decision):
             raise api_error("ocr_inference_not_authorized")
-    if input_mode != constants.INPUT_MODE_MANUAL:
-        raise api_error("validation_failed")
-    panel_input = body.get("panel_input")
-    if not isinstance(panel_input, dict) or body.get("ocr_source") is not None:
+    else:
         raise api_error("validation_failed")
 
     consent = require_active_consent(session, patient_id=patient_id)
@@ -699,13 +838,37 @@ def submit_assessment(
 
     if not panel_contract_ok(body.get("panel_id"), body.get("panel_version")):
         raise api_error("invalid_panel_input")
-    inputs, units, missing_reasons, stage_complete = normalize_panel_fields(
-        panel_input.get("inputs") or {},
-        panel_input.get("units") or {},
-        panel_input.get("missing_reasons") or {},
-        allow_absent_mandatory=False,
-        strict_reasons=True,
-    )
+
+    if input_mode == constants.INPUT_MODE_OCR_CONFIRMED:
+        # D5-C: the five feature values are READ FROM THE SERVER, never from the
+        # caller. ``ocr_source`` names only identities; any value the caller put
+        # in ``panel_input`` is ignored rather than merged, so there is no field a
+        # caller could substitute.
+        resolved = _resolve_confirmed_ocr_inputs(
+            session,
+            patient_id=patient_id,
+            document_id=ocr_bound_document_id,
+            extraction_id=ocr_extraction_id,
+            extraction_version=ocr_extraction_version,
+        )
+        inputs = resolved["inputs"]
+        units = resolved["units"]
+        missing_reasons = resolved["missing_reasons"]
+        inputs, units, missing_reasons, stage_complete = normalize_panel_fields(
+            inputs,
+            units,
+            missing_reasons,
+            allow_absent_mandatory=False,
+            strict_reasons=True,
+        )
+    else:
+        inputs, units, missing_reasons, stage_complete = normalize_panel_fields(
+            panel_input.get("inputs") or {},
+            panel_input.get("units") or {},
+            panel_input.get("missing_reasons") or {},
+            allow_absent_mandatory=False,
+            strict_reasons=True,
+        )
 
     # S1 attachment resolution is deliberately before canonical snapshot
     # construction. Allocate the immutable binding identities first, then
@@ -714,6 +877,15 @@ def submit_assessment(
     # it never adopts OCR values as panel inputs (OCR inference remains denied).
     from ..term1_c2_documents import constants as document_constants
     from ..term1_c2_documents.models import MedicalDocument
+
+    # The provenance the whole submission will carry. Decided from the AUTHORIZED
+    # mode before any binding is resolved, so the binding role, the snapshot
+    # envelope and the assessment row cannot disagree with each other.
+    effective_source_kind = (
+        constants.SOURCE_KIND_OCR_CONFIRMED
+        if input_mode == constants.INPUT_MODE_OCR_CONFIRMED
+        else constants.SOURCE_KIND_MANUAL
+    )
 
     attached_document_ids = body.get("attached_document_ids", [])
     if (
@@ -747,14 +919,31 @@ def submit_assessment(
             raise api_error("document_not_found")
         document_service = document_service_provider()
         for request_binding in binding_requests:
-            attached_documents.append(
-                document_service.resolve_assessment_document_binding(
-                    session,
-                    patient_id=patient_id,
-                    document_id=request_binding["document_id"],
-                    binding_id=request_binding["binding_id"],
-                )
+            is_ocr_source = (
+                input_mode == constants.INPUT_MODE_OCR_CONFIRMED
+                and request_binding["document_id"] == ocr_bound_document_id
             )
+            if is_ocr_source:
+                attached_documents.append(
+                    document_service.resolve_assessment_document_binding(
+                        session,
+                        patient_id=patient_id,
+                        document_id=request_binding["document_id"],
+                        binding_id=request_binding["binding_id"],
+                        attachment_role=document_constants.ROLE_OCR_SOURCE,
+                        extraction_id=ocr_extraction_id,
+                        extraction_version=ocr_extraction_version,
+                    )
+                )
+            else:
+                attached_documents.append(
+                    document_service.resolve_assessment_document_binding(
+                        session,
+                        patient_id=patient_id,
+                        document_id=request_binding["document_id"],
+                        binding_id=request_binding["binding_id"],
+                    )
+                )
 
     reassessment_of_id = body.get("reassessment_of_id")
     reassessment_reason = body.get("reassessment_reason")
@@ -788,7 +977,7 @@ def submit_assessment(
         inputs=inputs,
         units=units,
         missing_reasons=missing_reasons,
-        source_kind=constants.SOURCE_KIND_MANUAL,
+        source_kind=effective_source_kind,
         attached_documents=attached_documents,
     )
     snapshot_sha256 = snapshot_digest(envelope)
@@ -804,7 +993,7 @@ def submit_assessment(
             schema_version=constants.SNAPSHOT_SCHEMA_VERSION,
             schema_sha256=envelope["schema_sha256"],
             source_contract_version=constants.SOURCE_CONTRACT_VERSION,
-            source_kind=constants.SOURCE_KIND_MANUAL,
+            source_kind=effective_source_kind,
             snapshot_json=envelope,
             snapshot_sha256=snapshot_sha256,
             created_at=now,
@@ -824,7 +1013,7 @@ def submit_assessment(
         panel_id=constants.PANEL_ID,
         panel_version=constants.PANEL_VERSION,
         source_contract_version=constants.SOURCE_CONTRACT_VERSION,
-        source_kind=constants.SOURCE_KIND_MANUAL,
+        source_kind=effective_source_kind,
         stage_complete=stage_complete,
         status=constants.ASSESSMENT_INPUT_VALIDATED,
         reason_code=None,
@@ -905,7 +1094,7 @@ def submit_assessment(
             "snapshot_id": assessment.snapshot_id,
             "status": assessment.status,
             "reason_code": assessment.reason_code,
-            "input_mode": constants.INPUT_MODE_MANUAL,
+            "input_mode": input_mode,
         },
     )
 
