@@ -65,16 +65,22 @@ def _free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _spawn(source: str, env: dict[str, str]) -> subprocess.Popen:
+def _spawn(source: str, env: dict[str, str],
+           stderr_path: Path | None = None) -> subprocess.Popen:
     environment = dict(os.environ)
     environment.setdefault("PYTHONPATH", str(ROOT))
     environment.update(env)
+    stderr_target = (
+        open(stderr_path, "w", encoding="utf-8")  # noqa: SIM115 - owned by the child
+        if stderr_path is not None
+        else subprocess.PIPE
+    )
     return subprocess.Popen(
         [sys.executable, "-c", source],
         cwd=str(ROOT),
         env=environment,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=stderr_target,
         text=True,
     )
 
@@ -247,8 +253,11 @@ def processes(tmp_path_factory):
             WORKER,
             {**common, "D4R4_WORKER_PORT": str(worker_port),
              "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token},
+            stderr_path=workspace / "worker.log",
         )
         worker_report = _read_report(worker_process, timeout=180)
+        # keep the worker's log in the workspace so it survives a failure
+        worker_log_path = workspace / "worker.log"
 
         yield {
             "workspace": workspace,
@@ -263,6 +272,7 @@ def processes(tmp_path_factory):
             "worker_report": worker_report,
             "app_process": app_process,
             "worker_process": worker_process,
+            "worker_log_path": worker_log_path,
             "app_port": app_port,
             "worker_port": worker_port,
             "secrets_env": secrets_env,
@@ -472,7 +482,18 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         assessment_id = body["assessment_id"]
 
         # the completion happened in the WORKER process
-        assert body["status"] == "PENDING_REVIEW", body
+        if body["status"] != "PENDING_REVIEW":
+            worker_log_path = context["worker_log_path"]
+            worker_stderr = ""
+            try:
+                _stop(context["worker_process"])
+                worker_stderr = worker_log_path.read_text(encoding="utf-8")
+            except Exception:
+                pass
+            raise AssertionError(
+                f"submission landed {body['status']} reason={body.get('reason_code')}\n"
+                f"worker stderr tail:\n{worker_stderr[-6000:]}"
+            )
         assert body.get("reason_code") in (None, ""), body
 
         # ---- the doctor projection ---------------------------------- #
