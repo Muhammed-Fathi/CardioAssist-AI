@@ -4,6 +4,8 @@
 **Branch:** `arena/4cda2423-cardioassist-ai`
 **Starting HEAD (accepted D4-R4):** `8bc409d49bfe692b541f70e98f20d593a52d2875`
 (tree `741a4a53e5cc0033b424ad2805f4e2a55c5ec201`)
+**D5-A HEAD:** `9d2051f80682837cbd948dc1ddb52a86d6d98c3b`
+(tree `8fb926b1a08502d3d0b4cc7b34b2bb4710aede4f`)
 
 > **This is D5-A only. It is not D5 completion.** `MERGE=HOLD`. Every gate below
 > remains as recorded; Central review is required before anything further.
