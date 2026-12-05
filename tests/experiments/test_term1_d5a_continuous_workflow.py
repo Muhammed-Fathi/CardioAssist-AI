@@ -236,30 +236,23 @@ def _start_ocr_worker(private_doc_dir: Path, ipc_token: str, workspace: Path):
     engine invocation.
     """
     port = _free_port()
+    # Built from scratch: copying os.environ would drag in the harness's own
+    # variables (and the interpreter re-adds LC_CTYPE), both of which the worker
+    # correctly refuses. Only the exact allowlist is passed.
     allowed = {
-        key: os.environ[key]
-        for key in OCR_WORKER_ENV_KEYS
-        if key in os.environ and key not in {
-            "CARDIOASSIST_OCR_IPC_TOKEN",
-            "CARDIOASSIST_PRIVATE_DOC_DIR",
-        }
+        "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        "LANG": "C.UTF-8",
+        "CARDIOASSIST_OCR_IPC_TOKEN": ipc_token,
+        "CARDIOASSIST_PRIVATE_DOC_DIR": str(private_doc_dir),
     }
-    allowed.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
-    allowed["CARDIOASSIST_OCR_IPC_TOKEN"] = ipc_token
-    allowed["CARDIOASSIST_PRIVATE_DOC_DIR"] = str(private_doc_dir)
-    # The worker refuses ANY variable outside its allowlist, so PYTHONPATH cannot
-    # be passed; the module is reached through the interpreter's own sys.path via
-    # the ``-m`` form plus an explicit chdir to the repository root.
-    allowed.pop("LC_CTYPE", None)
-
     process = subprocess.Popen(
         [
             sys.executable,
             "-c",
-            "import sys; sys.path.insert(0, '.') ; "
+            "import sys; sys.path.insert(0, '.'); sys.argv = ['worker', '--port', "
+            + repr(str(port))
+            + "]; "
             "from backend.app.term1_c2_documents.worker import main; main()",
-            "--port",
-            str(port),
         ],
         cwd=str(ROOT),
         env=allowed,
