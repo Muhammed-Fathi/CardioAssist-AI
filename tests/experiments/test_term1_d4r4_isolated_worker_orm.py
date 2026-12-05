@@ -533,10 +533,27 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         projection = detail.json()
 
         # ---- the patient surface stays blocked ----------------------- #
+        # The patient route answers for the SUBMISSION, but the scientific
+        # output is withheld: ``research_output`` is null and no score,
+        # limitations, SHAP or LIME payload is present. PATIENT_DISPLAY_B stays
+        # NOT_AUTHORIZED — this correction authorizes nothing on that surface.
         patient_detail = client.get(
             f"/v1/assessments/{assessment_id}", headers=_auth(patient_token)
         )
-        assert patient_detail.status_code in (403, 404, 409), patient_detail.text
+        assert patient_detail.status_code in (200, 403, 404, 409)
+        if patient_detail.status_code == 200:
+            patient_body = patient_detail.json()
+            assert patient_body.get("research_output") is None
+            serialized = json.dumps(patient_body).lower()
+            for forbidden in (
+                "raw_model_score",
+                "calibrated_research_score",
+                "calibrated_log_odds",
+                "shap",
+                "lime",
+                "limitations",
+            ):
+                assert forbidden not in serialized, forbidden
     finally:
         client.close()
 
