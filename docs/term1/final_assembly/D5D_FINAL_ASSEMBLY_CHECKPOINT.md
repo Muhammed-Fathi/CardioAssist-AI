@@ -1,6 +1,9 @@
 # D5-D final backend assembly — checkpoint report
 
 **Branch:** `arena/4cda2423-cardioassist-ai` · **Base:** `a2c7987` (tree `3ab0082`)
+**Delivered revision:** `cc62d42` (tree `2b3b663`) — 24 commits above the base
+`a2c7987`, working tree clean, pushed without force. The test runs in §8 were executed
+on this revision; any later commit supersedes those numbers.
 **Status:** `MERGE=HOLD` · `CLINICAL_USE=NOT_AUTHORIZED` · `CLINICAL_CONTENT_REVIEW=PENDING`
 `OCR_OPERATIONAL_AUTHORIZATION=NOT_GRANTED` · `PATIENT_DISPLAY_B=NOT_AUTHORIZED`
 `OWNER_LOCAL_EVIDENCE=UNTOUCHED` · `ORIGINAL_MODEL_EXECUTION_IN_ARENA=NOT_RUN`
