@@ -423,3 +423,49 @@ def test_route_requires_authentication(client, prepared):
         f"/v1/doctor/assessments/{prepared['assessment_id']}/scientific-read"
     )
     assert response.status_code == 401
+
+
+# --------------------------------------------------------------------------- #
+# 7. Error-catalogue integrity
+# --------------------------------------------------------------------------- #
+
+
+def test_every_c3_error_code_is_registered_in_the_catalogue():
+    """No ``fail()``/``C3WorkflowError()`` code may be unknown.
+
+    ``C3WorkflowError.__post_init__`` raises ``ValueError`` for an unknown code,
+    which escapes every ``except C3WorkflowError`` handler and becomes a 500.
+    That is exactly how ``non_synthetic_source_refused`` produced an
+    ``internal_error`` on the real scientific-read path until it was registered.
+    This test makes the whole class of defect impossible to reintroduce.
+    """
+    import re
+    from pathlib import Path
+
+    from backend.app.term1_c3_doctor_workflow.errors import _ERROR_MAP
+
+    package = Path(__file__).resolve().parents[3] / (
+        "backend/app/term1_c3_doctor_workflow"
+    )
+    used: set[str] = set()
+    for source_file in package.glob("*.py"):
+        source = source_file.read_text(encoding="utf-8")
+        used |= set(re.findall(r'fail\(\s*"([a-z_]+)"', source))
+        used |= set(re.findall(r'C3WorkflowError\(\s*"([a-z_]+)"', source))
+
+    assert used, "the scan found no error codes; the pattern is stale"
+    missing = sorted(code for code in used if code not in _ERROR_MAP)
+    assert not missing, f"C3 error codes missing from the catalogue: {missing}"
+
+
+def test_constructing_every_catalogue_code_succeeds():
+    """Every registered code must construct and expose a status and envelope."""
+    from backend.app.term1_c3_doctor_workflow.errors import (
+        _ERROR_MAP,
+        C3WorkflowError,
+    )
+
+    for code in _ERROR_MAP:
+        error = C3WorkflowError(code)
+        assert isinstance(error.status, int)
+        assert set(error.envelope()) == {"code", "message"}

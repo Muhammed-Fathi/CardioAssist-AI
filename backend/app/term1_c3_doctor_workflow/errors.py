@@ -62,6 +62,12 @@ _ERROR_MAP: Final[dict[str, tuple[int, str]]] = {
         422,
         "A verified explanation could not be produced for this assessment.",
     ),
+    # D5-A02: only the synthetic-demo educational family may reach the scientific
+    # presentation boundary. Refuse anything else as a fixed validation failure.
+    "non_synthetic_source_refused": (
+        422,
+        "The assessment source cannot be presented through this interface.",
+    ),
     "internal_error": (500, "The service could not complete the request."),
 }
 
