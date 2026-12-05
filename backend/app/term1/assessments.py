@@ -653,7 +653,19 @@ def submit_assessment(
     input_mode = body.get("input_mode")
     if input_mode == constants.INPUT_MODE_OCR_CONFIRMED:
         # EXC-TERM1-OCR-DEMO-V1 and A3 remain PENDING (SAFE_SCOPE gate).
-        raise api_error("ocr_inference_not_authorized")
+        #
+        # D5-B01: the decision is now made by an explicit, auditable gate instead
+        # of a bare ``raise``. The gate reads ONLY durable rows (the A3
+        # publication grant plus a ratified OCR scope) and has no request flag,
+        # environment switch or caller assertion as input, so the default answer
+        # is unchanged: unauthorized. The refusal code and status are identical
+        # to before, and no caller-reachable path can reach a permitting decision
+        # in this repository.
+        from . import ocr_inference_authorization as ocr_auth
+
+        decision = ocr_auth.ocr_inference_decision(session)
+        if not ocr_auth.is_permitted(decision):
+            raise api_error("ocr_inference_not_authorized")
     if input_mode != constants.INPUT_MODE_MANUAL:
         raise api_error("validation_failed")
     panel_input = body.get("panel_input")

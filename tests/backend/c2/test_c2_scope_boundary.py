@@ -32,9 +32,10 @@ def test_create_app_registers_the_integrated_document_routes():
         if path.startswith("/v1") and method.upper() in {"GET", "POST", "PATCH", "PUT", "DELETE"}
     }
     assert served == set(SERVED_OPERATIONS)
-    # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 11 C3 = 45 served operations.
-    assert len(served) == 45
-    assert len(set(SERVED_OPERATIONS)) == 45
+    # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 12 C3 = 46 served operations.
+    # The twelfth C3 operation is D5-A01's additive doctor scientific read.
+    assert len(served) == 46
+    assert len(set(SERVED_OPERATIONS)) == 46
     # Seven accepted DOC operations plus C3's two document-facing ones
     # (doctor document content + acknowledgement).
     c3_document_ops = {
