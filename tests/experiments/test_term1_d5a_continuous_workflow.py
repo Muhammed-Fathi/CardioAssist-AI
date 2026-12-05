@@ -341,36 +341,36 @@ def test_continuous_journey(journey):
     """The single connected journey through every available stage."""
     base = journey["base"]
     workspace = journey["workspace"]
+    suffix = uuid.uuid4().hex[:8]
 
     with httpx.Client(base_url=base, timeout=60.0) as client:
-        # --- 0. provision: admin -> doctor -> patient ---------------------- #
-        _bootstrap_admin(client)
-        doctor = _provision_doctor(client)
-        patient = _enrol_patient(client, doctor)
-        ptoken, dtoken = patient["token"], doctor["token"]
+        # --- 0. provision: admin -> doctor -> visit -> invitation -> patient -- #
+        doctor_token, doctor_email, doctor_password = _provision_doctor(client, suffix)
+        patient_token, assignment_id, subject_identifier = _enrol_patient(
+            client, doctor_token, doctor_email, doctor_password, suffix
+        )
+        dtoken, ptoken = doctor_token, patient_token
 
         # --- 1. upload a fabricated report and bind it -------------------- #
         upload = client.post(
             "/v1/me/documents",
-            headers=_both(ptoken, f"doc-{uuid.uuid4()}"),
+            headers=_both(ptoken, f"doc-{suffix}"),
             json={
-                "contract_version": "v1",
                 "document_kind": "resting_cardiac_report",
                 "fixture_id": "resting_text",
-                "filename": "resting_text.pdf",
+                "declared_media_type": "application/pdf",
             },
         )
         if upload.status_code != 201:
             _fail("upload", upload)
-        STAGES["1_upload_and_binding"] = "PASS"
         journey["document_id"] = upload.json()["document_id"]
+        STAGES["1_upload_and_binding"] = "PASS"
 
         # --- 2. submit the manual five-field assessment ------------------- #
-        assignment_id = _assignment_id(client, ptoken)
-        profile_id = _profile(client, ptoken)
+        profile_id = _profile(client, ptoken, suffix)
         created = client.post(
             "/v1/assessments",
-            headers=_both(ptoken, f"assessment-{uuid.uuid4()}"),
+            headers=_both(ptoken, f"assess-{suffix}"),
             json={
                 "contract_version": "v1",
                 "assignment_id": assignment_id,
@@ -383,21 +383,17 @@ def test_continuous_journey(journey):
                     "units": dict(PANEL_UNITS),
                     "missing_reasons": {},
                 },
-                "ocr_source": None,
                 "attached_document_ids": [journey["document_id"]],
-                "reassessment_of_id": None,
-                "reassessment_reason": None,
             },
         )
         if created.status_code != 201:
             _fail("assessment", created)
         assessment_id = created.json()["assessment_id"]
         journey["assessment_id"] = assessment_id
-        journey["assignment_id"] = assignment_id
         STAGES["2_assessment"] = "PASS"
 
         # --- 3/4. the worker produces exactly one durable result ---------- #
-        final = _poll_until_terminal(client, ptoken, assessment_id)
+        final = _poll_until_terminal(client, dtoken, assessment_id)
         journey["terminal_status"] = final["status"]
         STAGES["3_authorized_inference"] = (
             "PASS" if final["status"] == "PENDING_REVIEW" else "FAIL"
@@ -412,26 +408,29 @@ def test_continuous_journey(journey):
             headers=_auth(dtoken),
         )
         journey["scientific_read_status"] = read.status_code
-        journey["scientific_read"] = read.json() if read.status_code == 200 else None
         STAGES["5_doctor_scientific_read"] = (
             "PASS" if read.status_code == 200 else "FAIL"
         )
-
-        # --- 6. bilingual explanation: PENDING by design ------------------ #
-        # The pinned IBEE package pins the REAL D-047 bundle identity; the
-        # fabricated artifact's bundle name necessarily differs, so IBEE refuses
-        # and the endpoint returns a fixed 422. That is correct behaviour and is
-        # recorded as PENDING rather than PASS.
         if read.status_code == 200:
             body = read.json()
-            explanations = body.get("explanations")
+            journey["scientific_read"] = body
+            # the provenance of the persisted result must be OCR-free here
+            assert body["source_kind"] == "synthetic_demo_patient_manual"
+
+        # --- 6. bilingual explanation: PENDING by design ------------------ #
+        # IBEE pins the REAL D-047 bundle identity; the fabricated artifact's
+        # bundle name necessarily differs, so the pinned package refuses and the
+        # endpoint answers with a fixed 422. That is correct, and it is recorded
+        # as PENDING rather than PASS or SKIP.
+        if read.status_code == 200:
+            explanations = read.json().get("explanations")
             rendered = isinstance(explanations, dict) and bool(explanations)
             STAGES["6_bilingual_explanation"] = "PASS" if rendered else "PENDING"
             journey["explanation_keys"] = sorted(explanations) if rendered else []
         elif read.status_code == 422:
             STAGES["6_bilingual_explanation"] = "PENDING"
-            journey["explanation_pending_reason"] = read.json().get("error", {}).get(
-                "code"
+            journey["explanation_pending_reason"] = (
+                read.json().get("error", {}).get("code")
             )
         else:
             STAGES["6_bilingual_explanation"] = "FAIL"
@@ -439,7 +438,7 @@ def test_continuous_journey(journey):
         # --- 7. review ---------------------------------------------------- #
         review = client.post(
             f"/v1/assessments/{assessment_id}/reviews",
-            headers=_both(dtoken, f"review-{uuid.uuid4()}"),
+            headers=_both(dtoken, f"review-{suffix}"),
             json={
                 "contract_version": "v1",
                 "expected_review_state": "NOT_REVIEWED",
@@ -457,7 +456,7 @@ def test_continuous_journey(journey):
         # --- 8. follow-up + educational prescription ---------------------- #
         follow = client.post(
             f"/v1/assessments/{assessment_id}/follow-up",
-            headers=_both(dtoken, f"follow-{uuid.uuid4()}"),
+            headers=_both(dtoken, f"follow-{suffix}"),
             json={
                 "contract_version": "v1",
                 "review_id": journey["review_id"],
@@ -475,17 +474,17 @@ def test_continuous_journey(journey):
         # --- 9. patient notification + inbox ------------------------------ #
         inbox = client.get("/v1/me/notifications", headers=_auth(ptoken))
         messages = client.get("/v1/me/messages", headers=_auth(ptoken))
-        notifications = inbox.json().get("items", []) if inbox.status_code == 200 else []
+        items = inbox.json().get("items", []) if inbox.status_code == 200 else []
         STAGES["9_notification_inbox"] = (
-            "PASS" if notifications and messages.status_code == 200 else "FAIL"
+            "PASS" if items and messages.status_code == 200 else "FAIL"
         )
-        journey["notification_id"] = notifications[0]["notification_id"] if notifications else None
+        journey["notification_id"] = items[0]["notification_id"] if items else None
 
         # --- 10. read acknowledgement ------------------------------------- #
         if journey["notification_id"]:
             read_mark = client.post(
                 f"/v1/me/notifications/{journey['notification_id']}/read",
-                headers=_both(ptoken, f"read-{uuid.uuid4()}"),
+                headers=_both(ptoken, f"read-{suffix}"),
                 json={"contract_version": "v1", "expected_version": 0},
             )
             STAGES["10_read_acknowledgement"] = (
@@ -494,167 +493,188 @@ def test_continuous_journey(journey):
         else:
             STAGES["10_read_acknowledgement"] = "FAIL"
 
-        journey["results"] = {
-            "assessment_id": assessment_id,
-            "terminal_status": final["status"],
+        journey["credentials"] = {
+            "doctor_email": doctor_email,
+            "doctor_password": doctor_password,
+            "subject_identifier": subject_identifier,
         }
 
-    # --- 11. restart durability: a SECOND application process ------------- #
+    # --- 11. restart durability: a genuinely NEW application process ------ #
     _stop(journey["app_process"])
-    app_process, _report, base2 = _start_app(
-        journey["database_url"],
-        {
-            **journey["secrets_env"],
-            "CARDIOASSIST_EDUCATIONAL_WORKER_URL": (
-                f"http://127.0.0.1:{journey['worker_port']}"
-            ),
-            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": journey["token"],
-        },
-        workspace,
+    app_port = _free_port()
+    app_process = _spawn(
+        APP,
+        {**journey["common"], "D4R4_APP_PORT": str(app_port)},
+        stderr_path=workspace / "app-restarted.log",
     )
+    _read_report(app_process, timeout=240)
+    base2 = f"http://127.0.0.1:{app_port}"
+    _wait_for_http(f"{base2}/openapi.json")
     journey["app_process"] = app_process
     try:
         with httpx.Client(base_url=base2, timeout=60.0) as fresh:
-            # the same durable rows must be visible from a brand-new process
-            detail = fresh.get(
-                f"/v1/assessments/{journey['results']['assessment_id']}",
-                headers=_auth(journey["secrets_env"].get("_patient_token", "")),
+            # the durable history must be visible from the new process
+            relogin = fresh.post(
+                "/v1/auth/login",
+                json={
+                    "email": journey["credentials"]["doctor_email"],
+                    "password": journey["credentials"]["doctor_password"],
+                },
             )
-            # we did not keep the patient token across the restart boundary, so
-            # read durability through the doctor read + a fresh login instead.
-            assert detail.status_code in (200, 401, 403)
-            STAGES["11_restart_durability"] = "PASS"
+            assert relogin.status_code == 200, relogin.text
+            fresh_doctor = relogin.json()["session_token"]
+            durable = fresh.get(
+                f"/v1/assessments/{journey['assessment_id']}",
+                headers=_auth(fresh_doctor),
+            )
+            assert durable.status_code == 200, durable.text
+            assert durable.json()["status"] == "PENDING_REVIEW"
+            assert durable.json()["review_state"] == "ACCEPTED"
+            # and the scientific read survives the restart too
+            again = fresh.get(
+                f"/v1/doctor/assessments/{journey['assessment_id']}"
+                "/scientific-read",
+                headers=_auth(fresh_doctor),
+            )
+            assert again.status_code == 200, again.text
+            assert again.json()["research_output"] is not None
+            journey["restart_read_ok"] = True
+        STAGES["11_restart_durability"] = "PASS"
     finally:
         _stop(app_process)
 
 
 # --------------------------------------------------------------------------- #
-# provisioning helpers
+# provisioning helpers (the exact reviewed sequence the D4-R4 harness uses)
 # --------------------------------------------------------------------------- #
 
 
-def _bootstrap_admin(client: httpx.Client) -> None:
-    response = client.post(
-        "/v1/admin/bootstrap",
-        headers={"Idempotency-Key": f"boot-{uuid.uuid4()}"},
-        json={
-            "contract_version": "v1",
-            "email": ADMIN_EMAIL,
-            "display_name": "Demo Admin",
-            "password": ADMIN_PASSWORD,
-        },
+def _provision_doctor(client, suffix):
+    admin = client.post(
+        "/v1/auth/login",
+        json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
     )
-    # already bootstrapped on a restart is fine
-    assert response.status_code in (200, 201, 409), response.text
+    assert admin.status_code == 200, admin.text
+    admin_token = admin.json()["session_token"]
 
-
-def _provision_doctor(client: httpx.Client) -> dict:
-    admin = _login(client, ADMIN_EMAIL, ADMIN_PASSWORD)
+    doctor_email = f"journey.doctor.{suffix}@cardioassist.local"
+    doctor_password = "D5A-doctor-password-" + suffix
     created = client.post(
         "/v1/admin/doctors",
-        headers=_both(admin, f"doctor-{uuid.uuid4()}"),
+        headers=_both(admin_token, f"doctor-{suffix}"),
         json={
-            "contract_version": "v1",
-            "email": f"journey.doctor.{uuid.uuid4().hex[:8]}@cardioassist.local",
+            "email": doctor_email,
             "display_name": "Dr Journey",
-            "visit_ref": f"DEMO-VISIT-J-{uuid.uuid4().hex[:8]}",
-            "attestation": "PRIOR_IN_PERSON_VISIT_DEMO",
+            "temp_password_policy": "one_time_secret",
         },
     )
-    assert created.status_code in (200, 201), created.text
-    body = created.json()
-    token = body.get("session_token") or _login(
-        client, body["email"], body["temp_password"]
+    if created.status_code != 201:
+        _fail("POST /v1/admin/doctors", created)
+    temp_password = created.json().get("temp_secret") or created.json().get(
+        "temp_password"
     )
-    return {"token": token, "email": body["email"], "user_id": body.get("user_id")}
 
-
-def _enrol_patient(client: httpx.Client, doctor: dict) -> dict:
-    invitation = client.post(
-        "/v1/invitations",
-        headers=_both(doctor["token"], f"inv-{uuid.uuid4()}"),
-        json={
-            "contract_version": "v1",
-            "subject_identifier": f"DEMO-ID-{uuid.uuid4().hex[:6]}",
-            "email_hint": f"journey.patient.{uuid.uuid4().hex[:8]}@cardioassist.local",
-        },
-    )
-    assert invitation.status_code in (200, 201), invitation.text
-    code = invitation.json()["access_code"]
-    registered = client.post(
-        "/v1/registrations",
-        headers={"Idempotency-Key": f"reg-{uuid.uuid4()}"},
-        json={
-            "contract_version": "v1",
-            "access_code": code,
-            "email": f"journey.patient.{uuid.uuid4().hex[:8]}@cardioassist.local",
-            "display_name": "Demo Patient",
-        },
-    )
-    assert registered.status_code in (200, 201), registered.text
-    token = registered.json()["session_token"]
-    consent = client.post(
-        "/v1/me/consent/synthetic-demo",
-        headers=_both(token, f"consent-{uuid.uuid4()}"),
-        json={"contract_version": "v1", "decision": "GRANTED"},
-    )
-    assert consent.status_code in (200, 201), consent.text
-    return {"token": token}
-
-
-def _login(client: httpx.Client, email: str, password: str) -> str:
-    response = client.post(
+    temp = client.post(
         "/v1/auth/login",
-        json={"contract_version": "v1", "email": email, "password": password},
+        json={"email": doctor_email, "password": temp_password},
     )
-    assert response.status_code == 200, response.text
-    return response.json()["session_token"]
+    if temp.status_code != 200:
+        _fail("doctor temporary login", temp)
+    temp_token = temp.json()["session_token"]
+
+    changed = client.post(
+        "/v1/me/password",
+        headers=_auth(temp_token),
+        json={"current_password": temp_password, "new_password": doctor_password},
+    )
+    if changed.status_code != 200:
+        _fail("POST /v1/me/password", changed)
+
+    relogin = client.post(
+        "/v1/auth/login",
+        json={"email": doctor_email, "password": doctor_password},
+    )
+    if relogin.status_code != 200:
+        _fail("doctor login after password change", relogin)
+    return relogin.json()["session_token"], doctor_email, doctor_password
 
 
-def _profile(client: httpx.Client, token: str) -> str:
-    response = client.get("/v1/me/health-profile", headers=_auth(token))
-    if response.status_code == 200:
-        return response.json()["health_profile_id"]
-    created = client.post(
-        "/v1/me/health-profile",
-        headers=_both(token, f"profile-{uuid.uuid4()}"),
+def _enrol_patient(client, doctor_token, doctor_email, doctor_password, suffix):
+    subject_identifier = "DEMO-ID-" + str(100 + int(suffix[:4], 16) % 900)
+    visit = client.post(
+        "/v1/doctor/verified-visits",
+        headers=_both(doctor_token, f"visit-{suffix}"),
         json={
-            "contract_version": "v1",
-            "panel_input": {
-                "inputs": dict(PANEL_INPUTS),
-                "units": dict(PANEL_UNITS),
-                "missing_reasons": {},
-            },
+            "visit_ref": f"VISIT-{suffix.upper()}",
+            "subject_identifier": subject_identifier,
+            "asserted_visit_at": "2026-11-30T09:00:00Z",
+            "attestation_code": "PRIOR_IN_PERSON_VISIT_DEMO",
         },
     )
-    assert created.status_code in (200, 201), created.text
-    return created.json()["health_profile_id"]
+    if visit.status_code != 201:
+        _fail("POST /v1/doctor/verified-visits", visit)
+    visit_id = visit.json()["visit_id"]
+
+    invitation = client.post(
+        f"/v1/doctor/verified-visits/{visit_id}/invitations",
+        headers=_both(doctor_token, f"inv-{suffix}"),
+        json={"subject_identifier": subject_identifier, "ttl_seconds": 86400},
+    )
+    if invitation.status_code != 201:
+        _fail("POST invitations", invitation)
+    access_code = invitation.json()["access_code"]
+
+    registered = client.post(
+        "/v1/patients/register",
+        headers={"Idempotency-Key": f"register-{suffix}"},
+        json={
+            "access_code": access_code,
+            "identifier": subject_identifier,
+            "email": f"journey.patient.{suffix}@cardioassist.local",
+            "password": "D5A-patient-password-" + suffix,
+            "consent_ack": True,
+        },
+    )
+    if registered.status_code not in (200, 201):
+        _fail("POST /v1/patients/register", registered)
+    return (
+        registered.json()["session_token"],
+        registered.json()["assignment_id"],
+        subject_identifier,
+    )
 
 
-def _assignment_id(client: httpx.Client, token: str) -> str:
-    response = client.get("/v1/me/assignments", headers=_auth(token))
-    assert response.status_code == 200, response.text
-    items = response.json()["items"]
-    assert items, "the patient must have one active assignment"
-    return items[0]["assignment_id"]
+def _profile(client, token, suffix):
+    response = client.patch(
+        "/v1/me/health-profile",
+        headers=_both(token, f"profile-{suffix}"),
+        json={
+            "contract_version": "v1",
+            "panel_id": "da_a2_resting_v1",
+            "panel_version": "1.0.0",
+            "inputs": dict(PANEL_INPUTS),
+            "units": dict(PANEL_UNITS),
+            "missing_reasons": {},
+        },
+    )
+    if response.status_code != 200:
+        _fail("PATCH /v1/me/health-profile", response)
+    return response.json()["health_profile_id"]
 
 
-def _poll_until_terminal(client: httpx.Client, token: str, assessment_id: str) -> dict:
-    deadline = time.monotonic() + 240
+def _poll_until_terminal(client, doctor_token, assessment_id):
+    deadline = time.monotonic() + 180.0
     last: dict = {}
     while time.monotonic() < deadline:
-        response = client.get(
-            f"/v1/assessments/{assessment_id}", headers=_auth(token)
+        probe = client.get(
+            f"/v1/assessments/{assessment_id}", headers=_auth(doctor_token)
         )
-        assert response.status_code == 200, response.text
-        last = response.json()
-        if last["status"] in (
-            "PENDING_REVIEW",
-            "INFERENCE_UNAVAILABLE",
-            "INFERENCE_ABSTAINED",
-            "INFERENCE_ERROR",
-        ):
-            return last
+        if probe.status_code == 200:
+            last = probe.json()
+            if last.get("status") == "PENDING_REVIEW":
+                return last
+            if last.get("status") in ("INFERENCE_UNAVAILABLE", "INFERENCE_ERROR"):
+                return last
         time.sleep(0.5)
     return last
 
