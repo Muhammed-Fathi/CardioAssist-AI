@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import socket
 import subprocess
 import sys
@@ -191,7 +192,8 @@ def processes(tmp_path_factory):
         build_fabricated_real_artifact,
     )
 
-    workspace = tmp_path_factory.mktemp("d4r4")
+    workspace = Path(tempfile.mkdtemp(prefix="d4r4-"))
+    print("WORKSPACE:", workspace)
     artifact = build_fabricated_real_artifact(workspace / "artifact")
     database_path = workspace / "d4r4.sqlite3"
     database_url = f"sqlite:///{database_path.as_posix()}"
