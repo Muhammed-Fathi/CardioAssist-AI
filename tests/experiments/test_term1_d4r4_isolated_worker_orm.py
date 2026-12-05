@@ -619,7 +619,6 @@ def _fixture_assessment(payload: dict):
 
 def _fixture_snapshot(payload: dict):
     """Wrap IBEE's flat fixture snapshot as the persisted snapshot record shape."""
-    from types import SimpleNamespace
 
     from backend.app.term1_c3_doctor_workflow.types import SnapshotRecord
 
