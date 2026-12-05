@@ -992,9 +992,15 @@ def scientific_screen() -> None:
         st.caption(state.t("connected.scientific.unknown_provenance"))
 
     if research is None or presentation in ("WITHHELD_NO_RESULT", "WITHHELD_UNVERIFIED"):
-        ui.banner(state.t("connected.scientific.withheld"), tone="warn", glyph="⊘")
-        if presentation == "WITHHELD_UNVERIFIED" or research is not None:
-            st.caption(state.t("connected.scientific.withheld_unverified"))
+        basis = str(envelope.get("evidence_basis") or "")
+        # Two different truths, two different sentences: a withheld presentation
+        # over a served result is not the same as no payload at all.
+        if research is None and basis == "no_scientific_payload":
+            ui.banner(state.t("connected.scientific.withheld_no_payload"), tone="warn", glyph="⊘")
+        else:
+            ui.banner(state.t("connected.scientific.withheld"), tone="warn", glyph="⊘")
+            if presentation == "WITHHELD_UNVERIFIED" or research is not None:
+                st.caption(state.t("connected.scientific.withheld_unverified"))
         return
 
     if fabricated is True:

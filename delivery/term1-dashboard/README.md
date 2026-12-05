@@ -18,7 +18,7 @@ delivery/term1-dashboard/
 ├─ term1_dashboard/
 │  ├─ app.py                  shell: language, role, navigation, masthead
 │  ├─ state.py                session state, role router, allow-listed deep links
-│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 601 keys
+│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 602 keys
 │  ├─ ibee/                   pinned fixtures, hashes, contract gates, patient_b design contract
 │  ├─ client.py               connection / mode / session layer, one function per page action
 │  ├─ transport/              demo (pinned) vs http (served) split + request shapes

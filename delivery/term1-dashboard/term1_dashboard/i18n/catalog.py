@@ -1191,6 +1191,10 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
         "en": "The scientific presentation is withheld. research_output is null, which means \u201cnot authorized to present one here\u201d, not \u201cno result exists\u201d.",
         "ar-EG": "العرض العلمي محجوب. research_output = null، ومعناها \u00abمش مصرّح بعرض نتيجة هنا\u00bb، مش \u00abمفيش نتيجة\u00bb.",
     },
+    "connected.scientific.withheld_no_payload": {
+        "en": "The scientific presentation is withheld because the backend served no scientific payload for this case (evidence_basis = no_scientific_payload). Nothing is shown in its place.",
+        "ar-EG": "العرض العلمي محجوب لأن الباك إند ما قدّمش أي محتوى علمي للحالة دي (evidence_basis = no_scientific_payload). ومفيش أي حاجة بتتعرض بدالها.",
+    },
     "connected.scientific.withheld_unverified": {
         "en": "A result exists but its provenance is unverified, so the presentation is withheld and no explanation is rendered.",
         "ar-EG": "في نتيجة موجودة بس مصدرها غير متحقق منه، فالعرض محجوب ومفيش شرح معروض.",

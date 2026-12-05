@@ -469,7 +469,9 @@ def test_scientific_withholding_remains_intact():
         _assert_clean(app)
         assert server.state.scientific_reads == 1
         assert "WITHHELD_NO_RESULT" in text
-        assert "not \u201cno result exists\u201d" in text or "no result exists" in text
+        assert "no_scientific_payload" in text
+        # with no payload at all, the copy must not claim a result exists
+        assert "no result exists" not in text
         assert "0.65" not in text  # no score may appear
         assert "linear_shap" not in text
 
