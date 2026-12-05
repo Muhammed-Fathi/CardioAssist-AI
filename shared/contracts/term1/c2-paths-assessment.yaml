@@ -213,11 +213,14 @@ operations:
         codes: [authentication_required, invalid_session]
         description: "Unauthenticated or invalid session"
       - status: 403
-        codes: [forbidden, password_change_required, validation_failed]
-        description: "Wrong role (only a PATIENT may call this), password_change_required, or an unsupported language value"
+        codes: [forbidden, password_change_required]
+        description: "Wrong role (only a PATIENT may call this), or password_change_required"
       - status: 404
         codes: [assessment_not_found]
         description: "Non-enumerating: the assessment does not exist, belongs to another patient, or an authorization gate failed"
       - status: 500
         codes: [internal_error]
         description: "Unexpected failure; no internal detail is disclosed"
+      - status: 422
+        codes: [validation_failed]
+        description: "The `language` value is not one of en | ar-EG. A bad locale is a client error; it is never reported as assessment_not_found, which would disguise a typo as an authorization failure."

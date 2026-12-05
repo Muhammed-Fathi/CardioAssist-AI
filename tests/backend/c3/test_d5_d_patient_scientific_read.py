@@ -147,7 +147,10 @@ def test_an_unsupported_language_is_refused_not_coerced(client, prepared):
     response = _read(
         client, prepared["patient_token"], prepared["assessment_id"], language="fr"
     )
-    assert response.status_code in (400, 403, 422), response.text
+    # 422 is the contract: ``validation_failed`` is catalogued at 422, and a bad
+    # locale must not be reported as 404 ``assessment_not_found`` (which would
+    # disguise a typo as an authorization failure).
+    assert response.status_code == 422, response.text
     assert "scientific_read_arm" not in _serialized(response.json())
 
 

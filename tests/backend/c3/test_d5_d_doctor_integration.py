@@ -181,7 +181,9 @@ def test_an_unsupported_language_is_refused_before_any_read(client, reviewable):
     response = _read(
         client, reviewable["doctor_token"], reviewable["assessment_id"], language="fr"
     )
-    assert response.status_code in (400, 403, 422), response.text
+    # the doctor route answers ``explanation_unavailable``/``unsupported_language``
+    # through its own validation path; either way it is a 4xx and carries no payload.
+    assert response.status_code in (403, 422), response.text
     assert "research_output" not in json.dumps(response.json())
 
 

@@ -45,6 +45,8 @@ C2_OPERATIONS = {
     ("post", "/v1/assessments"),
     ("get", "/v1/assessments/{assessment_id}"),
     ("get", "/v1/me/assessments"),
+    # D5-D §5: the patient's own scientific read, additive to the C2 surface.
+    ("get", "/v1/me/assessments/{assessment_id}/scientific-read"),
     ("post", "/v1/me/documents"),
     ("get", "/v1/me/documents"),
     ("get", "/v1/me/documents/{document_id}"),
@@ -70,6 +72,10 @@ C3_OPERATIONS = {
         "/v1/doctor/assignments/{assignment_id}/assessments/{assessment_id}"
         "/documents/{document_id}/acknowledge",
     ),
+    # D5-A01: the additive authorized doctor scientific read. It was missing from
+    # this list, which is why the set equality passed while the C3 count of 11 was
+    # one short. Both are corrected here rather than by loosening the assertion.
+    ("get", "/v1/doctor/assessments/{assessment_id}/scientific-read"),
 }
 
 EXPECTED_OPERATIONS = LEGACY_OPERATIONS | C1_OPERATIONS | C2_OPERATIONS | C3_OPERATIONS
@@ -94,11 +100,12 @@ def test_bundled_openapi_is_valid_and_serves_exactly_the_approved_operations(cli
         assert set(document["paths"][path]) == {"post"}
         assert "422" in document["paths"][path]["post"]["responses"]
         assert "HTTPValidationError" not in json.dumps(document["paths"][path])
-    # One authoritative surface: 2 legacy + 20 C1 + 12 C2 + 11 C3 operations.
+    # One authoritative surface: 2 legacy + 20 C1 + 13 C2 + 12 C3 operations.
+    # The extra C2 operation is D5-D §5's patient scientific read; the extra C3
+    # operation is D5-A01's doctor scientific read. Both are additive.
     assert _served_operations(document) == EXPECTED_OPERATIONS
-    # 34 accepted C1/C2 operations plus the eleven C3 operations.
-    assert len(EXPECTED_OPERATIONS) == 45
-    assert len(C3_OPERATIONS) == 11
+    assert len(EXPECTED_OPERATIONS) == 47
+    assert len(C3_OPERATIONS) == 12
     for _method, path in C1_OPERATIONS | C2_OPERATIONS | C3_OPERATIONS:
         assert "HTTPValidationError" not in json.dumps(document["paths"][path])
     upload = document["paths"]["/v1/me/documents"]["post"]["requestBody"]

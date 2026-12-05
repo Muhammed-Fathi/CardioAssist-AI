@@ -26,6 +26,10 @@ C2_OPS = {
     ("post", "/v1/assessments"),
     ("get", "/v1/assessments/{assessment_id}"),
     ("get", "/v1/me/assessments"),
+    # D5-D §5: the patient's own scientific read. A two-arm union; arm A
+    # (status-only) is the default and arm B additionally requires an
+    # operator-granted Patient Display B scope plus verified durable evidence.
+    ("get", "/v1/me/assessments/{assessment_id}/scientific-read"),
 }
 
 DOC_OPS = {
@@ -68,10 +72,12 @@ def test_c2_operations_are_composed_into_the_served_document():
     served = _ops(document)
     assert C2_OPS | DOC_OPS <= served
     assert served == set(openapi.SERVED_OPERATIONS)
-    # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 12 C3 = 46 served operations.
-    # The twelfth C3 operation is the additive D5-A01 doctor scientific read; it
-    # adds no C2 operation and changes no accepted C2 contract.
-    assert len(served) == 46
+    # 2 legacy + 20 C1 + 6 core C2 + 7 DOC + 12 C3 = 47 served operations.
+    # The twelfth C3 operation is the additive D5-A01 doctor scientific read. The
+    # sixth core C2 operation is D5-D §5's patient scientific read (S5), which is
+    # declared in the C2 contract because a patient route must be discoverable --
+    # unlike the doctor read, which intentionally reads query_params directly.
+    assert len(served) == 47
     assert set(openapi.C2_OPERATIONS) == C2_OPS | DOC_OPS
     assert set(openapi.C1_OPERATIONS).isdisjoint(C2_OPS | DOC_OPS)
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(C2_OPS | DOC_OPS)
@@ -184,7 +190,7 @@ def test_every_c2_error_matrix_code_is_in_the_closed_catalogue():
     assert module["status"] == "PROPOSED — NOT APPROVED, NOT DEPLOYED"
     declared: set[str] = set()
     for op in module["operations"]:
-        assert op["id"] in {"H1a", "H1b", "S1", "S2", "S3"}
+        assert op["id"] in {"H1a", "H1b", "S1", "S2", "S3", "S5"}
         for response in op["responses"]:
             for code in response.get("codes", []):
                 assert code in errors.ERROR_CATALOGUE, (op["id"], code)
