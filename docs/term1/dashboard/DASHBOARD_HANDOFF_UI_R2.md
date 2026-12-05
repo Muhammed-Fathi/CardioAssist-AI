@@ -232,7 +232,9 @@ python -m pytest tests/term1_dashboard/ -q      # 332 passed
 
 `tests/term1_dashboard/test_connected_ui.py` (39 tests) drives the **real
 Streamlit pages** with `AppTest` against `tests/term1_dashboard/mock_d5c.py`
-and asserts on the requests the mock actually received:
+and asserts on the requests the mock actually received. One of them compares the
+mock's scientific payload key-for-key with the pinned
+`data/ibee/presentation_input.json`, so a lookalike shape cannot pass:
 
 * login decides the role; no role selector exists in connected mode, and a
   patient session cannot read a doctor route (403);
@@ -247,9 +249,34 @@ and asserts on the requests the mock actually received:
   form;
 * both languages and directions (ltr/rtl) render, with `lang`/`dir` set;
 * no password literal, log call or file write exists in the connected sources,
-  and no score arithmetic exists anywhere in the connected path.
+  and no score arithmetic exists anywhere in the connected path — the screen
+  prints the served `calibrated_research_score` and the served
+  `shap.attributions`, and computes no relative share of its own.
 
-Browser evidence: `screenshots/connected/` holds the captures taken with a real
+Browser evidence: `screenshots/connected/` holds 19 captures taken with a real
 headless Chromium against a running Streamlit server and the mock deployment —
 sign-in, all nine patient screens, the Arabic pass, sign-out, the three doctor
-screens and admin provisioning.
+screens, a recorded review, the scientific values, the withholding state from a
+`--withheld` backend, and admin provisioning. `INDEX.md` there names the
+deployment behind each one.
+
+## 10. What changed in the transport while wiring this
+
+Wiring against the pin found real defects in the prepared layer, all fixed here:
+
+* the D2 review-queue route did not exist (`client.review_queue` called a method
+  that was never defined) — added as a served capability;
+* doctor provisioning omitted the required `temp_password_policy`, so every
+  create would have been a 400;
+* a spent poll raised `UpstreamUnavailable`, which the screen then rendered as
+  "the backend could not be reached" while the backend had answered correctly
+  every time — it is now `PollIncomplete`, carrying the last served state, and
+  the screen says "still running";
+* `Connection` had no `status`, so the identity card printed a hard-coded
+  `ACTIVE` before any session existed — it now prints the status `/v1/auth/me`
+  reported, or an em dash;
+* the OCR confirm step sent whatever `confirmed_value_json` the extraction
+  carried, but that member is **null** in the served draft until the patient
+  confirms — the screen now asks for the five values (pre-filled from the typed
+  draft value) and a reason for each missing one, and refuses an incomplete or
+  non-numeric entry instead of sending it.
