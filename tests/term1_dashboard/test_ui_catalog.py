@@ -46,6 +46,9 @@ LATIN_ONLY_KEYS = frozenset(
         "evidence.sha",
         "common.value",
         "common.code",
+        # UI-R2: a field name the served payload calls profile_sha256, kept
+        # verbatim so a screenshot can be matched to the API response.
+        "connected.profile.digest",
     }
 )
 

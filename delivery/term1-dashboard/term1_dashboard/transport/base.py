@@ -49,6 +49,17 @@ class DemoReadOnly(TransportError):
         super().__init__(f"the demo transport does not perform {operation}", code="demo_read_only")
 
 
+class Refused(TransportError):
+    """The deployment refuses a served operation (403/404 with a fixed code).
+
+    404 is used deliberately by the backend as a non-enumerating answer, so the
+    UI renders the code and never guesses what the object might have been.
+    """
+
+    def __init__(self, message: str, *, code: str, status: int, details: Any = None) -> None:
+        super().__init__(message, code=code, status=status, details=details)
+
+
 class PreparedOnly(TransportError):
     """The HTTP transport is configured but the operation is not served yet."""
 
@@ -83,6 +94,22 @@ class Conflict(TransportError):
 
     def __init__(self, message: str, *, details: Any = None) -> None:
         super().__init__(message, code="conflict", status=409, details=details)
+
+
+class PollIncomplete(TransportError):
+    """The bounded poll ran out while the backend still reported a live status.
+
+    This is not an outage and must not be reported as one: the last served state
+    is returned with ``terminal=False`` so the screen can say "still running".
+    """
+
+    def __init__(self, state: "AssessmentState", attempts: int) -> None:
+        super().__init__(
+            f"assessment {state.assessment_id} is still {state.status} after {attempts} polls",
+            code="poll_incomplete",
+        )
+        self.state = state
+        self.attempts = attempts
 
 
 class UpstreamUnavailable(TransportError):
@@ -233,6 +260,9 @@ class Transport:
     def extract_document(self, document_id: str) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
+    def read_extraction(self, document_id: str) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
     def confirm_document(self, document_id: str, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
@@ -257,6 +287,10 @@ class Transport:
         interval: float = 1.0,
         max_attempts: int = MAX_POLL_ATTEMPTS,
     ) -> AssessmentState:  # pragma: no cover
+        raise NotImplementedError
+
+    def review_queue(self, assignment_id: str, limit: int = c.PAGE_LIMIT_DEFAULT,
+                     cursor: str | None = None) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
     def scientific_read(self, assessment_id: str, language: str) -> dict[str, Any]:  # pragma: no cover
@@ -433,7 +467,7 @@ class HttpTransport(Transport):
             return Conflict(message, details=details)
         if status in (403, 404):
             # 404 is used deliberately by the backend as a non-enumerating answer.
-            return TransportError(message, code=code, status=status, details=details)
+            return Refused(message, code=code, status=status, details=details)
         if status == 413:
             return InvalidRequest("the document is larger than the 5 MiB limit", status=status, details=details)
         if status == 415:
@@ -468,6 +502,10 @@ class HttpTransport(Transport):
             # The token is dropped even if the revoke call failed: keeping it
             # would let the UI retry with a credential the user asked to discard.
             self.session = None
+
+    def change_password(self, *, current_password: str, new_password: str) -> dict[str, Any]:
+        body = c.password_body(current_password, new_password)
+        return self._call("auth.password", "post", "/v1/me/password", body=body)
 
     def refresh(self) -> AuthSession:
         payload = self._call("auth.refresh", "post", "/v1/auth/refresh",
@@ -592,12 +630,25 @@ class HttpTransport(Transport):
         return self._call("documents.content", "get", path, binary=True)
 
     def extract_document(self, document_id: str) -> dict[str, Any]:
-        self._require("documents.extract")
-        raise UnsupportedCapability("documents.extract", caps.CAPABILITIES["documents.extract"].d5c_dependency or "")
+        # DOC5 takes an empty JSON object (``_expect_empty_json``), not a missing
+        # body, and is idempotent per document.
+        path = f"/v1/me/documents/{c.require_uuid(document_id, 'document_id')}/extract"
+        return self._call("documents.extract", "post", path,
+                          body={"contract_version": c.CONTRACT_VERSION},
+                          idempotency=idempotency_key("extract", document_id))
 
-    def confirm_document(self, document_id: str, **kwargs: Any) -> dict[str, Any]:
-        self._require("documents.confirm")
-        raise UnsupportedCapability("documents.confirm", caps.CAPABILITIES["documents.confirm"].d5c_dependency or "")
+    def read_extraction(self, document_id: str) -> dict[str, Any]:
+        path = f"/v1/me/documents/{c.require_uuid(document_id, 'document_id')}/extraction"
+        return self._call("documents.extraction", "get", path)
+
+    def confirm_document(self, document_id: str, *, extraction_id: str, extraction_version: int,
+                         confirmed_inputs: dict[str, Any], units: dict[str, Any],
+                         missing_reasons: dict[str, Any]) -> dict[str, Any]:
+        body = c.confirm_body(extraction_id, extraction_version, confirmed_inputs, units, missing_reasons)
+        path = f"/v1/me/documents/{c.require_uuid(document_id, 'document_id')}/confirm"
+        return self._call("documents.confirm", "post", path, body=body,
+                          idempotency=idempotency_key("confirm", document_id, extraction_id,
+                                                      extraction_version))
 
     def acknowledge_document(self, *, assignment_id: str, assessment_id: str, document_id: str,
                              binding_id: str, extraction_id: str | None = None,
@@ -623,6 +674,12 @@ class HttpTransport(Transport):
         return self._call(key, "post", "/v1/assessments", body=body,
                           idempotency=idempotency_key("assessment", assignment_id, json.dumps(body, sort_keys=True)))
 
+    def review_queue(self, assignment_id: str, limit: int = c.PAGE_LIMIT_DEFAULT,
+                     cursor: str | None = None) -> dict[str, Any]:
+        """D2 — the assigned doctor's reviewable assessments for one assignment."""
+        path = f"/v1/doctor/assignments/{c.require_uuid(assignment_id, 'assignment_id')}/assessments"
+        return self._paged("doctor.review_queue", path, limit, cursor)
+
     def list_assessments(self, limit: int = c.PAGE_LIMIT_DEFAULT, cursor: str | None = None) -> dict[str, Any]:
         limit, cursor = c.require_page(limit, cursor)
         query = {"limit": str(limit)}
@@ -647,14 +704,12 @@ class HttpTransport(Transport):
         """Poll until a terminal lifecycle state. Never invents a terminal state."""
         state = self.read_assessment(assessment_id)
         attempts = 1
-        while not state.terminal and attempts < max_attempts:
+        while state.status == "INFERENCE_RUNNING" and attempts < max_attempts:
             sleep(interval)
             state = self.read_assessment(assessment_id)
             attempts += 1
         if not state.terminal:
-            raise UpstreamUnavailable(
-                f"assessment {assessment_id} did not reach a terminal state after {attempts} polls"
-            )
+            raise PollIncomplete(state, attempts)
         return state
 
     def scientific_read(self, assessment_id: str, language: str) -> dict[str, Any]:
@@ -741,6 +796,7 @@ __all__ = [
     "InvalidRequest",
     "MAX_POLL_ATTEMPTS",
     "PreparedOnly",
+    "Refused",
     "SessionExpired",
     "Transport",
     "TransportError",

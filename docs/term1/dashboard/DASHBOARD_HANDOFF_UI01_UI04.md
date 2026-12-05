@@ -496,3 +496,25 @@ implied endpoints.
 5. **Copy review.** Every UI string is marked
    `PROTOTYPE_COPY_PENDING_CLINICAL_CONTENT_REVIEW`; the Arabic needs a native
    clinical reviewer sign-off before external use.
+
+---
+
+## Forward pointer
+
+This document describes the UI01–UI04 demonstration as delivered, and nothing
+in it has been rewritten or re-scored. Two later passes extend it:
+
+- **UI-R1** — `DASHBOARD_HANDOFF_UI_R1.md`: the IBEE-R1 presentation contract,
+  the proposed Patient B design study, and the prepared (inert) HTTP client
+  layer over the D5-B API.
+- **UI-R2** — `DASHBOARD_HANDOFF_UI_R2.md`: **read this one before building the
+  React or Flutter client.** It wires the same screens against a served D5-C
+  deployment, and it changes two things a client port must not miss:
+  1. there are now **two modes**, and the role selector described above exists
+     only in the standalone demonstration; in connected mode the backend's
+     session owns the role, and there is no role switching in the sidebar;
+  2. the scientific screen's only switches are the served
+     `scientific_presentation` and `values_are_fabricated` (including `null`).
+
+The retained fixture score remains `0.6547534606063192`, and the demo screens,
+captures and evidence in this document are unchanged.

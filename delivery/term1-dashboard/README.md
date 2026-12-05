@@ -1,9 +1,11 @@
-# CardioAssist AI — Term 1 bilingual dashboard (UI01–UI04 + UI-R1)
+# CardioAssist AI — Term 1 bilingual dashboard (UI01–UI04 + UI-R1 + UI-R2)
 
 A standalone Streamlit demonstration of the Term 1 patient and doctor
 experience, prepared for the React and Flutter teams, plus the **UI-R1 client
-preparation**: the IBEE-R1 presentation contract, the proposed Patient B design
-study, and one thin HTTP client layer over the D5-B API.
+preparation** (the IBEE-R1 presentation contract, the proposed Patient B design
+study, and one thin HTTP client layer over the D5-B API) and the **UI-R2
+connected wiring**: the same screens driven against a served D5-C deployment
+over HTTP, with no fabricated fallback.
 
 It renders **pinned IBEE fixtures**; it runs no model, performs no OCR and calls
 no external service by default. The prepared HTTP transport is inert until it is
@@ -16,11 +18,12 @@ delivery/term1-dashboard/
 ├─ term1_dashboard/
 │  ├─ app.py                  shell: language, role, navigation, masthead
 │  ├─ state.py                session state, role router, allow-listed deep links
-│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 407 keys
+│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 601 keys
 │  ├─ ibee/                   pinned fixtures, hashes, contract gates, patient_b design contract
-│  ├─ transport/              demo (pinned) vs http (prepared) split + D5-B request shapes
+│  ├─ client.py               connection / mode / session layer, one function per page action
+│  ├─ transport/              demo (pinned) vs http (served) split + request shapes
 │  ├─ ui/                     theme (direction-aware CSS) + components
-│  ├─ views/                  patient, doctor, patient_b_study, evidence
+│  ├─ views/                  patient, doctor, patient_b_study, evidence, connected, patient_response
 │  └─ data/                   ibee/ (pinned, incl. proposed_patient_b/) · derived/ · demo_*
 ├─ scripts/                   derive_fixtures.py · capture_screenshots.py
 ├─ screenshots/               31 captures + CAPTURE_REPORT.json
@@ -37,8 +40,23 @@ streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headle
 ```
 
 Open `http://localhost:8501`. The sidebar switches **language**
-(`English` / `العربية (مصري)`) and **role** (patient, doctor, design reference,
-reviewer evidence).
+(`English` / `العربية (مصري)`) and the **mode**:
+
+- **A · standalone fabricated demonstration** — the pinned-fixture build. The
+  role selector (patient, doctor, design reference, reviewer evidence) exists
+  **only** here.
+- **B · connected educational application** — the served build. Set
+  `CARDIOASSIST_API_BASE_URL` (e.g. `http://127.0.0.1:8000`) and the dashboard
+  signs in against that deployment; the backend's session decides the role, and
+  there is no role selector in connected mode.
+
+```bash
+CARDIOASSIST_API_BASE_URL=http://127.0.0.1:8000 \
+  streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+```
+
+Without a reachable backend the connected mode shows the failure and nothing
+else: it never falls back to the pinned fixtures.
 
 Review deep links (allow-listed, demo only):
 
@@ -77,7 +95,16 @@ Review deep links (allow-listed, demo only):
 
 ```bash
 cd /home/user/CardioAssist-AI
-python -m pytest tests/term1_dashboard/ -q          # 293 passed
+python -m pytest tests/term1_dashboard/ -q          # 332 passed
+```
+
+The connected tests start an isolated mock D5-C deployment
+(`tests/term1_dashboard/mock_d5c.py`) on `127.0.0.1:0`, drive the real Streamlit
+pages with `streamlit.testing.v1.AppTest`, and assert on what that server
+actually received. To click through by hand:
+
+```bash
+python -m tests.term1_dashboard.mock_d5c --port 8000
 ```
 
 Re-capture the screenshots against a running server:
@@ -124,4 +151,8 @@ message catalog adds eight evidence/lifecycle keys.
 - `docs/term1/dashboard/DASHBOARD_HANDOFF_UI_R1.md` — UI-R1: API mapping over
   D5-B, the R1 schema changes, the proposed Patient B contract, shared
   vocabulary, live vs demo transport, and the exact D5-C dependencies.
+- `docs/term1/dashboard/DASHBOARD_HANDOFF_UI_R2.md` — UI-R2: the connected
+  application in detail — mode split, session and role rules, every page action
+  and its served method/path, the failure and withholding matrix, the mock
+  deployment, and the exact remaining dependencies for React and Flutter.
 - `screenshots/SCREENSHOT_INDEX.md` — what each capture shows.

@@ -256,19 +256,19 @@ def test_pending_d5c_capabilities_are_explicitly_unsupported(mock_backend):
 
     _state, base = mock_backend
     client = transport.HttpTransport(base, enabled=True)
-    for key in ("patient_b.display", "ocr.to_inference", "patient.scientific_disclosure",
-                "documents.extract", "documents.confirm"):
+    # Extraction and confirmation ARE served (C2 DOC5/DOC6/DOC7); what is
+    # missing is OCR-to-inference, the patient display and any patient-facing
+    # science. Those three raise, and they are named in the D5-C list.
+    for key in ("patient_b.display", "ocr.to_inference", "patient.scientific_disclosure"):
         with pytest.raises(transport.UnsupportedCapability) as caught:
             if key == "patient_b.display":
                 client.patient_b_display("en")
-            elif key == "documents.extract":
-                client.extract_document(UUID_A)
-            elif key == "documents.confirm":
-                client.confirm_document(UUID_A)
             else:
                 client.capability(key)  # reported, not raised
                 raise transport.UnsupportedCapability(key, "pending")
         assert caught.value.capability == key or key.startswith("patient.")
+    for key in ("documents.extract", "documents.extraction", "documents.confirm"):
+        assert transport.CAPABILITIES[key].state == transport.SERVED, key
 
 
 def test_ocr_confirmed_assessment_is_reported_as_blocked(mock_backend):
@@ -290,9 +290,13 @@ def test_capability_inventory_matches_the_served_surface():
     for key in ("patient_b.display", "patient.scientific_disclosure", "ocr.to_inference"):
         assert CAPABILITIES[key].state == "PENDING_D5C", key
         assert CAPABILITIES[key].method is None and CAPABILITIES[key].path is None
+    # A dependency may name a served route whose *presentation* is still
+    # withheld; it may never name a capability that is simply missing.
     for key, why in D5C_DEPENDENCIES:
-        assert CAPABILITIES[key].state != "SERVED"
         assert why
+        head = key.split(" ")[0]
+        if head in CAPABILITIES:
+            assert CAPABILITIES[head].state != "PENDING_D5C" or CAPABILITIES[head].method is None
     assert not any(cap.state == "SERVED" and cap.method is None for cap in CAPABILITIES.values())
 
 
@@ -314,17 +318,17 @@ def test_login_and_register_bodies_match_the_contract():
 def test_review_body_enforces_decision_reason_and_version():
     from term1_dashboard.transport import contract as c
 
-    body = c.review_body("ACCEPTED", "DEMO_REVIEW_ACCEPTED", "Reviewed in the demo.",
+    body = c.review_body("ACCEPTED", "REVIEW_COMPLETE", "Reviewed in the demo.",
                          expected_review_state="NOT_REVIEWED", expected_review_version=0)
     assert body["expected_review_version"] == 0
     with pytest.raises(c.RequestShapeError):
-        c.review_body("ACCEPTED", "DEMO_REVIEW_REJECTED", "x", expected_review_state="NOT_REVIEWED",
+        c.review_body("ACCEPTED", "OUT_OF_SCOPE", "x", expected_review_state="NOT_REVIEWED",
                       expected_review_version=0)
     with pytest.raises(c.RequestShapeError):
-        c.review_body("ACCEPTED", "DEMO_REVIEW_ACCEPTED", "", expected_review_state="NOT_REVIEWED",
+        c.review_body("ACCEPTED", "REVIEW_COMPLETE", "", expected_review_state="NOT_REVIEWED",
                       expected_review_version=0)
     with pytest.raises(c.RequestShapeError):
-        c.review_body("ACCEPTED", "DEMO_REVIEW_ACCEPTED", "x", expected_review_state="NOT_REVIEWED",
+        c.review_body("ACCEPTED", "REVIEW_COMPLETE", "x", expected_review_state="NOT_REVIEWED",
                       expected_review_version=2)
 
 
@@ -454,12 +458,23 @@ def test_polling_stops_at_a_terminal_state(client):
 
 
 def test_polling_never_invents_a_terminal_state(client, mock_backend):
-    from term1_dashboard.transport import UpstreamUnavailable
+    """A spent poll returns the served state; it never claims an end state.
+
+    UI-R1 raised ``UpstreamUnavailable`` here, which the screen then reported as
+    "the backend could not be reached" even though the backend had answered
+    correctly every time. The overrun is now a distinct typed outcome carrying
+    the last served state, so the screen can say "still running" truthfully.
+    """
+
+    from term1_dashboard.transport import PollIncomplete
 
     state, _base = mock_backend
     state.poll_sequence = ["INFERENCE_RUNNING"] * 10
-    with pytest.raises(UpstreamUnavailable):
+    with pytest.raises(PollIncomplete) as caught:
         client.poll_assessment(UUID_A, sleep=lambda _seconds: None, interval=0, max_attempts=3)
+    assert caught.value.state.status == "INFERENCE_RUNNING"
+    assert caught.value.state.terminal is False
+    assert caught.value.attempts == 3
 
 
 def test_review_conflict_is_a_typed_conflict(client, mock_backend):
@@ -468,14 +483,14 @@ def test_review_conflict_is_a_typed_conflict(client, mock_backend):
     _state, _base = mock_backend
     client.login("d@example.test", "secret")
     with pytest.raises(Conflict):
-        client.record_review(UUID_A, decision="ACCEPTED", reason_code="DEMO_REVIEW_ACCEPTED",
+        client.record_review(UUID_A, decision="ACCEPTED", reason_code="REVIEW_COMPLETE",
                              rationale="ok", expected_review_state="NOT_REVIEWED",
                              expected_review_version=1)
 
 
 def test_review_success_carries_the_new_version(client):
     client.login("d@example.test", "secret")
-    payload = client.record_review(UUID_A, decision="ACCEPTED", reason_code="DEMO_REVIEW_ACCEPTED",
+    payload = client.record_review(UUID_A, decision="ACCEPTED", reason_code="REVIEW_COMPLETE",
                                    rationale="ok", expected_review_state="NOT_REVIEWED",
                                    expected_review_version=0)
     assert payload["review_version"] == 1

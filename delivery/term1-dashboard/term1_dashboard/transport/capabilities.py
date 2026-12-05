@@ -1,9 +1,23 @@
 """Capability inventory: what the client may call, and what is still missing.
 
-The dashboard never guesses whether an endpoint exists. Each capability below
-is a statement about the **D5-B served surface** (the 46 operations over 44
-paths of ``backend/app/term1/openapi.py``) plus the D5-C work that Arena 2 is
-completing independently. The three states are:
+The dashboard never guesses whether an endpoint exists. Each capability below is
+a statement about the **D5-C served surface**: the 45 operations over 43 paths
+composed by ``backend/app/term1/openapi.py`` at ``da7c5ea4`` (34 C1/C2 + 11 C3
+plus the additive D5-A01 scientific read), cross-checked by
+``tests/term1_dashboard/test_connected_contract.py``.
+
+Two corrections to the UI-R1 inventory are recorded here rather than quietly
+applied, because both changed what a screen may honestly offer:
+
+* ``documents.extract`` and ``documents.confirm`` **are served** (C2 DOC5/DOC6/
+  DOC7). UI-R1 marked them ``PENDING_D5C`` and showed them as unavailable; that
+  understated the backend. They are now ``SERVED``, and the screen renders the
+  template/refusal states the route really returns.
+* what is genuinely missing is the *next* step: ``assessments.create_ocr``
+  (``input_mode="ocr_confirmed"``) is refused at the time of writing with
+  ``403 ocr_inference_not_authorized``, so the OCR values cannot reach inference.
+
+The states are:
 
 ``SERVED``
     The route exists in the D5-B OpenAPI document and the client has a request
@@ -43,6 +57,10 @@ class Capability:
 SERVED: Final[str] = "SERVED"
 PENDING_D5C: Final[str] = "PENDING_D5C"
 BLOCKED_BY_SCOPE: Final[str] = "BLOCKED_BY_SCOPE"
+#: A route is served but the deployment refuses it *now*; the client must send
+#: the request and render the refusal. Distinct from ``BLOCKED_BY_SCOPE`` (the
+#: capability exists but the scope has not been granted for any caller).
+REFUSED_BY_DEPLOYMENT: Final[str] = "REFUSED_BY_DEPLOYMENT"
 
 CAPABILITY_ORDER: Final[tuple[str, ...]] = (
     "auth.login",
@@ -65,6 +83,7 @@ CAPABILITY_ORDER: Final[tuple[str, ...]] = (
     "documents.read",
     "documents.content",
     "documents.extract",
+    "documents.extraction",
     "documents.confirm",
     "documents.acknowledge",
     "assessments.create_manual",
@@ -72,6 +91,7 @@ CAPABILITY_ORDER: Final[tuple[str, ...]] = (
     "assessments.list",
     "assessments.read",
     "assessments.poll",
+    "doctor.review_queue",
     "doctor.scientific_read",
     "doctor.review",
     "doctor.follow_up",
@@ -131,20 +151,26 @@ CAPABILITIES: Final[dict[str, Capability]] = {
         Capability(
             "documents.extract",
             "OCR / text extraction",
-            PENDING_D5C,
-            None,
-            None,
-            "SAFE_SCOPE serves no extraction runner for the dashboard yet.",
-            "D5-C extraction authorization",
+            SERVED,
+            "POST",
+            "/v1/me/documents/{document_id}/extract",
+            "Runs the bounded demo-template extractor; an unsupported template is a truthful refusal, not an error.",
+        ),
+        Capability(
+            "documents.extraction",
+            "Read the current extraction",
+            SERVED,
+            "GET",
+            "/v1/me/documents/{document_id}/extraction",
+            "Read-only projection of the latest extraction and its per-field parse states.",
         ),
         Capability(
             "documents.confirm",
             "Confirm extracted values",
-            PENDING_D5C,
-            None,
-            None,
-            "Confirmation is only meaningful once extraction is authorized.",
-            "D5-C extraction + confirmation",
+            SERVED,
+            "POST",
+            "/v1/me/documents/{document_id}/confirm",
+            "Patient confirmation of the extracted five-field draft; issues the confirmed_values_sha256.",
         ),
         Capability("documents.acknowledge", "Acknowledge a bound document", SERVED, "POST", "/v1/doctor/assignments/{assignment_id}/assessments/{assessment_id}/documents/{document_id}/acknowledge", "Doctor-side, D5-B candidate."),
         Capability(
@@ -161,19 +187,27 @@ CAPABILITIES: Final[dict[str, Capability]] = {
             BLOCKED_BY_SCOPE,
             "POST",
             "/v1/assessments",
-            "input_mode=ocr_confirmed is refused with 403 ocr_inference_not_authorized.",
+            "input_mode=ocr_confirmed is refused with 403 ocr_inference_not_authorized; the client may send it and must render the refusal.",
             "D5-C OCR-to-inference authorization",
         ),
         Capability("assessments.list", "My assessments", SERVED, "GET", "/v1/me/assessments", "Status-only."),
         Capability("assessments.read", "Assessment detail", SERVED, "GET", "/v1/assessments/{assessment_id}", "Role-projected."),
         Capability("assessments.poll", "Lifecycle polling", SERVED, "GET", "/v1/assessments/{assessment_id}", "Terminal states end the poll."),
         Capability(
+            "doctor.review_queue",
+            "Review queue",
+            SERVED,
+            "GET",
+            "/v1/doctor/assignments/{assignment_id}/assessments",
+            "D2 — assessments of one assignment that reached a reviewable state.",
+        ),
+        Capability(
             "doctor.scientific_read",
             "Doctor scientific read",
             SERVED,
             "GET",
             "/v1/doctor/assessments/{assessment_id}/scientific-read",
-            "D5-A01 candidate route; returns the authorized bilingual presentation.",
+            "D5-A01 additive route; withholds with 200 + research_output=null when activation, grant, revision or result are missing.",
         ),
         Capability(
             "doctor.review",
@@ -233,14 +267,34 @@ CAPABILITIES: Final[dict[str, Capability]] = {
     )
 }
 
-#: Exactly what UI-R1 cannot finish without D5-C (or a Central decision).
+#: Exactly what the connected client still cannot offer. Each entry names the
+#: owner (Arena 2 / Center 3 / Central) whose change would unblock it, so the
+#: dashboard states a dependency instead of imitating a feature.
 D5C_DEPENDENCIES: Final[tuple[tuple[str, str], ...]] = (
-    ("documents.extract", "A served extraction/OCR route for the dashboard's uploads."),
-    ("documents.confirm", "A served patient-confirmation route for extracted values."),
-    ("assessments.create_ocr", "Authorization for input_mode=ocr_confirmed (today: 403)."),
-    ("ocr.to_inference", "Ratified OCR-to-inference path with its receipt and provenance."),
-    ("patient_b.display", "Central authorization of Patient Display B and a served read route."),
-    ("patient.scientific_disclosure", "Central decision enabling any patient-facing scientific text."),
+    (
+        "assessments.create_ocr",
+        "SAFE_SCOPE grant for input_mode=ocr_confirmed; today 403 ocr_inference_not_authorized (Arena 2, EXC-TERM1-OCR-DEMO-V1).",
+    ),
+    (
+        "ocr.to_inference",
+        "The ratified OCR-to-inference path, its receipt and its provenance (Arena 2).",
+    ),
+    (
+        "doctor.scientific_read / scientific_presentation",
+        "A D4 execution that persists the D3 receipt; until then every result is UNVERIFIED_UPSTREAM_PROVENANCE and the presentation is withheld (Arena 2, D5-D).",
+    ),
+    (
+        "patient_b.display",
+        "Central authorization of Patient Display B and a served read route; the design study is not a route (Central).",
+    ),
+    (
+        "patient.scientific_disclosure",
+        "A Central decision enabling any patient-facing scientific text; the patient projection stays STATUS_ONLY (Central).",
+    ),
+    (
+        "notifications.delivery",
+        "Doctor→patient delivery beyond the local notification row is BLOCKED-AI; only in-app reads are served (Center 3 / Arena 2).",
+    ),
 )
 
 
@@ -260,6 +314,7 @@ def describe_capabilities() -> list[dict[str, str]]:
 
 __all__ = [
     "BLOCKED_BY_SCOPE",
+    "REFUSED_BY_DEPLOYMENT",
     "CAPABILITIES",
     "CAPABILITY_ORDER",
     "Capability",

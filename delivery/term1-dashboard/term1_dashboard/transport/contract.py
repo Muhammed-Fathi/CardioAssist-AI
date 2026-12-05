@@ -22,10 +22,19 @@ PANEL_FEATURES: Final[tuple[str, ...]] = ("age", "sex", "cp", "trestbps", "reste
 SUPPORTED_LANGUAGES: Final[tuple[str, ...]] = ("en", "ar-EG")
 
 REVIEW_DECISIONS: Final[tuple[str, ...]] = ("ACCEPTED", "REJECTED", "REASSESSMENT_REQUESTED")
+#: Verbatim from ``term1_c3_doctor_workflow/constants.py::REASON_CODES_BY_DECISION``
+#: at the D5-C pin ``da7c5ea4``. UI-R1 shipped invented ``DEMO_*`` tokens here;
+#: the server rejects those with ``422 validation_failed``, so they are replaced
+#: by the served vocabulary and cross-checked against the backend source by
+#: ``tests/term1_dashboard/test_connected_contract.py``.
 REASON_CODES_BY_DECISION: Final[dict[str, tuple[str, ...]]] = {
-    "ACCEPTED": ("DEMO_REVIEW_ACCEPTED", "DEMO_RESULT_CONSISTENT"),
-    "REJECTED": ("DEMO_REVIEW_REJECTED", "DEMO_RESULT_INCONSISTENT"),
-    "REASSESSMENT_REQUESTED": ("DEMO_REASSESSMENT_REQUESTED", "DEMO_INPUT_INCOMPLETE"),
+    "ACCEPTED": ("REVIEW_COMPLETE",),
+    "REJECTED": ("OUT_OF_SCOPE", "UNSUPPORTED_INPUT", "DUPLICATE_OR_SUPERSEDED"),
+    "REASSESSMENT_REQUESTED": (
+        "INPUT_CLARIFICATION_REQUESTED",
+        "DOCUMENT_CLARIFICATION_REQUESTED",
+        "UPDATED_INFORMATION_REQUESTED",
+    ),
 }
 
 EDUCATIONAL_DEMO_ITEMS: Final[tuple[str, ...]] = (
@@ -149,10 +158,29 @@ def link_body(access_code: str, identifier: str) -> dict[str, Any]:
     return {"contract_version": CONTRACT_VERSION, "access_code": access_code, "identifier": identifier}
 
 
+#: ``constants.TEMP_PASSWORD_POLICIES`` has exactly one member at the pin.
+TEMP_PASSWORD_POLICY: Final[str] = "one_time_secret"
+
+
 def doctor_provision_body(email: str, display_name: str) -> dict[str, Any]:
-    if "@" not in email:
+    """The served ``POST /v1/admin/doctors`` body.
+
+    UI-R1 omitted ``temp_password_policy``, which the served schema requires
+    (``additionalProperties: false``, all three members required), so every
+    provisioning request would have been a 400. The value is the single policy
+    the deployment accepts, not a choice the dashboard offers.
+    """
+    if "@" not in email or len(email) > 254:
         raise RequestShapeError("email must be a bounded address")
-    return {"contract_version": CONTRACT_VERSION, "email": email, "display_name": display_name}
+    label = display_name.strip()
+    if not 1 <= len(label) <= 128:
+        raise RequestShapeError("display_name must be 1..128 characters")
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "email": email,
+        "display_name": label,
+        "temp_password_policy": TEMP_PASSWORD_POLICY,
+    }
 
 
 def visit_body(visit_ref: str, subject_identifier: str, asserted_visit_at: str, attestation_code: str) -> dict[str, Any]:
@@ -230,7 +258,17 @@ def assessment_body(
     return body
 
 
-def science_read_query(language: str) -> dict[str, str]:
+def science_read_query(language: str | None) -> dict[str, str]:
+    """The scientific-read query.
+
+    ``language=None`` omits the parameter, which the served route treats as
+    "both languages from one projection" (``render_doctor_explanation_pair``).
+    The connected client always asks for both: switching the UI language then
+    re-selects from the same authorized response and never re-reads, so a
+    language change cannot re-render server-side, let alone run inference.
+    """
+    if language is None:
+        return {}
     return {"language": require_language(language)}
 
 
@@ -285,10 +323,60 @@ def follow_up_body(review_id: str, note: str, prescription_json: dict[str, Any] 
     }
 
 
+def password_body(current_password: str, new_password: str) -> dict[str, Any]:
+    for value, name in ((current_password, "current_password"), (new_password, "new_password")):
+        if not isinstance(value, str) or not 1 <= len(value) <= 1024:
+            raise RequestShapeError(f"{name} must be 1..1024 characters")
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "current_password": current_password,
+        "new_password": new_password,
+    }
+
+
+def confirm_body(
+    extraction_id: str,
+    extraction_version: int,
+    confirmed_inputs: dict[str, Any],
+    units: dict[str, Any],
+    missing_reasons: dict[str, Any],
+) -> dict[str, Any]:
+    """C2 DOC7 request. Every member is explicit; the server refuses extras.
+
+    ``confirm_fabricated_demo_inputs`` is a constant of the served contract: the
+    only documents the backend accepts are its own fabricated demo templates, so
+    a confirmation cannot imply a real patient's report. It is not a caller
+    switch and the dashboard exposes no control to change it.
+    """
+    require_uuid(extraction_id, "extraction_id")
+    if isinstance(extraction_version, bool) or not isinstance(extraction_version, int) or extraction_version < 1:
+        raise RequestShapeError("extraction_version must be an integer >= 1")
+    for mapping, name in ((confirmed_inputs, "confirmed_inputs"), (units, "units"),
+                          (missing_reasons, "missing_reasons")):
+        if not isinstance(mapping, dict):
+            raise RequestShapeError(f"{name} must be an object")
+        unknown = [key for key in mapping if key not in PANEL_FEATURES]
+        if unknown:
+            raise RequestShapeError(f"{name} carries unknown panel fields: {unknown}")
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "extraction_id": extraction_id,
+        "extraction_version": extraction_version,
+        "confirmed_inputs": dict(confirmed_inputs),
+        "units": dict(units),
+        "missing_reasons": dict(missing_reasons),
+        "confirm_fabricated_demo_inputs": True,
+    }
+
+
 # --------------------------------------------------- notifications & docs
 def mark_read_body(expected_version: int) -> dict[str, Any]:
-    if not isinstance(expected_version, int) or not 0 <= expected_version <= 2:
-        raise RequestShapeError("expected_version must be an integer 0..2")
+    # ``validation.validate_mark_read_body`` accepts 0..2**53-1. UI-R1 capped it
+    # at 2, which would have refused a legitimately re-read notification.
+    if isinstance(expected_version, bool) or not isinstance(expected_version, int):
+        raise RequestShapeError("expected_version must be an integer")
+    if not 0 <= expected_version <= 2**53 - 1:
+        raise RequestShapeError("expected_version must be 0..2**53-1")
     return {"contract_version": CONTRACT_VERSION, "expected_version": expected_version}
 
 
