@@ -25,6 +25,7 @@ from backend.app.term1_c3_doctor_workflow.api import (
     OP_D2,
     OP_D3,
     OP_D4,
+    OP_D5A1,
     OP_DOC8,
     OP_DOC9,
     OP_H2,
@@ -52,6 +53,7 @@ OP_IDS = {
     OP_H3,
     OP_DOC8,
     OP_DOC9,
+    OP_D5A1,
 }
 
 
@@ -103,7 +105,7 @@ def test_active_served_document_is_unchanged_by_the_candidate(
     assert all(name.startswith("term1_c3_") for name in C3_SCHEMAS)
 
 
-def test_candidate_declares_exactly_the_eleven_requested_operations(
+def test_candidate_declares_the_eleven_c3_operations_plus_the_d5a1_additive_read(
     candidate_document,
 ):
     declared = {
@@ -114,7 +116,10 @@ def test_candidate_declares_exactly_the_eleven_requested_operations(
         and item[method].get("x-term1-stage") == "C3-CANDIDATE"
     }
     assert declared == set(C3_OPERATIONS)
-    assert len(declared) == 11
+    # The eleven accepted C3 operations plus the single D5-A01 additive doctor
+    # scientific read. Nothing else is added, and no accepted operation changes.
+    assert len(declared) == 12
+    assert ("get", "/v1/doctor/assessments/{assessment_id}/scientific-read") in declared
     ids = {
         candidate_document["paths"][path][method]["x-op-id"]
         for method, path in declared
@@ -124,7 +129,7 @@ def test_candidate_declares_exactly_the_eleven_requested_operations(
         candidate_document["paths"][path][method]["operationId"]
         for method, path in declared
     ]
-    assert len(set(operation_ids)) == 11
+    assert len(set(operation_ids)) == 12
 
 
 def test_every_reference_resolves_inside_the_candidate_document(candidate_document):

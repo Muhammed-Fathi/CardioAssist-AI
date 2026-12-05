@@ -104,7 +104,8 @@ C2_OPERATIONS: tuple[tuple[str, str], ...] = tuple(
 )
 
 # Canonical C3 operation inventory: the eleven reviewed doctor-workflow
-# operations. Kept as a literal here rather than imported from the C3 candidate,
+# operations plus the single D5-A01 additive doctor scientific read. Kept as a
+# literal here rather than imported from the C3 candidate,
 # because that module imports ``term1.api`` (which imports this module) - a
 # module-level import would be a cycle. ``tests/backend/c3`` asserts the two
 # inventories are identical, so they cannot drift silently.
@@ -127,12 +128,16 @@ C3_OPERATIONS: tuple[tuple[str, str], ...] = (
         "/v1/doctor/assignments/{assignment_id}/assessments/{assessment_id}"
         "/documents/{document_id}/acknowledge",
     ),
+    # D5-A01 (additive): the authorized doctor scientific read. It opens no new
+    # scientific producer — it reads ``actual_integration.result_view`` through
+    # the accepted activation gate — and exposes no patient display.
+    ("get", "/v1/doctor/assessments/{assessment_id}/scientific-read"),
 )
 
 
 # Every served method/path, as an explicit allowlist (GET and PATCH are separate
 # operations). No additional operation may be served. On the unified candidate
-# this is the 34 accepted C1/C2 operations plus the eleven C3 operations.
+# this is the 34 accepted C1/C2 operations plus the twelve C3 operations.
 SERVED_OPERATIONS: tuple[tuple[str, str], ...] = tuple(
     sorted(
         LEGACY_OPERATIONS + C1_OPERATIONS + C2_OPERATIONS + C3_OPERATIONS,
