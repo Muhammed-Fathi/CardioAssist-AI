@@ -128,12 +128,20 @@ def project_snapshot(
 
 
 def project_assessment(assessment: Any) -> dict[str, Any]:
-    """Project assessment pointers into IBEE's ``assessment`` object."""
+    """Project assessment pointers into IBEE's ``assessment`` object.
+
+    Two record shapes reach this function: the C2 ORM ``Assessment`` row, which
+    carries ``reason_code``, and the C3 ``AssessmentRecord`` dataclass, which does
+    not. The key is always present because IBEE validates the key SET: omitting
+    it would be indistinguishable from a null value, and a shape-dependent key
+    set would make the two callers silently diverge. A record without the column
+    therefore contributes ``None`` rather than raising ``AttributeError``.
+    """
     return {
         "assessment_id": assessment.assessment_id,
         "snapshot_id": assessment.snapshot_id,
         "status": assessment.status,
-        "reason_code": assessment.reason_code,
+        "reason_code": getattr(assessment, "reason_code", None),
         "review_state": assessment.review_state,
         "review_version": assessment.review_version,
         "current_result_id": assessment.current_result_id,
