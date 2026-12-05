@@ -285,19 +285,24 @@ def test_capability_inventory_matches_the_served_surface():
 
     # The declared order must cover every capability exactly.
     assert set(CAPABILITY_ORDER) == set(CAPABILITIES)
-    # The patient scientific read is Central-authorized for implementation but is
-    # NOT served by the pinned inventory: it must stay explicitly pending, and it
-    # must be listed as a declared dependency rather than a silent extra.
-    pending = CAPABILITIES["patient.scientific_read"]
-    assert pending.state == "PENDING_D5_D"
-    assert pending.path == "/v1/me/assessments/{assessment_id}/scientific-read"
+    # The patient scientific read is SERVED by the unified candidate (URC §6).
+    # It stays listed as a declared dependency on a DIFFERENT axis: the route
+    # exists, the authorization to disclose science does not.
+    served = CAPABILITIES["patient.scientific_read"]
+    assert served.state == "SERVED"
+    assert served.path == "/v1/me/assessments/{assessment_id}/scientific-read"
+    assert not CAPABILITIES["patient.scientific_disclosure"].available
     assert any("patient.scientific_read" in dependency
                for dependency, _why in D5C_DEPENDENCIES)
     for key in ("doctor.scientific_read", "assessments.poll", "notifications.read",
                 "documents.content", "history.doctor", "patients.register"):
         assert CAPABILITIES[key].state == "SERVED", key
-    for key in ("patient_b.display", "patient.scientific_disclosure", "ocr.to_inference"):
+    for key in ("patient_b.display", "ocr.to_inference"):
         assert CAPABILITIES[key].state == "PENDING_D5C", key
+    # patient.scientific_disclosure is BLOCKED_BY_SCOPE, not PENDING: the route it
+    # would ride on EXISTS, and what is missing is an operator grant.
+    assert CAPABILITIES["patient.scientific_disclosure"].state == "BLOCKED_BY_SCOPE"
+    for key in ("patient_b.display", "ocr.to_inference"):
         assert CAPABILITIES[key].method is None and CAPABILITIES[key].path is None
     # A dependency may name a served route whose *presentation* is still
     # withheld; it may never name a capability that is simply missing.

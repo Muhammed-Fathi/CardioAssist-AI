@@ -209,23 +209,32 @@ def test_a_refusal_exposes_no_scientific_content(mode, expectation):
         server.__exit__(None, None, None)
 
 
-def test_the_default_build_sends_nothing_for_the_pending_route():
-    """The shipped build must not call a route the pinned inventory lacks."""
+def test_the_default_build_requests_the_served_route():
+    """URC §6: the route is served, so the default build REQUESTS it.
+
+    Previously the shipped build sent nothing because the pinned inventory lacked
+    the route. The unified candidate serves it, so refusing client-side would hide
+    the backend's real answer -- including its refusals. Sending the request is not
+    a claim: the mock here has no Patient B grant, and the rendered result must
+    still be status-only with no score.
+    """
 
     server = MockServer()
     server.state.seed_ready_assessment()
-    server.state.patient_science_mode = "r2"
+    # No --patient-science: the served deployment answers status-only.
+    server.state.patient_science_mode = "status_only"
     server.__enter__()
     try:
-        app = _sign_in(_start("en"), server, "en")  # probe NOT set
+        app = _sign_in(_start("en"), server, "en")
         _goto(app, "My research explanation")
         _assert_no_exception(app)
         text = _text(app)
-        assert server.state.patient_science_requests == 0
-        assert "not served yet" in text
-        assert "PENDING_D5_D" in text
-        assert "/v1/me/assessments/{assessment_id}/scientific-read" in text
+        # the request WAS made, because the route exists
+        assert server.state.patient_science_requests >= 1
+        # and the answer carried no science
         assert "0.7314" not in text
+        # no stale "pending route" claim survives for a route that now exists
+        assert "PENDING_D5_D" not in text
     finally:
         server.__exit__(None, None, None)
 

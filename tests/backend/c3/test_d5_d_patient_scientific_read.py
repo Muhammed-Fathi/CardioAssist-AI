@@ -233,7 +233,7 @@ def test_a_capability_refuses_a_different_binding():
     # Mint through the module-private seal, which only this test may do. That is
     # the point: no other holder exists, so a caller cannot fabricate one.
     minted = patient_b_scope.PatientBScopeCapability(
-        patient_b_scope._SEAL,  # noqa: SLF001 - the test is the only other holder
+        patient_b_scope._SEAL,
         scope_id=patient_b_scope.SCOPE_ID,
         binding=("a1", "s1", "r1"),
     )
@@ -423,15 +423,15 @@ def test_the_leakage_guard_catches_a_doctor_payload():
     here rather than shipped.
     """
     with pytest.raises(patient_scientific_read.PatientLeakageRefused):
-        patient_scientific_read._assert_no_private_leakage(  # noqa: SLF001
+        patient_scientific_read._assert_no_private_leakage(
             {"feature_cards": [{"research_output": {"score": 1}}]}
         )
     with pytest.raises(patient_scientific_read.PatientLeakageRefused):
-        patient_scientific_read._assert_no_private_leakage(  # noqa: SLF001
+        patient_scientific_read._assert_no_private_leakage(
             {"attempt_id": "x"}
         )
     # and it passes a clean document
-    patient_scientific_read._assert_no_private_leakage(  # noqa: SLF001
+    patient_scientific_read._assert_no_private_leakage(
         {"schema_version": "v", "feature_cards": [{"feature_id": "age"}]}
     )
 
@@ -439,6 +439,6 @@ def test_the_leakage_guard_catches_a_doctor_payload():
 def test_the_guard_walks_nested_structures():
     """Depth must not hide a leak."""
     with pytest.raises(patient_scientific_read.PatientLeakageRefused):
-        patient_scientific_read._assert_no_private_leakage(  # noqa: SLF001
+        patient_scientific_read._assert_no_private_leakage(
             {"a": [{"b": {"c": [{"model_id": "m"}]}}]}
         )

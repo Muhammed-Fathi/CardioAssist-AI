@@ -1,10 +1,27 @@
 """Capability inventory: what the client may call, and what is still missing.
 
 The dashboard never guesses whether an endpoint exists. Each capability below is
-a statement about the **D5-C served surface**: the 45 operations over 43 paths
-composed by ``backend/app/term1/openapi.py`` at ``da7c5ea4`` (34 C1/C2 + 11 C3
-plus the additive D5-A01 scientific read), cross-checked by
-``tests/term1_dashboard/test_connected_contract.py``.
+a statement about the **unified served surface**: the 47 operations over 45 paths
+composed by ``backend/app/term1/openapi.py`` on the unified release candidate
+(2 legacy + 20 C1 + 13 C2 + 12 C3), cross-checked by
+``tests/term1_dashboard/test_connected_contract.py`` and
+``tests/backend/c3/test_d5_d_final_contract.py``.
+
+Four facts stay separate, and conflating them is the mistake this inventory exists
+to prevent:
+
+1. **Route existence** — is the operation in the served OpenAPI document?
+2. **Operational OCR authorization** — has an operator granted the bounded OCR
+   scope on this deployment? (``ocr.to_inference``, ``assessments.create_ocr``)
+3. **Operational Patient B authorization** — has an operator granted
+   ``patient_b_scope``? (``patient_b.display``, ``patient.scientific_disclosure``)
+4. **Genuine result evidence** — did a real model execution produce the result?
+   Owner-local; never a client question.
+
+The patient scientific read is now **SERVED** (fact 1). That is the *only* one of
+the four the route's existence settles. A served route answers status-only unless
+facts 2-4 and a live assignment/consent all hold, and the client validates every
+answer against the pinned IBEE schema before rendering anything.
 
 Two corrections to the UI-R1 inventory are recorded here rather than quietly
 applied, because both changed what a screen may honestly offer:
@@ -20,8 +37,8 @@ applied, because both changed what a screen may honestly offer:
 The states are:
 
 ``SERVED``
-    The route exists in the D5-B OpenAPI document and the client has a request
-    shape for it.
+    The route exists in the served OpenAPI document and the client has a request
+    shape for it. This says nothing about authorization or evidence.
 ``PENDING_D5C``
     The capability is part of UI-R1's scope but **no route exists yet**. The
     client renders an explicit "not available" state and never fakes it.
@@ -56,8 +73,9 @@ class Capability:
 
 SERVED: Final[str] = "SERVED"
 PENDING_D5C: Final[str] = "PENDING_D5C"
-#: Central authorized the shape for implementation preparation; the pinned D5-D
-#: inventory does not yet serve the route. The client sends nothing and says so.
+#: Retained for the historical record and for the isolated mock (``mock_d5c``),
+#: which still models the older inventory. The unified backend no longer produces
+#: this state for the patient scientific read: that route is SERVED.
 PENDING_D5_D: Final[str] = "PENDING_D5_D"
 BLOCKED_BY_SCOPE: Final[str] = "BLOCKED_BY_SCOPE"
 #: A route is served but the deployment refuses it *now*; the client must send
@@ -253,24 +271,28 @@ CAPABILITIES: Final[dict[str, Capability]] = {
         Capability(
             "patient.scientific_read",
             "Patient scientific read (IBEE-R2 Patient B)",
-            PENDING_D5_D,
+            SERVED,
             "GET",
             "/v1/me/assessments/{assessment_id}/scientific-read",
-            "Central authorized the route and its two permitted response shapes for "
-            "implementation preparation. It is NOT in the pinned D5-D inventory, so the "
-            "client sends no request and renders the pending state; the ordinary patient "
-            "workspace stays STATUS_ONLY.",
-            "D5-D serves the patient scientific-read route (Arena 2 final assembly)",
+            "ROUTE EXISTS on the unified candidate (D5-D §5). Route existence is not "
+            "authorization: the route answers the status-only presentation unless an "
+            "operator granted patient_b_scope AND the assignment and consent are still "
+            "live AND verified durable evidence exists. Every answer is validated "
+            "against the pinned IBEE schema, and both authoritative schemas are "
+            "additionalProperties:false.",
+            None,
         ),
         Capability(
             "patient.scientific_disclosure",
             "Patient scientific disclosure",
-            PENDING_D5C,
+            BLOCKED_BY_SCOPE,
             None,
             None,
-            "The patient projection stays STATUS_ONLY until a valid authorized IBEE-R2 "
-            "document arrives on patient.scientific_read.",
-            "Central authorization of patient-facing science",
+            "SEPARATE from route existence. The route is served, but real scientific "
+            "disclosure requires an operator-granted Patient B scope plus genuine "
+            "durable evidence from a real model execution -- owner-local, and NOT "
+            "granted in this build. Until then every answer is status-only.",
+            "An operator grant of patient_b_scope on a deployment with genuine evidence",
         ),
         Capability(
             "ocr.to_inference",

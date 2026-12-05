@@ -233,21 +233,48 @@ def test_score_formatting_preserves_the_served_digits():
 
 
 # ------------------------------------------------------- capability state
-def test_the_patient_route_is_pending_not_served():
+def test_the_patient_route_is_now_served():
+    """URC §6: the route EXISTS on the unified candidate.
+
+    Route existence is the only claim this makes. It is deliberately separate from
+    ``test_disclosure_is_still_blocked_by_scope`` below, because a served route that
+    silently implied authorized science is exactly what the inventory must not do.
+    """
     capability = CAPABILITIES["patient.scientific_read"]
-    assert capability.state == "PENDING_D5_D"
+    assert capability.state == "SERVED"
     assert capability.method == "GET"
     assert capability.path == "/v1/me/assessments/{assessment_id}/scientific-read"
-    assert not capability.available
+    assert capability.available
 
 
-def test_pending_route_sends_no_request_and_offers_no_override():
-    from term1_dashboard.transport import HttpTransport, UnsupportedCapability
+def test_disclosure_is_still_blocked_by_scope_even_though_the_route_is_served():
+    """The four facts Central said to keep apart, asserted as separate states.
+
+    Route existence (SERVED) does not imply Patient B authorization
+    (BLOCKED_BY_SCOPE), OCR authorization, or genuine evidence.
+    """
+    assert CAPABILITIES["patient.scientific_read"].state == "SERVED"
+    assert CAPABILITIES["patient.scientific_disclosure"].state == "BLOCKED_BY_SCOPE"
+    assert CAPABILITIES["patient_b.display"].state == "PENDING_D5C"
+    assert CAPABILITIES["ocr.to_inference"].state == "PENDING_D5C"
+    assert not CAPABILITIES["patient.scientific_disclosure"].available
+
+
+def test_the_served_route_is_actually_requested_and_the_answer_is_passed_through():
+    """A served route must be SENT, not pre-emptively refused.
+
+    Refusing client-side would hide the backend's real behaviour, including its
+    refusals. The transport sends the request and hands back whatever arrives; the
+    consumer then validates it. Nothing here enables science.
+    """
+    from term1_dashboard.transport import HttpTransport, UpstreamUnavailable
 
     client = HttpTransport(base_url="http://127.0.0.1:9", enabled=True)
-    with pytest.raises(UnsupportedCapability):
+    # Port 9 is closed, so the request is genuinely attempted and fails at the
+    # network, which is proof it was not short-circuited by a capability guard.
+    with pytest.raises(UpstreamUnavailable):
         client.patient_scientific_read("a1000000-0000-4000-8000-000000000001", "en")
-    assert client.calls == []
+    assert client.calls, "the request must have been attempted"
 
 
 def test_no_client_setting_can_grant_patient_science():

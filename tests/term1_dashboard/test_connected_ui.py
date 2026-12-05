@@ -770,7 +770,41 @@ def test_review_reason_codes_match_the_served_source():
 
 
 def test_the_client_routes_match_the_served_operation_inventory():
-    """Every capability path the client can call is a served method+path."""
+    """Every capability path the client can call is a served method+path.
+
+    Checked against the LIVE unified inventory, not the historical ``da7c5ea4``
+    pin. The pin was correct when the dashboard was developed against it, but the
+    unified candidate now serves the patient scientific read, and a client that
+    claimed a route the backend serves would be understating it -- while a client
+    that called a route the backend does NOT serve would be worse. So the
+    authority is ``SERVED_OPERATIONS`` from the code under test.
+
+    ``test_the_historical_pin_is_preserved`` below keeps the old revision honest
+    without making it the headline claim.
+    """
+
+    from backend.app.term1 import openapi as openapi_module
+
+    served: set[tuple[str, str]] = {
+        (str(method).lower(), str(path))
+        for method, path in openapi_module.SERVED_OPERATIONS
+    }
+    assert len(served) == 47, len(served)
+
+    from term1_dashboard.transport import CAPABILITIES
+
+    checked = 0
+    for key, cap in CAPABILITIES.items():
+        if cap.state != "SERVED" or cap.method is None or cap.path is None:
+            continue
+        checked += 1
+        pair = (cap.method.lower(), cap.path)
+        assert pair in served, f"{key}: {cap.method} {cap.path} is not a served operation"
+    assert checked >= 25, checked
+
+
+def _historical_served_pairs() -> set[tuple[str, str]]:
+    """The served surface as it stood at the dashboard's development pin."""
 
     source = subprocess.run(
         ["git", "show", "da7c5ea4a889f51d42a34ad773de01944edadb34:backend/app/term1/openapi.py"],
@@ -803,16 +837,26 @@ def test_the_client_routes_match_the_served_operation_inventory():
         ):
             served.add((method.lower(), path.strip().strip('"')))
 
-    from term1_dashboard.transport import CAPABILITIES
+    return served
 
-    checked = 0
-    for key, cap in CAPABILITIES.items():
-        if cap.state != "SERVED" or cap.method is None or cap.path is None:
-            continue
-        checked += 1
-        pair = (cap.method.lower(), cap.path)
-        assert pair in served, f"{key}: {cap.method} {cap.path} is not a served operation"
-    assert checked >= 25, checked
+
+def test_the_unified_surface_is_additive_over_the_historical_pin():
+    """The unified candidate ADDED routes and removed none.
+
+    This is what preserves the historical pin's value: it stops being the
+    authority on what exists, but it remains the baseline that proves the unified
+    assembly did not quietly drop an accepted operation.
+    """
+
+    from backend.app.term1 import openapi as openapi_module
+
+    historical = _historical_served_pairs()
+    unified = {(str(m).lower(), str(p)) for m, p in openapi_module.SERVED_OPERATIONS}
+
+    removed = historical - unified
+    assert not removed, f"unified surface dropped accepted operations: {sorted(removed)}"
+    added = unified - historical
+    assert ("get", "/v1/me/assessments/{assessment_id}/scientific-read") in added
 
 
 def test_the_handoff_and_readme_state_the_connected_mode():
