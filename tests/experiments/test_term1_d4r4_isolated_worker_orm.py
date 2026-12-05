@@ -614,7 +614,7 @@ def _ibee_fixture_payload() -> dict:
 def _fixture_assessment(payload: dict):
     from types import SimpleNamespace
 
-    return SimpleNamespace(payload)
+    return SimpleNamespace(**payload)
 
 
 def _fixture_snapshot(payload: dict):
