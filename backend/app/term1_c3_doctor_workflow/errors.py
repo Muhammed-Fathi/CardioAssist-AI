@@ -53,6 +53,15 @@ _ERROR_MAP: Final[dict[str, tuple[int, str]]] = {
     "assignment_already_revoked": (409, "The assignment is no longer active."),
     "role_profile_mismatch": (409, "The account role and profile are inconsistent."),
     "validation_failed": (422, "The request failed semantic validation."),
+    # D5-A01: an unsupported presentation language is a semantic validation
+    # failure, not an internal error. Only the two pinned languages exist.
+    "unsupported_language": (422, "The requested language is not supported."),
+    # D5-A02: the pinned IBEE package refuses input it cannot verify. Surfaced as
+    # a validation failure so a refusal is never a 500 and never leaks internals.
+    "explanation_unavailable": (
+        422,
+        "A verified explanation could not be produced for this assessment.",
+    ),
     "internal_error": (500, "The service could not complete the request."),
 }
 

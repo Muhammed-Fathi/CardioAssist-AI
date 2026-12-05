@@ -366,18 +366,28 @@ def test_route_denies_a_patient_token(client, prepared):
 
 def test_route_is_non_enumerating_for_an_unassigned_doctor(client, prepared):
     """A doctor with no assignment gets the SAME answer as a nonexistent id."""
-    from .route_support import _second_patient  # noqa: PLC0415
+    import uuid
 
-    other = _second_patient(client.app, client)
-    unassigned = _read(
-        client, other["chain"]["doctor"]["token"], prepared["assessment_id"]
+    from tests.backend.c1 import factories
+
+    other = factories.setup_doctor_with_invitation(
+        client.app,
+        client,
+        doctor_email=f"unassigned.doctor.{uuid.uuid4().hex[:8]}@cardioassist.local",
+        doctor_name="Dr Unassigned",
+        visit_ref=f"DEMO-VISIT-UN-{uuid.uuid4().hex[:8]}",
+        identifier=factories.DEMO_ID_B,
     )
-    missing = _read(
-        client, other["chain"]["doctor"]["token"], str(__import__("uuid").uuid4())
-    )
+    unassigned_token = other["doctor"]["token"]
+
+    unassigned = _read(client, unassigned_token, prepared["assessment_id"])
+    missing = _read(client, unassigned_token, str(uuid.uuid4()))
+
+    # identical answer for "not mine" and "does not exist": no enumeration
     assert unassigned.status_code == missing.status_code
     assert unassigned.json() == missing.json()
     assert unassigned.status_code in (403, 404)
+    assert "research_output" not in json.dumps(unassigned.json())
 
 
 def test_route_returns_status_only_when_no_result_is_authorized(client, prepared):
