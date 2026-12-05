@@ -614,3 +614,53 @@ def test_a_contradictory_execution_id_is_refused(app_db, database):
                 execution_provenance=provenance,
             )
     assert ev.persisted_evidence(database.engine.connect(), result_id="*") is None
+
+
+# --------------------------------------------------------------------------- #
+# 6. The prepared-stage startup allowance must match the delta it describes
+# --------------------------------------------------------------------------- #
+
+
+def test_the_startup_allowance_lists_exactly_the_tables_the_delta_creates():
+    """A prepared database must be RECOGNISED, not mistaken for production.
+
+    ``verify_schema`` refuses a database that carries tables the Alembic head
+    does not define, and that refusal is correct: it is what stops a prepared
+    candidate from being served as a production deployment. The prepared stage is
+    the one reviewed exception, so the exception must name exactly the tables the
+    candidate delta creates. D5-D extended the delta from one table to four; when
+    this list is not updated the application cannot start on a correctly prepared
+    database at all.
+
+    This test reads the literals out of the candidate migration rather than
+    restating them, so a fifth stage table added to the delta fails here instead
+    of failing at startup on the owner's machine.
+    """
+    import importlib.util
+    import re
+
+    from backend.app.storage import integration_stage
+
+    delta = (
+        ROOT / "backend" / "migrations" / "candidates"
+        / "20261202_11_a3_actual_integration_candidate.py"
+    )
+    source = delta.read_text(encoding="utf-8")
+    literals = set(
+        re.findall(r'_TABLE\s*=\s*"(a3_[a-z_]+)"', source)
+    )
+    # the delta's own module-level table constants
+    spec = importlib.util.spec_from_file_location("delta_tables", delta)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    created = {
+        module.GRANT_TABLE,
+        module.EVIDENCE_TABLE,
+        module.OCR_SCOPE_TABLE,
+        module.PATIENT_B_TABLE,
+    }
+    assert literals == created, (literals, created)
+    assert set(integration_stage.PREPARED_STAGE_TABLES) == created
+    assert integration_stage.GRANT_TABLE == module.GRANT_TABLE
+    # and the grant table must stay first: detection and the row verifier key on it
+    assert integration_stage.PREPARED_STAGE_TABLES[0] == module.GRANT_TABLE

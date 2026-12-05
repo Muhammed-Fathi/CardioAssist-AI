@@ -406,7 +406,7 @@ class Database:
                         f"(expected {expected_primary_key}; found {actual_primary_key})"
                     )
 
-            from .integration_stage import GRANT_TABLE
+            from .integration_stage import PREPARED_STAGE_TABLES
             from .integration_stage_verification import detect_stage
 
             stage = detect_stage(connection) if connection.dialect.name == "sqlite" else None
@@ -431,13 +431,16 @@ class Database:
                 Base.metadata,
             )
             for change in differences:
-                # The ONE prepared integration stage adds exactly the reviewed
-                # grant table; every other difference still refuses below.
+                # The prepared integration stage adds exactly the reviewed set of
+                # stage tables; every other difference still refuses below. The
+                # set is enumerated exhaustively (not "any remove_table"), so
+                # tolerating the stage cannot open a hole for an unlisted table
+                # appearing or disappearing.
                 if (
                     stage is not None
                     and change
                     and str(change[0]) == "remove_table"
-                    and getattr(change[1], "name", None) == GRANT_TABLE
+                    and getattr(change[1], "name", None) in PREPARED_STAGE_TABLES
                 ):
                     continue
                 summaries.append(_schema_change_label(change))

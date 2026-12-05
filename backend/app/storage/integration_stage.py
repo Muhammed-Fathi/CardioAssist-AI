@@ -40,8 +40,27 @@ from __future__ import annotations
 
 from typing import Final
 
-#: The ONE table the prepared stage adds beyond the accepted head.
+#: The FIRST table the prepared stage adds beyond the accepted head. Named
+#: separately because the stage DETECTION and the grant-row verifier both key on
+#: this exact table.
 GRANT_TABLE: Final[str] = "a3_publication_grant"
+
+#: Every table the prepared stage adds beyond the accepted head, in dependency
+#: order. D5-D §2/§4/§5 extended the prepared delta from one table to four, and
+#: ``verify_schema`` must tolerate exactly this set and nothing else: the whole
+#: point of that check is that a prepared database is RECOGNISED rather than
+#: mistaken for a production deployment, and a partial allowance would refuse a
+#: correctly prepared database while loosening nothing.
+#:
+#: Kept here, next to :data:`GRANT_TABLE`, so the migration's own inventory and
+#: the startup allowance cannot drift apart silently. A test asserts the two
+#: agree with the candidate migration's literals.
+PREPARED_STAGE_TABLES: Final[tuple[str, ...]] = (
+    GRANT_TABLE,
+    "a3_execution_evidence",
+    "a3_ocr_scope_grant",
+    "a3_patient_b_grant",
+)
 
 #: The activation table (present at the head too; its stage rules differ).
 ACTIVATION_TABLE: Final[str] = "a3_activation_state"
@@ -114,6 +133,7 @@ STAGE_GRANT_STATES: Final[frozenset[str]] = frozenset({"GRANTED", "REVOKED"})
 __all__ = [
     "ACTIVATION_TABLE",
     "GRANT_TABLE",
+    "PREPARED_STAGE_TABLES",
     "GRANT_TABLE_CHECKS",
     "GRANT_TABLE_COLUMNS",
     "GUARD_SQL",
