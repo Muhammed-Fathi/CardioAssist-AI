@@ -187,7 +187,7 @@ def test_read_only_and_synthetic_markers_are_present_everywhere(dashboard_root, 
         assert catalog.message("app.synthetic_tag", "en") in text or catalog.message("app.demo_banner", "en") in text
 
 
-def test_evidence_area_reports_the_pin_audit(dashboard_root, ibee_fixtures):
+def test_evidence_area_reports_the_pin_audit(dashboard_root, ibee_fixtures, catalog):
     app = _render(dashboard_root, "en", role="evidence", screen=None)
     assert not app.exception, [str(value.value) for value in app.exception]
     text = "\n".join(str(value.value) for value in app.markdown)
@@ -195,4 +195,12 @@ def test_evidence_area_reports_the_pin_audit(dashboard_root, ibee_fixtures):
         text += "\n" + str(table.value)
     assert ibee_fixtures.IBEE_REVISION in text
     assert ibee_fixtures.IBEE_TREE in text
-    assert "694f42b1" in text
+    assert ibee_fixtures.IBEE_REVISION[:8] in text
+    # the evidence screen also shows the transport split and the capability states
+    assert catalog.message("transport.error_title", "en") in text
+    cells = " ".join(
+        str(cell) for table in app.dataframe for cell in table.value.to_numpy().ravel()
+    )
+    assert "DEMO_UNAVAILABLE" in cells  # the demo transport's own answer
+    assert "PENDING_D5C" in cells  # capabilities with no route at all
+    assert "doctor.scientific_read" in cells

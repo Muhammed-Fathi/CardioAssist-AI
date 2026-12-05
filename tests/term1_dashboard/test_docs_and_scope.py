@@ -12,6 +12,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOC = REPO_ROOT / "docs" / "term1" / "dashboard" / "DASHBOARD_HANDOFF_UI01_UI04.md"
+R1_DOC = REPO_ROOT / "docs" / "term1" / "dashboard" / "DASHBOARD_HANDOFF_UI_R1.md"
 
 
 def test_handoff_document_exists(dashboard_root):
@@ -50,6 +51,56 @@ def test_handoff_states_the_absolute_constraints():
         "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
     ):
         assert claim in text, claim
+
+
+def test_the_r1_handoff_states_the_new_contract_facts():
+    """UI-R1 added a second handoff; it must carry the R1 pin and boundaries."""
+    text = R1_DOC.read_text("utf-8")
+    for claim in (
+        "6ca8f60e15049e4ee7b8e7069814940ec0eac166",
+        "ca6f33bf52a1b504e1ad1bd93ac48ca58b4ae62c",
+        "c29fb30abb45f72ffa16f66dbba1049880a48548",
+        "status.evidence_classification",
+        "FABRICATED_FIXTURE",
+        "GENUINE_EDUCATIONAL_INFERENCE",
+        "UNVERIFIED_UPSTREAM_PROVENANCE",
+        "PATIENT_DISPLAY_B_NOT_AUTHORIZED",
+        "SYNTHETIC_DESIGN_TEST_ARTIFACT",
+        "MODEL_RELATIVE_DIRECTION_NOT_MEDICAL_DIRECTION",
+        "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK",
+        "PENDING_D5C",
+        "BLOCKED_BY_SCOPE",
+        "no silent fallback",
+        "signed_value",
+        "shap_value",
+    ):
+        assert claim in text, claim
+
+
+def test_the_r1_handoff_never_invents_an_endpoint():
+    """Every /v1 path in the R1 handoff must exist in the D5-B served surface."""
+    import subprocess
+
+    document = json.loads(
+        subprocess.run(
+            ["git", "show", "c29fb30abb45f72ffa16f66dbba1049880a48548:delivery/term1-shell/openapi.json"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    served = set(document["paths"])
+    # the scientific-read route is additive C3 and is absent from that snapshot;
+    # it is asserted separately below against the backend source.
+    additive = {"/v1/doctor/assessments/{assessment_id}/scientific-read"}
+    mentioned = {
+        re.sub(r"\?.*$", "", path)
+        for path in re.findall(r"(/v1/[A-Za-z0-9_{}/\-]+)", R1_DOC.read_text("utf-8"))
+    }
+    assert mentioned
+    for path in mentioned:
+        assert path in served or path in additive, f"{path} is not a served endpoint"
 
 
 def test_handoff_never_invents_an_endpoint():
@@ -99,8 +150,20 @@ def test_screenshot_index_lists_every_capture(dashboard_root):
 
 def test_readme_repeats_the_scope_limits(dashboard_root):
     text = (dashboard_root / "README.md").read_text("utf-8").lower()
-    for limit in ("no live backend", "no model execution", "no real ocr", "nothing is clinical"):
+    for limit in ("no model execution", "no real ocr", "nothing is clinical", "no live backend by default"):
         assert limit in text, limit
+
+
+def test_readme_documents_the_transport_split_and_r1_pin(dashboard_root):
+    text = (dashboard_root / "README.md").read_text("utf-8")
+    for claim in (
+        "6ca8f60e15049e4ee7b8e7069814940ec0eac166",
+        "transport.build_transport",
+        "PATIENT_DISPLAY_B_NOT_AUTHORIZED",
+        "PENDING_D5C",
+        "DASHBOARD_HANDOFF_UI_R1.md",
+    ):
+        assert claim in text, claim
 
 
 def test_ui_catalog_key_count_is_documented_truthfully(dashboard_root, catalog):

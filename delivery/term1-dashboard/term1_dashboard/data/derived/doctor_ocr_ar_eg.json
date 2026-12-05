@@ -56,7 +56,7 @@
         "state": "present",
         "unit": "years"
       },
-      "what_this_feature_means": "ده سن الشخص وقت ما قيم الفحص اتسجلت."
+      "what_this_feature_means": "دي قيمة السن بالسنين في الإدخال الصناعي؛ ومابتحددش إمتى القيمة اتسجلت في سير عمل حقيقي."
     },
     {
       "feature_id": "sex",
@@ -143,7 +143,7 @@
       },
       "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
       "submitted_value": {
-        "display": "كود فئة المصدر 2",
+        "display": "ذبحة صدرية غير نمطية (كود المصدر 2)",
         "missing_reason": null,
         "provenance": "ocr_confirmed",
         "raw": 2,
@@ -172,8 +172,8 @@
           "url": "https://medlineplus.gov/hearthealthtests.html"
         }
       ],
-      "label": "ضغط الدم الانقباضي أثناء الراحة",
-      "limitations": "قيمة اللوحة قياس تاريخي خاص بالمصدر أثناء الراحة. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
+      "label": "ضغط الدم أثناء الراحة وقت الدخول",
+      "limitations": "المصدر بيسجل قيمة تاريخية لضغط الدم أثناء الراحة وقت الدخول؛ توقيتها وسياقها الإكلينيكي في أي سير عمل مستقبلي مش محسومين. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
       "model_contribution": {
         "absolute_shap_value": 0.0,
         "direction": "neutral",
@@ -197,7 +197,7 @@
         "state": "present",
         "unit": "mmHg"
       },
-      "what_this_feature_means": "ده الرقم العلوي من قياس ضغط الدم أثناء الراحة وقت تسجيل بيانات اللوحة."
+      "what_this_feature_means": "دي قيمة ضغط الدم أثناء الراحة المسجلة في لوحة المصدر، بالوحدة المسجلة للمصدر."
     },
     {
       "feature_id": "restecg",
@@ -237,7 +237,7 @@
       },
       "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
       "submitted_value": {
-        "display": "كود فئة تخطيط المصدر 1",
+        "display": "تغير غير طبيعي في موجة ST-T: انقلاب موجة T و/أو ارتفاع أو انخفاض ST أكبر من 0.05 mV (كود تخطيط المصدر 1)",
         "missing_reason": null,
         "provenance": "ocr_confirmed",
         "raw": 1,
@@ -247,7 +247,7 @@
       "what_this_feature_means": "ده كود لفئة من تسجيل تخطيط القلب أثناء الراحة في لوحة المصدر."
     }
   ],
-  "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+  "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
   "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
   "language": "ar-EG",
   "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -373,11 +373,11 @@
       "LIME weights are local weighted-linear surrogate approximations of the declared model output, NOT exact Shapley values: they satisfy no efficiency/local-accuracy guarantee, may differ from SHAP in magnitude and sign, and are never causal or clinical claims. Every LIME payload carries an explicit quality status; when it is not ACCEPTABLE_LOCAL_APPROXIMATION the weights must not be relied upon at all."
     ],
     "model_identity": {
-      "bundle_dir_name": "cai_real_cleveland_d047_20261027T070610Z_deffa577",
-      "execution_profile": "CLEVELAND_D047_FROZEN_V1",
-      "model_id": "cai_real_da-a2_da_a2_resting_v1",
-      "model_version": "0.2.0",
-      "protocol_id": "CAI-D047-CLEVELAND-EXPLORATORY-V1"
+      "bundle_dir_name": "term1_explanations_fabricated_fixture",
+      "execution_profile": "IBEE_FABRICATED_PRESENTATION_TEST_ONLY",
+      "model_id": "cardioassist_ibee_fabricated_presentation_fixture",
+      "model_version": "test-v1",
+      "protocol_id": "CAI-IBEE-FABRICATED-PRESENTATION-TEST-V1"
     },
     "raw_model_log_odds": 0.4,
     "raw_model_score": 0.598687660112452,
@@ -458,6 +458,11 @@
   },
   "status": {
     "code": "scientific_explanation_ready",
+    "evidence_classification": {
+      "basis": "repository_pinned_fabricated_presentation_fixture",
+      "class": "FABRICATED_FIXTURE",
+      "trusted_upstream": false
+    },
     "text": "التفاصيل العلمية ظاهرة في عرض الطبيب المقترح وبتفضل للبحث فقط حسب حالة المراجعة المسجلة."
   }
 }

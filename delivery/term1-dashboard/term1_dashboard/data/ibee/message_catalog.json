@@ -8,6 +8,18 @@
       "en": "SYNTHETIC DEMONSTRATION ONLY: this preview uses fabricated scientific values and is not a patient result.",
       "ar-EG": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض."
     },
+    "evidence_fabricated": {
+      "en": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "ar-EG": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج."
+    },
+    "evidence_genuine": {
+      "en": "TRUSTED EDUCATIONAL INFERENCE: the upstream execution boundary verified an original-model result using synthetic educational inputs. This is not real clinical use.",
+      "ar-EG": "استدلال تعليمي موثوق: حدود التنفيذ في المصدر تحققت من ناتج النموذج الأصلي باستخدام مدخلات تعليمية صناعية. ده مش استخدام إكلينيكي حقيقي."
+    },
+    "evidence_unverified": {
+      "en": "UPSTREAM PROVENANCE UNVERIFIED: this renderer cannot classify the scientific values as a model execution or a fabricated fixture without the trusted upstream evidence boundary.",
+      "ar-EG": "مصدر التنفيذ لسه مش متحقق: المحرك ده ماينفعش يصنف القيم العلمية إنها ناتجة عن تشغيل نموذج أو إنها قيم اختبار مصطنعة من غير دليل المصدر الموثوق."
+    },
     "source_manual": {
       "en": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement.",
       "ar-EG": "مصدر الإدخال: اتكتب يدويًا في النموذج التعليمي؛ ومش قياس اتراجع أو اتأكد منه طبيب."
@@ -104,6 +116,22 @@
       "en": "The assessment is not ready for a scientific explanation yet.",
       "ar-EG": "التقييم لسه مش جاهز لتفسير علمي."
     },
+    "status_pending_review": {
+      "en": "A scientific result is in the recorded workflow, but doctor review is still the next step.",
+      "ar-EG": "في ناتج علمي موجود في سير العمل المسجل، لكن مراجعة الطبيب لسه هي الخطوة الجاية."
+    },
+    "status_inference_running": {
+      "en": "Inference is still running; no scientific result is displayed until the upstream workflow completes safely.",
+      "ar-EG": "الاستدلال لسه شغال؛ مش هنعرض نتيجة علمية لحد ما سير العمل في المصدر يكمّل بأمان."
+    },
+    "status_draft": {
+      "en": "This assessment is still a draft; no scientific result is available.",
+      "ar-EG": "التقييم ده لسه مسودة؛ مفيش نتيجة علمية متاحة."
+    },
+    "status_input_validated": {
+      "en": "The input was validated, but no scientific result is available yet.",
+      "ar-EG": "الإدخال اتراجع، لكن لسه مفيش نتيجة علمية متاحة."
+    },
     "status_unavailable": {
       "en": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
       "ar-EG": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات."
@@ -115,6 +143,10 @@
     "status_error": {
       "en": "The scientific result could not be safely validated; no score or attribution is shown.",
       "ar-EG": "ماقدرناش نتحقق من النتيجة العلمية بأمان؛ وعشان كده مش بنعرض درجة ولا مساهمات."
+    },
+    "status_provenance_unverified": {
+      "en": "The scientific payload is withheld because trusted upstream provenance was not supplied; no score or attribution is shown.",
+      "ar-EG": "القيم العلمية محجوبة لأن مصدر التنفيذ الموثوق ما اتقدمش؛ وعشان كده مش بنعرض درجة ولا مساهمات."
     },
     "patient_unauthorized": {
       "en": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",

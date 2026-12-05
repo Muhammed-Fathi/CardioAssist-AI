@@ -241,8 +241,8 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
         "ar-EG": "اختار كود من الأكواد المسجلة. الكود ببيتعرض زي ما العقد معرّفه بالظبط.",
     },
     "patient.panel.no_meaning_note": {
-        "en": "Where the executable contract registers a code without naming its clinical meaning, this prototype adds none. Unnamed codes stay unnamed.",
-        "ar-EG": "لو العقد التنفيذي سجل الكود من غير ما يحدد معناه الإكلينيكي، النموذج ده مايضيفش معنى. الأكواد اللي من غير اسم بتفضل من غير اسم.",
+        "en": "IBEE-R1 now names the recorded source categories. What the dashboard still adds is nothing: each field shows the pinned label plus the declared meaning status and source, and no clinical gloss beyond them.",
+        "ar-EG": "IBEE-R1 بقى بيسمّي فئات المصدر المسجلة. اللي اللوحة لسه مابضيفهوش حاجة: كل خانة بتعرض الاسم المثبت مع حالة المعنى والأساس المعلن، ومن غير أي تفسير إكلينيكي زيادة.",
     },
     "patient.panel.missing_choice": {"en": "No value — record why", "ar-EG": "مفيش قيمة — سجّل السبب"},
     "patient.panel.missing_reason": {"en": "Reason the value is missing", "ar-EG": "سبب غياب القيمة"},
@@ -321,6 +321,20 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
     "patient.assessment.review_state": {"en": "Review state", "ar-EG": "حالة المراجعة"},
     "patient.assessment.review_version": {"en": "Review version", "ar-EG": "إصدار المراجعة"},
     "patient.assessment.source": {"en": "How the values arrived", "ar-EG": "إزاي القيم وصلت"},
+    "patient.assessment.demo_rows_note": {
+        "en": "These rows are fabricated demonstration records from data/demo_dashboard/demo_state.json. They are not the redacted patient presentation below, which carries no identifiers.",
+        "ar-EG": "الصفوف دي سجلات عرض مصطنعة من data/demo_dashboard/demo_state.json. ومش هي نسخة المريض المحجوبة تحت، اللي مابتشيلش أي معرّفات.",
+    },
+    "patient.panel.meaning_status": {"en": "Declared meaning status", "ar-EG": "حالة المعنى المعلنة"},
+    "patient.assessment.evidence_class": {"en": "Evidence class", "ar-EG": "تصنيف الدليل"},
+    "patient.assessment.redacted": {
+        "en": "withheld from the patient projection",
+        "ar-EG": "محجوب من نسخة المريض",
+    },
+    "patient.assessment.binding_redacted_note": {
+        "en": "IBEE-R1 redacts the patient binding on purpose: this status-only projection carries no assessment id, snapshot id or digest. The dashboard shows the redaction instead of reading them from another source.",
+        "ar-EG": "IBEE-R1 بيحجب ربط سجل المريض بقصد: نسخة الحالة دي مابتشيلش رقم التقييم ولا رقم نسخة المدخلات ولا الـdigest. اللوحة بتعرض الحجب بدل ما تقرأهم من مصدر تاني.",
+    },
     "patient.assessment.withheld_notice": {
         "en": "Scientific fields are intentionally absent from the patient projection: score, SHAP, LIME, raw model values and doctor-only metadata are all withheld.",
         "ar-EG": "الحقول العلمية غايبة بقصد من نسخة المريض: الدرجة وSHAP وLIME والقيم الخام وبيانات الطبيب كلها محجوبة.",
@@ -468,6 +482,13 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
     "doctor.scientific.fixture_notice": {
         "en": "This screen renders the pinned IBEE doctor fixture or the pinned engine's exact output for a fabricated input. No model was executed.",
         "ar-EG": "الشاشة دي بتعرض نسخة IBEE المثبتة للطبيب أو مخرجات المحرك المثبت بالظبط لمدخل مصطنع. مفيش نموذج اتشغل.",
+    },
+    "doctor.scientific.evidence_class": {"en": "Evidence class (from the payload)", "ar-EG": "تصنيف الدليل (من البيانات)"},
+    "doctor.scientific.lifecycle_state": {"en": "Lifecycle state", "ar-EG": "حالة دورة الحياة"},
+    "doctor.scientific.inference_text": {"en": "Upstream inference text", "ar-EG": "نص الاستدلال من المصدر"},
+    "doctor.scientific.fabricated_identity": {
+        "en": "This payload declares its own fabricated artifact identity. It is test material and is not the D-047 model.",
+        "ar-EG": "البيانات دي معلنة هوية أثر مصطنعة خاصة بيها. دي مادة اختبار ومش نموذج D-047.",
     },
     "doctor.scientific.scenario": {"en": "Demonstration payload", "ar-EG": "بيانات العرض"},
     "doctor.scientific.score": {"en": "Calibrated research score", "ar-EG": "درجة البحث المُعايرة"},
@@ -707,6 +728,92 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
         "ar-EG": "الدراسة بتقرأ data/design_preview/patient_future_example.json وبس. مابتقراش نتيجة مخزنة ومابتفيدش من نسخة الطبيب.",
     },
 
+    # ---------------------------------------------------------------- transport & client behaviour
+    # These are *client* states, never scientific statements. Each one maps to a
+    # typed error in term1_dashboard.transport so the UI can render a specific,
+    # non-enumerating message instead of a raw server string.
+    "transport.demo": {"en": "Demo transport (pinned fixtures)", "ar-EG": "نقل تجريبي (نسخ مثبتة)"},
+    "transport.http": {"en": "HTTP transport (prepared)", "ar-EG": "نقل HTTP (متجهز)"},
+    "transport.demo_note": {
+        "en": "The default transport reads the pinned IBEE fixtures in-process. It answers reads and refuses every write explicitly.",
+        "ar-EG": "النقل الافتراضي بيقرأ نسخ IBEE المثبتة داخل العملية. بيرد على القراءات وبيرفض كل كتابة بشكل صريح.",
+    },
+    "transport.http_note": {
+        "en": "Real-backend mode is prepared but not the default: it needs an explicit base URL and an explicit enablement after Central approval.",
+        "ar-EG": "وضع السيرفر الحقيقي متجهز لكنه مش الافتراضي: محتاج عنوان أساسي صريح وتفعيل صريح بعد موافقة المركز.",
+    },
+    "transport.no_fallback": {
+        "en": "There is no fallback between transports: a refused or failed request is shown as an error state, never replaced with fixture data.",
+        "ar-EG": "مفيش رجوع تلقائي بين النقلين: أي طلب مرفوض أو فاشل بيتعرض كحالة خطأ، وعمره ما بيتستبدل ببيانات مثبتة.",
+    },
+    "transport.capability": {"en": "Capability", "ar-EG": "القدرة"},
+    "transport.state": {"en": "State", "ar-EG": "الحالة"},
+    "transport.d5c": {"en": "D5-C dependency", "ar-EG": "اعتماد D5-C"},
+    "transport.served_by_d5b": {"en": "D5-B serves it", "ar-EG": "متاح في D5-B"},
+    "transport.demo_answers": {"en": "Demo transport answers", "ar-EG": "النقل التجريبي بيرد"},
+    "transport.pending_d5c": {
+        "en": "Pending D5-C — no route is served, so the client shows an explicit unavailable state.",
+        "ar-EG": "مستني D5-C — مفيش مسار متاح، فالعميل بيعرض حالة عدم إتاحة صريحة.",
+    },
+    "transport.blocked_scope": {
+        "en": "Route served, refused by SAFE_SCOPE today: the client may send it and must render the refusal.",
+        "ar-EG": "المسار متاح، لكن SAFE_SCOPE بيرفضه حاليًا: العميل ممكن يبعته ولازم يعرض الرفض.",
+    },
+    "transport.served": {"en": "Served by D5-B", "ar-EG": "متاح في D5-B"},
+    "transport.demo_unavailable": {
+        "en": "Not performed by the demo transport",
+        "ar-EG": "مش بينفذها النقل التجريبي",
+    },
+    "transport.error_title": {"en": "Client behaviour", "ar-EG": "سلوك العميل"},
+    "transport.error_lead": {
+        "en": "Every failure below has a typed client state and a bilingual message. None of them is retried into a fabricated answer.",
+        "ar-EG": "كل فشل تحت ليه حالة عميل محددة ورسالة باللغتين. ومفيش واحد فيهم بيتعاد تلقائيًا لناتج مصطنع.",
+    },
+    "client.error_session_expired": {
+        "en": "Your session has expired. Sign in again; the request was not retried.",
+        "ar-EG": "جلستك انتهت. سجّل الدخول تاني؛ والطلب ما اتعادش.",
+    },
+    "client.error_invalid_request": {
+        "en": "Some values were rejected. Check the highlighted fields and try again.",
+        "ar-EG": "في قيم اترفضت. راجع الحقول المعلّمة وحاول تاني.",
+    },
+    "client.error_conflict": {
+        "en": "This record changed since it was loaded (review version or idempotency conflict). Reload before retrying.",
+        "ar-EG": "السجل ده اتغير بعد ما اتحمّل (تعارض إصدار المراجعة أو تكرار الطلب). حمّله تاني قبل الإعادة.",
+    },
+    "client.error_unavailable": {
+        "en": "The backend could not be reached or returned an error. Nothing was fabricated in its place.",
+        "ar-EG": "تعذر الوصول للسيرفر أو رجّع خطأ. ومفيش حاجة اتلفقت مكانه.",
+    },
+    "client.error_refused": {
+        "en": "The request was refused. The reason code is shown without disclosing whether the record exists.",
+        "ar-EG": "الطلب اترفض. كود السبب بيتعرض من غير ما نقول إذا كان السجل موجود ولا لأ.",
+    },
+    "client.error_unsupported": {
+        "en": "This capability is not served yet, so the client shows an explicit unavailable state instead of guessing.",
+        "ar-EG": "القدرة دي لسه مش متاحة، فالعميل بيعرض حالة عدم إتاحة صريحة بدل ما يخمّن.",
+    },
+    "client.error_demo_read_only": {
+        "en": "The demo transport performs no writes. Switch to the prepared HTTP transport after Central approval to record this.",
+        "ar-EG": "النقل التجريبي مابيكتبش. حوّل لنقل HTTP المتجهز بعد موافقة المركز عشان تسجل ده.",
+    },
+    "client.timeout": {
+        "en": "Requests time out after a fixed interval; a timeout is an error, not an empty success.",
+        "ar-EG": "الطلبات بتنتهي مهلتها بعد وقت محدد؛ والمهلة بتتعتبر خطأ مش نجاح فاضي.",
+    },
+    "client.loading": {
+        "en": "Long operations show a loading state and poll only the lifecycle status until a terminal state.",
+        "ar-EG": "العمليات الطويلة بتعرض حالة تحميل وبتتابع حالة دورة الحياة بس لحد حالة نهائية.",
+    },
+    "client.upload_limits": {
+        "en": "Uploads accept PDF, PNG or JPEG up to 5 MiB. Anything else is rejected before it leaves the client.",
+        "ar-EG": "الرفع بيقبل PDF أو PNG أو JPEG لحد 5 ميجابايت. وأي حاجة تانية بترفض قبل ما تسيب العميل.",
+    },
+    "client.non_enumerating": {
+        "en": "A 404 and a 403 are rendered identically: the client never reveals whether another account's record exists.",
+        "ar-EG": "الـ404 والـ403 بيتعرضوا بنفس الشكل: العميل عمره ما بيكشف إذا كان سجل حساب تاني موجود.",
+    },
+
     # ---------------------------------------------------------------- evidence
     "evidence.title": {"en": "Reviewer evidence", "ar-EG": "أدلة المراجع"},
     "evidence.lead": {
@@ -722,6 +829,72 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
     "evidence.fail": {"en": "FAIL", "ar-EG": "فاشل"},
     "evidence.sha": {"en": "SHA-256", "ar-EG": "SHA-256"},
     "evidence.source_revision": {"en": "Source revision", "ar-EG": "مراجعة المصدر"},
+    # ---------------------------------------------------------------- proposed Patient B study
+    "patient_b.title": {"en": "Proposed Patient B — design study", "ar-EG": "المريض B المقترح — دراسة تصميم"},
+    "patient_b.gate_title": {"en": "Proposed Patient B — design study gate", "ar-EG": "المريض B المقترح — بوابة دراسة التصميم"},
+    "patient_b.banner": {
+        "en": "DESIGN STUDY — the pinned IBEE-R1 proposed Patient B schema and its two fabricated bilingual examples, rendered for review only.",
+        "ar-EG": "دراسة تصميم — مخطط المريض B المقترح المثبت من IBEE-R1 مع المثالين المصطنعين بالإنجليزي والعربي، للعرض والمراجعة بس.",
+    },
+    "patient_b.gate_lead": {
+        "en": "Patient Display B is NOT authorized. This study shows the contract and bilingual content the future patient explanation would carry, so the client teams can design against it without any runtime authorization.",
+        "ar-EG": "عرض المريض B مش مصرح بيه. الدراسة دي بتعرض العقد والمحتوى باللغتين اللي شرح المريض المستقبلي هيحمله، عشان فرق العمل تصمم عليه من غير أي تصريح تشغيلي.",
+    },
+    "patient_b.not_authorized": {
+        "en": "activation_status = PATIENT_DISPLAY_B_NOT_AUTHORIZED · fixture_status = SYNTHETIC_DESIGN_TEST_ARTIFACT. Nothing on this screen is a patient response.",
+        "ar-EG": "activation_status = PATIENT_DISPLAY_B_NOT_AUTHORIZED · fixture_status = SYNTHETIC_DESIGN_TEST_ARTIFACT. مفيش حاجة على الشاشة دي ردّ على مريض.",
+    },
+    "patient_b.gate_check": {
+        "en": "I understand this is a fabricated design artifact, not a result and not a patient display.",
+        "ar-EG": "فاهم إن ده أثر تصميم مصطنع، مش نتيجة ومش عرض لمريض.",
+    },
+    "patient_b.gate_open": {"en": "Open the design study", "ar-EG": "افتح دراسة التصميم"},
+    "patient_b.schema_title": {"en": "What the study renders", "ar-EG": "الدراسة بتعرض إيه"},
+    "patient_b.schema_note": {
+        "en": "One pinned example per language: research score + limitations, overall explanation, five feature cards, LIME status, provenance, doctor review state and bilingual semantic parity.",
+        "ar-EG": "مثال مثبت لكل لغة: درجة البحث والحدود، الشرح العام، خمس كروت للميزات، حالة LIME، المصدر، حالة مراجعة الطبيب، وتكافؤ المعنى بين اللغتين.",
+    },
+    "patient_b.refused": {
+        "en": "The pinned example failed the design-only contract checks, so the screen refuses to draw it.",
+        "ar-EG": "المثال المثبت فشل في فحوص عقد التصميم، فالشاشة بترفض تعرضه.",
+    },
+    "patient_b.not_patient_app": {
+        "en": "This study is not reachable from a patient or doctor session: it lives in the separate reviewer area and no frontend switch can authorize patient display.",
+        "ar-EG": "الدراسة دي مش متاحة من جلسة مريض أو طبيب: هي في منطقة المراجع المنفصلة، ومفيش أي مفتاح في الواجهة يقدر يصرح بعرض المريض.",
+    },
+    "patient_b.five_cards": {
+        "en": "Exactly five feature cards in authoritative panel order; every sentence comes from the pinned payload.",
+        "ar-EG": "خمس كروت للميزات بالظبط بترتيب اللوحة المعتمد؛ وكل جملة جاية من البيانات المثبتة.",
+    },
+    "patient_b.rank": {"en": "rank", "ar-EG": "الترتيب"},
+    "patient_b.semantic_id": {"en": "Semantic id", "ar-EG": "المعرّف الدلالي"},
+    "patient_b.provenance": {"en": "Provenance and clinical status", "ar-EG": "المصدر والحالة الإكلينيكية"},
+
+    # ---------------------------------------------------------------- IBEE-R1 evidence & lifecycle
+    # Copy only. The evidence *class* and the lifecycle state themselves always
+    # come from the pinned payload; these strings label them for the UI.
+    "evidence.class_fabricated": {
+        "en": "Evidence class: FABRICATED_FIXTURE — repository test material, not a model execution.",
+        "ar-EG": "تصنيف الدليل: FABRICATED_FIXTURE — مادة اختبار في المستودع، مش ناتج تشغيل نموذج.",
+    },
+    "evidence.class_genuine": {
+        "en": "Evidence class: GENUINE_EDUCATIONAL_INFERENCE — a trusted upstream receipt verified an original-model result on synthetic educational inputs.",
+        "ar-EG": "تصنيف الدليل: GENUINE_EDUCATIONAL_INFERENCE — إيصال موثوق من المصدر أكد ناتج النموذج الأصلي على مدخلات تعليمية صناعية.",
+    },
+    "evidence.class_unverified": {
+        "en": "Evidence class: UNVERIFIED_UPSTREAM_PROVENANCE — the scientific values are withheld until the trusted boundary supplies proof.",
+        "ar-EG": "تصنيف الدليل: UNVERIFIED_UPSTREAM_PROVENANCE — القيم العلمية محجوبة لحد ما حدود المصدر الموثوق تقدم الدليل.",
+    },
+    "evidence.class_unknown": {
+        "en": "Evidence class: not declared by this payload. The dashboard does not guess a class.",
+        "ar-EG": "تصنيف الدليل: مش معلن في البيانات دي. اللوحة مابتخمنش تصنيف.",
+    },
+    "evidence.class_label": {"en": "Evidence classification", "ar-EG": "تصنيف الدليل"},
+    "evidence.trusted_upstream": {"en": "Trusted upstream", "ar-EG": "مصدر موثوق"},
+    "evidence.basis": {"en": "Basis", "ar-EG": "الأساس"},
+    "evidence.ibee_catalog_keys": {"en": "Pinned IBEE evidence & status messages", "ar-EG": "رسائل الدليل والحالة المثبتة في IBEE"},
+    "evidence.proposed_patient_b": {"en": "Proposed Patient B (design only)", "ar-EG": "المريض B المقترح (تصميم بس)"},
+
     "evidence.no_backend": {
         "en": "No backend call is made by any screen. The dashboard is a static renderer over pinned JSON.",
         "ar-EG": "مفيش أي شاشة بتتصل بالسيرفر. اللوحة عارض ثابت فوق JSON مثبت.",

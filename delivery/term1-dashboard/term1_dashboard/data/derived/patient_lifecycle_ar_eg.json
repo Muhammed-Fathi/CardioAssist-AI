@@ -10,15 +10,11 @@
         },
         "status": "INFERENCE_ABSTAINED"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -43,8 +39,12 @@
       "status": {
         "assessment_status": "INFERENCE_ABSTAINED",
         "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "inference_text": "المسار العلمي امتنع لأن قيمة اختيارية مطلوبة في اللوحة كانت ناقصة؛ وعشان كده مش بنعرض درجة ولا مساهمات.",
-        "scientific_result_available_for_doctor_projection": false,
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -58,15 +58,11 @@
         },
         "status": "DRAFT"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -91,8 +87,12 @@
       "status": {
         "assessment_status": "DRAFT",
         "code": "patient_display_unauthorized",
-        "inference_text": "التقييم لسه مش جاهز لتفسير علمي.",
-        "scientific_result_available_for_doctor_projection": false,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "التقييم ده لسه مسودة؛ مفيش نتيجة علمية متاحة.",
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -106,15 +106,11 @@
         },
         "status": "INFERENCE_ERROR"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -139,8 +135,12 @@
       "status": {
         "assessment_status": "INFERENCE_ERROR",
         "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "inference_text": "ماقدرناش نتحقق من النتيجة العلمية بأمان؛ وعشان كده مش بنعرض درجة ولا مساهمات.",
-        "scientific_result_available_for_doctor_projection": false,
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -154,15 +154,11 @@
         },
         "status": "INFERENCE_RUNNING"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -187,8 +183,12 @@
       "status": {
         "assessment_status": "INFERENCE_RUNNING",
         "code": "patient_display_unauthorized",
-        "inference_text": "التقييم لسه مش جاهز لتفسير علمي.",
-        "scientific_result_available_for_doctor_projection": false,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "الاستدلال لسه شغال؛ مش هنعرض نتيجة علمية لحد ما سير العمل في المصدر يكمّل بأمان.",
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -202,15 +202,11 @@
         },
         "status": "INFERENCE_UNAVAILABLE"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -235,8 +231,12 @@
       "status": {
         "assessment_status": "INFERENCE_UNAVAILABLE",
         "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "inference_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
-        "scientific_result_available_for_doctor_projection": false,
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -250,15 +250,11 @@
         },
         "status": "INPUT_VALIDATED"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -283,8 +279,12 @@
       "status": {
         "assessment_status": "INPUT_VALIDATED",
         "code": "patient_display_unauthorized",
-        "inference_text": "التقييم لسه مش جاهز لتفسير علمي.",
-        "scientific_result_available_for_doctor_projection": false,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "الإدخال اتراجع، لكن لسه مفيش نتيجة علمية متاحة.",
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -298,15 +298,11 @@
         },
         "status": "PENDING_REVIEW"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -331,7 +327,11 @@
       "status": {
         "assessment_status": "PENDING_REVIEW",
         "code": "patient_display_unauthorized",
-        "scientific_result_available_for_doctor_projection": true,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -345,15 +345,11 @@
         },
         "status": "PENDING_REVIEW"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -378,7 +374,11 @@
       "status": {
         "assessment_status": "PENDING_REVIEW",
         "code": "patient_display_unauthorized",
-        "scientific_result_available_for_doctor_projection": true,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -392,15 +392,11 @@
         },
         "status": "PENDING_REVIEW"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -425,7 +421,11 @@
       "status": {
         "assessment_status": "PENDING_REVIEW",
         "code": "patient_display_unauthorized",
-        "scientific_result_available_for_doctor_projection": true,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     },
@@ -439,15 +439,11 @@
         },
         "status": "PENDING_REVIEW"
       },
-      "binding": {
-        "assessment_id": "11111111-1111-4111-8111-111111111111",
-        "snapshot_id": "22222222-2222-4222-8222-222222222222",
-        "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-      },
+      "binding": {},
       "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
       "direction": "rtl",
       "feature_explanations": [],
-      "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+      "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
       "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
       "language": "ar-EG",
       "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -472,7 +468,11 @@
       "status": {
         "assessment_status": "PENDING_REVIEW",
         "code": "patient_display_unauthorized",
-        "scientific_result_available_for_doctor_projection": true,
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
         "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
       }
     }
@@ -481,5 +481,5 @@
   "language": "ar-EG",
   "note": "Every payload is the pinned engine's exact patient projection for a fabricated input in the named lifecycle state. Patient projections are always PATIENT_DISPLAY_UNAUTHORIZED / STATUS_ONLY.",
   "schema": "cardioassist.term1.dashboard.patient_lifecycle_set/v1",
-  "source_revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85"
+  "source_revision": "6ca8f60e15049e4ee7b8e7069814940ec0eac166"
 }

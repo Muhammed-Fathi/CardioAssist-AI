@@ -113,20 +113,31 @@ def test_panel_fields_publish_units_and_codebook(dashboard_root, ibee_fixtures, 
     assert catalog.message("patient.panel.code", language) in text
 
 
-def test_panel_does_not_invent_meanings_for_unnamed_codes(dashboard_root, ibee_fixtures):
-    """A code the frozen contract leaves unnamed must not acquire a meaning."""
-    kb = ibee_fixtures.knowledge_base()
-    for feature_id in ("cp", "restecg", "sex"):
-        for entry in ibee_fixtures.ibee_feature(feature_id)["measurement"]["codebook"]:
+def test_panel_meanings_come_only_from_the_pinned_source_lineage(dashboard_root, ibee_fixtures):
+    """IBEE-R1 *names* the recorded categories, so the guard moved with the contract.
+
+    R1 replaced "an unnamed code" with "a named code plus a declared meaning
+    status and source". The dashboard may therefore show a named category, but it
+    must show the declared status/source beside it and must add no meaning of its
+    own -- no diagnosis, no severity, no clinical instruction.
+    """
+    for feature_id in ("cp", "restecg", "sex", "trestbps", "age"):
+        feature = ibee_fixtures.ibee_feature(feature_id)
+        meaning = ibee_fixtures.feature_meaning_status(feature)
+        assert meaning["status"], feature_id
+        assert meaning["source"].startswith("research/intake/schemas/"), feature_id
+        for entry in feature["measurement"].get("codebook") or []:
             assert entry["label"]["en"], entry
             assert entry["code"] is not None
-    # no clinical gloss is attached to a category code anywhere in the KB
-    raw = str(kb).lower()
-    for diagnosis in ("angina", "asymptomatic", "hypertrophy", "infarction", "st depression"):
-        # the phrases may exist only as explicit "we do not interpret" copy
-        for match in re.finditer(diagnosis, raw):
-            window = raw[max(0, match.start() - 200): match.start()]
-            assert "not" in window or "unknown" in window or "unresolved" in window or "do not" in window, diagnosis
+            # a category label names the recorded code and nothing about the person
+            assert "code" in entry["label"]["en"].lower(), entry["label"]["en"]
+
+    # The panel screen shows the declared status/source verbatim and adds nothing.
+    app = _render(dashboard_root, "new_assessment", "en")
+    text = _all_text(app)
+    assert "ESTABLISHED_FROM_CLEVELAND_SOURCE_LINEAGE" in text
+    for invented in ("high risk", "low risk", "severe", "diagnosis:", "diagnosed with"):
+        assert invented not in text.lower(), invented
 
 
 def test_panel_has_no_symptom_or_ecg_diagnosis_input(dashboard_root):

@@ -34,6 +34,23 @@ def doctor_projection(scenario: str | None = None, language: str | None = None) 
     return payload
 
 
+def evidence_block(payload: dict[str, Any]) -> None:
+    """Render the IBEE-R1 evidence classification exactly as the payload declares it."""
+    evidence = contract.evidence_classification(payload)
+    classification = evidence.get("class")
+    lifecycle = contract.status_lifecycle(payload)
+    rows = [
+        (state.t("doctor.scientific.evidence_class"), classification or state.t("common.not_available")),
+        (state.t("evidence.trusted_upstream"), str(evidence.get("trusted_upstream")).lower()),
+        (state.t("evidence.basis"), evidence.get("basis") or state.t("common.not_available")),
+        (state.t("doctor.scientific.lifecycle_state"), lifecycle.get("assessment_status") or "—"),
+    ]
+    ui.card(state.t("evidence.class_label"), ui.kv(rows), eyebrow=state.t("app.synthetic_tag"))
+    st.caption(state.t(contract.evidence_message_key(classification)))
+    if lifecycle.get("inference_text"):
+        st.caption(f"{state.t('doctor.scientific.inference_text')}: {lifecycle['inference_text']}")
+
+
 def scenario_label(scenario: str, language: str) -> str:
     meta = fixtures.DOCTOR_SCENARIOS[scenario]
     return meta["label_ar"] if language == "ar-EG" else meta["label_en"]
@@ -499,6 +516,8 @@ def scientific_screen() -> None:
     # pinned engine output" means captured once, not run here.
     st.caption(state.t("doctor.scientific.fixture_origin", origin=origin))
     st.caption(state.t("app.no_model_execution"))
+    if contract.evidence_classification(payload).get("class") == "FABRICATED_FIXTURE":
+        st.caption(state.t("doctor.scientific.fabricated_identity"))
 
     score_row = st.columns([2, 3])
     with score_row[0]:
@@ -527,6 +546,7 @@ def scientific_screen() -> None:
                     ]
                 ),
             )
+            evidence_block(payload)
             ui.card(
                 state.t("common.source"),
                 ui.kv(

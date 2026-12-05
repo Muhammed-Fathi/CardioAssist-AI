@@ -3,7 +3,8 @@
 Every image here was produced by `scripts/capture_screenshots.py` against a live
 `streamlit run app.py` (headless Chromium 158, viewport 1440 × 1000, page height
 adapted per screen). `CAPTURE_REPORT.json` records the result of that run:
-**captured 30 · failed 0 · console errors 0**.
+**captured 31 · failed 0 · console errors 0**, against IBEE-R1
+`6ca8f60e15049e4ee7b8e7069814940ec0eac166`.
 
 Nothing in this folder is hand-edited. To regenerate:
 
@@ -14,7 +15,8 @@ python scripts/capture_screenshots.py --url http://127.0.0.1:8501 --chromium /pa
 ```
 
 Read together with `docs/term1/dashboard/DASHBOARD_HANDOFF_UI01_UI04.md` §3
-(screen inventory) and §11 (verification).
+(screen inventory) and `docs/term1/dashboard/DASHBOARD_HANDOFF_UI_R1.md`
+(verification, evidence classes, transport split).
 
 ## Patient role
 
@@ -57,8 +59,9 @@ Read together with `docs/term1/dashboard/DASHBOARD_HANDOFF_UI01_UI04.md` §3
 | # | File | Language / dir | Area | What it shows |
 | - | --- | --- | --- | --- |
 | 27 | `27_design_gate_en.png` | en · LTR | design gate | The acknowledgement gate in front of the design study |
-| 28 | `28_design_study_ar.png` | ar-EG · RTL | design study | Fabricated future-patient explanation: 0–1 research score, five feature cards, limitations, pending review |
-| 29 | `29_reviewer_evidence_en.png` | en · LTR | evidence | Pin audit: revision, tree, per-file SHA-256, derived manifest |
+| 28 | `28_design_study_ar.png` | ar-EG · RTL | design study | Proposed Patient B in Arabic: 0–1 research score, overall explanation, five feature cards, LIME status, provenance, review state, parity block |
+| 31 | `31_patient_b_study_en.png` | en · LTR | design study | The same proposed Patient B study in English, with `activation_status = PATIENT_DISPLAY_B_NOT_AUTHORIZED` visible |
+| 29 | `29_reviewer_evidence_en.png` | en · LTR | evidence | Pin audit (12 IBEE files, live SHA-256), evidence classes, capability matrix, D5-C dependencies, derived manifest |
 | 30 | `30_reviewer_evidence_ar.png` | ar-EG · RTL | evidence | Same audit in Arabic |
 
 ## Reading notes
@@ -69,6 +72,7 @@ Read together with `docs/term1/dashboard/DASHBOARD_HANDOFF_UI01_UI04.md` §3
   readiness signal the harness waits on (nav labels differ from screen headings by
   design, and English text is not usable as a wait condition in RTL).
 - 18/19 and 22 are tall pages (≈5,000 px) because the scientific result is long;
+  28 and 31 are ≈3,700 px because the Patient B study is long;
   the harness grows the viewport rather than truncating the page.
 - The Arabic shots render correctly only when an Arabic-capable font is installed
   in the capture environment; the harness note in `CAPTURE_REPORT.json` records

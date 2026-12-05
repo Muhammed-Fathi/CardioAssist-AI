@@ -34,18 +34,26 @@ CAPTURE_TIMEOUT = 75.0
 #: Label of the app's own "open the design study" button, per UI language.
 OPEN_DESIGN_LABEL = {"العربية (مصري)": "افتح دراسة التصميم", "English": "Open the design study"}
 
-#: A string that exists only once the design study itself is rendered.
-STUDY_MARKER = {"العربية (مصري)": "0.4110", "English": "0.4110"}
-
 #: Query-parameter value -> UI language label, used to pre-seed the language.
 LANG_QUERY = {"العربية (مصري)": "ar-EG", "English": "en"}
 
 #: The pinned IBEE revision every capture was taken against, recorded in the
 #: report so a reviewer can tie a screenshot to the fixtures behind it.
-IBEE_REVISION = "694f42b1ab7ea02b44ecae9a29e90fba7b641c85"
+IBEE_REVISION = "6ca8f60e15049e4ee7b8e7069814940ec0eac166"
 
 ROOT = Path(__file__).resolve().parent.parent
 SHOTS = ROOT / "screenshots"
+
+if str(ROOT) not in sys.path:  # importing the app package needs the dashboard root
+    sys.path.insert(0, str(ROOT))
+
+from term1_dashboard.ibee import fixtures as _fixtures  # noqa: E402 - after path setup
+
+#: A string that exists only once the Patient B design study is rendered. It is
+#: read from the pinned proposed example, so a re-pin cannot silently leave the
+#: capture harness waiting for a stale number.
+_PATIENT_B_SCORE = f"{float(_fixtures.patient_b_design_example('en')['research_score']['value']):.4f}"
+STUDY_MARKER = {"العربية (مصري)": _PATIENT_B_SCORE, "English": _PATIENT_B_SCORE}
 
 # (file stem, role key, screen key, language, extra)
 # Role and screen are *keys*; the labels are resolved per language below so the
@@ -79,6 +87,7 @@ CAPTURES: list[dict[str, Any]] = [
     {"stem": "26_doctor_history_en", "role": "doctor", "screen": "history", "language": "English"},
     {"stem": "27_design_gate_en", "role": "design", "screen": None, "language": "English"},
     {"stem": "28_design_study_ar", "role": "design", "screen": None, "language": "العربية (مصري)", "open_design": True},
+    {"stem": "31_patient_b_study_en", "role": "design", "screen": None, "language": "English", "open_design": True},
     {"stem": "29_reviewer_evidence_en", "role": "evidence", "screen": None, "language": "English"},
     {"stem": "30_reviewer_evidence_ar", "role": "evidence", "screen": None, "language": "العربية (مصري)"},
 ]
@@ -298,7 +307,7 @@ async def capture(page, shot: dict[str, Any], state: dict[str, str]) -> dict[str
         "captured_height_px": height,
         "design_study_open": study_open,
         "has_html_banner": "DEMONSTRATION BUILD" in body or "نسخة تجريبية للعرض" in body,
-        "text_excerpt": body[:240],
+        "text_excerpt": body[:4000] if shot.get("open_design") else body[:240],
     }
 
 

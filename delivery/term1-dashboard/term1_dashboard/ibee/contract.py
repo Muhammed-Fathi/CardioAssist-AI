@@ -219,6 +219,9 @@ def assert_patient_safe(payload: dict[str, Any]) -> None:
         )
     if payload.get("feature_explanations"):
         raise BoundaryViolation("patient renderer received feature explanations")
+    problems = evidence_problems(payload) + binding_problems(payload)
+    if problems:
+        raise BoundaryViolation("; ".join(problems))
     for key in DOCTOR_ONLY_TOP_LEVEL:
         if payload.get(key) is not None:
             raise BoundaryViolation(f"patient renderer received non-null {key!r}")
@@ -236,6 +239,104 @@ def assert_no_doctor_only_text(text: str) -> None:
 
 
 # -------------------------------------------------- doctor render-safety layer
+# ------------------------------------------------------------- R1 additions
+#: IBEE-R1 made ``status.evidence_classification`` mandatory: a presentation must
+#: say whether its content is a repository fixture, a genuine educational
+#: inference backed by a trusted D3 receipt, or unverified upstream material.
+#: The dashboard never infers that classification; it only refuses to draw a
+#: payload whose declared class it cannot label.
+EVIDENCE_CLASSES: Final[tuple[str, ...]] = (
+    "FABRICATED_FIXTURE",
+    "GENUINE_EDUCATIONAL_INFERENCE",
+    "UNVERIFIED_UPSTREAM_PROVENANCE",
+)
+EVIDENCE_BASIS: Final[dict[str, str]] = {
+    "FABRICATED_FIXTURE": "repository_pinned_fabricated_presentation_fixture",
+    "GENUINE_EDUCATIONAL_INFERENCE": "trusted_D3_execution_receipt_and_persisted_result_boundary",
+    "UNVERIFIED_UPSTREAM_PROVENANCE": "no_trusted_upstream_provenance_supplied",
+}
+
+
+def evidence_classification(payload: dict[str, Any]) -> dict[str, Any]:
+    """The payload's declared evidence classification, or a refusing ``None``.
+
+    A missing or unknown classification is *not* defaulted to a benign value:
+    the caller must render an explicit "unavailable" state instead.
+    """
+    status = payload.get("status")
+    if not isinstance(status, dict):
+        return {"class": None, "trusted_upstream": None, "basis": None}
+    evidence = status.get("evidence_classification")
+    if not isinstance(evidence, dict):
+        return {"class": None, "trusted_upstream": None, "basis": None}
+    return evidence
+
+
+def evidence_problems(payload: dict[str, Any]) -> list[str]:
+    """Render-safety violations in the declared evidence classification."""
+    evidence = evidence_classification(payload)
+    classification = evidence.get("class")
+    if classification is None:
+        return ["$.status.evidence_classification is absent (IBEE-R1 requires it)"]
+    problems: list[str] = []
+    if classification not in EVIDENCE_CLASSES:
+        problems.append(f"$.status.evidence_classification.class {classification!r} is not a known class")
+        return problems
+    if evidence.get("basis") != EVIDENCE_BASIS[classification]:
+        problems.append(
+            f"$.status.evidence_classification.basis does not match class {classification}"
+        )
+    trusted = evidence.get("trusted_upstream")
+    if classification == "GENUINE_EDUCATIONAL_INFERENCE" and trusted is not True:
+        problems.append("$.status.evidence_classification claims a genuine inference without trusted upstream")
+    if classification != "GENUINE_EDUCATIONAL_INFERENCE" and trusted is not False:
+        problems.append(
+            f"$.status.evidence_classification class {classification} must declare trusted_upstream=false"
+        )
+    return problems
+
+
+def evidence_message_key(classification: str | None) -> str:
+    """UI catalog key for an evidence class (never a scientific statement)."""
+    return {
+        "FABRICATED_FIXTURE": "evidence.class_fabricated",
+        "GENUINE_EDUCATIONAL_INFERENCE": "evidence.class_genuine",
+        "UNVERIFIED_UPSTREAM_PROVENANCE": "evidence.class_unverified",
+    }.get(classification or "", "evidence.class_unknown")
+
+
+#: R1 names the recorded categories, so the patient binding is now redacted to an
+#: empty object instead of carrying the identifiers. The renderers must therefore
+#: stop reading ``binding`` and treat any redacted projection as identifier-free.
+PATIENT_BINDING_KEYS: Final[tuple[str, ...]] = ()
+
+
+def binding_problems(payload: dict[str, Any]) -> list[str]:
+    """A patient projection must not carry identifiers or digests (IBEE-R1 redaction)."""
+    problems: list[str] = []
+    binding = payload.get("binding")
+    if not isinstance(binding, dict):
+        return ["$.binding is not an object"]
+    if payload.get("role") == "patient" and binding:
+        problems.append("$.binding is not redacted: the patient projection must not carry identifiers")
+    if payload.get("role") == "doctor":
+        for key in ("assessment_id", "snapshot_id", "snapshot_sha256"):
+            if not isinstance(binding.get(key), str):
+                problems.append(f"$.binding.{key} is missing from the doctor projection")
+    return problems
+
+
+def status_lifecycle(payload: dict[str, Any]) -> dict[str, Any]:
+    """The declared lifecycle slice of ``status`` (R1 ``assessment_status``/``inference_text``)."""
+    status = payload.get("status") or {}
+    return {
+        "assessment_status": status.get("assessment_status"),
+        "inference_text": status.get("inference_text"),
+        "code": status.get("code"),
+        "text": status.get("text"),
+    }
+
+
 #: The pinned contract deliberately leaves ``scientific`` opaque: in
 #: ``presentation.schema.json`` it is only ``{"type": ["object", "null"]}``. That
 #: is correct for the engine (which owns the scientific semantics) but it means a
@@ -322,8 +423,15 @@ def scientific_invariants(payload: dict[str, Any]) -> list[str]:
 
 
 def validate_doctor_presentation(payload: Any) -> list[str]:
-    """Pinned-contract validation **plus** the render-safety layer above."""
-    return validate_presentation(payload) + scientific_invariants(payload)
+    """Pinned-contract validation **plus** the render-safety layers above."""
+    if not isinstance(payload, dict):  # pragma: no cover - defensive
+        return ["$ is not an object"]
+    return (
+        validate_presentation(payload)
+        + scientific_invariants(payload)
+        + evidence_problems(payload)
+        + binding_problems(payload)
+    )
 
 
 # ----------------------------------------------------------------- doctor guards

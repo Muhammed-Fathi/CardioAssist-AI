@@ -1,15 +1,18 @@
 {
-  "source_revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+  "source_revision": "6ca8f60e15049e4ee7b8e7069814940ec0eac166",
   "generator": "scripts/derive_fixtures.py",
-  "engine_call": "term1_explanations.render_explanation(input, role=..., language=...)",
+  "provenance_argument": "term1_explanations.fabricated_fixture_provenance()",
+  "doctor_renderer": "term1_explanations.testing.build_fabricated_doctor_presentation",
+  "patient_renderer": "term1_explanations.render_explanation(role=\"patient\")",
+  "engine_call": "doctor: term1_explanations.testing.build_fabricated_doctor_presentation(input, language=..., provenance=fabricated_fixture_provenance()); patient: term1_explanations.render_explanation(input, role=\"patient\", language=..., provenance=fabricated_fixture_provenance())",
   "files": [
     {
       "file": "derived/doctor_abstained_ar_eg.json",
       "role": "doctor",
       "scenario": "abstained",
       "language": "ar-EG",
-      "sha256": "2075a5fe274b76fb1662699f8bd60c526b2ce36d99549d474f60e68fe78d661e",
-      "bytes": 12353,
+      "sha256": "f0685cd5358d778a66119d717cf390b2b91fc58046de707be9049c18b184f2cd",
+      "bytes": 12950,
       "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE"
     },
     {
@@ -17,8 +20,8 @@
       "role": "doctor",
       "scenario": "abstained",
       "language": "en",
-      "sha256": "399bb1144695c852aad9eb7de5c9ff82296b294772e75062c1dff774b4c87106",
-      "bytes": 10798,
+      "sha256": "f63a6ca55724f42f2dc22660197069b4ac8aa158e4e15429f6549287acf75026",
+      "bytes": 11229,
       "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE"
     },
     {
@@ -26,8 +29,8 @@
       "role": "doctor",
       "scenario": "ocr",
       "language": "ar-EG",
-      "sha256": "fade103bc9e8b8d20682b4b7ae9f41d139eb9b503ae22c6f3217ebcb9466cd8c",
-      "bytes": 25755,
+      "sha256": "5fb9c2fc7d7ccfeecf9126b89109094f093dbd57310cfb0fa296d11ff0ca4b74",
+      "bytes": 26381,
       "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
     },
     {
@@ -35,8 +38,8 @@
       "role": "doctor",
       "scenario": "ocr",
       "language": "en",
-      "sha256": "a09b463ba66529dc42ed6fa5566bc18a2810ea35befa067666201e59ffd9d101",
-      "bytes": 23163,
+      "sha256": "01cf4a53bbcafb25f4f6aa79c298592722c84767d3dd48d250f6f19bb89a6704",
+      "bytes": 23623,
       "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
     },
     {
@@ -44,8 +47,8 @@
       "role": "doctor",
       "scenario": "withheld",
       "language": "ar-EG",
-      "sha256": "fc856b8c265d015ca262634a7fb3bb8a6184518bda7333ee13c208896f928eda",
-      "bytes": 25257,
+      "sha256": "b64ad7297b9f9ea006e3384878b6a9e64f4db5f59441dfcbbf55731c74927324",
+      "bytes": 25883,
       "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
     },
     {
@@ -53,8 +56,8 @@
       "role": "doctor",
       "scenario": "withheld",
       "language": "en",
-      "sha256": "fccaad8b02d023360950e56fd076d0dd07ae8a1a00437d4d862cd396e7f07910",
-      "bytes": 22737,
+      "sha256": "9b96c40c90a902e97c90451d803f86d910a54ee5e46ec595b6723e913a84ae62",
+      "bytes": 23197,
       "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
     },
     {
@@ -62,8 +65,8 @@
       "role": "patient",
       "scenario": "lifecycle",
       "language": "ar-EG",
-      "sha256": "07078a795e01139380ba1c1158598a3838115e9e69b395f57599a3d2a4b4b5b9",
-      "bytes": 28560,
+      "sha256": "1e220f519dd1344b1ac26f1de228361206b7c8bd1fc2e62f9b52637c86336773",
+      "bytes": 27853,
       "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
       "cases": [
         "abstained",
@@ -83,8 +86,8 @@
       "role": "patient",
       "scenario": "lifecycle",
       "language": "en",
-      "sha256": "7e7d42c689b739474bfc53fa7d19697a37b8282fe242372138abebdead53d5d8",
-      "bytes": 25233,
+      "sha256": "94adcd28d09e8aa44689ede76bf19f418f04387325cead390824d87b26469329",
+      "bytes": 24316,
       "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
       "cases": [
         "abstained",

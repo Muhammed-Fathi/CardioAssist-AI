@@ -135,10 +135,10 @@
     ],
     "result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
     "published_at": "2026-12-02T00:00:00Z",
-    "model_id": "cai_real_da-a2_da_a2_resting_v1",
-    "model_version": "0.2.0",
-    "protocol_id": "CAI-D047-CLEVELAND-EXPLORATORY-V1",
-    "execution_profile": "CLEVELAND_D047_FROZEN_V1",
-    "bundle_dir_name": "cai_real_cleveland_d047_20261027T070610Z_deffa577"
+    "model_id": "cardioassist_ibee_fabricated_presentation_fixture",
+    "model_version": "test-v1",
+    "protocol_id": "CAI-IBEE-FABRICATED-PRESENTATION-TEST-V1",
+    "execution_profile": "IBEE_FABRICATED_PRESENTATION_TEST_ONLY",
+    "bundle_dir_name": "term1_explanations_fabricated_fixture"
   }
 }

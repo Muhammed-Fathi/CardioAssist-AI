@@ -45,12 +45,12 @@ def test_patient_view_never_imports_the_doctor_projection(dashboard_root: Path):
     assert "doctor_payload" not in source
 
 
-def test_design_preview_reads_only_its_own_file(dashboard_root: Path):
-    """Design study isolation: own fabricated file, no doctor payload, no result store."""
-    source = _code_only(_package(dashboard_root) / "views" / "design_preview.py")
+def test_patient_b_study_reads_only_the_design_artifact(dashboard_root: Path):
+    """Design study isolation: pinned Patient B example, no doctor payload, no result store."""
+    source = _code_only(_package(dashboard_root) / "views" / "patient_b_study.py")
     assert "doctor_payload" not in source
     assert "patient_payload" not in source
-    assert "example" in source
+    assert "patient_b.load" in source
     tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):

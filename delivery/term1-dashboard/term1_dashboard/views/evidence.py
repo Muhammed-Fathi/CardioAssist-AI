@@ -21,6 +21,7 @@ import streamlit as st
 from .. import state
 from ..i18n import catalog
 from ..ibee import contract, fixtures
+from ..transport import CAPABILITIES, CAPABILITY_ORDER, D5C_DEPENDENCIES, DemoReadOnly, build_transport
 from ..ui import components as ui
 
 
@@ -65,7 +66,11 @@ def render() -> None:
     summary = fixtures.audit_summary()
     ui.metric_row(
         [
-            (state.t("evidence.pins"), f"{summary['checked']}", f"{summary['files']} IBEE + {summary['derived']} derived"),
+            (
+                state.t("evidence.pins"),
+                f"{summary['checked']}",
+                f"{summary['files']} IBEE ({summary['design_only']} design-only) + {summary['derived']} derived",
+            ),
             (state.t("evidence.contract"), _ok(True), catalog.UI_CATALOG_VERSION),
             (state.t("evidence.boundary"), _ok(True), contract.PATIENT_STATE),
         ]
@@ -134,6 +139,48 @@ def render() -> None:
     st.dataframe(shap_rows, hide_index=True, width="stretch")
     st.code(contract.RELATIVE_MAGNITUDE_DEFINITION, language="text")
 
+    st.markdown(f"#### {state.t('evidence.class_label')}")
+    evidence_rows = []
+    for language in fixtures.LANGUAGES:
+        for scenario in fixtures.DOCTOR_SCENARIOS:
+            payload = fixtures.doctor_payload(scenario, language)
+            declared = contract.evidence_classification(payload)
+            evidence_rows.append(
+                {
+                    "payload": f"doctor/{scenario}/{language}",
+                    "class": declared.get("class"),
+                    "trusted_upstream": str(declared.get("trusted_upstream")).lower(),
+                    "basis": declared.get("basis"),
+                    "matches class": _ok(not contract.evidence_problems(payload)),
+                    "no identifiers": _ok(not contract.binding_problems(payload)),
+                }
+            )
+        for case_id, payload in fixtures.patient_lifecycle(language).items():
+            declared = contract.evidence_classification(payload)
+            evidence_rows.append(
+                {
+                    "payload": f"patient/{case_id}/{language}",
+                    "class": declared.get("class"),
+                    "trusted_upstream": str(declared.get("trusted_upstream")).lower(),
+                    "basis": declared.get("basis"),
+                    "matches class": _ok(not contract.evidence_problems(payload)),
+                    "no identifiers": _ok(not contract.binding_problems(payload)),
+                }
+            )
+    st.dataframe(evidence_rows, hide_index=True, width="stretch")
+
+    st.markdown(f"#### {state.t('evidence.ibee_catalog_keys')}")
+    catalog_rows = []
+    for classification, key in sorted(fixtures.EVIDENCE_MESSAGE_KEYS.items()):
+        texts = fixtures.ibee_messages()["messages"][key]
+        catalog_rows.append({"key": key, "class": classification, "en": texts["en"][:60] + "…", "ar-EG": texts["ar-EG"][:40] + "…"})
+    for status in fixtures.ASSESSMENT_STATUSES:
+        key = f"status_{status.lower()}"
+        entry = fixtures.ibee_messages()["messages"].get(key)
+        if entry:
+            catalog_rows.append({"key": key, "class": status, "en": entry["en"][:60] + "…", "ar-EG": entry["ar-EG"][:40] + "…"})
+    st.dataframe(catalog_rows, hide_index=True, width="stretch")
+
     st.markdown(f"#### {state.t('evidence.languages')}")
     missing = [
         key for key, entry in catalog.MESSAGES.items() if "en" not in entry or "ar-EG" not in entry
@@ -149,6 +196,70 @@ def render() -> None:
             ]
         ),
         unsafe_allow_html=True,
+    )
+
+    st.markdown(f"#### {state.t('transport.error_title')}")
+    transport = build_transport()
+    ui.banner(state.t("transport.demo_note"), tone="info", glyph="ⓘ")
+    ui.banner(state.t("transport.no_fallback"), tone="warn", glyph="!")
+    capability_rows = []
+    for key in CAPABILITY_ORDER:
+        cap = CAPABILITIES[key]
+        # Two different questions, kept in two different columns: what D5-B
+        # serves today, and what *this* transport actually does.
+        capability_rows.append(
+            {
+                state.t("transport.capability"): key,
+                "method": cap.method or "—",
+                "path": cap.path or "—",
+                state.t("transport.served_by_d5b"): cap.state,
+                state.t("transport.demo_answers"): transport.capability(key).state,
+                state.t("transport.d5c"): cap.d5c_dependency or "—",
+            }
+        )
+    st.dataframe(capability_rows, hide_index=True, width="stretch")
+    st.caption(state.t("transport.pending_d5c"))
+    st.caption(state.t("transport.blocked_scope"))
+    try:
+        transport.login("reviewer@example.invalid", "not-a-real-password")
+        demo_refusal = state.t("evidence.fail")
+    except DemoReadOnly:
+        demo_refusal = state.t("evidence.pass")
+    st.markdown(
+        ui.kv(
+            [
+                (state.t("transport.demo_unavailable"), demo_refusal),
+                ("client.error_session_expired", state.t("client.error_session_expired")),
+                ("client.error_conflict", state.t("client.error_conflict")),
+                ("client.upload_limits", state.t("client.upload_limits")),
+                ("client.non_enumerating", state.t("client.non_enumerating")),
+            ]
+        ),
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(f"#### {state.t('evidence.proposed_patient_b')}")
+    st.markdown(
+        ui.kv(
+            [
+                ("activation_status", fixtures.PATIENT_B_ACTIVATION),
+                ("fixture_status", fixtures.PATIENT_B_FIXTURE_STATUS),
+                ("schema", fixtures.patient_b_schema()["$id"]),
+                ("exposed to patients", state.t("common.none")),
+            ]
+        ),
+        unsafe_allow_html=True,
+    )
+    st.dataframe(
+        [
+            {
+                "dependency": key,
+                "why it blocks the client": why,
+            }
+            for key, why in D5C_DEPENDENCIES
+        ],
+        hide_index=True,
+        width="stretch",
     )
 
     st.markdown("#### Derived payload manifest")

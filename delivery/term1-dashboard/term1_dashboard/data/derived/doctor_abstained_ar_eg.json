@@ -41,7 +41,7 @@
         "state": "present",
         "unit": "years"
       },
-      "what_this_feature_means": "ده سن الشخص وقت ما قيم الفحص اتسجلت."
+      "what_this_feature_means": "دي قيمة السن بالسنين في الإدخال الصناعي؛ ومابتحددش إمتى القيمة اتسجلت في سير عمل حقيقي."
     },
     {
       "feature_id": "sex",
@@ -102,7 +102,7 @@
       "model_contribution": null,
       "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
       "submitted_value": {
-        "display": "كود فئة المصدر 2",
+        "display": "ذبحة صدرية غير نمطية (كود المصدر 2)",
         "missing_reason": null,
         "provenance": "patient_manual",
         "raw": 2,
@@ -131,8 +131,8 @@
           "url": "https://medlineplus.gov/hearthealthtests.html"
         }
       ],
-      "label": "ضغط الدم الانقباضي أثناء الراحة",
-      "limitations": "قيمة اللوحة قياس تاريخي خاص بالمصدر أثناء الراحة. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
+      "label": "ضغط الدم أثناء الراحة وقت الدخول",
+      "limitations": "المصدر بيسجل قيمة تاريخية لضغط الدم أثناء الراحة وقت الدخول؛ توقيتها وسياقها الإكلينيكي في أي سير عمل مستقبلي مش محسومين. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
       "model_contribution": null,
       "model_contribution_text": "مش بنعرضش مساهمة مرتبطة بالنموذج لأن الخانة كانت ناقصة والمسار العلمي لازم يمتنع بدل ما يكمّلها بتخمين.",
       "submitted_value": {
@@ -143,7 +143,7 @@
         "state": "missing",
         "unit": "mmHg"
       },
-      "what_this_feature_means": "ده الرقم العلوي من قياس ضغط الدم أثناء الراحة وقت تسجيل بيانات اللوحة."
+      "what_this_feature_means": "دي قيمة ضغط الدم أثناء الراحة المسجلة في لوحة المصدر، بالوحدة المسجلة للمصدر."
     },
     {
       "feature_id": "restecg",
@@ -170,7 +170,7 @@
       "model_contribution": null,
       "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
       "submitted_value": {
-        "display": "كود فئة تخطيط المصدر 1",
+        "display": "تغير غير طبيعي في موجة ST-T: انقلاب موجة T و/أو ارتفاع أو انخفاض ST أكبر من 0.05 mV (كود تخطيط المصدر 1)",
         "missing_reason": null,
         "provenance": "patient_manual",
         "raw": 1,
@@ -180,7 +180,7 @@
       "what_this_feature_means": "ده كود لفئة من تسجيل تخطيط القلب أثناء الراحة في لوحة المصدر."
     }
   ],
-  "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+  "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
   "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
   "language": "ar-EG",
   "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -203,6 +203,11 @@
   },
   "status": {
     "code": "status_abstained",
+    "evidence_classification": {
+      "basis": "repository_pinned_fabricated_presentation_fixture",
+      "class": "FABRICATED_FIXTURE",
+      "trusted_upstream": false
+    },
     "text": "المسار العلمي امتنع لأن قيمة اختيارية مطلوبة في اللوحة كانت ناقصة؛ وعشان كده مش بنعرض درجة ولا مساهمات."
   }
 }

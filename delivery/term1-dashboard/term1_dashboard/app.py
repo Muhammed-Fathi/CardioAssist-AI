@@ -19,9 +19,10 @@ import streamlit as st
 
 from term1_dashboard import state
 from term1_dashboard.i18n import catalog
+from term1_dashboard.ibee import fixtures
 from term1_dashboard.ui import components as ui
 from term1_dashboard.ui import theme
-from term1_dashboard.views import design_preview, doctor, evidence, patient
+from term1_dashboard.views import doctor, evidence, patient, patient_b_study
 
 def main() -> None:
     """Execute one Streamlit script run.
@@ -58,7 +59,7 @@ def main() -> None:
         st.markdown(
             f'<div style="font-weight:700;color:{theme.COLORS["navy"]};font-size:1.02rem;margin-bottom:2px">'
             "CardioAssist AI</div>"
-            f'<div style="color:{theme.COLORS["muted"]};font-size:.78rem;margin-bottom:14px">Term 1 · UI01–UI04</div>',
+            f'<div style="color:{theme.COLORS["muted"]};font-size:.78rem;margin-bottom:14px">Term 1 · UI01–UI04 + UI-R1</div>',
             unsafe_allow_html=True,
         )
 
@@ -123,7 +124,9 @@ def main() -> None:
         else:
             st.caption(state.t("app.read_only_tag"))
             st.caption(state.t("app.sidebar_nav"))
-            st.markdown(f"• {state.t('design.gate_title') if state.role() == 'design' else state.t('evidence.title')}")
+            st.markdown(
+                f"• {state.t('patient_b.gate_title') if state.role() == 'design' else state.t('evidence.title')}"
+            )
 
         st.divider()
         ui.language_indicator(LANGUAGE)
@@ -137,7 +140,7 @@ def main() -> None:
         state.t("app.tagline"),
         [
             ("◆", state.t("app.synthetic_tag")),
-            ("▤", "IBEE 694f42b1"),
+            ("▤", f"IBEE {fixtures.IBEE_REVISION[:8]}"),
             ("⌘", f"{role_label}"),
             ("⇄", catalog.LANGUAGE_LABELS[LANGUAGE]),
         ],
@@ -149,7 +152,7 @@ def main() -> None:
     elif state.role() == "doctor":
         doctor.render()
     elif state.role() == "design":
-        design_preview.render()
+        patient_b_study.render()
     else:
         evidence.render()
 

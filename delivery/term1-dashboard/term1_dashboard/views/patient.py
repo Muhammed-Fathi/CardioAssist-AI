@@ -118,8 +118,20 @@ def status_badge(case_id: str) -> str:
     return ui.badge(label, status_tone(case_id), CASE_GLYPHS[case_id])
 
 
-def show_status_only_notice() -> None:
+def evidence_label(payload: dict[str, Any]) -> str:
+    """Localized label for the payload's declared IBEE-R1 evidence class.
+
+    The classification itself is read, never derived: an absent or unknown class
+    renders as "unknown" and is not defaulted to a fabricated fixture.
+    """
+    classification = contract.evidence_classification(payload).get("class")
+    return state.t(contract.evidence_message_key(classification))
+
+
+def show_status_only_notice(payload: dict[str, Any] | None = None) -> None:
     ui.banner(state.t("patient.dashboard.no_score_notice"), tone="info", glyph="ⓘ")
+    if payload is not None:
+        st.caption(evidence_label(payload))
 
 
 def next_step_text(case_id: str) -> str:
@@ -219,6 +231,14 @@ def panel_field(feature_id: str) -> None:
         st.caption(f"{state.t('common.unit')}: {unit}")
     else:
         st.caption(f"{state.t('common.code')}: {', '.join(str(c) for c in codes)}")
+
+    # IBEE-R1 declares, per feature, how much of the recorded *meaning* the
+    # source establishes. It is shown verbatim: the UI never upgrades an
+    # UNRESOLVED context into a claim, and never adds a clinical gloss.
+    meaning = fixtures.feature_meaning_status(feature)
+    if meaning["status"]:
+        st.caption(f"{state.t('patient.panel.meaning_status')}: {meaning['status']}")
+        st.caption(f"{state.t('evidence.basis')}: {meaning['source']}")
 
     if optional:
         st.caption(state.t("patient.panel.substitution_blocked"))
@@ -519,7 +539,7 @@ def overview_screen() -> None:
             eyebrow=state.t("common.status"),
         )
 
-    show_status_only_notice()
+    show_status_only_notice(payload)
     st.caption(state.t("patient.dashboard.next_step_pending") if case == "pending_review" else "")
 
     st.markdown(f"### {state.t('patient.dashboard.start_new')}")
@@ -597,7 +617,7 @@ def assessments_screen() -> None:
     demo = state.demo_state()
     language = state.language()
     st.subheader(state.t("patient.nav.assessments"))
-    show_status_only_notice()
+    show_status_only_notice(lifecycle_projection(current_case()))
     # One selector drives both the list highlight and the detail card below, so
     # a reviewer can never read the status of one assessment beside the detail
     # of another. It writes the same session key the lifecycle radio uses.
@@ -627,17 +647,25 @@ def assessments_screen() -> None:
             }
         )
     st.dataframe(rows, hide_index=True, width="stretch")
+    st.caption(state.t("patient.assessment.demo_rows_note"))
     st.caption(state.t("patient.assessment.withheld_notice"))
 
     case = current_case()
     payload = lifecycle_projection(case)
     st.markdown(f"### {state.t('patient.assessment.title')}")
     st.markdown(status_badge(case), unsafe_allow_html=True)
+    # IBEE-R1 redacts the patient binding to {}: the status-only projection no
+    # longer carries an assessment id, a snapshot id or a digest. The screen
+    # therefore states the redaction instead of falling back to another source.
     body = ui.kv(
         [
-            (state.t("patient.assessment.assessment_id"), payload["binding"]["assessment_id"]),
-            (state.t("patient.assessment.snapshot_id"), payload["binding"]["snapshot_id"]),
-            ("snapshot_sha256", payload["binding"]["snapshot_sha256"]),
+            (state.t("patient.assessment.assessment_id"), state.t("patient.assessment.redacted")),
+            (state.t("patient.assessment.snapshot_id"), state.t("patient.assessment.redacted")),
+            ("snapshot_sha256", state.t("patient.assessment.redacted")),
+            (
+                state.t("patient.assessment.evidence_class"),
+                contract.evidence_classification(payload).get("class") or state.t("common.not_available"),
+            ),
             (state.t("patient.assessment.review_state"), payload["assessment"]["review"]["state"]),
             (state.t("patient.assessment.review_version"), str(payload["assessment"]["review"]["version"])),
             (state.t("common.status"), payload["assessment"]["status"]),
@@ -645,6 +673,10 @@ def assessments_screen() -> None:
         ]
     )
     ui.card(state.t("patient.assessment.binding"), body, eyebrow=payload["status"]["code"].upper())
+    st.caption(evidence_label(payload))
+    st.caption(state.t("patient.assessment.binding_redacted_note"))
+    if payload["status"].get("inference_text"):
+        st.caption(payload["status"]["inference_text"])
     st.write(payload["assessment"]["review"]["text"])
     ui.banner(payload["status"]["text"], tone="info", glyph="ⓘ")
     if payload["assessment"]["status"] == "PENDING_REVIEW":

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://cardioassist.example/schemas/term1/explanation-presentation-v1.json",
   "title": "CardioAssist Term 1 IBEE presentation contract",
-  "description": "Standalone bilingual presentation output. This schema is not an authorization contract and does not authorize patient display or inference.",
+  "description": "Standalone bilingual presentation output. The envelope keeps Arena 3's shared keys, but this schema is not an authorization contract and does not authorize patient display or inference.",
   "type": "object",
   "required": [
     "schema_version",
@@ -32,13 +32,13 @@
     "message_catalog_version": {"const": "cardioassist.term1.explanation_messages/v1"},
     "role": {"enum": ["patient", "doctor"]},
     "assessment": {"$ref": "#/$defs/assessment"},
-    "binding": {"$ref": "#/$defs/binding"},
+    "binding": {"type": "object"},
     "source": {"$ref": "#/$defs/source"},
     "fixture_notice": {"type": "string"},
     "content_review_notice": {"type": "string"},
     "presentation_status": {"type": "string"},
     "patient_display_state": {"const": "STATUS_ONLY"},
-    "status": {"type": "object"},
+    "status": {"$ref": "#/$defs/status"},
     "feature_explanations": {"type": "array", "items": {"$ref": "#/$defs/featureCard"}},
     "overall_explanation": {"type": ["object", "null"]},
     "scientific": {"type": ["object", "null"]},
@@ -53,6 +53,7 @@
         "required": ["patient_display_state"],
         "properties": {
           "presentation_status": {"const": "PATIENT_DISPLAY_UNAUTHORIZED"},
+          "binding": {"$ref": "#/$defs/patientBinding"},
           "feature_explanations": {"maxItems": 0},
           "scientific": {"type": "null"},
           "overall_explanation": {"type": "null"},
@@ -64,6 +65,7 @@
       "if": {"properties": {"role": {"const": "doctor"}}},
       "then": {
         "properties": {
+          "binding": {"$ref": "#/$defs/doctorBinding"},
           "patient_display_state": {"not": {}}
         }
       }
@@ -71,6 +73,39 @@
   ],
   "additionalProperties": false,
   "$defs": {
+    "status": {
+      "type": "object",
+      "required": ["code", "text", "evidence_classification"],
+      "properties": {
+        "code": {"type": "string"},
+        "text": {"type": "string"},
+        "assessment_status": {
+          "enum": [
+            "DRAFT",
+            "INPUT_VALIDATED",
+            "INFERENCE_RUNNING",
+            "INFERENCE_SUCCEEDED",
+            "PENDING_REVIEW",
+            "INFERENCE_ABSTAINED",
+            "INFERENCE_UNAVAILABLE",
+            "INFERENCE_ERROR"
+          ]
+        },
+        "inference_text": {"type": "string"},
+        "evidence_classification": {"$ref": "#/$defs/evidenceClassification"}
+      },
+      "additionalProperties": false
+    },
+    "evidenceClassification": {
+      "type": "object",
+      "required": ["class", "trusted_upstream", "basis"],
+      "properties": {
+        "class": {"enum": ["FABRICATED_FIXTURE", "GENUINE_EDUCATIONAL_INFERENCE", "UNVERIFIED_UPSTREAM_PROVENANCE"]},
+        "trusted_upstream": {"type": "boolean"},
+        "basis": {"enum": ["repository_pinned_fabricated_presentation_fixture", "trusted_D3_execution_receipt_and_persisted_result_boundary", "no_trusted_upstream_provenance_supplied"]}
+      },
+      "additionalProperties": false
+    },
     "assessment": {
       "type": "object",
       "required": ["status", "reason_code", "review"],
@@ -91,7 +126,13 @@
       },
       "additionalProperties": false
     },
-    "binding": {
+    "patientBinding": {
+      "type": "object",
+      "description": "Intentional redaction: keep the envelope key for compatibility but do not expose identifiers or digests to the patient projection.",
+      "maxProperties": 0,
+      "additionalProperties": false
+    },
+    "doctorBinding": {
       "type": "object",
       "required": ["assessment_id", "snapshot_id", "snapshot_sha256"],
       "properties": {

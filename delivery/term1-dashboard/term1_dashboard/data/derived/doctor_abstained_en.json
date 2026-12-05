@@ -41,7 +41,7 @@
         "state": "present",
         "unit": "years"
       },
-      "what_this_feature_means": "This is the person's age when the panel values were recorded."
+      "what_this_feature_means": "This is the source age value in years for this synthetic input; it does not establish when the value was recorded in a real workflow."
     },
     {
       "feature_id": "sex",
@@ -102,7 +102,7 @@
       "model_contribution": null,
       "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
       "submitted_value": {
-        "display": "Source category code 2",
+        "display": "Atypical angina (source code 2)",
         "missing_reason": null,
         "provenance": "patient_manual",
         "raw": 2,
@@ -131,8 +131,8 @@
           "url": "https://medlineplus.gov/hearthealthtests.html"
         }
       ],
-      "label": "Resting systolic blood pressure",
-      "limitations": "The panel value is a historical, source-specific resting measurement. It is not a diagnosis, treatment target, or personal risk category.",
+      "label": "Resting blood pressure on admission",
+      "limitations": "The source records a historical resting blood-pressure value on admission; its timing and clinical context for a future workflow are unresolved. It is not a diagnosis, treatment target, or personal risk category.",
       "model_contribution": null,
       "model_contribution_text": "No model-conditioned contribution is shown because this field was missing and the scientific path must abstain rather than impute it.",
       "submitted_value": {
@@ -143,7 +143,7 @@
         "state": "missing",
         "unit": "mmHg"
       },
-      "what_this_feature_means": "This is the top number from the resting blood-pressure measurement recorded for the panel."
+      "what_this_feature_means": "This is the source resting blood-pressure value recorded for the panel, with its source unit."
     },
     {
       "feature_id": "restecg",
@@ -170,7 +170,7 @@
       "model_contribution": null,
       "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
       "submitted_value": {
-        "display": "Source ECG category code 1",
+        "display": "ST-T wave abnormality: T-wave inversions and/or ST elevation or depression greater than 0.05 mV (source ECG code 1)",
         "missing_reason": null,
         "provenance": "patient_manual",
         "raw": 1,
@@ -180,7 +180,7 @@
       "what_this_feature_means": "This is a coded category from a resting ECG record in the source panel."
     }
   ],
-  "fixture_notice": "SYNTHETIC DEMONSTRATION ONLY: this preview uses fabricated scientific values and is not a patient result.",
+  "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
   "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
   "language": "en",
   "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
@@ -203,6 +203,11 @@
   },
   "status": {
     "code": "status_abstained",
+    "evidence_classification": {
+      "basis": "repository_pinned_fabricated_presentation_fixture",
+      "class": "FABRICATED_FIXTURE",
+      "trusted_upstream": false
+    },
     "text": "The scientific path abstained because a required optional panel value was missing; no score or attribution is shown."
   }
 }

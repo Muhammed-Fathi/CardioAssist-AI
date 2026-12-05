@@ -11,11 +11,18 @@ mutates only the *fabricated input* and records exactly what the pinned engine
 ``render_explanation()`` returns.
 
 The pinned engine lives in a throwaway checkout of revision
-``694f42b1ab7ea02b44ecae9a29e90fba7b641c85`` -- never in this workspace::
+``6ca8f60e15049e4ee7b8e7069814940ec0eac166`` (IBEE-R1) -- never in this
+workspace::
 
-    git archive 694f42b1ab7ea02b44ecae9a29e90fba7b641c85 term1_explanations \
-        | tar -x -C /tmp/ibee
-    python3 scripts/derive_fixtures.py --ibee /tmp/ibee --out term1_dashboard/data
+    git archive 6ca8f60e15049e4ee7b8e7069814940ec0eac166 term1_explanations \
+        | tar -x -C /tmp/ibee_r1
+    python3 scripts/derive_fixtures.py --ibee /tmp/ibee_r1 --out term1_dashboard/data
+
+The fabricated evidence descriptor is passed **explicitly**
+(``provenance=fabricated_fixture_provenance()``). Since R1 the engine refuses a
+doctor projection whose evidence is not the issued ``FABRICATED_FIXTURE``
+descriptor, and it withholds the scientific section for anything unverified, so
+omitting the argument is a real compatibility break rather than a default.
 
 Outputs
 -------
@@ -34,6 +41,8 @@ import hashlib
 import json
 import sys
 from pathlib import Path
+
+IBEE_REVISION = "6ca8f60e15049e4ee7b8e7069814940ec0eac166"
 
 LANGUAGES = ("en", "ar-EG")
 LANG_SUFFIX = {"en": "en", "ar-EG": "ar_eg"}
@@ -173,7 +182,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     sys.path.insert(0, str(args.ibee))
-    from term1_explanations import render_explanation  # noqa: PLC0415 - late import by design
+    from term1_explanations import (  # noqa: PLC0415 - late import by design
+        fabricated_fixture_provenance,
+        render_explanation,
+    )
+    from term1_explanations.testing import (  # noqa: PLC0415 - late import by design
+        build_fabricated_doctor_presentation,
+    )
+
+    fabricated = fabricated_fixture_provenance()
 
     input_path = args.ibee / "term1_explanations" / "fixtures" / "presentation_input.json"
     base = _base(input_path)
@@ -185,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         if mutation is None:
             continue
         for language in LANGUAGES:
-            rendered = render_explanation(MUTATIONS[mutation](base), role="doctor", language=language)
+            rendered = build_fabricated_doctor_presentation(
+                MUTATIONS[mutation](base),
+                language=language,
+                provenance=fabricated,
+            )
             text = json.dumps(rendered, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
             name = f"doctor_{scenario}_{LANG_SUFFIX[language]}.json"
             (derived_dir / name).write_text(text, encoding="utf-8")
@@ -205,11 +226,14 @@ def main(argv: list[str] | None = None) -> int:
         cases = {}
         for case_id, case in PATIENT_CASES.items():
             cases[case_id] = render_explanation(
-                _patient_case_input(base, case), role="patient", language=language
+                _patient_case_input(base, case),
+                role="patient",
+                language=language,
+                provenance=fabricated,
             )
         document = {
             "schema": "cardioassist.term1.dashboard.patient_lifecycle_set/v1",
-            "source_revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+            "source_revision": IBEE_REVISION,
             "generator": "scripts/derive_fixtures.py (pinned term1_explanations.render_explanation)",
             "note": (
                 "Every payload is the pinned engine's exact patient projection for a "
@@ -237,9 +261,12 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest_text = json.dumps(
         {
-            "source_revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+            "source_revision": IBEE_REVISION,
             "generator": "scripts/derive_fixtures.py",
-            "engine_call": "term1_explanations.render_explanation(input, role=..., language=...)",
+            "provenance_argument": "term1_explanations.fabricated_fixture_provenance()",
+            "doctor_renderer": "term1_explanations.testing.build_fabricated_doctor_presentation",
+            "patient_renderer": "term1_explanations.render_explanation(role=\"patient\")",
+            "engine_call": "doctor: term1_explanations.testing.build_fabricated_doctor_presentation(input, language=..., provenance=fabricated_fixture_provenance()); patient: term1_explanations.render_explanation(input, role=\"patient\", language=..., provenance=fabricated_fixture_provenance())",
             "files": sorted(manifest, key=lambda item: item["file"]),
         },
         indent=2,

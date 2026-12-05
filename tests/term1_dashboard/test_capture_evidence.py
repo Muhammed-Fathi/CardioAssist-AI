@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-EXPECTED_SHOTS = 30
+EXPECTED_SHOTS = 31
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +72,7 @@ def test_named_states_are_covered(report):
         "27_design_gate_en",
         "28_design_study_ar",
         "30_reviewer_evidence_ar",
+        "31_patient_b_study_en",
     ):
         assert expected in names, expected
 
@@ -96,12 +97,23 @@ def test_no_stale_screenshots(dashboard_root, report):
     assert on_disk == listed, on_disk ^ listed
 
 
-def test_design_study_capture_actually_opened_the_study(report):
-    """Shot 28 must show the fabricated study, not the gate or browser chrome."""
-    study = next(shot for shot in report["captures"] if shot["stem"] == "28_design_study_ar")
+@pytest.mark.parametrize("stem", ["28_design_study_ar", "31_patient_b_study_en"])
+def test_design_study_capture_actually_opened_the_study(report, stem: str):
+    """Shots 28/31 must show the proposed study, not the gate or browser chrome."""
+    study = next(shot for shot in report["captures"] if shot["stem"] == stem)
     # the harness verifies this against the live page before it screenshots
     assert study["design_study_open"] is True
     assert study["chars"] > 2000
+
+
+def test_the_design_captures_are_the_pinned_patient_b_study(report, ibee_fixtures):
+    """UI-R1 replaced the independent example: the captures must show the proposal."""
+    for stem in ("28_design_study_ar", "31_patient_b_study_en"):
+        shot = next(item for item in report["captures"] if item["stem"] == stem)
+        assert "Proposed Patient B" in shot["text_excerpt"] or "المريض B" in shot["text_excerpt"], stem
+        value = float(ibee_fixtures.patient_b_design_example("en")["research_score"]["value"])
+        assert f"{value:.4f}" in shot["text_excerpt"], stem
+        assert "PATIENT_DISPLAY_B_NOT_AUTHORIZED" in shot["text_excerpt"], stem
 
 
 def test_no_capture_is_covered_by_streamlit_chrome(report):
