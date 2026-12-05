@@ -429,6 +429,10 @@ def journey(tmp_path_factory):
         "base": base,
         "app_process": app_process,
         "app_report": app_report,
+        # the app's own log file, so a later stage can read what the process
+        # itself reported instead of inferring it
+        "app_log": workspace / "app.log",
+        "worker_log": workspace / "worker.log",
         "worker_process": worker_process,
         "worker_report": worker_report,
         "worker_port": worker_port,
@@ -666,6 +670,7 @@ def test_continuous_journey(journey):
             assignment_id=assignment_id,
             suffix=suffix,
             journey=journey,
+            journey_app_log=journey["app_log"],
         )
 
         # --- 8b. Patient Display B: default denial ------------------------ #
@@ -1246,31 +1251,23 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     return "REVOKED"
 
 
-def _last_dispatch_refusal(database_url: str, assessment_id: str) -> str | None:
-    """The refusal code the application wrote when the worker dispatch failed.
+def _last_dispatch_refusal(app_log: Path) -> str:
+    """The refusal code from the application's own log, for diagnosis only.
 
-    Diagnostics only: it reads the app's own audit row rather than inferring a cause.
+    The audit table deliberately stores only a payload digest, so the refusal code is
+    not durable there. The process log is where the app records it, so that is what
+    this reads — it reports the app's own words rather than inferring a cause.
     """
-    from sqlalchemy import text
-
-    from backend.app.storage.database import Database
-    from backend.app.term1.tx import read_transaction
-
-    database = Database(database_url)
-    with read_transaction(database) as session:
-        row = session.execute(
-            text(
-                "SELECT payload FROM audit_event WHERE subject_id = :a "
-                "AND outcome = 'FAILURE' ORDER BY rowid DESC LIMIT 1"
-            ),
-            {"a": assessment_id},
-        ).first()
-    if row is None or not row[0]:
-        return None
     try:
-        return json.loads(row[0]).get("refusal_code")
-    except (TypeError, ValueError):
-        return None
+        text = app_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "app_log_unavailable"
+    markers = [
+        line.strip()
+        for line in text.splitlines()
+        if "refusal_code" in line or "refused" in line or "dispatch" in line.lower()
+    ]
+    return markers[-1][-300:] if markers else "no_dispatch_marker_in_log"
 
 
 #: The extraction provenance kinds this harness knows how to describe honestly. A
@@ -1329,6 +1326,7 @@ def _connected_ocr_journey(
     assignment_id: str,
     suffix: str,
     journey: dict,
+    journey_app_log: Path,
 ) -> dict:
     """The full OCR journey, end to end, against the real served surface.
 
@@ -1518,7 +1516,7 @@ def _connected_ocr_journey(
     if terminal["status"] != "PENDING_REVIEW":
         # Read the dispatch refusal the app itself recorded, so the report names the
         # real cause instead of a guess.
-        ocr["dispatch_refusal"] = _last_dispatch_refusal(database_url, ocr_assessment_id)
+        ocr["dispatch_refusal"] = _last_dispatch_refusal(journey_app_log)
         stages["12_ocr_intake_candidate"] = f"FAIL_TERMINAL_{terminal['status']}"
         stages["13_ocr_provenance"] = (
             f"FAIL_TERMINAL_{terminal['status']}"
