@@ -232,7 +232,7 @@ class PatientBScopeCapability:
       no request object, no role and no boolean.
     """
 
-    __slots__ = ("_seal", "scope_id", "_binding")
+    __slots__ = ("_binding", "_seal", "scope_id")
 
     def __init__(self, seal: object, *, scope_id: str, binding: tuple[str, str, str]) -> None:
         if seal is not _SEAL:
@@ -340,15 +340,15 @@ def binding_fingerprint(assessment_id: str, snapshot_id: str, result_id: str) ->
 __all__ = [
     "ACTIVATION_NOT_PINNED",
     "ALREADY_GRANTED",
-    "PatientBGrantRefused",
-    "PatientBScopeCapability",
-    "PatientBScopeRefused",
     "READY",
     "REFUSED",
     "REVISION_UNAVAILABLE",
     "SCOPE_ID",
     "SCOPE_TABLE",
     "TABLE_ABSENT",
+    "PatientBGrantRefused",
+    "PatientBScopeCapability",
+    "PatientBScopeRefused",
     "apply_grant",
     "binding_fingerprint",
     "grant_readiness",

@@ -24,7 +24,6 @@ test pattern uses, and it is labelled as such.
 from __future__ import annotations
 
 import hashlib
-import json
 
 import pytest
 from sqlalchemy.orm import Session

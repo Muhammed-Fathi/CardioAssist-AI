@@ -309,10 +309,10 @@ __all__ = [
     "ARM_PATIENT_B",
     "ARM_STATUS_ONLY",
     "DEFAULT_LANGUAGE",
+    "SUPPORTED_LANGUAGES",
     "PatientLeakageRefused",
     "PatientReadRefused",
     "PatientRequestRefused",
-    "SUPPORTED_LANGUAGES",
     "normalize_language",
     "read_patient_scientific",
 ]

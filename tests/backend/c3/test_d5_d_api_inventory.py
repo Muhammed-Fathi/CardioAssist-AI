@@ -166,7 +166,7 @@ def test_the_supported_languages_match_the_adapter():
     from backend.app.term1_c3_doctor_workflow import service as doctor_service
 
     assert tuple(inv_mod.build_inventory(create_app())["language_selection"]["supported"]) \
-        == doctor_service._ADAPTER_LANGUAGES  # noqa: SLF001
+        == doctor_service._ADAPTER_LANGUAGES
 
 
 # --------------------------------------------------------------------------- #
@@ -267,7 +267,7 @@ def test_the_doctor_language_selector_is_still_undeclared(app):
     from backend.app.term1_c3_doctor_workflow import service as doctor_service
 
     assert '"language"' in inspect.getsource(doctor_api)
-    assert doctor_service._ADAPTER_LANGUAGES == ("en", "ar-EG")  # noqa: SLF001
+    assert doctor_service._ADAPTER_LANGUAGES == ("en", "ar-EG")
 
 
 # --------------------------------------------------------------------------- #
