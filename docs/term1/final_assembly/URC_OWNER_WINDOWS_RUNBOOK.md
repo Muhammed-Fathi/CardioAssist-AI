@@ -445,15 +445,30 @@ undisclosed manual intervention, so use the supervisor:
 $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:8099"
 $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = <the existing worker token>
 
+# the SAME reviewed launcher the backend runbook (section 4b) generates:
+$env:CAI_WORKER_PORT    = "8099"
+$env:CAI_ADMISSION_PATH = "$WorkRoot\admission.json"
+$env:CAI_BUNDLE_DIR     = $BundleRoot
+$env:CAI_DEPLOYMENT_ID  = "<the deployment_id from 3c>"
+$env:CAI_TOKEN_PATH     = "$WorkRoot\worker.token"
+
 cd "$RepoRoot\delivery\term1-dashboard"
 & "$BackendVenv\Scripts\python.exe" scripts\worker_supervisor.py `
-    --worker-python "$WorkerVenv\Scripts\python.exe" --port 8099 --max-workers 50
+    --worker-python "$WorkerVenv\Scripts\python.exe" `
+    --worker-script "$WorkRoot\run_worker.py" --max-workers 50
 ```
 
-It runs the **existing, unmodified** worker module as a child process and starts a
-fresh one each time the previous exits. From the worker's point of view it is
-simply started once per assessment, which is exactly what it was built for. It
-grants nothing: the backend still requires the configured URL and 64-hex token.
+It runs the **existing, unmodified** worker as a child process and starts a fresh
+one each time the previous exits. From the worker's point of view it is simply
+started once per assessment, which is exactly what it was built for. It grants
+nothing: the backend still requires the configured URL and 64-hex token.
+
+Note two deliberate choices. It takes `--worker-script`, not a `--port`: the
+worker must be started through the section 4b launcher, which performs
+`admitted_context()` (revision -> admission -> activation -> artifact) before it
+serves, and the port arrives through `CAI_WORKER_PORT`. And it does **not** run
+the worker as a bare module — `term1_ai_worker.d4r1_educational_worker` has no
+`__main__`, so `python -m ...` would exit immediately without serving anything.
 
 You will see, per assessment:
 
@@ -466,8 +481,16 @@ You will see, per assessment:
 session, and stop it with Ctrl-C when you are done.
 
 If you prefer to run the worker by hand instead, that is supported — just start a
-fresh `python -m term1_ai_worker.d4r1_educational_worker --port 8099` before each
+fresh `$WorkerVenv\Scripts\python.exe $WorkRoot\run_worker.py` before each
 assessment. The supervisor exists so you do not have to.
+
+A further note, because it is easy to misread as a crash: successive workers reuse
+**one fixed port**, and a port cannot be rebound while a previous connection on it
+is in `TIME_WAIT`. The worker therefore drains the request stream before closing,
+so the client sends the first FIN and the worker's own port is released
+immediately. Verified here: four successive worker generations on one port all
+`exited 0`; with the drain removed the second and later generations fail with
+`OSError: [Errno 98] Address already in use`.
 
 **Record `WORKER_LIFECYCLE=single_process_per_assessment`** in your report, and note
 how many worker processes were consumed.
