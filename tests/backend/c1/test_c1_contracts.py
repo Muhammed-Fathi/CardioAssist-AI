@@ -82,12 +82,20 @@ def test_c1_operations_match_contract_modules():
 
 def test_c1_operation_counts():
     assert len(openapi.C1_OPERATIONS) == 20
-    # 2 legacy + 20 C1 + 12 C2 + 12 C3 on the unified Term 1 candidate.
-    # C3 became 12 when D5-A added the additive scientific-read, which 812601f
-    # registered in the mirror but did not reflect in this guard.
-    # 47 unique (method, path) pairs: the accepted surface plus D5-A01's doctor
-    # scientific read and D5-D §5's patient scientific read, both additive.
+    # 2 legacy + 20 C1 + 13 C2 + 12 C3 on the unified Term 1 candidate.
+    # C3 became 12 when D5-A01 added the doctor scientific read, and C2 became 13
+    # when D5-D §5 added the patient scientific read. Both are authorization-gated
+    # and additive, which is why the counts move rather than the identity.
     assert len(openapi.SERVED_OPERATIONS) == 47
+    # The counts above are only meaningful if the buckets still compose the whole
+    # surface. Assert the composition, not just the total, so a route cannot be
+    # counted twice and a bucket cannot silently absorb another's member.
+    assert (
+        len(openapi.LEGACY_OPERATIONS)
+        + len(openapi.C1_OPERATIONS)
+        + len(openapi.C2_OPERATIONS)
+        + len(openapi.C3_OPERATIONS)
+    ) == len(openapi.SERVED_OPERATIONS)
     assert set(openapi.C1_OPERATIONS) <= set(openapi.SERVED_OPERATIONS)
     # Legacy ops are not C1.
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(set(openapi.C1_OPERATIONS))

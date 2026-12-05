@@ -195,9 +195,31 @@ a manual submission carrying an `ocr_source` is refused.
   stays undeclared by an accepted decision, and a second test pins that separately so
   the patient route's declaration did not quietly change it.
 
-**47 operations / 45 OpenAPI paths.** The three count guards that were stale by
-construction — the inventory floor, the served-path count, and the "only one
-scientific read" claim — are updated in the same change and now assert exact sets.
+**47 operations / 45 OpenAPI paths.** Adding one route perturbed **seven** independent
+count guards across six files, which is the honest measure of how loosely the surface
+had been pinned:
+
+* `tests/backend/c2_core/test_c2_openapi.py` — served count, `C2_OPS`, and the frozen
+  operation-id allowlist (which needed a new `"S5"` id, not just a +1);
+* `tests/backend/test_openapi_http.py` — `EXPECTED_OPERATIONS`, `C2_OPERATIONS`, and
+  `C3_OPERATIONS`;
+* `tests/backend/c1/test_c1_contracts.py` and
+  `tests/backend/c2/test_c2_scope_boundary.py` — the served-operation counts;
+* `scripts/verify_term1_integrated.py` — the constants behind the `routes` area of the
+  reproducible evidence, i.e. the script Central would run to check this branch.
+
+One of those failures was **not** a stale constant. `test_openapi_http.py`'s
+`C3_OPERATIONS` had been missing D5-A01's doctor scientific read since it was added; the
+set equality passed only because the served set and the expected set were compared after
+the same omission, while the separate count assertion was silently one short. The doctor
+route is now listed and the count corrected, so the equality test is whole rather than
+two-sided-blind.
+
+`delivery/term1-shell/openapi.json` is a frozen artifact with a pinned sha1 and two tests
+pinning it byte-for-byte, so it is untouched. The scripts that *walk* it are changed to
+assert the invariant that actually holds — the live surface must still cover the
+published 45/43 contract, and a shrink is a hard failure — so a future additive route
+reports as growth instead of a false BLOCKED in the owner's Windows smoke run.
 
 **Runbook** (`docs/term1/d5_c/OWNER_WINDOWS_FINAL_RUNBOOK.md`): §6 replaced with the
 two-arm union, the arm-A verification script, the operator grant for B, and an explicit
@@ -208,6 +230,14 @@ POSIX heredocs.
 **Defect found in the final-contract test itself:** `_registered_operations` yields
 `(path, method)`, and unpacking it backwards made both equality tests vacuous. Fixed and
 documented at the call site.
+
+**Contract defect found in §5's error matrix:** the patient scientific read declared
+`validation_failed` at **403**. The closed catalogue has it at **422**, and 422 is also
+the correct semantic — an unusable `language` value is a client error, and reporting it
+as 403 would disguise a typo as an authorization failure, which is the exact confusion
+the two-arm union exists to prevent. The YAML now has a `422` block, the patient test
+asserts `== 422`, the doctor test accepts `(403, 422)`, and the contract test enforces
+the closed-catalogue pairing, so the original mistake is not reachable again.
 
 ---
 
@@ -245,15 +275,16 @@ a pass anywhere in the branch.
 
 | suite | result |
 | --- | --- |
-| `tests/backend/c3/` + `tests/term1_explanations/` | **383 passed, 6 skipped** |
+| `tests/backend/` (full, including `c3/`) | **1779 passed, 20 skipped, 33 subtests passed, 0 failed** |
 | `tests/experiments/` (full) | **1929 passed, 20 skipped, 0 failed** |
+| `scripts/verify_term1_integrated.py` | **10/10 areas passed**, `routes` = 47/45/12 |
 | `test_d5_d_api_inventory.py` | 17 passed |
 | `test_d5_d_final_contract.py` | 12 passed |
 | `test_d5_d_ibee_r2_integration.py` | 8 passed |
 | `test_d5_d_doctor_integration.py` | 7 passed |
 | `test_d5_d_patient_scientific_read.py` | 16 passed |
 | `test_d5_d_ocr_refusals.py` | 10 passed |
-| continuous harness stages | 17 PASS, `6_bilingual_explanation` PENDING |
+| continuous harness stages | **19 stages: 18 PASS, 1 PENDING** (`6_bilingual_explanation`) |
 | ruff | 924 at base → 914 |
 
 The continuous ledger, all stages:
