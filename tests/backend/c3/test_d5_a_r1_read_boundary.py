@@ -23,6 +23,7 @@ operative head both tables are absent, so the endpoint serves nothing there.
 from __future__ import annotations
 
 import sqlite3
+import subprocess
 import uuid
 from datetime import UTC
 from pathlib import Path
@@ -42,6 +43,41 @@ CANDIDATE_DELTA = (
     / "20261202_11_a3_actual_integration_candidate.py"
 )
 NOW = "2026-12-05T12:00:00Z"
+
+#: The real (commit, tree) of this checkout, read with plain git so an
+#: intentionally dirty working tree during development does not change the
+#: pinned identity. Production still goes through the reviewed resolver, which
+#: additionally REFUSES a dirty tree.
+def _git_identity() -> tuple[str, str]:
+    root = Path(__file__).resolve().parents[3]
+    commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    tree = subprocess.run(
+        ["git", "rev-parse", "HEAD^{tree}"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    return commit, tree
+
+
+RUNNING_REVISION = _git_identity()
+
+
+@pytest.fixture(autouse=True)
+def _pin_running_revision(request, monkeypatch):
+    if "no_running_revision_pin" in request.keywords:
+        return
+    """Make the read boundary see THIS checkout's identity.
+
+    A test-only seam: it replaces the resolver in the test process, exactly as a
+    git checkout would resolve it. Production code is untouched, and the
+    production resolver still requires a clean tree and refuses otherwise.
+    """
+    from backend.app.term1 import running_revision
+
+    monkeypatch.setattr(
+        running_revision, "resolve_running_identity", lambda: RUNNING_REVISION
+    )
 
 pytestmark = pytest.mark.skipif(
     not CANDIDATE_DELTA.exists(),
@@ -286,10 +322,16 @@ def _pin_activation(path) -> None:
             "grant_sha256=?, reviewed_commit=?, reviewed_tree=?, deployment_id=?, "
             "revocation_epoch=1, updated_at=? WHERE singleton=1",
             (
+                # Column order is grant_id, grant_sha256, reviewed_commit,
+                # reviewed_tree, deployment_id, updated_at.
                 str(uuid.uuid4()),
                 "e" * 64,
-                "c" * 40,
-                "d" * 40,
+                # D5-C: pin the ACTUAL running checkout. result_view now also
+                # requires the executing revision to match the activation, so a
+                # placeholder here would be a legitimate mismatch and the read
+                # would (correctly) be withheld.
+                RUNNING_REVISION[0],
+                RUNNING_REVISION[1],
                 str(uuid.uuid4()),
                 NOW,
             ),
@@ -392,6 +434,26 @@ def published_result_db(tmp_path):
     _p, ids, _stored, _digest, _completion = harness._run_positive(
         (path, url), database
     )
+    # D5-C: the shared harness pins placeholder commit/tree constants. Re-pin the
+    # activation AND its cross-bound publication grant to the checkout this test
+    # process is actually running, because result_view now also requires the
+    # executing revision to match. Only the pins change; the persisted result,
+    # snapshot and scientific payload are untouched.
+    db = sqlite3.connect(path)
+    try:
+        db.execute(
+            "UPDATE a3_activation_state SET reviewed_commit=?, reviewed_tree=? "
+            "WHERE singleton=1",
+            (RUNNING_REVISION[0], RUNNING_REVISION[1]),
+        )
+        db.execute(
+            "UPDATE a3_publication_grant SET reviewed_commit=?, reviewed_tree=? "
+            "WHERE singleton=1",
+            (RUNNING_REVISION[0], RUNNING_REVISION[1]),
+        )
+        db.commit()
+    finally:
+        db.close()
     return database, ids
 
 
@@ -479,3 +541,128 @@ def test_real_published_result_is_WITHHELD_on_revision_mismatch(published_result
         db.close()
 
     assert _view(database, ids.assessment_id) is None
+
+
+# --------------------------------------------------------------------------- #
+# D5-C §6 — the RUNNING revision binding.
+#
+# D5-A-R1 proved the grant is cross-bound to the activation. That answers "does
+# the grant name this reviewed revision?", not "is the code executing now that
+# revision?". These tests prove the second question is now asked, and that the
+# answer is load-bearing.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_new_running_revision_with_an_old_activation_is_not_served(
+    published_result_db, monkeypatch
+):
+    """THE decisive case Central named.
+
+    The old activation row and the old database grant agree with EACH OTHER —
+    exactly the state left behind when a new revision starts against an existing
+    database. Before this binding, that agreement alone served a scientific
+    result. It must not.
+    """
+    database, ids = published_result_db
+    from backend.app.term1 import running_revision
+
+    monkeypatch.setattr(
+        running_revision, "resolve_running_identity", lambda: ("f" * 40, "e" * 40)
+    )
+    assert _view(database, ids.assessment_id) is None
+
+
+def test_revision_mismatch_is_distinguished_from_grant_failure(
+    published_result_db, monkeypatch
+):
+    """The refusal reason is the revision, not the grant.
+
+    Proves the two checks are independent: the grant still binds, yet the read is
+    withheld. If the binding were dead code the grant check alone would serve.
+    """
+    database, _ids = published_result_db
+    from backend.app.term1 import running_revision
+    from backend.app.term1.tx import read_transaction
+
+    monkeypatch.setattr(
+        running_revision, "resolve_running_identity", lambda: ("f" * 40, "e" * 40)
+    )
+    with read_transaction(database) as session:
+        activation = ai._activation_pinned_row(session)
+        assert ai._read_publication_status(session, activation) == ai.READ_GRANT_BOUND
+        assert (
+            running_revision.running_revision_status(session)
+            == running_revision.REVISION_MISMATCH
+        )
+
+
+def test_an_unavailable_revision_is_not_served(published_result_db, monkeypatch):
+    """A dirty, absent or unreadable checkout fails CLOSED, never open."""
+    database, ids = published_result_db
+    from backend.app.term1 import running_revision
+    from backend.app.term1.tx import read_transaction
+
+    monkeypatch.setattr(running_revision, "resolve_running_identity", lambda: None)
+    assert _view(database, ids.assessment_id) is None
+    with read_transaction(database) as session:
+        assert (
+            running_revision.running_revision_status(session)
+            == running_revision.REVISION_UNAVAILABLE
+        )
+
+
+def test_a_commit_only_mismatch_is_not_served(published_result_db, monkeypatch):
+    """Tree and commit are BOTH pinned; matching one is not enough."""
+    database, ids = published_result_db
+    from backend.app.term1 import running_revision
+
+    monkeypatch.setattr(
+        running_revision,
+        "resolve_running_identity",
+        lambda: (RUNNING_REVISION[0], "e" * 40),
+    )
+    assert _view(database, ids.assessment_id) is None
+
+
+@pytest.mark.no_running_revision_pin
+def test_the_binding_reuses_the_reviewed_worker_resolver():
+    """No second revision-resolver is invented.
+
+    Central required reuse of ``resolve_running_revision``; a private git call
+    here would be a competing mechanism that could drift from the worker's rules
+    (for example by not refusing a dirty tree).
+    """
+    import ast
+    import inspect
+
+    from backend.app.term1 import running_revision
+
+    source = inspect.getsource(running_revision.resolve_running_identity)
+    assert "resolve_running_revision" in source
+    # Scan EXECUTED code: the module docstring legitimately explains which git
+    # commands the reused resolver runs, so raw text matching would be wrong.
+    tree = ast.parse(inspect.getsource(running_revision))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Module):
+            node.body = [
+                statement
+                for statement in node.body
+                if not (
+                    isinstance(statement, ast.Expr)
+                    and isinstance(statement.value, ast.Constant)
+                    and isinstance(statement.value.value, str)
+                )
+            ]
+    code = ast.unparse(tree)
+    assert "subprocess" not in code
+    assert "rev-parse" not in code
+    assert "Popen" not in code
+
+
+@pytest.mark.no_running_revision_pin
+def test_a_hostile_repo_root_switch_cannot_grant_authority(monkeypatch):
+    """The only environment input selects a checkout; it cannot assert identity."""
+    from backend.app.term1 import running_revision
+
+    monkeypatch.setenv(running_revision.REPO_ROOT_ENV, "/nonexistent/path")
+    assert running_revision.resolve_running_identity() is None

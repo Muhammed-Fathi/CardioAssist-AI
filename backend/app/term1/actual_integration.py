@@ -501,6 +501,15 @@ def result_view(session: Session, *, assessment: Assessment) -> dict[str, Any] |
     # authorization, and an absent grant table is not authorization either.
     if _read_publication_status(session, activation) != READ_GRANT_BOUND:
         return None
+    # D5-C: the grant proves the ACTIVATION names this reviewed revision. It does
+    # not prove the code executing now IS that revision. A new revision running
+    # against an old activation+grant would otherwise serve a scientific result
+    # because the two old rows agree with each other. Fail closed unless the
+    # checkout in use matches the activation's pins exactly.
+    from . import running_revision
+
+    if running_revision.running_revision_status(session) != running_revision.REVISION_BOUND:
+        return None
     if assessment.status not in (
         constants.ASSESSMENT_INFERENCE_SUCCEEDED,
         constants.ASSESSMENT_PENDING_REVIEW,
