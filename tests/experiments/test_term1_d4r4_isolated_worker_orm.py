@@ -803,7 +803,12 @@ def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes)
 
     # and the patient shape remains status-only for the same real result
     patient = explanation_adapter.render_patient_status(
-        assessment=assessment, snapshot=snapshot, language="ar-EG"
+        assessment=_fixture_assessment(
+            {**fixture["assessment"], "status": "INPUT_VALIDATED",
+             "current_result_id": None}
+        ),
+        snapshot=_fixture_snapshot(fixture["snapshot"]),
+        language="ar-EG",
     )
     assert patient["presentation_status"] == "PATIENT_DISPLAY_UNAUTHORIZED"
     assert patient["patient_display_state"] == "STATUS_ONLY"

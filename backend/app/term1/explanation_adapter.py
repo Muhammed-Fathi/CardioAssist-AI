@@ -216,9 +216,20 @@ def render_patient_status(
     from term1_explanations import render_explanation
 
     _require(language in LANGUAGES, "unsupported_language")
+    projection = project_assessment(assessment)
+    # IBEE validates result PRESENCE against the assessment status before it
+    # dispatches on role, so a status-only patient projection of a result-ready
+    # assessment is impossible under its current contract even though the
+    # patient document itself would carry no scientific value. Refuse instead of
+    # passing a result this function deliberately cannot receive. Reported in
+    # docs/term1/d5_a/IBEE_PATIENT_STATUS_FINDING.md.
+    _require(
+        projection["status"] not in RESULT_READY_STATUSES,
+        "ibee_patient_status_requires_result_validation",
+    )
     payload = {
         "snapshot": project_snapshot(assessment=assessment, snapshot=snapshot),
-        "assessment": project_assessment(assessment),
+        "assessment": projection,
         # IBEE's contract requires the key to be PRESENT; ``None`` is what makes
         # the patient projection status-only. It can never carry a result here:
         # this function has no parameter that could supply one.
