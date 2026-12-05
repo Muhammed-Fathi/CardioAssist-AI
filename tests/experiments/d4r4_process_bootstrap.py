@@ -335,6 +335,13 @@ def _logged_serve(pointer):
         outcome = _original_serve(pointer)
     except BaseException as error:
         _log.exception("serve_execution failed")
+        # Surface the UNDERLYING cause that the worker's IPC error boundary
+        # collapses into one generic refusal. Diagnostic only; the public
+        # refusal semantics are unchanged.
+        cause = error.__cause__ or error.__context__
+        _log.error("underlying cause: %r", cause)
+        if cause is not None and getattr(cause, "__cause__", None) is not None:
+            _log.error("cause of cause: %r", cause.__cause__)
         raise
     _log.info("served outcome status=%s result_id=%s",
               outcome.get("status"), outcome.get("result_id"))
