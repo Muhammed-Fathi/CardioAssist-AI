@@ -811,7 +811,7 @@ def test_continuous_journey(journey):
         # Issuance on this ungranted database must yield None -> Arm A stays.
         _with_scope_session = None
         try:
-            from backend.app.term1.storage.database import Database
+            from backend.app.storage.database import Database
 
             from backend.app.term1.tx import write_transaction as _wt
 
@@ -1197,7 +1197,7 @@ def _grant_ocr_scope(database_url: str, *, journey: dict) -> str:
     caller records both, so "the grant was applicable" is evidence rather than an
     assumption.
     """
-    from backend.app.term1.storage.database import Database
+    from backend.app.storage.database import Database
 
     from backend.app.term1 import ocr_scope_grant
     from backend.app.term1.timeutil import Clock
@@ -1231,7 +1231,7 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     a served procedure). Marking the row REVOKED is therefore the honest way to test
     that a revoked grant refuses, and it is done in-process on a disposable database.
     """
-    from backend.app.term1.storage.database import Database
+    from backend.app.storage.database import Database
     from sqlalchemy import text
 
     from backend.app.term1.tx import write_transaction
