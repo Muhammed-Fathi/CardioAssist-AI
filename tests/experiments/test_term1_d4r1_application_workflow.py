@@ -34,7 +34,6 @@ Evidence class split, stated precisely:
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import subprocess
@@ -112,90 +111,120 @@ def artifact(tmp_path_factory):
     return build_fabricated_real_artifact(tmp_path_factory.mktemp("d4r1_f03_artifact"))
 
 
-@pytest.fixture(scope="module")
-def admitted(artifact):
-    """The F01 admission, with the pin temporarily re-pointed at the fixture.
+def _install_fixture_pins(artifact):
+    """Re-point BOTH pin statements at the authenticated fixture (test-only).
 
-    This is the ONLY place the approved pin is substituted, and it is done to
-    exercise the branch's own checks — never to claim the real artifact ran. The
-    substitution happens on a copy of the module-level pin and is restored.
+    ``_assert_pins_agree()`` cross-checks the educational pin against the
+    ratified diagnostic target, so a substitution covering only one of them
+    refuses (correctly) with ``approved_artifact_pins_disagree``. Both are
+    patched and restored by the caller; nothing else is touched.
     """
-    from ai.packaging import verify_trusted_local_bundle
+    import contextlib
+    from types import MappingProxyType
+
+    from ai import diagnostic_scope
     from term1_ai_worker import d4r1_educational_admission as admission
 
-    verified = verify_trusted_local_bundle(
-        artifact.bundle_dir,
-        trusted_local_root=artifact.trusted_root,
-        signing_key=artifact.signing_key,
-    )
-    from ai.inference import ResearchCadPredictor
-
-    predictor = ResearchCadPredictor.from_verified_bundle(
-        artifact.bundle_dir,
-        trusted_local_root=artifact.trusted_root,
-        signing_key=artifact.signing_key,
-    )
-    from ai.packaging import REQUIRED_SIBLING_FILES
-    from term1_ai_worker import synthetic_ipc_harness as harness
-    from term1_ai_worker.d4r1_educational_admission import AdmittedArtifact
-
-    captured = harness.capture_development_inventory(artifact.bundle_dir)
-    calibration = harness.trusted_calibration_from_capture(captured)
-    sibling_digests = {
-        name: hashlib.sha256(artifact.bundle_dir.joinpath(name).read_bytes()).hexdigest()
-        for name in REQUIRED_SIBLING_FILES
+    saved = {
+        "pin": admission.APPROVED_EDUCATIONAL_ARTIFACT,
+        "manifest": admission._expected_manifest_sha256,
+        "target": diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE,
     }
-    identity = dict(artifact.identity)
-    # EXACTLY the object admit_educational_artifact() returns: the genuine
-    # predictor, the authenticated identity, the authenticated calibration and
-    # the authenticated sibling digests. Nothing is caller-invented.
-    admitted = AdmittedArtifact(
-        admission=admission_document(artifact),
-        predictor=predictor,
-        authenticated_identity=identity,
-        trusted_calibration=calibration,
-        sibling_sha256s=sibling_digests,
-        captured=dict(captured),
-        descriptor_verified_files=dict(verified.verified_files),
-    )
+
+    @contextlib.contextmanager
+    def _installed():
+        pinned = {
+            key: artifact.identity[key]
+            for key in saved["pin"]
+            if key in artifact.identity
+        }
+        target = dict(saved["target"])
+        target.update(
+            {
+                "expected_bundle_dir_name": artifact.identity["bundle_dir_name"],
+                "expected_source_sha256": artifact.identity["source_sha256"],
+                "expected_panel_contract_sha256": artifact.identity["panel_contract_sha256"],
+                "expected_model_id": artifact.identity["model_id"],
+                "expected_protocol_id": artifact.identity["protocol_id"],
+                "expected_model_version": artifact.identity["model_version"],
+                "expected_execution_profile": artifact.identity["execution_profile"],
+                "expected_model_family": artifact.identity["model_family"],
+                "expected_selected_c": artifact.identity["selected_c"],
+            }
+        )
+        admission.APPROVED_EDUCATIONAL_ARTIFACT = MappingProxyType(pinned)
+        admission._expected_manifest_sha256 = (
+            lambda: artifact.identity["manifest_sha256"]
+        )
+        diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE = MappingProxyType(target)
+        try:
+            yield pinned
+        finally:
+            admission.APPROVED_EDUCATIONAL_ARTIFACT = saved["pin"]
+            admission._expected_manifest_sha256 = saved["manifest"]
+            diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE = saved["target"]
+
+    return _installed()
+
+
+@pytest.fixture(scope="module")
+def admitted(artifact):
+    """THE GENUINE ADMISSION — ``admit_educational_artifact``'s own return value.
+
+    D4-R3-R1: this fixture used to construct ``AdmittedArtifact`` by hand, which
+    is precisely how a broken downstream contract stayed invisible. It now calls
+    the real function, through the real verifier and the real byte loader, on the
+    authenticated fabricated real-shaped artifact, with test-only pin
+    substitution. Every downstream test in this suite therefore consumes the
+    actual object the production path produces.
+    """
+    from ai.packaging import write_new_private_file
+    from term1_ai_worker import d4r1_educational_admission as admission
+
+    with _install_fixture_pins(artifact):
+        commit, tree = _git("rev-parse", "HEAD"), _git("rev-parse", "HEAD^{tree}")
+        document = admission.build_admission_document(
+            signing_key=artifact.signing_key,
+            reviewed_execution_commit_sha=commit,
+            reviewed_execution_tree_sha=tree,
+            deployment_id=FABRICATED_DEPLOYMENT_ID,
+        )
+        import tempfile
+
+        path = Path(tempfile.mkdtemp()) / "d4r1_application_admission.json"
+        write_new_private_file(
+            path, (json.dumps(document) + "\n").encode("utf-8")
+        )
+        scope = admission.load_admission(
+            path, signing_key=artifact.signing_key,
+            operator_confirmation=admission.ADMISSION_CONFIRMATION,
+        )
+
+        class _Gate:
+            is_revision_bound = True
+
+            def assert_active(self):
+                return None
+
+        admitted_artifact = admission.admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=_Gate(),
+        )
+
     return SimpleNamespace(
-        admitted=admitted,
-        predictor=predictor,
-        verified=verified,
-        captured=captured,
-        trusted_calibration=calibration,
-        sibling_sha256s=sibling_digests,
-        artifact_identity=identity,
-        manifest_sha256=artifact.manifest_sha256,
+        admitted=admitted_artifact,
+        predictor=admitted_artifact.predictor,
+        verified=None,
+        captured=dict(admitted_artifact.captured),
+        trusted_calibration=admitted_artifact.trusted_calibration,
+        sibling_sha256s=admitted_artifact.sibling_sha256s,
+        artifact_identity=dict(admitted_artifact.authenticated_identity),
+        artifact_governance=dict(admitted_artifact.authenticated_governance),
+        manifest_sha256=artifact.identity["manifest_sha256"],
         admission=admission,
-    )
-
-
-def admission_document(artifact):
-    """The F01 admission scope for the fabricated fixture (structural test)."""
-    from term1_ai_worker.d4r1_educational_admission import (
-        ADMISSION_CONFIRMATION,
-        build_admission_document,
-        load_admission,
-    )
-
-    commit = _git("rev-parse", "HEAD")
-    tree = _git("rev-parse", "HEAD^{tree}")
-    document = build_admission_document(
-        signing_key=artifact.signing_key,
-        reviewed_execution_commit_sha=commit,
-        reviewed_execution_tree_sha=tree,
-        deployment_id=FABRICATED_DEPLOYMENT_ID,
-        operator_confirmation=ADMISSION_CONFIRMATION,
-    )
-    import tempfile
-
-    path = Path(tempfile.mkdtemp()) / "d4r1_application_admission.json"
-    path.write_text(json.dumps(document) + "\n", encoding="utf-8")
-    path.chmod(0o600)
-    return load_admission(
-        path, signing_key=artifact.signing_key,
-        operator_confirmation=ADMISSION_CONFIRMATION,
     )
 
 
@@ -851,6 +880,32 @@ def _start_worker(app, admitted):
     return worker
 
 
+def _start_worker_with_admitted(app, admitted_artifact):
+    """Start the REAL worker around the object the genuine admission returned.
+
+    ``expected_identity`` is the artifact's OWN authenticated identity, so the
+    completion bridge's pinned-identity cross-check runs against real data.
+    """
+    import secrets as _secrets
+    import threading
+
+    token = _secrets.token_hex(32)
+    context = {
+        "admitted": admitted_artifact,
+        "database": app.state.term1.database,
+        "clock": app.state.term1.clock,
+        "activation": _gate(app.state.term1.database),
+        "expected_identity": dict(admitted_artifact.authenticated_identity),
+    }
+    worker = worker_module.EducationalWorker(0, token, context)
+    worker.server_port = worker.server_address[1]
+    worker.token = token
+    thread = threading.Thread(target=worker.serve_forever, daemon=True)
+    thread.start()
+    worker.thread = thread
+    return worker
+
+
 def _stop_worker(worker) -> None:
     try:
         worker.shutdown()
@@ -1073,3 +1128,318 @@ def test_the_opt_in_is_not_reachable_from_a_request(client):
     assert "request.headers" not in source.split("allow_prepared_integration_stage")[0][-400:]
     openapi = client.get("/openapi.json").json()
     assert "prepared" not in json.dumps(openapi).lower()
+
+
+# --------------------------------------------------------------------------- #
+# D4-R3-R1 — ONE CONTINUOUS admission -> HTTP -> worker -> persistence chain.
+#
+# This test exists because the piecemeal checks kept passing while the real
+# contract was broken: the identity was visible, the governance was visible, but
+# the completion bridge indexed two governance keys out of the 7-key identity and
+# raised KeyError('serving_eligibility') only inside the worker. Nothing here is
+# constructed by hand, mocked, or short-circuited at a membership assertion:
+#
+#   authenticated fabricated real-shaped artifact
+#     -> genuine admit_educational_artifact          (its own returned object)
+#     -> genuine verified-byte loading               (bytes captured by admission)
+#     -> authenticated HTTP POST /v1/assessments
+#     -> persisted immutable snapshot
+#     -> the ACTUAL EducationalWorker
+#     -> genuine prediction + SHAP + LIME
+#     -> actual build_stored_mapping                 (spied, must be reached)
+#     -> actual complete_success                     (spied, must be reached)
+#     -> exactly one durable PENDING_REVIEW result
+#     -> authorized doctor projection
+# --------------------------------------------------------------------------- #
+
+
+def test_continuous_admission_to_http_to_persistence_to_doctor_projection(
+    client, app, artifact, monkeypatch,
+):
+    from term1_ai_worker import d4r1_educational_admission as admission_module
+    from term1_ai_worker import d4r1_educational_completion as bridge
+
+    observed: dict[str, object] = {}
+
+    # --- 1. THE GENUINE ADMISSION ----------------------------------------- #
+    from ai.packaging import write_new_private_file
+
+    with _install_fixture_pins(artifact):
+        commit, tree = _git("rev-parse", "HEAD"), _git("rev-parse", "HEAD^{tree}")
+        document = admission_module.build_admission_document(
+            signing_key=artifact.signing_key,
+            reviewed_execution_commit_sha=commit,
+            reviewed_execution_tree_sha=tree,
+            deployment_id=FABRICATED_DEPLOYMENT_ID,
+        )
+        import tempfile
+
+        path = Path(tempfile.mkdtemp()) / "d4r3r1_continuous_admission.json"
+        write_new_private_file(path, (json.dumps(document) + "\n").encode("utf-8"))
+        scope = admission_module.load_admission(
+            path, signing_key=artifact.signing_key,
+            operator_confirmation=admission_module.ADMISSION_CONFIRMATION,
+        )
+
+        # the DURABLE, revision-bound gate the real procedure uses: the `app`
+        # fixture minted a genuine ACTIVE activation row for this deployment and
+        # revision, and this is the production gate class reading it.
+        gate = _gate(app.state.term1.database)
+        assert type(gate) is act.ActivationGate
+        assert gate.is_revision_bound is True
+        admitted_artifact = admission_module.admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=gate,
+        )
+
+    observed["admitted"] = admitted_artifact
+    # it is the production object, with the projection AND the governance
+    assert type(admitted_artifact) is admission_module.AdmittedArtifact
+    assert set(admitted_artifact.authenticated_identity) == {
+        "bundle_dir_name", "manifest_sha256", "source_sha256", "dataset_id",
+        "panel_id", "panel_contract_sha256", "model_id", "model_version",
+        "protocol_id", "execution_profile", "model_family",
+    }
+    assert set(admitted_artifact.authenticated_governance) >= {
+        "serving_eligibility", "clinical_use_authorized", "approved_for_serving",
+    }
+
+    # --- 2. the bytes really were the authenticated ones ------------------ #
+    assert set(admitted_artifact.captured) == {
+        "manifest.json", "model.joblib", "preprocessing.json",
+        "calibration.json", "shap_background.json", "evaluation_summary.json",
+        "protocol.md",
+    }
+    assert admitted_artifact.predictor is not None
+    assert admitted_artifact.predictor.model_id == artifact.identity["model_id"]
+    assert len(admitted_artifact.sibling_sha256s) == 6
+
+    # --- 3. spy on the ACTUAL bridge functions the worker calls ----------- #
+    real_build = bridge.build_stored_mapping
+    real_complete = bridge.complete_educational
+
+    def _spy_build(*args, **kwargs):
+        observed["build_called"] = True
+        try:
+            result = real_build(*args, **kwargs)
+        except BaseException as error:  # recorded so the test can report it
+            observed["build_error"] = f"{type(error).__name__}: {error}"
+            raise
+        observed["stored_keys"] = set(result["stored_mapping"])
+        # the completion boundary stays exactly seven identity keys + siblings
+        observed["wire_identity"] = dict(result["authenticated_identity"])
+        # ...and the governance reaches the WIRE through the stored mapping
+        observed["stored_governance"] = {
+            key: result["stored_mapping"][key]
+            for key in ("serving_eligibility", "clinical_use_authorized")
+        }
+        return result
+
+    def _spy_complete(*args, **kwargs):
+        observed["complete_called"] = True
+        try:
+            return real_complete(*args, **kwargs)
+        except BaseException as error:
+            import traceback as _tb
+
+            observed["complete_error"] = f"{type(error).__name__}: {error}"
+            observed["complete_tb"] = _tb.format_exc()
+            raise
+
+    monkeypatch.setattr(bridge, "build_stored_mapping", _spy_build)
+    monkeypatch.setattr(bridge, "complete_educational", _spy_complete)
+
+    # --- 4. the ACTUAL worker, started on a loopback port ------------------ #
+    worker = _start_worker_with_admitted(app, admitted_artifact)
+    monkeypatch.setenv(
+        "CARDIOASSIST_EDUCATIONAL_WORKER_URL",
+        f"http://127.0.0.1:{worker.server_port}",
+    )
+    monkeypatch.setenv("CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN", worker.token)
+    try:
+        # --- 5. authenticated HTTP submission ----------------------------- #
+        ids = _seed_patient(app.state.term1.database, email_suffix="continuous")
+        assessment_id = _submit_via_application(client, app, ids)
+    finally:
+        _stop_worker(worker)
+
+    # the bridge was actually executed inside the worker
+    assert "build_error" not in observed, observed.get("build_error")
+    assert "complete_error" not in observed, (
+        observed.get("complete_error") + "\n" + str(observed.get("complete_tb"))
+    )
+    assert observed.get("build_called") is True, "build_stored_mapping was never reached"
+    assert observed.get("complete_called") is True, "complete_educational was never reached"
+
+    # --- 6. the reconciled wire surface carried the governance ------------ #
+    wire_identity = observed["wire_identity"]
+    # the seven-key completion boundary is preserved EXACTLY (no governance smuggled in)
+    assert set(wire_identity) == {
+        "bundle_dir_name", "manifest_sha256", "source_sha256", "model_id",
+        "model_version", "protocol_id", "execution_profile", "sibling_sha256s",
+    }
+    assert "serving_eligibility" not in wire_identity
+    assert "clinical_use_authorized" not in wire_identity
+    # the authenticated governance reached the wire through the stored mapping
+    assert observed["stored_governance"] == {
+        "serving_eligibility": "RESEARCH_ONLY",
+        "clinical_use_authorized": False,
+    }
+    # the 37-key stored contract came from the EXISTING validator
+    assert len(observed["stored_keys"]) == 37
+
+    # --- 7. exactly one durable PENDING_REVIEW result --------------------- #
+    database = app.state.term1.database
+    with read_transaction(database) as session:
+        attempt_state = session.execute(
+            text("SELECT state FROM inference_attempt WHERE assessment_id=:i"),
+            {"i": assessment_id},
+        ).scalar_one()
+        assessment = session.execute(
+            text("SELECT status, current_result_id FROM assessment "
+                 "WHERE assessment_id=:i"),
+            {"i": assessment_id},
+        ).mappings().one()
+        result_count = session.execute(
+            text("SELECT COUNT(*) FROM inference_result")
+        ).scalar_one()
+        result = session.execute(
+            text("SELECT serving_eligibility, clinical_use_authorized, "
+                 "raw_model_score, calibrated_research_score FROM inference_result "
+                 "WHERE result_id=:r"),
+            {"r": assessment["current_result_id"]},
+        ).mappings().one()
+        snapshot = session.execute(
+            text("SELECT snapshot_sha256, snapshot_json FROM assessment_snapshot "
+                 "WHERE snapshot_id=(SELECT snapshot_id FROM assessment "
+                 "WHERE assessment_id=:i)"),
+            {"i": assessment_id},
+        ).mappings().one()
+    assert attempt_state == "INFERENCE_SUCCEEDED"
+    assert assessment["status"] == C.ASSESSMENT_PENDING_REVIEW
+    assert result_count == 1
+    assert result["serving_eligibility"] == "RESEARCH_ONLY"
+    assert result["clinical_use_authorized"] in (False, 0)
+    assert 0.0 <= float(result["raw_model_score"]) <= 1.0
+    assert 0.0 <= float(result["calibrated_research_score"]) <= 1.0
+    # the snapshot is immutable and the inputs are the synthetic record
+    assert len(snapshot["snapshot_sha256"]) == 64
+    assert json.loads(snapshot["snapshot_json"])["inputs"] == INPUTS
+
+    # --- 8. the authorized doctor projection ------------------------------- #
+    with read_transaction(database) as session:
+        from backend.app.term1.models import Assessment
+
+        projection = doctor_projection(
+            session, assessment=session.get(Assessment, assessment_id)
+        )
+    assert projection is not None
+    assert projection["serving_eligibility"] == "RESEARCH_ONLY"
+    assert projection["clinical_use_authorized"] is False
+    # this is the DOCTOR projection of the persisted row, resolved from the
+    # authenticated artifact identity — and PATIENT_DISPLAY_B stays unauthorized
+    assert projection["contract_version"] == "term1.actual_integration.result/v1"
+    assert projection["assessment_id"] == assessment_id
+    assert projection["result_id"] == assessment["current_result_id"]
+    assert projection["bundle_dir_name"] == artifact.identity["bundle_dir_name"]
+    assert projection["model_id"] == artifact.identity["model_id"]
+    assert projection["execution_profile"] == artifact.identity["execution_profile"]
+    assert projection["score_interpretation"] == (
+        "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK"
+    )
+    # no key material, no training background, no patient-facing surface leaked
+    for forbidden in ("sibling_sha256s", "signing_key", "shap_background"):
+        assert forbidden not in projection
+
+    # --- 9. the admission gate was genuinely durable, not a stub ----------- #
+    # The SAME gate object that authorized the admission refuses once the grant
+    # is revoked: proof it read durable state, not a fixture constant.
+    with write_transaction(database) as session:
+        act.revoke_activation(session)
+    with pytest.raises(act.EducationalActivationRefused) as revoked:
+        gate.assert_active()
+    assert "activation" in revoked.value.code
+    # ...and the projection correctly stops serving once activation is gone
+    with read_transaction(database) as session:
+        from backend.app.term1.models import Assessment
+
+        assert doctor_projection(
+            session, assessment=session.get(Assessment, assessment_id)
+        ) is None
+    assert projection["model_id"] == artifact.identity["model_id"]
+
+
+def test_execution_cannot_be_built_without_authenticated_governance(
+    app, admitted, monkeypatch,
+):
+    """D4-R3-R1 negative control: there is no default to fall back on.
+
+    The field is required and the bridge refuses an execution whose governance is
+    empty, so the KeyError can never be "fixed" by an invented default.
+    """
+    import dataclasses
+
+    from term1_ai_worker import d4r1_educational_completion as bridge
+    from term1_ai_worker.d4r1_educational_executor import EducationalExecution
+
+    fields = {field.name for field in dataclasses.fields(EducationalExecution)}
+    assert "artifact_governance" in fields
+    assert (
+        EducationalExecution.__dataclass_fields__["artifact_governance"].default
+        is dataclasses.MISSING
+    )
+    assert (
+        EducationalExecution.__dataclass_fields__["artifact_governance"]
+        .default_factory is dataclasses.MISSING
+    )
+
+    # an artifact without the governance projection refuses at the executor
+    from term1_ai_worker import d4r1_educational_executor as executor
+
+    with pytest.raises(Exception) as refused:
+        executor._required_governance(SimpleNamespace(authenticated_governance={}))
+    assert "artifact_governance_unavailable" in str(refused.value)
+    with pytest.raises(Exception) as missing:
+        executor._required_governance(
+            SimpleNamespace(authenticated_governance={"serving_eligibility": "RESEARCH_ONLY"})
+        )
+    assert "artifact_governance_missing:clinical_use_authorized" in str(missing.value)
+
+    # ...and the bridge refuses an execution whose governance cannot supply them
+    database = app.state.term1.database
+    _ids, binding, _clock = _running_binding(database)
+    execution = execute_educational_from_binding(
+        binding=binding, admitted=admitted.admitted, activation=_gate(database)
+    )
+    stripped = dataclasses.replace(
+        execution, artifact_governance={"approved_for_serving": False}
+    )
+    with pytest.raises(bridge.CompletionBridgeRefused) as excinfo:
+        bridge.build_stored_mapping(execution=stripped)
+    assert "artifact_governance_missing:serving_eligibility" in excinfo.value.code
+
+    # a governance claim of clinical use is refused, never coerced
+    claiming = dataclasses.replace(
+        execution,
+        artifact_governance={
+            "serving_eligibility": "RESEARCH_ONLY",
+            "clinical_use_authorized": True,
+        },
+    )
+    with pytest.raises(bridge.CompletionBridgeRefused) as claimed:
+        bridge.build_stored_mapping(execution=claiming)
+    assert "identity_surface_claims_clinical_use" in claimed.value.code
+
+    claiming_serving = dataclasses.replace(
+        execution,
+        artifact_governance={
+            "serving_eligibility": "APPROVED_FOR_SERVING",
+            "clinical_use_authorized": False,
+        },
+    )
+    with pytest.raises(bridge.CompletionBridgeRefused) as serving:
+        bridge.build_stored_mapping(execution=claiming_serving)
+    assert "identity_surface_not_research_only" in serving.value.code

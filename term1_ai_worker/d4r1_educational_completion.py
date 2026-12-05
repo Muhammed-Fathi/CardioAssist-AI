@@ -117,7 +117,8 @@ def build_stored_mapping(
     # two governance literals), plus the scientific projection. The validator is
     # handed the exact IDENTITY surface it pins.
     wire_document = {key: binding.request[key] for key in BINDING_FIELDS}
-    wire_document.update({key: identity[key] for key in IDENTITY_SURFACE_KEYS})
+    wire_surface = _wire_identity_surface(execution, identity)
+    wire_document.update({key: wire_surface[key] for key in IDENTITY_SURFACE_KEYS})
     wire_document.update(dict(projection))
     wire_document["sibling_sha256s"] = dict(siblings)
     wire_document["status"] = EXPECTED_LANDING_STATUS
@@ -138,7 +139,9 @@ def build_stored_mapping(
         dict(binding.request), response_bytes,
         trusted_sibling_sha256s=dict(siblings),
         trusted_calibration=dict(execution.trusted_calibration),
-        expected_identity={key: identity[key] for key in IDENTITY_SURFACE_KEYS},
+        # the reconciled surface (identity + authenticated governance), which is
+        # exactly what the validator pins — never the 7-key identity alone
+        expected_identity={key: wire_surface[key] for key in IDENTITY_SURFACE_KEYS},
     )
 
     # 5. re-derive the digest from the returned mapping
@@ -168,7 +171,11 @@ def build_stored_mapping(
 def _authenticated_identity(
     execution: Any, expected_identity: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    """Identity render from the admitted artifact, cross-checked if pinned."""
+    """The authenticated identity, cross-checked if pinned.
+
+    Returns EXACTLY the seven-key completion boundary
+    (:data:`AUTHENTICATED_IDENTITY_KEYS`) and nothing else.
+    """
     identity = dict(execution.artifact_identity)
     for key in AUTHENTICATED_IDENTITY_KEYS:
         _require(key in identity, f"authenticated_identity_missing:{key}")
@@ -178,7 +185,40 @@ def _authenticated_identity(
         for key in AUTHENTICATED_IDENTITY_KEYS:
             _require(expected_identity.get(key) == identity[key],
                      f"authenticated_identity_mismatch:{key}")
-    return identity
+    return {key: identity[key] for key in AUTHENTICATED_IDENTITY_KEYS}
+
+
+def _wire_identity_surface(
+    execution: Any, identity: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Reconcile the wire identity surface from identity + authenticated governance.
+
+    D4-R3-R1. :data:`IDENTITY_SURFACE_KEYS` is the EXISTING wire contract the
+    validator pins: the seven authenticated identity fields plus the two
+    governance literals ``serving_eligibility`` and ``clinical_use_authorized``.
+    Those two are not identity — they are the governance projection the executor
+    carried from the same authenticated manifest — so they are read from
+    ``execution.artifact_governance``, never defaulted, never invented, and never
+    taken from the caller. The seven-key completion boundary is untouched.
+    """
+    surface = {key: identity[key] for key in AUTHENTICATED_IDENTITY_KEYS}
+    governance = getattr(execution, "artifact_governance", None)
+    _require(isinstance(governance, Mapping) and bool(governance),
+             "artifact_governance_unavailable")
+    for key in IDENTITY_SURFACE_KEYS:
+        if key in surface:
+            continue
+        _require(key in governance, f"artifact_governance_missing:{key}")
+        surface[key] = governance[key]
+    # the reconciled surface must be exactly the pinned wire contract
+    _require(set(surface) == set(IDENTITY_SURFACE_KEYS),
+             "identity_surface_shape_invalid")
+    # and the governance literals must be the accepted research-only values
+    _require(surface["serving_eligibility"] == "RESEARCH_ONLY",
+             "identity_surface_not_research_only")
+    _require(surface["clinical_use_authorized"] is False,
+             "identity_surface_claims_clinical_use")
+    return surface
 
 
 def complete_educational(

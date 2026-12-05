@@ -68,6 +68,13 @@ class EducationalExecution:
     artifact_identity: Mapping[str, Any]
     trusted_calibration: Mapping[str, Any]
     sibling_sha256s: Mapping[str, Any]
+    #: D4-R3-R1: the governance projection authenticated alongside the identity.
+    #: It is carried here, not merged into ``artifact_identity``: the eleven-key
+    #: identity stays the pinned surface, and the completion bridge re-renders the
+    #: governance onto the wire from this field.
+    #: REQUIRED, with no default: an execution that does not carry the
+    #: authenticated governance cannot exist, so there is nothing to default.
+    artifact_governance: Mapping[str, Any]
 
     @property
     def request(self) -> dict[str, Any]:
@@ -174,7 +181,27 @@ def execute_educational_from_binding(
         artifact_identity=admitted.authenticated_identity,
         trusted_calibration=admitted.trusted_calibration,
         sibling_sha256s=admitted.sibling_sha256s,
+        artifact_governance=_required_governance(admitted),
     )
+
+
+def _required_governance(admitted: Any) -> Any:
+    """The authenticated governance carried from the admitted artifact.
+
+    D4-R3-R1: the completion bridge renders ``serving_eligibility`` and
+    ``clinical_use_authorized`` onto the wire, and those values exist ONLY in the
+    admitted artifact's governance projection. Dropping them here is what broke
+    the genuine completion path, so an artifact without them refuses at the
+    execution boundary instead of failing later inside the bridge.
+    """
+    governance = getattr(admitted, "authenticated_governance", None)
+    _require(
+        isinstance(governance, Mapping) and bool(governance),
+        "artifact_governance_unavailable",
+    )
+    for key in ("serving_eligibility", "clinical_use_authorized"):
+        _require(key in governance, f"artifact_governance_missing:{key}")
+    return governance
 
 
 def _executed_request(
