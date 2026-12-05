@@ -58,6 +58,21 @@ from .validation import (
 _ADAPTER_LANGUAGES = ("en", "ar-EG")
 
 
+def _explanation_refusal_types() -> tuple[type[BaseException], ...]:
+    """The pinned engine's refusal type plus the adapter's own.
+
+    Imported lazily so the C3 workflow module does not import the pinned
+    explanation package at import time.
+    """
+    from backend.app.term1.explanation_adapter import AdapterRefused
+    from term1_explanations.errors import ExplanationRefusal
+
+    return (AdapterRefused, ExplanationRefusal)
+
+
+_EXPLANATION_REFUSALS: tuple[type[BaseException], ...] = _explanation_refusal_types()
+
+
 def _scientific_payload(
     assessment: Any,
     snapshot: Any,
@@ -315,9 +330,17 @@ class C3WorkflowService:
             # the ONE scientific producer, after every authorization step above
             scientific = uow.authorized_scientific_view(assessment.assessment_id)
 
-        return _scientific_payload(
-            assessment, snapshot, scientific, language=requested
-        )
+        try:
+            return _scientific_payload(
+                assessment, snapshot, scientific, language=requested
+            )
+        except _EXPLANATION_REFUSALS as _refused:
+            # IBEE or the adapter declined to produce a verified explanation. The
+            # refusal is surfaced as a fixed, non-enumerating validation failure:
+            # it never becomes a 500 and never carries the internal reason, and
+            # the already-authorized scientific projection is NOT returned
+            # partially in its place.
+            fail("explanation_unavailable")
 
     # ------------------------------------------------------------------ D3
     def record_review(
