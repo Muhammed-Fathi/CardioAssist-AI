@@ -173,6 +173,34 @@ def build_doctor_presentation_input(
     }
 
 
+def evidence_provenance() -> Any:
+    """The evidence descriptor this adapter may assert. Today: nothing.
+
+    IBEE-R1's ``trusted_educational_provenance`` mints
+    ``GENUINE_EDUCATIONAL_INFERENCE`` only from a D3 execution receipt, verified
+    upstream, carrying ``activation_commit_sha``, ``record_index``,
+    ``normalized_inputs_sha256`` and ``ordered_feature_names``.
+
+    The actual D4 application execution **does not persist that receipt**: the
+    worker builds one, uses it to bind the completion, and discards it. The
+    persisted ``inference_result`` row has 41 columns and no receipt, receipt
+    digest or evidence column at all. Verified by measurement, not assumption:
+    see ``docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md`` §2.
+
+    So this returns ``None`` and IBEE classifies the material as
+    ``UNVERIFIED_UPSTREAM_PROVENANCE``, which WITHHOLDS the scientific payload.
+    That is the correct, honest outcome. Returning any hand-built descriptor here
+    would assert an execution that cannot be proven — precisely what Central
+    prohibited.
+
+    When a real trusted execution boundary starts handing a verified receipt to
+    this process, this function becomes the single place that mints the
+    descriptor from it. It deliberately takes NO argument, so no caller can pass
+    in a fabricated receipt or an ``evidence_class`` string.
+    """
+    return None
+
+
 def render_doctor_explanation(
     *,
     assessment: Any,
@@ -192,7 +220,15 @@ def render_doctor_explanation(
     payload = build_doctor_presentation_input(
         assessment=assessment, snapshot=snapshot, result=result
     )
-    return render_explanation(payload, role="doctor", language=language)
+    # IBEE-R1 requires an explicit evidence descriptor. The adapter NEVER asserts
+    # genuineness: the actual D4 application execution does not persist a D3
+    # execution receipt, so no descriptor can be issued here (see
+    # docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md). Passing None makes
+    # IBEE classify the material as UNVERIFIED and WITHHOLD the scientific
+    # payload rather than assert an execution that cannot be proven.
+    return render_explanation(
+        payload, role="doctor", language=language, provenance=evidence_provenance()
+    )
 
 
 def render_doctor_explanation_pair(
@@ -207,9 +243,16 @@ def render_doctor_explanation_pair(
     )
     from term1_explanations import render_explanation
 
+    # IBEE-R1: both languages from ONE projection AND one evidence descriptor, so
+    # the two renderings can never disagree about provenance.
+    evidence = evidence_provenance()
     return {
-        "en": render_explanation(payload, role="doctor", language="en"),
-        "ar-EG": render_explanation(payload, role="doctor", language="ar-EG"),
+        "en": render_explanation(
+            payload, role="doctor", language="en", provenance=evidence
+        ),
+        "ar-EG": render_explanation(
+            payload, role="doctor", language="ar-EG", provenance=evidence
+        ),
     }
 
 
@@ -252,6 +295,7 @@ __all__ = [
     "RESULT_READY_STATUSES",
     "AdapterRefused",
     "build_doctor_presentation_input",
+    "evidence_provenance",
     "project_assessment",
     "project_snapshot",
     "render_doctor_explanation",

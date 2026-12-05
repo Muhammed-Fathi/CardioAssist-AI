@@ -12,18 +12,20 @@
         "ar-EG": "السن"
       },
       "definition": {
-        "en": "Age at the recorded resting clinical assessment, represented in completed years.",
-        "ar-EG": "السن وقت تسجيل التقييم الإكلينيكي أثناء الراحة، وبيتكتب بعدد السنين الكاملة."
+        "en": "The source panel's age field, represented as a positive finite value in years. The exact recording moment is unresolved by the source lineage.",
+        "ar-EG": "خانة السن في لوحة المصدر، وبتتسجل كقيمة موجبة محدودة بالسنين. وقت تسجيلها بالضبط مش محسوم في مصدر البيانات."
       },
       "measurement": {
         "kind": "numeric",
         "unit": "years",
         "codebook": null,
-        "contract_rule": "Finite, strictly positive numeric value; this prototype does not apply a clinical age band."
+        "contract_rule": "Finite, strictly positive numeric value in years; no rounding, conversion, clinical age band, or recording-time assumption is applied.",
+        "meaning_status": "ESTABLISHED_SOURCE_FIELD_UNIT; RECORDING_MOMENT_UNRESOLVED",
+        "meaning_source": "research/intake/schemas/cleveland_resting_five_field_mapping.v0.1.json, field age literal_source_coding and uncertainty"
       },
       "plain_language": {
-        "en": "This is the person's age when the panel values were recorded.",
-        "ar-EG": "ده سن الشخص وقت ما قيم الفحص اتسجلت."
+        "en": "This is the source age value in years for this synthetic input; it does not establish when the value was recorded in a real workflow.",
+        "ar-EG": "دي قيمة السن بالسنين في الإدخال الصناعي؛ ومابتحددش إمتى القيمة اتسجلت في سير عمل حقيقي."
       },
       "medical_relevance": {
         "en": "Age is one of several factors clinicians may consider when thinking about cardiovascular health; age alone cannot establish a condition.",
@@ -76,7 +78,9 @@
             }
           }
         ],
-        "contract_rule": "Only the registered integer codes 0 and 1 are accepted; the code is not a complete description of sex or gender."
+        "contract_rule": "Only the registered integer codes 0 and 1 are accepted; the code is not a complete description of sex or gender.",
+        "category_meaning_status": "ESTABLISHED_FROM_SOURCE_CODEBOOK",
+        "meaning_source": "research/intake/schemas/cleveland_resting_five_field_mapping.v0.1.json, field sex code_semantics and literal_source_coding"
       },
       "plain_language": {
         "en": "This shows the registered code used by the source panel; it is not a complete description of a person's health.",
@@ -124,37 +128,39 @@
       "measurement": {
         "kind": "categorical",
         "unit": null,
+        "category_meaning_status": "ESTABLISHED_FROM_CLEVELAND_SOURCE_LINEAGE",
+        "meaning_source": "research/intake/schemas/cleveland_resting_five_field_mapping.v0.1.json, field cp code_semantics and literal_source_coding",
         "codebook": [
           {
             "code": 1,
             "label": {
-              "en": "Source category code 1",
-              "ar-EG": "كود فئة المصدر 1"
+              "en": "Typical angina (source code 1)",
+              "ar-EG": "ذبحة صدرية نمطية (كود المصدر 1)"
             }
           },
           {
             "code": 2,
             "label": {
-              "en": "Source category code 2",
-              "ar-EG": "كود فئة المصدر 2"
+              "en": "Atypical angina (source code 2)",
+              "ar-EG": "ذبحة صدرية غير نمطية (كود المصدر 2)"
             }
           },
           {
             "code": 3,
             "label": {
-              "en": "Source category code 3",
-              "ar-EG": "كود فئة المصدر 3"
+              "en": "Non-anginal pain (source code 3)",
+              "ar-EG": "ألم غير ذُبحي (كود المصدر 3)"
             }
           },
           {
             "code": 4,
             "label": {
-              "en": "Source category code 4",
-              "ar-EG": "كود فئة المصدر 4"
+              "en": "Asymptomatic (source code 4)",
+              "ar-EG": "من غير أعراض (كود المصدر 4)"
             }
           }
         ],
-        "contract_rule": "The executable contract registers nominal codes 1..4. No additional category wording or ordinal meaning is inferred by this engine."
+        "contract_rule": "The executable contract registers nominal codes 1..4. The reviewed Cleveland source lineage establishes these labels; they are not an ordinal scale and do not diagnose a person's symptoms."
       },
       "plain_language": {
         "en": "This is a coded category recorded for the chest-pain field in the source panel.",
@@ -192,22 +198,24 @@
     {
       "id": "trestbps",
       "label": {
-        "en": "Resting systolic blood pressure",
-        "ar-EG": "ضغط الدم الانقباضي أثناء الراحة"
+        "en": "Resting blood pressure on admission",
+        "ar-EG": "ضغط الدم أثناء الراحة وقت الدخول"
       },
       "definition": {
-        "en": "The source panel's resting systolic blood-pressure value recorded on admission, represented in mmHg.",
-        "ar-EG": "قيمة ضغط الدم الانقباضي أثناء الراحة والمسجلة وقت الدخول، وبتتقاس بالـ mmHg."
+        "en": "The source panel's resting blood-pressure value on admission, represented in mmHg. The source does not register a systolic/diastolic reconstruction here.",
+        "ar-EG": "قيمة ضغط الدم أثناء الراحة وقت الدخول في لوحة المصدر، وبتتقاس بالـ mmHg. المصدر هنا مش بيسجل تحويلها لانقباضي أو انبساطي."
       },
       "measurement": {
         "kind": "numeric",
         "unit": "mmHg",
         "codebook": null,
-        "contract_rule": "Finite, strictly positive numeric value in millimetres of mercury; no clinical threshold is applied here."
+        "contract_rule": "Finite, strictly positive numeric value in mmHg; no systolic/diastolic reconstruction, conversion, clinical threshold, or treatment target is applied.",
+        "meaning_status": "ESTABLISHED_SOURCE_FIELD_UNIT; CLINICAL_CONTEXT_UNRESOLVED",
+        "meaning_source": "research/intake/schemas/cleveland_resting_five_field_mapping.v0.1.json, field trestbps literal_source_coding and uncertainty"
       },
       "plain_language": {
-        "en": "This is the top number from the resting blood-pressure measurement recorded for the panel.",
-        "ar-EG": "ده الرقم العلوي من قياس ضغط الدم أثناء الراحة وقت تسجيل بيانات اللوحة."
+        "en": "This is the source resting blood-pressure value recorded for the panel, with its source unit.",
+        "ar-EG": "دي قيمة ضغط الدم أثناء الراحة المسجلة في لوحة المصدر، بالوحدة المسجلة للمصدر."
       },
       "medical_relevance": {
         "en": "Blood pressure is one measurement clinicians may consider when assessing cardiovascular health; a single reading needs context and does not diagnose a condition.",
@@ -218,8 +226,8 @@
         "ar-EG": "ضغط الدم بيوصف الضغط جوه الشرايين ومرتبط بطريقة شغل القلب والأوعية مع بعض، لكن القيمة لوحدها مش وصف لوظيفة القلب."
       },
       "limitations": {
-        "en": "The panel value is a historical, source-specific resting measurement. It is not a diagnosis, treatment target, or personal risk category.",
-        "ar-EG": "قيمة اللوحة قياس تاريخي خاص بالمصدر أثناء الراحة. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي."
+        "en": "The source records a historical resting blood-pressure value on admission; its timing and clinical context for a future workflow are unresolved. It is not a diagnosis, treatment target, or personal risk category.",
+        "ar-EG": "المصدر بيسجل قيمة تاريخية لضغط الدم أثناء الراحة وقت الدخول؛ توقيتها وسياقها الإكلينيكي في أي سير عمل مستقبلي مش محسومين. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي."
       },
       "references": [
         {
@@ -251,30 +259,32 @@
       "measurement": {
         "kind": "categorical",
         "unit": null,
+        "category_meaning_status": "ESTABLISHED_FROM_CLEVELAND_SOURCE_LINEAGE",
+        "meaning_source": "research/intake/schemas/cleveland_resting_five_field_mapping.v0.1.json, field restecg code_semantics and literal_source_coding",
         "codebook": [
           {
             "code": 0,
             "label": {
-              "en": "Source ECG category code 0",
-              "ar-EG": "كود فئة تخطيط المصدر 0"
+              "en": "Normal (source ECG code 0)",
+              "ar-EG": "طبيعي (كود تخطيط المصدر 0)"
             }
           },
           {
             "code": 1,
             "label": {
-              "en": "Source ECG category code 1",
-              "ar-EG": "كود فئة تخطيط المصدر 1"
+              "en": "ST-T wave abnormality: T-wave inversions and/or ST elevation or depression greater than 0.05 mV (source ECG code 1)",
+              "ar-EG": "تغير غير طبيعي في موجة ST-T: انقلاب موجة T و/أو ارتفاع أو انخفاض ST أكبر من 0.05 mV (كود تخطيط المصدر 1)"
             }
           },
           {
             "code": 2,
             "label": {
-              "en": "Source ECG category code 2",
-              "ar-EG": "كود فئة تخطيط المصدر 2"
+              "en": "Probable or definite left ventricular hypertrophy by Estes' criteria (source ECG code 2)",
+              "ar-EG": "تضخم محتمل أو مؤكد في البطين الأيسر حسب معايير Estes (كود تخطيط المصدر 2)"
             }
           }
         ],
-        "contract_rule": "The executable contract registers nominal codes 0..2. This engine does not infer an ECG interpretation from the code."
+        "contract_rule": "The executable contract registers nominal codes 0..2. The reviewed source lineage establishes these labels, but the source wording is descriptive only: this engine does not read an ECG image or diagnose an ECG finding."
       },
       "plain_language": {
         "en": "This is a coded category from a resting ECG record in the source panel.",
@@ -309,5 +319,10 @@
         }
       ]
     }
-  ]
+  ],
+  "education_boundary": {
+    "en": "General cardiovascular education is descriptive, source-scoped and separate from patient-conditioned mathematical attribution. No education sentence is generated from a SHAP sign.",
+    "ar-EG": "التثقيف العام عن القلب والأوعية وصفي ومحدد بالمصدر ومنفصل عن المساهمة الرياضية المرتبطة بالإدخال. ولا جملة تثقيفية بتتولد من إشارة SHAP."
+  },
+  "category_resolution_rule": "Use a category description only when the registered source codebook/lineage establishes it. Otherwise show the source code and mark its meaning unresolved; never borrow a mapping from another dataset."
 }

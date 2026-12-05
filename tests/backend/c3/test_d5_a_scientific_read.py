@@ -188,11 +188,15 @@ def _presentation_fixture():
 
 def test_bilingual_render_returns_the_same_scientific_facts():
     """en and ar-EG must agree on values, direction and relative magnitude."""
-    from term1_explanations import render_explanation
+    # IBEE-R1 pins the real D-047 identity in the PRODUCTION renderer, so a
+    # fabricated fixture can only be rendered through R1's explicitly isolated
+    # fabricated boundary. That separation is the point: a fixture must never
+    # masquerade as an original-model execution.
+    from term1_explanations.testing import build_fabricated_doctor_presentation
 
     payload = _presentation_fixture()
-    english = render_explanation(payload, role="doctor", language="en")
-    arabic = render_explanation(payload, role="doctor", language="ar-EG")
+    english = build_fabricated_doctor_presentation(payload, language="en")
+    arabic = build_fabricated_doctor_presentation(payload, language="ar-EG")
 
     assert english["language"] == "en"
     assert arabic["language"] == "ar-EG"
@@ -253,7 +257,6 @@ def test_bilingual_render_returns_the_same_scientific_facts():
 
 def test_language_switch_does_not_touch_the_executor(monkeypatch):
     """Changing language is a pure render: no inference path may execute."""
-    import term1_explanations
 
     def _forbidden(*_args, **_kwargs):  # pragma: no cover - must never run
         raise AssertionError("language switching must not execute inference")
@@ -263,9 +266,11 @@ def test_language_switch_does_not_touch_the_executor(monkeypatch):
         monkeypatch.setattr(
             f"{module_name}.execute_educational_from_binding", _forbidden, raising=False
         )
+    from term1_explanations.testing import build_fabricated_doctor_presentation
+
     payload = _presentation_fixture()
-    en = term1_explanations.render_explanation(payload, role="doctor", language="en")
-    ar = term1_explanations.render_explanation(payload, role="doctor", language="ar-EG")
+    en = build_fabricated_doctor_presentation(payload, language="en")
+    ar = build_fabricated_doctor_presentation(payload, language="ar-EG")
     # same rendered facts, different language, and no executor was reachable
     assert en["scientific"]["research_score"]["value"] == (
         ar["scientific"]["research_score"]["value"]
@@ -309,11 +314,16 @@ def test_ibee_fixture_notice_is_unconditional():
     so this repository can never silently drop the notice.
     """
     from term1_explanations import render_explanation
+    from term1_explanations.testing import build_fabricated_doctor_presentation
 
     payload = _presentation_fixture()
-    for role in ("doctor", "patient"):
-        for language in ("en", "ar-EG"):
-            document = render_explanation(payload, role=role, language=language)
+    # Doctor: the isolated fabricated boundary. Patient: the status-only
+    # projection, which never reads scientific content at all.
+    for language in ("en", "ar-EG"):
+        for document in (
+            build_fabricated_doctor_presentation(payload, language=language),
+            render_explanation(payload, role="patient", language=language),
+        ):
             assert "fixture_notice" in document
             assert document["fixture_notice"]
 

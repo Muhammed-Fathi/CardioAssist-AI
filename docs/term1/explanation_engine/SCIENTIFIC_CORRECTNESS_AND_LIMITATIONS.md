@@ -22,8 +22,24 @@ The executable codebook is not inferred from prose in the explanation engine:
 only nominal codes `1, 2, 3, 4`; `trestbps` is positive in `mmHg`; and `restecg`
 accepts only nominal codes `0, 1, 2`. Optional `trestbps` and `restecg` missing
 values carry an explicit reason. There is no imputation or category remapping.
-The knowledge base deliberately uses source-code labels for `cp` and `restecg`
-rather than inventing an interpretation or reading an ECG image.
+The knowledge base uses only the registered source lineage/codebook meanings;
+where timing or clinical context is unresolved it says so instead of guessing.
+General cardiovascular education is stored separately from model-conditioned
+attribution and is marked `PENDING_CLINICAL_CONTENT_REVIEW`.
+
+### Authoritative five-field glossary boundary
+
+| Field | Source-established meaning used by IBEE | Deliberately unresolved or prohibited |
+| --- | --- | --- |
+| `age` | Source `age` field, positive finite years; conventionally integer-like, with no rounding or conversion. | Exact recording moment (admission versus catheterization) is unresolved; no age band or clinical interpretation. |
+| `sex` | Source-specific nominal code: `0 = female`, `1 = male`. | This is the source's recorded sex variable, not gender identity and not a cross-dataset mapping. |
+| `cp` | Source nominal codebook: `1 = typical angina`, `2 = atypical angina`, `3 = non-anginal pain`, `4 = asymptomatic`. | Not ordinal, not a symptom assessment or diagnosis; UCI-412 binary chest-pain flags are not converted. |
+| `trestbps` | Source resting blood-pressure value on admission in `mmHg`. | The source does not authorize a systolic/diastolic reconstruction, threshold, treatment target, or future-workflow timing claim. |
+| `restecg` | Source nominal codebook: `0 = normal`, `1 = ST-T wave abnormality (T-wave inversion and/or ST elevation or depression > 0.05 mV)`, `2 = probable or definite left ventricular hypertrophy by Estes' criteria`. | No ECG image is read; the code is not a diagnosis. Separate UCI-412 ECG binary fields are not converted. |
+
+The source mapping itself remains a proposed synthetic-only research mapping;
+these labels describe its registered lineage and do not select a final dataset
+or authorize model use.
 
 ## Score semantics
 
@@ -80,7 +96,32 @@ IBEE does not generate LIME. It consumes the already-admitted scientific state:
   bilingual explanation of the withholding and never substitutes SHAP values
   under a LIME label.
 
-## Missingness and provenance
+## Evidence classification and provenance
+
+IBEE keeps three materially different cases apart:
+
+1. **`FABRICATED_FIXTURE`** — the committed presentation fixture. Its scientific
+   values are test material, and its result uses the separate fixed identity
+   `cardioassist_ibee_fabricated_presentation_fixture` / `test-v1`; it cannot
+   pass the production D-047 identity validator.
+2. **`GENUINE_EDUCATIONAL_INFERENCE`** — a future result from the owner's exact
+   D-047 original-model identity with synthetic inputs, classified only after
+   the existing trusted D3 execution-receipt verifier and persisted-result
+   boundary issue a typed descriptor. The renderer does not create or verify
+   that process receipt itself.
+3. **`UNVERIFIED_UPSTREAM_PROVENANCE`** — the default when no typed descriptor
+   exists. A production-looking scientific result is withheld rather than
+   called genuine or fabricated. `REAL_CLINICAL_UNSUPPORTED` is not an
+   accepted rendering class: real clinical use remains unsupported and
+   unauthorized.
+
+Plain booleans, strings, arbitrary labels, or caller authorization flags cannot
+create any of these classes. The production renderer rejects the fabricated
+identity and withholds an unverified scientific block; the isolated testing
+renderer accepts only the fixed fabricated singleton and test identity. No
+runtime identity-bypass flag exists.
+
+## Missingness and input provenance
 
 A missing optional field remains missing with its recorded reason. If no
 scientific result exists, doctor output is status-only for that assessment and
@@ -93,6 +134,38 @@ distinct. OCR confirmation is never described as clinician verification.
 as explicit review messages. `PENDING_REVIEW` is never treated as accepted.
 The message for an accepted result still says that acceptance in this workflow
 does not make it a clinical diagnosis or authorization.
+
+## Proposed Patient B — prepared, not activated
+
+`schema/patient_b_proposed.schema.json` is a separate design contract. It is
+not an extension of the current patient renderer and no route, authorization
+grant, or UI path consumes it. The two examples under
+`fixtures/proposed_patient_b/` are marked
+`SYNTHETIC_DESIGN_TEST_ARTIFACT` and use `FABRICATED_FIXTURE` provenance.
+
+The proposed contract contains, in both `en` and `ar-EG`:
+
+- the existing calibrated research score as a bounded zero-to-one value with
+  accessible text that says it is not a personal probability, diagnosis,
+  threshold, or future-event prediction;
+- an overall explanation and exactly five ordered feature cards;
+- submitted values and units, or the verified source category description;
+- general cardiovascular relevance in a separate object explicitly marked as
+  not model attribution;
+- the actual signed model-relative contribution direction, calibrated-log-odds
+  scale, attribution-mass relative magnitude, and non-zero rank;
+- limitations, status-only LIME availability, safe provenance, and the
+  doctor-review state; and
+- a semantic-parity block that keeps feature order, numbers, signs, and
+  direction vocabulary invariant between English and Egyptian Arabic.
+
+The proposed patient contract intentionally has no raw model score, raw or
+calibrated log-odds, private artifact metadata, model/bundle identity, result
+or snapshot identifiers, diagnostic threshold, personal risk band, or personal
+risk percentage. SHAP is never rendered as a percentage: its signed quantity
+is explicitly calibrated log-odds and its relative magnitude is a share of
+absolute attribution mass. LIME weights are not exposed to the proposed
+patient surface; only the certified/withheld status is prepared.
 
 ## Medical content boundary
 
@@ -112,3 +185,9 @@ input adapter must obtain the normalized fields only after those checks. IBEE
 checks the available IDs, contract literals, result shapes, scientific
 identities, and score/SHAP relationships; it does not replace the D3 execution
 receipt, backend activation gate, doctor assignment check, or review CAS.
+
+For the patient role, the package intentionally does not validate or inspect
+the doctor scientific payload at all. It returns lifecycle/review status with
+an empty compatibility binding and no identifiers. The shared envelope shape
+therefore remains consumable by Arena 3 while the patient scientific boundary
+stays closed.

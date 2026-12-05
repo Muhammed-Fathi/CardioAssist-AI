@@ -23,9 +23,24 @@ from .engine import (
 from .errors import ExplanationRefusal
 from .knowledge_base import get_feature, get_knowledge_base
 from .messages import get_message_catalog, message
+from .provenance import (
+    EvidenceDescriptor,
+    FABRICATED_FIXTURE,
+    GENUINE_EDUCATIONAL_INFERENCE,
+    REAL_CLINICAL_UNSUPPORTED,
+    UNVERIFIED_UPSTREAM_PROVENANCE,
+    classify_provenance,
+    fabricated_fixture_provenance,
+    trusted_educational_provenance,
+)
 
 __all__ = [
     "ExplanationRefusal",
+    "EvidenceDescriptor",
+    "FABRICATED_FIXTURE",
+    "GENUINE_EDUCATIONAL_INFERENCE",
+    "REAL_CLINICAL_UNSUPPORTED",
+    "UNVERIFIED_UPSTREAM_PROVENANCE",
     "FEATURE_ORDER",
     "KNOWLEDGE_BASE_VERSION",
     "LANGUAGE_AR_EG",
@@ -40,6 +55,9 @@ __all__ = [
     "get_knowledge_base",
     "get_message_catalog",
     "message",
+    "classify_provenance",
+    "fabricated_fixture_provenance",
+    "trusted_educational_provenance",
     "render_explanation",
     "validate_presentation_input",
 ]
