@@ -350,8 +350,13 @@ def journey(tmp_path_factory):
     assert prepare["_exit"] == 0, f"prepare failed: {prepare}"
 
     # ---- the isolated OCR worker (a real fourth process) ------------------ #
+    # The private root must satisfy the worker's own POSIX guard (owner rw,
+    # group read, NO world access) or it refuses to start. That refusal is a real
+    # security property, so the harness provisions the directory to the documented
+    # mode instead of loosening the check.
     private_doc_dir = workspace / "private-docs"
     private_doc_dir.mkdir(parents=True, exist_ok=True)
+    private_doc_dir.chmod(0o750)
     ocr_ipc_token = _secrets.token_hex(32)
     ocr_process, ocr_url = _start_ocr_worker(
         private_doc_dir, ocr_ipc_token, workspace
