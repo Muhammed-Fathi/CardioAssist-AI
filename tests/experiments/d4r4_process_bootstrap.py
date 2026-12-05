@@ -93,6 +93,14 @@ _admission.APPROVED_EDUCATIONAL_ARTIFACT = MappingProxyType(
     }
 )
 _admission._expected_manifest_sha256 = lambda: _identity["manifest_sha256"]
+# ``d4r1_educational_activation`` imports APPROVED_EDUCATIONAL_ARTIFACT BY NAME at
+# module load, so patching the admission module alone does not reach
+# ``compute_grant_identity`` (which hashes the pinned manifest digest). The
+# activation module's own binding has to be substituted too, or the grant row is
+# minted against the real pin and then fails to recompute in the worker.
+from term1_ai_worker import d4r1_educational_activation as _activation
+
+_activation.APPROVED_EDUCATIONAL_ARTIFACT = _admission.APPROVED_EDUCATIONAL_ARTIFACT
 _target = dict(diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE)
 _target.update(
     {
@@ -239,6 +247,14 @@ _admission.APPROVED_EDUCATIONAL_ARTIFACT = MappingProxyType(
     }
 )
 _admission._expected_manifest_sha256 = lambda: _identity["manifest_sha256"]
+# ``d4r1_educational_activation`` imports APPROVED_EDUCATIONAL_ARTIFACT BY NAME at
+# module load, so patching the admission module alone does not reach
+# ``compute_grant_identity`` (which hashes the pinned manifest digest). The
+# activation module's own binding has to be substituted too, or the grant row is
+# minted against the real pin and then fails to recompute in the worker.
+from term1_ai_worker import d4r1_educational_activation as _activation
+
+_activation.APPROVED_EDUCATIONAL_ARTIFACT = _admission.APPROVED_EDUCATIONAL_ARTIFACT
 _target = dict(diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE)
 _target.update(
     {
