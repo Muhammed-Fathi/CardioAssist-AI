@@ -550,10 +550,39 @@ def test_module_never_creates_a_producer_key():
 
 
 def test_application_never_activates_itself():
-    offenders = []
+    """No application module may ACTIVATE. Read-only resolution is not activation.
+
+    This guard used to flag any module whose text contained
+    ``d4r1_educational_activation``. That matched a legitimate read-only import:
+    ``backend/app/term1/running_revision.py`` imports only
+    ``resolve_running_revision`` and ``EducationalActivationRefused`` to compare the
+    checkout against the activation pins, and never writes an activation.
+
+    A substring scan cannot tell those apart, so it reported a false positive and
+    would equally miss a real violation assembled some other way. What actually
+    matters is the WRITE capability, so this inspects the parsed module for the
+    activation-writing names -- called, or imported -- and ignores prose. Docstrings
+    and comments naming the module are documentation, not authority.
+    """
+    import ast
+
+    prohibited = {"apply_activation", "write_activation", "grant_publication"}
+    offenders: list[str] = []
     for path in (ROOT / "backend" / "app").rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        if "apply_activation" in text or "d4r1_educational_activation" in text:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+        except SyntaxError:  # pragma: no cover - a broken module is another test's job
+            continue
+        struck: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.ImportFrom, ast.Import)):
+                for alias in node.names:
+                    struck.add(alias.name.split(".")[-1])
+            elif isinstance(node, ast.Attribute):
+                struck.add(node.attr)
+            elif isinstance(node, ast.Name):
+                struck.add(node.id)
+        if struck & prohibited:
             offenders.append(path.relative_to(ROOT).as_posix())
     assert offenders == []
 
