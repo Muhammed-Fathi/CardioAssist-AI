@@ -25,7 +25,7 @@ from __future__ import annotations
 import importlib.util
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -37,11 +37,6 @@ from alembic.operations import Operations
 from sqlalchemy import create_engine
 
 from backend.app.storage.database import Database
-
-# The C3 doctor-workflow tables live in their own metadata module; the
-# application registers them explicitly (see Database.verify_schema). A test
-# that ORM-flushes the C3-owned assessment_review FK must do the same.
-from backend.app.term1_c3_doctor_workflow import sqlalchemy_models as _c3_models  # noqa: F401
 from backend.app.term1 import actual_integration as ai
 from backend.app.term1 import constants as C
 from backend.app.term1.assessments import build_snapshot_envelope, snapshot_digest
@@ -62,6 +57,11 @@ from backend.app.term1.models import (
 from backend.app.term1.panel import normalize_panel_fields
 from backend.app.term1.timeutil import Clock
 from backend.app.term1.tx import read_transaction, write_transaction
+
+# The C3 doctor-workflow tables live in their own metadata module; the
+# application registers them explicitly (see Database.verify_schema). A test
+# that ORM-flushes the C3-owned assessment_review FK must do the same.
+from backend.app.term1_c3_doctor_workflow import sqlalchemy_models as _c3_models  # noqa: F401
 from term1_ai_worker import d4_educational_completion as completion
 from term1_ai_worker import d4_educational_executor as executor
 from term1_ai_worker import synthetic_ipc_harness as harness
@@ -78,7 +78,7 @@ ACTIVATION_GRANT_SHA = "e" * 64
 ACTIVATION_COMMIT = "a" * 40
 ACTIVATION_TREE = "b" * 40
 ACTIVATION_DEPLOYMENT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
 NOW = "2026-12-02T12:00:00Z"
 
 # deliberately NOT the historical observation's inputs
@@ -113,9 +113,18 @@ def loaded(package):
         "predictor": predictor,
         "trusted_calibration": harness.trusted_calibration_from_capture(captured),
         "sibling_sha256s": harness.trusted_sibling_digests_from_capture(captured),
-        "expected_identity": harness.artifact_identity_from_capture(
-            package.bundle_dir.name, captured
-        ),
+        "expected_identity": {
+            **harness.artifact_identity_from_capture(
+                package.bundle_dir.name, captured
+            ),
+            # D5-D §2: the D3 receipt echoes the activation this execution ran
+            # under. The authenticated capture does not carry it (it is an
+            # authorization fact, not an artifact fact), so the fixture supplies
+            # the SAME activation commit this database is activated with. Without
+            # a binding the receipt would be missing evidence and the completion
+            # now refuses it — correctly.
+            "activation_commit_sha": ACTIVATION_COMMIT,
+        },
     }
 
 
@@ -620,13 +629,12 @@ def test_bridge_refuses_wrong_trusted_calibration(
         execution = _execute(loaded, ids)
         tampered = dict(loaded["trusted_calibration"])
         tampered["slope"] = tampered["slope"] * 1.5
-        with pytest.raises(Exception):
-            with write_transaction(database) as session:
-                completion.complete_educational(
-                    session=session, clock=clock, execution=execution,
-                    trusted_calibration=tampered,
-                    expected_identity=loaded["expected_identity"],
-                )
+        with pytest.raises(Exception), write_transaction(database) as session:
+            completion.complete_educational(
+                session=session, clock=clock, execution=execution,
+                trusted_calibration=tampered,
+                expected_identity=loaded["expected_identity"],
+            )
         assert _counts(db_path)["results"] == 0
 
 
@@ -699,11 +707,10 @@ def test_wrong_fence_token_is_refused(
         request = dict(execution["request"])
         request["fence_token"] = "9" * 64
         forged["request"] = request
-        with pytest.raises(Exception):
-            with write_transaction(database) as session:
-                completion.complete_educational(
-                    session=session, clock=clock, execution=forged,
-                    trusted_calibration=loaded["trusted_calibration"],
-                    expected_identity=loaded["expected_identity"],
-                )
+        with pytest.raises(Exception), write_transaction(database) as session:
+            completion.complete_educational(
+                session=session, clock=clock, execution=forged,
+                trusted_calibration=loaded["trusted_calibration"],
+                expected_identity=loaded["expected_identity"],
+            )
         assert _counts(db_path)["results"] == 0

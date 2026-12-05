@@ -73,18 +73,25 @@ def _explanation_refusal_types() -> tuple[type[BaseException], ...]:
 _EXPLANATION_REFUSALS: tuple[type[BaseException], ...] = _explanation_refusal_types()
 
 
-def _evidence_fields(scientific: dict[str, Any] | None) -> dict[str, Any]:
+def _evidence_fields(
+    scientific: dict[str, Any] | None,
+    *,
+    session: Any = None,
+    assessment: Any = None,
+    snapshot: Any = None,
+) -> dict[str, Any]:
     """Evidence labelling derived from the ACTUAL issued descriptor.
 
     Central's §7 requirement: "a synthetic input source alone does not establish
     whether a result is fabricated test science or genuine original-model
     inference." So this never infers from `scientific is not None`.
 
-    The adapter mints no descriptor today (``evidence_provenance()`` returns
-    ``None``), because the D4 application execution persists no D3 receipt. IBEE's
-    classifier therefore reports ``UNVERIFIED_UPSTREAM_PROVENANCE``, and this
-    function reports exactly that. If a trusted execution boundary later issues a
-    descriptor, this follows it without any change here.
+    D5-D §2 made the execution receipt durable, so the adapter can now issue a
+    descriptor — but only when a PERSISTED evidence row re-verifies against the
+    persisted rows it binds. When no evidence row exists (a result persisted
+    before the mechanism, or a database whose completion never wrote one) the
+    descriptor is ``None``, IBEE classifies ``UNVERIFIED_UPSTREAM_PROVENANCE``,
+    and this function reports exactly that. The label never outruns the evidence.
     """
     from term1_explanations.provenance import classify_provenance
 
@@ -100,7 +107,12 @@ def _evidence_fields(scientific: dict[str, Any] | None) -> dict[str, Any]:
 
     from backend.app.term1 import explanation_adapter
 
-    descriptor = classify_provenance(explanation_adapter.evidence_provenance())
+    descriptor = classify_provenance(
+        explanation_adapter.evidence_provenance(
+            session=session, assessment=assessment, snapshot=snapshot,
+            result=scientific,
+        )
+    )
     fabricated = descriptor.classification == "FABRICATED_FIXTURE"
     genuine = descriptor.classification == "GENUINE_EDUCATIONAL_INFERENCE"
     return {
@@ -123,6 +135,7 @@ def _scientific_payload(
     scientific: dict[str, Any] | None,
     *,
     language: str | None,
+    session: Any = None,
 ) -> dict[str, Any]:
     """Assemble the doctor scientific-read response.
 
@@ -162,7 +175,9 @@ def _scientific_payload(
         # actually issued, so the label cannot outrun the evidence. With no
         # verifiable upstream provenance this reports UNVERIFIED, and the
         # scientific presentation is withheld below rather than asserted.
-        **_evidence_fields(scientific),
+        **_evidence_fields(
+            scientific, session=session, assessment=assessment, snapshot=snapshot
+        ),
         "research_output": scientific,
         "explanations": None,
     }
@@ -180,7 +195,8 @@ def _scientific_payload(
 
     if language is None:
         payload["explanations"] = explanation_adapter.render_doctor_explanation_pair(
-            assessment=assessment, snapshot=snapshot, result=scientific
+            assessment=assessment, snapshot=snapshot, result=scientific,
+            session=session,
         )
     else:
         payload["explanations"] = {
@@ -189,6 +205,7 @@ def _scientific_payload(
                 snapshot=snapshot,
                 result=scientific,
                 language=language,
+                session=session,
             )
         }
     return payload
@@ -390,10 +407,15 @@ class C3WorkflowService:
 
             # the ONE scientific producer, after every authorization step above
             scientific = uow.authorized_scientific_view(assessment.assessment_id)
+            # D5-D §2: the evidence descriptor is read from the durable evidence
+            # row INSIDE the same read transaction as the result it describes, so
+            # the two cannot be sampled from different states.
+            evidence_session = getattr(uow, "session", None)
 
         try:
             return _scientific_payload(
-                assessment, snapshot, scientific, language=requested
+                assessment, snapshot, scientific, language=requested,
+                session=evidence_session,
             )
         except _EXPLANATION_REFUSALS as _refused:
             # IBEE or the adapter declined to produce a verified explanation. The

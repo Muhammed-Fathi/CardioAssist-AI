@@ -173,32 +173,101 @@ def build_doctor_presentation_input(
     }
 
 
-def evidence_provenance() -> Any:
-    """The evidence descriptor this adapter may assert. Today: nothing.
+def evidence_provenance(
+    *,
+    session: Any,
+    assessment: Any,
+    snapshot: Any,
+    result: Mapping[str, Any] | None,
+) -> Any:
+    """The evidence descriptor this adapter may assert, from DURABLE evidence.
 
-    IBEE-R1's ``trusted_educational_provenance`` mints
-    ``GENUINE_EDUCATIONAL_INFERENCE`` only from a D3 execution receipt, verified
-    upstream, carrying ``activation_commit_sha``, ``record_index``,
-    ``normalized_inputs_sha256`` and ``ordered_feature_names``.
+    D5-C measured that the D4 execution built a D3 receipt and discarded it, so
+    this function could only ever return ``None`` and IBEE withheld the
+    scientific payload. D5-D §2 makes the receipt durable: the executing process
+    now persists it in the same transaction as the result
+    (``backend.app.term1.execution_evidence``).
 
-    The actual D4 application execution **does not persist that receipt**: the
-    worker builds one, uses it to bind the completion, and discards it. The
-    persisted ``inference_result`` row has 40 columns and no receipt, receipt
-    digest or evidence column at all. Verified by measurement, not assumption:
-    see ``docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md`` §2.
+    This function mints ``GENUINE_EDUCATIONAL_INFERENCE`` only when a PERSISTED
+    evidence row re-verifies against the PERSISTED rows it binds. It never
+    constructs a receipt, never reconstructs one for a historical result, and
+    never runs at execution time — it reads what the completion wrote.
 
-    So this returns ``None`` and IBEE classifies the material as
-    ``UNVERIFIED_UPSTREAM_PROVENANCE``, which WITHHOLDS the scientific payload.
-    That is the correct, honest outcome. Returning any hand-built descriptor here
-    would assert an execution that cannot be proven — precisely what Central
-    prohibited.
+    When any link is absent or disagrees, it returns ``None``, IBEE classifies
+    ``UNVERIFIED_UPSTREAM_PROVENANCE`` and the scientific payload stays withheld.
+    Absence is not an error: a result persisted before this mechanism has no
+    evidence row and must keep being reported as unverified.
 
-    When a real trusted execution boundary starts handing a verified receipt to
-    this process, this function becomes the single place that mints the
-    descriptor from it. It deliberately takes NO argument, so no caller can pass
-    in a fabricated receipt or an ``evidence_class`` string.
+    It takes the persisted rows (not a receipt, not a class string), so no caller
+    can pass a fabricated receipt through this seam.
     """
-    return None
+    if result is None:
+        return None
+    # No session means no durable evidence is reachable. ``None`` is the honest
+    # answer — IBEE's own classifier turns it into UNVERIFIED_UPSTREAM_PROVENANCE
+    # and withholds the scientific payload. Note that IBEE refuses a
+    # hand-constructed UNVERIFIED descriptor (``classify_provenance`` accepts only
+    # descriptors it issued itself), so "no evidence" must be expressed as
+    # ``None``, not as a fabricated unverified descriptor.
+    if session is None or assessment is None or snapshot is None:
+        return None
+    from backend.app.term1 import actual_integration, execution_evidence
+
+    row = execution_evidence.persisted_evidence(
+        session, result_id=result["result_id"]
+    )
+    if row is None:
+        # No durable evidence: the honest answer, and the D5-C behaviour.
+        return None
+
+    activation = actual_integration._activation_pinned_row(session)
+    if activation is None:
+        return None
+    activation_row = {
+        "grant_id": activation.grant_id,
+        "grant_sha256": activation.grant_sha256,
+        "reviewed_commit": activation.reviewed_commit,
+        "reviewed_tree": activation.reviewed_tree,
+        "deployment_id": activation.deployment_id,
+    }
+    try:
+        receipt = execution_evidence.verify_evidence_row(
+            row,
+            result=dict(result),
+            assessment={
+                "assessment_id": assessment.assessment_id,
+                "snapshot_id": assessment.snapshot_id,
+                "status": assessment.status,
+                "current_result_id": assessment.current_result_id,
+            },
+            activation=activation_row,
+        )
+    except execution_evidence.EvidenceRefused:
+        # A row that exists but does not verify is not evidence. Withhold.
+        return None
+
+    # The persisted evidence verified; now let IBEE apply its own pinned-shape
+    # and D-047 identity checks to the same material. IBEE is the sole issuer of
+    # the genuine classification — this adapter does not mint it itself.
+    from term1_explanations.provenance import (
+        ExplanationRefusal,
+        trusted_educational_provenance,
+    )
+
+    try:
+        return trusted_educational_provenance(
+            receipt=receipt,
+            snapshot=project_snapshot(assessment=assessment, snapshot=snapshot),
+            assessment={
+                "assessment_id": assessment.assessment_id,
+                "snapshot_id": assessment.snapshot_id,
+                "status": assessment.status,
+                "current_result_id": assessment.current_result_id,
+            },
+            result=dict(result),
+        )
+    except ExplanationRefusal:
+        return None
 
 
 def render_doctor_explanation(
@@ -207,12 +276,18 @@ def render_doctor_explanation(
     snapshot: Any,
     result: Mapping[str, Any] | None,
     language: str,
+    session: Any = None,
 ) -> dict[str, Any]:
     """Call the PINNED IBEE renderer once for the requested language.
 
     Pure presentation: no inference, no model, no network. Changing ``language``
     re-renders the same persisted facts and cannot execute inference, because
     this function has no access to an executor.
+
+    The evidence descriptor comes from DURABLE evidence (D5-D §2) when a session
+    is available. Without one — or without a verified evidence row — IBEE
+    receives ``None`` and withholds the scientific payload. The adapter never
+    asserts genuineness on its own authority.
     """
     from term1_explanations import render_explanation
 
@@ -220,14 +295,16 @@ def render_doctor_explanation(
     payload = build_doctor_presentation_input(
         assessment=assessment, snapshot=snapshot, result=result
     )
-    # IBEE-R1 requires an explicit evidence descriptor. The adapter NEVER asserts
-    # genuineness: the actual D4 application execution does not persist a D3
-    # execution receipt, so no descriptor can be issued here (see
-    # docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md). Passing None makes
-    # IBEE classify the material as UNVERIFIED and WITHHOLD the scientific
-    # payload rather than assert an execution that cannot be proven.
+    provenance = None
+    if session is not None:
+        provenance = evidence_provenance(
+            session=session,
+            assessment=assessment,
+            snapshot=snapshot,
+            result=result,
+        )
     return render_explanation(
-        payload, role="doctor", language=language, provenance=evidence_provenance()
+        payload, role="doctor", language=language, provenance=provenance
     )
 
 
@@ -236,6 +313,7 @@ def render_doctor_explanation_pair(
     assessment: Any,
     snapshot: Any,
     result: Mapping[str, Any] | None,
+    session: Any = None,
 ) -> dict[str, Any]:
     """Both languages from ONE projection of the same persisted facts."""
     payload = build_doctor_presentation_input(
@@ -244,8 +322,14 @@ def render_doctor_explanation_pair(
     from term1_explanations import render_explanation
 
     # IBEE-R1: both languages from ONE projection AND one evidence descriptor, so
-    # the two renderings can never disagree about provenance.
-    evidence = evidence_provenance()
+    # the two renderings can never disagree about provenance — and, since D5-D
+    # §2, so the two languages either both see the verified durable evidence or
+    # both withhold.
+    evidence = None
+    if session is not None:
+        evidence = evidence_provenance(
+            session=session, assessment=assessment, snapshot=snapshot, result=result
+        )
     return {
         "en": render_explanation(
             payload, role="doctor", language="en", provenance=evidence

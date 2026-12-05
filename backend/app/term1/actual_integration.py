@@ -89,13 +89,15 @@ from __future__ import annotations
 
 import math
 import uuid
-from typing import Any, Final, Mapping
+from collections.abc import Mapping
+from typing import Any, Final
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from . import constants
+from . import execution_evidence as execution_evidence_module
 from .assessments import snapshot_digest
 from .audit import record
 from .crypto import sha256_hex
@@ -124,6 +126,10 @@ REFUSAL_NOT_AVAILABLE = "actual_inference_not_available"
 REFUSAL_FENCED = "stale_attempt_fenced"
 REFUSAL_GRANT_NOT_BOUND = "publication_grant_not_bound"
 REFUSAL_ARTIFACT_IDENTITY = "artifact_identity_not_bound"
+#: D5-D §2: the evidence table exists but this completion carried no verified
+#: execution provenance. Distinct from ``REFUSAL_NOT_AVAILABLE`` so an operator
+#: can tell "evidence missing" from "scientific content refused".
+REFUSAL_EVIDENCE_REQUIRED = "execution_evidence_required"
 
 #: The seven independently authenticated artifact identity keys the caller
 #: must supply from the authenticated artifact boundary (never from the wire
@@ -316,6 +322,26 @@ def _read_publication_status(
     if _publication_grant_bound(session, activation) is True:
         return READ_GRANT_BOUND
     return READ_GRANT_UNBOUND
+
+
+def _persisted_inputs_digest(snapshot: AssessmentSnapshot) -> str | None:
+    """The normalized-inputs digest of the PERSISTED snapshot inputs, or ``None``.
+
+    Used to check a receipt's input binding against the values the assessment
+    actually recorded. ``None`` (an unreadable envelope) never matches a receipt,
+    so an unreadable snapshot refuses rather than silently accepting.
+    """
+    from term1_ai_worker.d3_execution_binding import normalized_inputs_digest
+
+    try:
+        envelope = snapshot.snapshot_json
+        return normalized_inputs_digest(
+            dict(envelope["inputs"]),
+            # the accepted panel's ordered features, as the executor pins them
+            ["age", "sex", "cp", "trestbps", "restecg"],
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def _snapshot_integrity(
@@ -665,6 +691,10 @@ def complete_success(
     wire_result_sha256: str,
     authenticated_identity: Mapping[str, Any],
     actor_user_id: str | None = None,
+    execution_receipt: Mapping[str, Any] | None = None,
+    execution_id: str | None = None,
+    dispatched_request_sha256: str | None = None,
+    result_id: str | None = None,
 ) -> dict[str, Any]:
     """Actual successful-completion transaction candidate (DISABLED by default).
 
@@ -853,6 +883,20 @@ def complete_success(
     if not _authenticated_identity_bound(stored_mapping, authenticated_identity):
         raise ActualIntegrationRefusal(REFUSAL_ARTIFACT_IDENTITY, 503)
 
+    # -- gate 5c: durable execution evidence (D5-D §2) -----------------------
+    # When the prepared evidence table exists, a completion MUST carry verified
+    # execution provenance: an authorized-looking result with no durable evidence
+    # would be indistinguishable from one whose execution cannot be proven, and
+    # Central requires that a failure to persist evidence never leaves an
+    # apparently authorized result. On a database without the table (every
+    # ordinary SAFE_SCOPE database) this gate is inert and the unconditional
+    # barrier refuses the insert anyway.
+    evidence_present = sa_inspect(session.get_bind()).has_table(
+        execution_evidence_module.EVIDENCE_TABLE
+    )
+    if evidence_present and execution_receipt is None:
+        raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+
     # -- gate 6: exactly-once completion eligibility -------------------------
     existing = session.execute(
         select(InferenceResult).where(
@@ -873,7 +917,15 @@ def complete_success(
     # -- gates 7-8: ATOMIC persistence inside the caller's transaction ------
     try:
         now = clock.now_iso()
-        result_id = str(uuid.uuid4())
+        # D5-D §2: the caller may RESERVE the result identity when it must bind
+        # the evidence row to it in the same transaction. A caller-supplied id
+        # grants nothing: every gate above has already passed, and the id is
+        # still checked for the exactly-once condition below (it is a PRIMARY
+        # KEY, so a collision refuses rather than overwrites).
+        if result_id is None:
+            result_id = str(uuid.uuid4())
+        elif not isinstance(result_id, str) or len(result_id) != 36:
+            raise ActualIntegrationRefusal(REFUSAL_NOT_AVAILABLE, 503)
         session.add(
             InferenceResult(
                 result_id=result_id,
@@ -962,6 +1014,105 @@ def complete_success(
                 "result_sha256": wire_result_sha256,
             },
         )
+        # D5-D §2: the durable execution-evidence row, written in THIS
+        # transaction. If anything below refuses, this row rolls back with the
+        # result — there is no window in which an authorized-looking result is
+        # committed without the evidence that its execution really happened.
+        #
+        # The row is CONSTRUCTED HERE, not supplied pre-built. That is deliberate:
+        # every binding value (the result identity, the result digest, the
+        # activation pins) is one this transaction has just verified, so the
+        # evidence cannot disagree with the rows it describes. The caller
+        # contributes only the receipt itself and the execution identity from the
+        # process that ran the inference.
+        if evidence_present:
+            # A receipt that carries no activation binding cannot be bound to
+            # this activation: it would assert an execution under some other (or
+            # no) authorization. Refuse it as missing evidence rather than
+            # writing a row with a null pin.
+            if not execution_receipt.get("activation_commit_sha") or not (
+                execution_receipt.get("scope_id")
+            ):
+                raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+            try:
+                evidence_row = execution_evidence_module.build_evidence_row(
+                    receipt=dict(execution_receipt),
+                    result_id=result_id,
+                    result_sha256=wire_result_sha256,
+                    assessment_id=assessment.assessment_id,
+                    attempt_id=attempt.attempt_id,
+                    snapshot_id=assessment.snapshot_id,
+                    generation=attempt.generation,
+                    snapshot_sha256=snapshot.snapshot_sha256,
+                    execution_id=execution_id or "",
+                    dispatched_request_sha256=dispatched_request_sha256 or "",
+                    scope_id=execution_receipt["scope_id"],
+                    reviewed_commit=activation.reviewed_commit,
+                    reviewed_tree=activation.reviewed_tree,
+                    deployment_id=activation.deployment_id,
+                    publication_grant_id=activation.grant_id,
+                    publication_grant_sha256=activation.grant_sha256,
+                    bundle_dir_name=stored_mapping["bundle_dir_name"],
+                    manifest_sha256=stored_mapping["manifest_sha256"],
+                    source_sha256=stored_mapping["source_sha256"],
+                    model_id=stored_mapping["model_id"],
+                    model_version=stored_mapping["model_version"],
+                    protocol_id=stored_mapping["protocol_id"],
+                    execution_profile=stored_mapping["execution_profile"],
+                    created_at=now,
+                )
+            except (KeyError, TypeError, ValueError, execution_evidence_module.EvidenceRefused):
+                # An incomplete or malformed receipt is not evidence. Refusing
+                # here rolls the whole unit of work back.
+                raise ActualIntegrationRefusal(
+                    REFUSAL_EVIDENCE_REQUIRED, 503
+                ) from None
+            # D5-D §2: independently re-derive the normalized-inputs digest from
+            # the values ACTUALLY PERSISTED in the snapshot, and require the
+            # receipt to agree. The receipt's ``envelope_sha256`` cannot be
+            # re-derived here — the scientific envelope is not persisted, and the
+            # executor verified it against the LIVE envelope before the receipt
+            # left that process — but the INPUT binding can be, and it is the
+            # binding that says "this receipt describes the inputs this assessment
+            # actually recorded". A receipt carrying a digest for other inputs is
+            # refused even if its shape is perfect.
+            if evidence_row["normalized_inputs_sha256"] != _persisted_inputs_digest(
+                snapshot
+            ):
+                raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+            # The receipt must agree with THIS completion on its own identity echo.
+            #
+            # This check is load-bearing and was nearly missed: ``build_evidence_row``
+            # fills the row's identity columns from the TRANSACTION, so without this
+            # a receipt issued for a different assessment would be silently
+            # re-bound to this one — the row would look correct while describing
+            # somebody else's execution. The receipt's OWN echo fields are the
+            # evidence of which execution it came from, so they are compared to
+            # the rows directly, never overwritten.
+            if (
+                execution_receipt.get("assessment_id") != assessment.assessment_id
+                or execution_receipt.get("attempt_id") != attempt.attempt_id
+                or execution_receipt.get("snapshot_id") != assessment.snapshot_id
+                or execution_receipt.get("generation") != attempt.generation
+                or execution_receipt.get("snapshot_sha256")
+                != snapshot.snapshot_sha256
+            ):
+                raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+            session.execute(
+                text(
+                    "INSERT INTO a3_execution_evidence ("
+                    + ", ".join(execution_evidence_module.EVIDENCE_COLUMNS)
+                    + ") VALUES ("
+                    + ", ".join(
+                        f":{name}"
+                        for name in execution_evidence_module.EVIDENCE_COLUMNS
+                    )
+                    + ")"
+                ),
+                {name: evidence_row[name]
+                 for name in execution_evidence_module.EVIDENCE_COLUMNS},
+            )
+            session.flush()
         # TX-R1-04: mandatory PRECOMMIT RECHECK — wall-clock is not
         # transactional; the lease, the authorization, the activation row and
         # the publication-grant binding are re-sampled immediately before the

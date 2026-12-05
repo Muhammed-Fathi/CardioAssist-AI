@@ -303,13 +303,73 @@ def authenticated_identity_for(stored: dict) -> dict:
     return identity
 
 
-def complete(database, ids: SimpleNamespace, stored: dict, digest: str) -> dict:
+def execution_receipt(ids: SimpleNamespace, *, activation_commit: str) -> dict:
+    """A REAL D3 receipt for this attempt (D5-D §2).
+
+    Built by the repository's real binder from the executor's envelope shape and
+    verified before it is returned, so a fixture that completes a result supplies
+    exactly the material an actual execution would have produced. The scientific
+    content behind it is fabricated; the mechanism is not.
+    """
+    from term1_ai_worker.d3_execution_binding import (
+        build_execution_receipt,
+        normalized_inputs_digest,
+        verify_execution_receipt,
+    )
+    ordered = ["age", "sex", "cp", "trestbps", "restecg"]
+    # The EXACT inputs this suite seeds the snapshot with. Using another fixture's
+    # inputs would produce a receipt whose normalized digest does not describe
+    # this snapshot — which the completion now re-derives and refuses, correctly.
+    inputs = dict(INPUTS)
+    envelope = {
+        "scope": {
+            "scope_id": "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY",
+            "activation_merge_commit_sha": activation_commit,
+        },
+        "bundle": {
+            "panel_id": c1.PANEL_ID,
+            "panel_contract_sha256": c1.PANEL_CONTRACT_SHA256,
+            "ordered_feature_names": ordered,
+        },
+        "input": {
+            "inputs": inputs,
+            "normalized_inputs_sha256": normalized_inputs_digest(inputs, ordered),
+        },
+        "records": [{"scores": {"raw_model_score": 0.4}}],
+    }
+    request = {
+        "assessment_id": ids.assessment_id,
+        "attempt_id": ids.attempt_id,
+        "snapshot_id": ids.snapshot_id,
+        "generation": ids.generation,
+        "snapshot_sha256": ids.snapshot_sha256,
+        "panel_id": c1.PANEL_ID,
+        "panel_contract_sha256": c1.PANEL_CONTRACT_SHA256,
+        "inputs": inputs,
+    }
+    receipt = build_execution_receipt(
+        observation=envelope, record_index=0, dispatch_request=request
+    )
+    verify_execution_receipt(
+        receipt, observation=envelope, dispatch_request=request, record_index=0
+    )
+    return receipt
+
+
+def complete(database, ids: SimpleNamespace, stored: dict, digest: str,
+             *, activation_commit: str = "a" * 40) -> dict:
     """A1's own successful-completion transaction (the real result writer).
 
     Latest A1 signature: the caller must supply the independently authenticated
-    artifact identity. The completion lands the assessment at ``PENDING_REVIEW``
-    with ``review_state='NOT_REVIEWED'`` / ``review_version=0`` (Central
-    Engineering directive) — before any doctor review.
+    artifact identity AND, since D5-D §2, the execution receipt the completion
+    persists as durable evidence. The completion lands the assessment at
+    ``PENDING_REVIEW`` with ``review_state='NOT_REVIEWED'`` /
+    ``review_version=0`` (Central Engineering directive) — before any doctor
+    review.
+
+    ``activation_commit`` defaults to the placeholder the A1 compatibility
+    fixture pins its activation with; a caller whose activation uses another commit
+    passes it so the receipt matches the authorization actually in force.
     """
     clock = Clock(source=lambda: datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC))
     with write_transaction(database) as session:
@@ -322,6 +382,9 @@ def complete(database, ids: SimpleNamespace, stored: dict, digest: str) -> dict:
             stored_mapping=stored,
             wire_result_sha256=digest,
             authenticated_identity=authenticated_identity_for(stored),
+            execution_receipt=execution_receipt(
+                ids, activation_commit=activation_commit
+            ),
         )
 
 

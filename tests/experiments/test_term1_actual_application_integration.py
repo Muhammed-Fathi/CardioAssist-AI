@@ -43,7 +43,7 @@ import ast
 import importlib.util
 import sqlite3
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -95,7 +95,7 @@ CANDIDATE_DELTA = (
     / "20261202_11_a3_actual_integration_candidate.py"
 )
 TOKEN = "cd" * 32
-BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
+BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
 NOW = "2026-12-02T12:00:00Z"
 
 
@@ -749,9 +749,60 @@ def _fabric_result_row(ids: SimpleNamespace, stored: dict, *, result_id: str,
 _UNSET = object()
 
 
+def _receipt_for(ids: SimpleNamespace) -> dict:
+    """A REAL D3 receipt for this attempt, from the executor's envelope shape.
+
+    D5-D §2: the completion now persists durable execution evidence, so a fixture
+    that completes a result must supply the receipt an actual execution would
+    have produced. The receipt is built by the REAL binder; only the scientific
+    content behind it is fabricated.
+    """
+    from term1_ai_worker.d3_execution_binding import (
+        build_execution_receipt,
+        normalized_inputs_digest,
+        verify_execution_receipt,
+    )
+
+    ordered = ["age", "sex", "cp", "trestbps", "restecg"]
+    inputs = dict(ic.FABRICATED_INPUTS)
+    envelope = {
+        "scope": {
+            "scope_id": "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY",
+            "activation_merge_commit_sha": ACTIVATION_COMMIT,
+        },
+        "bundle": {
+            "panel_id": constants.PANEL_ID,
+            "panel_contract_sha256": constants.PANEL_CONTRACT_SHA256,
+            "ordered_feature_names": ordered,
+        },
+        "input": {
+            "inputs": inputs,
+            "normalized_inputs_sha256": normalized_inputs_digest(inputs, ordered),
+        },
+        "records": [{"scores": {"raw_model_score": 0.4}}],
+    }
+    request = {
+        "assessment_id": ids.assessment_id,
+        "attempt_id": ids.attempt_id,
+        "snapshot_id": ids.snapshot_id,
+        "generation": ids.generation,
+        "snapshot_sha256": ids.snapshot_sha256,
+        "panel_id": constants.PANEL_ID,
+        "panel_contract_sha256": constants.PANEL_CONTRACT_SHA256,
+        "inputs": inputs,
+    }
+    receipt = build_execution_receipt(
+        observation=envelope, record_index=0, dispatch_request=request
+    )
+    verify_execution_receipt(
+        receipt, observation=envelope, dispatch_request=request, record_index=0
+    )
+    return receipt
+
+
 def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
               *, clock: Clock | None = None,
-              authenticated_identity=_UNSET):
+              authenticated_identity=_UNSET, execution_receipt=_UNSET):
     clock = clock or _fixed_clock()
     with write_transaction(database) as session:
         return ai.complete_success(
@@ -766,6 +817,11 @@ def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
                 FABRICATED_AUTHENTICATED_IDENTITY
                 if authenticated_identity is _UNSET
                 else authenticated_identity
+            ),
+            execution_receipt=(
+                _receipt_for(ids)
+                if execution_receipt is _UNSET
+                else execution_receipt
             ),
         )
 
@@ -882,13 +938,12 @@ def test_delta_double_gate_activation_plus_grant(app_db, database):
     stored, _digest = _fabricated_stored(ids)
     _activate(path)
     # (a) ACTIVE activation, no grant row -> refuse.
-    with pytest.raises(Exception):
-        with write_transaction(database) as session:
-            session.add(
-                _fabric_result_row(ids, stored, result_id=str(uuid.uuid4()),
-                                   published_at=NOW)
-            )
-            session.flush()
+    with pytest.raises(Exception), write_transaction(database) as session:
+        session.add(
+            _fabric_result_row(ids, stored, result_id=str(uuid.uuid4()),
+                               published_at=NOW)
+        )
+        session.flush()
     # (b) add the GRANTED publication grant -> admit.
     _grant_publication(path)
     with write_transaction(database) as session:
@@ -912,13 +967,12 @@ def test_delta_double_gate_activation_plus_grant(app_db, database):
         db.commit()
     finally:
         db.close()
-    with pytest.raises(Exception):
-        with write_transaction(database) as session:
-            session.add(
-                _fabric_result_row(ids, stored, result_id=str(uuid.uuid4()),
-                                   published_at=NOW)
-            )
-            session.flush()
+    with pytest.raises(Exception), write_transaction(database) as session:
+        session.add(
+            _fabric_result_row(ids, stored, result_id=str(uuid.uuid4()),
+                               published_at=NOW)
+        )
+        session.flush()
 
 
 def test_delta_downgrade_pristine_policy(app_db):
@@ -933,9 +987,8 @@ def test_delta_downgrade_pristine_policy(app_db):
     try:
         with engine.begin() as connection:
             context = MigrationContext.configure(connection)
-            with pytest.raises(RuntimeError):
-                with Operations.context(context):
-                    module.downgrade()
+            with pytest.raises(RuntimeError), Operations.context(context):
+                module.downgrade()
     finally:
         engine.dispose()
     db = sqlite3.connect(path)
@@ -1227,7 +1280,6 @@ def test_grant_cross_binding_refuses_mismatched_grant(app_db, database):
 def test_stored_mapping_inventory_gates(app_db, database, mutation):
     """ACTUAL-APP + SYNTHETIC-FABRIC: every inventory/digest/binding/scientific
     mutation of the stored mapping refuses 503 with zero residue."""
-    import math
 
     path, url = app_db
     _apply_delta(path, url)
@@ -2051,10 +2103,10 @@ def test_wire_validator_inventory_and_limitations_pinned():
     ``constants.RESULT_LIMITATIONS`` (drift in either fails closed)."""
     from backend.app.term1_c2.proposed_response import (
         IDENTITY,
+        LIMITATIONS,
         RENAMED,
         SCORES,
         SIBLINGS,
-        LIMITATIONS,
     )
     from backend.app.term1_c2.worker_client import BINDING_FIELDS
 

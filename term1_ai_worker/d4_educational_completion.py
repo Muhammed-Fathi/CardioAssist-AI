@@ -273,6 +273,11 @@ def complete_educational(
         expected_identity=expected_identity,
     )
     request = execution["request"]
+    # D5-D §2: the D4-B executor produces its receipt in-process and re-proves it
+    # in ``build_receipt_for_result``. Carrying it here means the completion
+    # persists durable evidence in the SAME transaction, and a database whose
+    # prepared evidence table exists can no longer complete a result that has no
+    # verified provenance.
     return actual_integration.complete_success(
         session,
         clock=clock,
@@ -282,6 +287,7 @@ def complete_educational(
         stored_mapping=prepared["stored_mapping"],
         wire_result_sha256=prepared["wire_result_sha256"],
         authenticated_identity=prepared["authenticated_identity"],
+        execution_receipt=execution.get("receipt"),
     )
 
 

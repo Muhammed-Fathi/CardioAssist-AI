@@ -84,8 +84,12 @@ branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
 GRANT_TABLE = "a3_publication_grant"
+EVIDENCE_TABLE = "a3_execution_evidence"
 BARRIER_NAME = "tr_result_insert_forbidden"
 GUARD_NAME = "tr_result_insert_guard"
+EVIDENCE_UPDATE_GUARD = "tr_execution_evidence_no_update"
+EVIDENCE_DELETE_GUARD = "tr_execution_evidence_no_delete"
+EVIDENCE_RESULT_GUARD = "tr_execution_evidence_requires_result"
 
 BARRIER_SQL = """CREATE TRIGGER tr_result_insert_forbidden
 BEFORE INSERT ON inference_result
@@ -93,6 +97,36 @@ FOR EACH ROW
 BEGIN
     SELECT RAISE(ABORT, 'inference_result_publication_not_authorized');
 END;"""
+
+# D5-D §2: the evidence row is immutable once written, and it may only name a
+# result that exists. Both are enforced by trigger rather than by convention
+# because the whole value of the evidence is that it cannot be edited later.
+EVIDENCE_IMMUTABILITY_SQL = (
+    f"""CREATE TRIGGER {EVIDENCE_UPDATE_GUARD}
+BEFORE UPDATE ON {EVIDENCE_TABLE}
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'execution_evidence_is_immutable');
+END;""",
+    f"""CREATE TRIGGER {EVIDENCE_DELETE_GUARD}
+BEFORE DELETE ON {EVIDENCE_TABLE}
+FOR EACH ROW
+BEGIN
+    SELECT RAISE(ABORT, 'execution_evidence_is_immutable');
+END;""",
+    # Evidence for a result that does not exist would be an orphan assertion:
+    # it would describe an execution whose scientific result cannot be
+    # identified. Deferred-free: the completion inserts the result first.
+    f"""CREATE TRIGGER {EVIDENCE_RESULT_GUARD}
+BEFORE INSERT ON {EVIDENCE_TABLE}
+FOR EACH ROW
+WHEN NOT EXISTS (
+        SELECT 1 FROM inference_result r WHERE r.result_id = NEW.result_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'execution_evidence_requires_result');
+END;""",
+)
 
 GUARD_SQL = """CREATE TRIGGER tr_result_insert_guard
 BEFORE INSERT ON inference_result
@@ -146,6 +180,54 @@ def upgrade() -> None:
         ),
     )
     # No seed row: an empty grant table means refuse.
+    # D5-D §2: the durable execution-evidence record. Separate from
+    # ``inference_result`` so the accepted 40-column scientific result contract is
+    # untouched, and bound to it by ``result_id`` + ``result_sha256`` so a row can
+    # never describe a different result. Empty by default; evidence exists only if
+    # an authorized completion wrote it.
+    op.create_table(
+        EVIDENCE_TABLE,
+        sa.Column("result_id", sa.String(36), primary_key=True),
+        sa.Column("result_sha256", sa.String(64), nullable=False),
+        sa.Column("assessment_id", sa.String(36), nullable=False),
+        sa.Column("attempt_id", sa.String(36), nullable=False),
+        sa.Column("snapshot_id", sa.String(36), nullable=False),
+        sa.Column("generation", sa.Integer, nullable=False),
+        sa.Column("snapshot_sha256", sa.String(64), nullable=False),
+        sa.Column("execution_id", sa.String(64), nullable=False),
+        sa.Column("dispatched_request_sha256", sa.String(64), nullable=False),
+        sa.Column("normalized_inputs_sha256", sa.String(64), nullable=False),
+        sa.Column("envelope_sha256", sa.String(64), nullable=False),
+        sa.Column("record_index", sa.Integer, nullable=False),
+        sa.Column("scope_id", sa.String(64), nullable=False),
+        sa.Column("activation_commit_sha", sa.String(40), nullable=False),
+        sa.Column("reviewed_commit", sa.String(40), nullable=False),
+        sa.Column("reviewed_tree", sa.String(40), nullable=False),
+        sa.Column("deployment_id", sa.String(64), nullable=False),
+        sa.Column("publication_grant_id", sa.String(36), nullable=False),
+        sa.Column("publication_grant_sha256", sa.String(64), nullable=False),
+        sa.Column("bundle_dir_name", sa.String(128), nullable=False),
+        sa.Column("manifest_sha256", sa.String(64), nullable=False),
+        sa.Column("source_sha256", sa.String(64), nullable=False),
+        sa.Column("model_id", sa.String(128), nullable=False),
+        sa.Column("model_version", sa.String(32), nullable=False),
+        sa.Column("protocol_id", sa.String(128), nullable=False),
+        sa.Column("execution_profile", sa.String(128), nullable=False),
+        sa.Column("receipt_json", sa.Text, nullable=False),
+        sa.Column("receipt_sha256", sa.String(64), nullable=False),
+        sa.Column("evidence_sha256", sa.String(64), nullable=False),
+        sa.Column("schema_version", sa.String(48), nullable=False),
+        sa.Column("created_at", sa.String(32), nullable=False),
+        sa.ForeignKeyConstraint(
+            ["result_id"], ["inference_result.result_id"],
+            name="fk_execution_evidence_result", ondelete="RESTRICT",
+        ),
+        sa.CheckConstraint("generation >= 0", name="ck_execution_evidence_generation"),
+        sa.CheckConstraint("record_index >= 0", name="ck_execution_evidence_record"),
+        sa.UniqueConstraint("attempt_id", name="ux_execution_evidence_attempt"),
+    )
+    for statement in EVIDENCE_IMMUTABILITY_SQL:
+        op.execute(sa.text(statement))
     op.execute(sa.text(f"DROP TRIGGER IF EXISTS {BARRIER_NAME}"))
     op.execute(sa.text(GUARD_SQL))
 
@@ -196,6 +278,23 @@ def downgrade() -> None:
             "Prepared A3 actual-integration delta downgrade refused: the "
             "activation scaffold row is not the untampered seeded DISABLED row."
         )
+    # D5-D §2: evidence is audit material. Downgrade refuses — BEFORE any DDL —
+    # if any evidence row exists, because dropping the table would destroy the
+    # only durable proof that a result was genuinely executed. A disposable
+    # database that never completed an authorized assessment has zero rows.
+    evidence_rows = connection.execute(
+        sa.text(f"SELECT COUNT(*) FROM {EVIDENCE_TABLE}")
+    ).scalar_one()
+    if evidence_rows != 0:
+        raise RuntimeError(
+            "Prepared A3 actual-integration delta downgrade refused: execution "
+            "evidence rows exist. This path never deletes audit evidence; "
+            "in-place downgrade is supported only on disposable databases that "
+            "never completed an authorized assessment."
+        )
+    for name in (EVIDENCE_UPDATE_GUARD, EVIDENCE_DELETE_GUARD, EVIDENCE_RESULT_GUARD):
+        op.execute(sa.text(f"DROP TRIGGER IF EXISTS {name}"))
+    op.drop_table(EVIDENCE_TABLE)
     op.execute(sa.text(f"DROP TRIGGER IF EXISTS {GUARD_NAME}"))
     op.execute(sa.text(BARRIER_SQL))
     op.drop_table(GRANT_TABLE)

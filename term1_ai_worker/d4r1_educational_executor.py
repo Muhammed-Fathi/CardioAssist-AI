@@ -42,6 +42,11 @@ SCOPE_ID: Final[str] = "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY"
 SERVING_ELIGIBILITY: Final[str] = "RESEARCH_ONLY"
 CLINICAL_USE_AUTHORIZED: Final[bool] = False
 
+#: The single clinical record a bounded educational dispatch executes. Fixed at
+#: zero because one dispatch carries exactly one synthetic record; the value is
+#: named rather than inlined so the receipt's ``record_index`` is unambiguous.
+RECORD_INDEX: Final[int] = 0
+
 
 class EducationalExecutionRefused(Exception):
     """Fail-closed refusal with a stable code."""
@@ -75,6 +80,12 @@ class EducationalExecution:
     #: REQUIRED, with no default: an execution that does not carry the
     #: authenticated governance cannot exist, so there is nothing to default.
     artifact_governance: Mapping[str, Any]
+    #: D5-D §2: the D3 execution receipt for THIS execution, built here in the
+    #: process that computed the science, from this execution's own envelope and
+    #: the request it actually executed. REQUIRED and with no default: an
+    #: execution that cannot produce a receipt must not exist, because a result
+    #: completed from it could never carry durable verified provenance.
+    receipt: Mapping[str, Any]
 
     @property
     def request(self) -> dict[str, Any]:
@@ -169,6 +180,28 @@ def execute_educational_from_binding(
         provenance=provenance,
     )
 
+    # D5-D §2: build the D3 execution receipt HERE, in the process that computed
+    # the science, from THIS execution's envelope and the request it executed.
+    # The binding module's own consumer-side verifier then proves the chain
+    # before the receipt is allowed to leave this function, so a receipt can
+    # never be paired with an envelope or request it does not describe.
+    from term1_ai_worker.d3_execution_binding import (
+        build_execution_receipt,
+        verify_execution_receipt,
+    )
+
+    receipt = build_execution_receipt(
+        observation=envelope,
+        record_index=RECORD_INDEX,
+        dispatch_request=binding.request,
+    )
+    verify_execution_receipt(
+        receipt,
+        observation=envelope,
+        dispatch_request=binding.request,
+        record_index=RECORD_INDEX,
+    )
+
     # authorization: a revocation mid-execution must not yield a usable result
     _require_activation(activation)
 
@@ -182,6 +215,7 @@ def execute_educational_from_binding(
         trusted_calibration=admitted.trusted_calibration,
         sibling_sha256s=admitted.sibling_sha256s,
         artifact_governance=_required_governance(admitted),
+        receipt=receipt,
     )
 
 

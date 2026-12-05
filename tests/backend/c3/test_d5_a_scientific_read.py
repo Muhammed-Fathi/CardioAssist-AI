@@ -516,10 +516,13 @@ def test_evidence_class_follows_a_fabricated_descriptor(monkeypatch):
     from backend.app.term1_c3_doctor_workflow.service import _evidence_fields
     from term1_explanations.provenance import fabricated_fixture_provenance
 
+    # D5-D §2: the adapter reads the durable evidence row, and its parameters are
+    # persisted rows rather than asserted material — so the seam to stub is still
+    # ``evidence_provenance``, taking those rows.
     monkeypatch.setattr(
         explanation_adapter,
         "evidence_provenance",
-        lambda: fabricated_fixture_provenance(),
+        lambda **_kwargs: fabricated_fixture_provenance(),
     )
     fields = _evidence_fields({"result_id": "x"})
     assert fields["presentation_evidence_class"] == "FABRICATED_FIXTURE"
@@ -530,10 +533,12 @@ def test_evidence_class_follows_a_fabricated_descriptor(monkeypatch):
 def test_evidence_class_reports_genuine_only_from_a_trusted_descriptor():
     """Genuine classification requires an issued trusted descriptor.
 
-    This asserts the SHAPE of the derivation, not that such a descriptor exists:
-    the D4 application execution persists no D3 receipt (see
-    docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md), so nothing in this
-    repository can mint GENUINE_EDUCATIONAL_INFERENCE today.
+    This asserts the SHAPE of the derivation. Since D5-D §2 a descriptor CAN be
+    issued — from a verified durable evidence row, see
+    ``test_d5_d_durable_evidence.py`` — but only IBEE may issue the genuine
+    classification, and only when the artifact identity is the real pinned D-047
+    bundle. Nothing in Arena executes that bundle, so
+    ``ORIGINAL_MODEL_EXECUTION_IN_ARENA`` remains NOT_RUN.
     """
     from term1_explanations.provenance import (
         GENUINE_EDUCATIONAL_INFERENCE,
@@ -546,20 +551,37 @@ def test_evidence_class_reports_genuine_only_from_a_trusted_descriptor():
 
 
 def test_the_adapter_mints_no_evidence_descriptor_and_accepts_no_argument():
-    """No caller may hand in a receipt or an evidence-class string."""
+    """No caller may hand in a receipt or an evidence-class string.
+
+    D5-D §2 changed the SIGNATURE — the adapter now reads the durable evidence row
+    for the persisted result — but not the property this test exists to protect:
+    there is no parameter through which a caller can supply a receipt, a digest or
+    an ``evidence_class`` string. Every parameter is a PERSISTED ROW the adapter
+    reads, never material the caller asserts.
+    """
     import inspect
 
     signature = inspect.signature(explanation_adapter.evidence_provenance)
-    assert list(signature.parameters) == []
-    assert explanation_adapter.evidence_provenance() is None
+    assert set(signature.parameters) == {
+        "session", "assessment", "snapshot", "result"
+    }
+    # and with no durable evidence reachable it asserts NOTHING. ``None`` is the
+    # honest answer: IBEE's own classifier turns it into
+    # UNVERIFIED_UPSTREAM_PROVENANCE. It must never be a hand-built descriptor —
+    # IBEE refuses those (``classify_provenance`` accepts only its own issues),
+    # which is exactly the property this test protects.
+    assert explanation_adapter.evidence_provenance(
+        session=None, assessment=None, snapshot=None, result=None
+    ) is None
 
 
 def test_the_persisted_result_carries_no_receipt_column():
-    """The measured fact behind the honest classification.
+    """The persisted RESULT contract is unchanged by D5-D §2.
 
-    If this ever changes — a receipt column appearing on the persisted result —
-    this test fails, which is the signal that genuine classification may become
-    reachable and the compatibility document needs revisiting.
+    D5-D §2 made provenance durable in a SEPARATE table precisely so this stays
+    true: ``inference_result`` keeps its accepted 40 columns and gains no receipt
+    column. If a receipt column ever appears here, this fails — the signal that
+    the accepted scientific result contract was altered.
     """
     from backend.app.term1.models import InferenceResult
 

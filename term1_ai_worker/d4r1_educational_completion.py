@@ -235,6 +235,12 @@ def complete_educational(
     database (or with a revoked activation) the completion refuses and the
     caller's transaction rolls back: no ``inference_result`` row, no audit row,
     no assessment transition, no doctor projection.
+
+    D5-D §2: this execution's D3 receipt travels with the completion and the
+    completion builds the durable evidence row from it, in the SAME transaction.
+    The receipt is built inside the executor from that execution's own envelope,
+    so it cannot be supplied by a caller; what this function passes is
+    ``execution.receipt``, which only an actual execution produces.
     """
     from backend.app.term1 import actual_integration
 
@@ -254,6 +260,9 @@ def complete_educational(
         stored_mapping=prepared["stored_mapping"],
         wire_result_sha256=prepared["wire_result_sha256"],
         authenticated_identity=prepared["authenticated_identity"],
+        execution_receipt=dict(execution.receipt),
+        execution_id=execution.provenance.execution_id,
+        dispatched_request_sha256=execution.provenance.dispatched_request_sha256,
     )
 
 
