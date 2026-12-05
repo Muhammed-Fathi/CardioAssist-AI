@@ -609,3 +609,112 @@ def test_application_consumes_activation_but_never_writes_it():
     )
     assert "apply_activation" not in assessment_docs
     assert "finalize_educational_dispatch" in assessment_docs
+
+
+# --------------------------------------------------------------------------- #
+# D4-R2 F01 — the gate is bound to the exact reviewed revision
+# --------------------------------------------------------------------------- #
+
+
+def _bound_gate(database, revision: tuple[str, str], **overrides):
+    commit, tree = revision
+    return act.ActivationGate(
+        database=database.database,
+        deployment_id=overrides.pop("deployment_id", DEPLOYMENT),
+        reviewed_commit_sha=overrides.pop("commit", commit),
+        reviewed_tree_sha=overrides.pop("tree", tree),
+        **overrides,
+    )
+
+
+def test_a_bound_gate_accepts_the_revision_it_was_minted_for(migrated, pinned_head):
+    _grant_activation(migrated, _decision(pinned_head))
+    gate = _bound_gate(migrated, pinned_head)
+    snapshot = gate.assert_active()
+    assert gate.is_revision_bound is True
+    assert snapshot["grant"]["reviewed_commit"] == pinned_head[0]
+    assert snapshot["grant"]["reviewed_tree"] == pinned_head[1]
+
+
+def test_a_bound_gate_refuses_another_commit(migrated, pinned_head):
+    _grant_activation(migrated, _decision(pinned_head))
+    gate = _bound_gate(migrated, pinned_head, commit="a" * 40)
+    with pytest.raises(EducationalActivationRefused) as excinfo:
+        gate.assert_active()
+    assert excinfo.value.code == "activation_reviewed_commit_mismatch"
+
+
+def test_a_bound_gate_refuses_another_tree(migrated, pinned_head):
+    _grant_activation(migrated, _decision(pinned_head))
+    gate = _bound_gate(migrated, pinned_head, tree="b" * 40)
+    with pytest.raises(EducationalActivationRefused) as excinfo:
+        gate.assert_active()
+    assert excinfo.value.code == "activation_reviewed_tree_mismatch"
+
+
+def test_an_unbound_gate_reports_itself_unbound(migrated):
+    gate = act.ActivationGate(database=migrated.database, deployment_id=DEPLOYMENT)
+    assert gate.is_revision_bound is False
+    assert gate.reviewed_commit_sha is None
+
+
+def test_an_incomplete_revision_binding_is_refused(migrated, pinned_head):
+    with pytest.raises(EducationalActivationRefused) as excinfo:
+        act.ActivationGate(
+            database=migrated.database, deployment_id=DEPLOYMENT,
+            reviewed_commit_sha=pinned_head[0],
+        )
+    assert excinfo.value.code == "reviewed_revision_binding_incomplete"
+
+
+@pytest.mark.parametrize("bad", ["", "short", "A" * 40, "g" * 40, "a" * 39])
+def test_a_malformed_revision_binding_is_refused(migrated, bad):
+    with pytest.raises(EducationalActivationRefused):
+        act.ActivationGate(
+            database=migrated.database, deployment_id=DEPLOYMENT,
+            reviewed_commit_sha=bad, reviewed_tree_sha=bad,
+        )
+
+
+def test_a_hand_edited_grant_identity_does_not_recompute(migrated, pinned_head):
+    """The stored digest must be the digest the persisted values produce."""
+    _grant_activation(migrated, _decision(pinned_head))
+    # edit the persisted revision AND the stored identity consistently for a
+    # different revision: the row is self-consistent but no longer this checkout
+    forged = ("c" * 40, "d" * 40)
+    grant_id, grant_sha = act.compute_grant_identity(
+        reviewed_commit_sha=forged[0], reviewed_tree_sha=forged[1],
+        deployment_id=DEPLOYMENT,
+    )
+    with write_transaction(migrated.database) as session:
+        for table in ("a3_activation_state", "a3_publication_grant"):
+            session.execute(
+                text(
+                    f"UPDATE {table} SET reviewed_commit=:commit, reviewed_tree=:tree, "
+                    "grant_id=:gid, grant_sha256=:gsha WHERE singleton=1"
+                ),
+                {"commit": forged[0], "tree": forged[1], "gid": grant_id, "gsha": grant_sha},
+            )
+    # internally consistent, but not the revision this gate is bound to
+    with pytest.raises(EducationalActivationRefused) as excinfo:
+        _bound_gate(migrated, pinned_head).assert_active()
+    assert excinfo.value.code == "activation_reviewed_commit_mismatch"
+    # ...and it DOES verify for the forged revision, proving the recomputation
+    # leg is genuinely evaluated rather than blindly passing
+    _bound_gate(migrated, forged).assert_active()
+
+
+def test_a_swapped_grant_digest_does_not_recompute(migrated, pinned_head):
+    _grant_activation(migrated, _decision(pinned_head))
+    with write_transaction(migrated.database) as session:
+        for table in ("a3_activation_state", "a3_publication_grant"):
+            session.execute(
+                text(f"UPDATE {table} SET grant_sha256=:sha WHERE singleton=1"),
+                {"sha": "f" * 64},
+            )
+    with pytest.raises(EducationalActivationRefused) as excinfo:
+        _bound_gate(migrated, pinned_head).assert_active()
+    assert excinfo.value.code in {
+        "activation_grant_identity_does_not_recompute",
+        "publication_grant_not_bound",
+    }

@@ -74,6 +74,16 @@ class EducationalExecution:
         return self.binding.request
 
 
+def _require_activation(activation: Any) -> None:
+    """The mandatory revision-bound durable gate (D4-R2 F01)."""
+    _require(activation is not None, "activation_required")
+    _require(callable(getattr(activation, "assert_active", None)),
+             "activation_invalid")
+    _require(getattr(activation, "is_revision_bound", False) is True,
+             "activation_not_revision_bound")
+    activation.assert_active()
+
+
 def execute_educational_from_binding(
     *,
     binding: DispatchBinding,
@@ -98,9 +108,10 @@ def execute_educational_from_binding(
     predictor = admitted.predictor
     _require(predictor is not None, "artifact_predictor_unavailable")
 
-    # authorization: re-read the durable gate immediately before execution
-    if activation is not None:
-        activation.assert_active()
+    # authorization: re-read the durable gate immediately before execution.
+    # D4-R2 F01: mandatory and revision-bound — there is no unauthenticated path
+    # through this function.
+    _require_activation(activation)
 
     # the record is EXACTLY the persisted, immutable snapshot's record
     _require(binding.inputs == binding.request["inputs"], "binding_inputs_inconsistent")
@@ -152,8 +163,7 @@ def execute_educational_from_binding(
     )
 
     # authorization: a revocation mid-execution must not yield a usable result
-    if activation is not None:
-        activation.assert_active()
+    _require_activation(activation)
 
     return EducationalExecution(
         binding=binding,

@@ -19,8 +19,6 @@ Architectural, security & scientific boundaries:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
-import hmac
 import io
 import json
 import math
@@ -59,13 +57,10 @@ from ai.lime_quality import (
 from ai.packaging import (
     CALIBRATION_FILENAME,
     MODEL_FILENAME,
-    MANIFEST_FILENAME,
-    REQUIRED_SIBLING_FILES,
-    MAX_BUNDLE_FILE_BYTES,
-    ATTESTATION_SCHEME,
     PREPROCESSING_FILENAME,
     SHAP_BG_FILENAME,
     VerifiedBundleDescriptor,
+    verify_accepted_real_artifact_bytes,
     verify_trusted_local_bundle,
 )
 from ai.panels import ResearchPanelContract, validate_clinical_record
@@ -361,6 +356,52 @@ class ResearchCadPredictor:
         )
 
     @classmethod
+    def from_verified_real_bytes(
+        cls, bundle_dir: Path, *, trusted_local_root: Path, signing_key: bytes,
+        manifest_sha256: str, captured: Mapping[str, bytes],
+        verified_real_artifact_context: Mapping[str, Any],
+    ) -> ResearchCadPredictor:
+        """D4-R2 F02: consume the AUTHENTICATED captured bytes of a REAL artifact.
+
+        ``from_verified_bundle`` authenticates the bundle by path and then *reopens*
+        every file by path, so "the bytes that were verified" and "the bytes that
+        were deserialized" were not provably the same read. This loader removes
+        that gap for the single owner-local educational artifact: the caller
+        supplies the immutable captured byte buffers, they are independently
+        re-authenticated against the exact pinned signed manifest and against all
+        six signed sibling hashes, and ONLY THOSE BUFFERS are deserialized
+        (``io.BytesIO``, never a reopened path) — the same reviewed mechanism as
+        the synthetic byte loader.
+
+        The synthetic-only refusal is NOT removed. It is lifted only for a caller
+        that supplies a ``verified_real_artifact_context`` which is itself the
+        product of the full educational verification chain
+        (:func:`verify_accepted_bundle_identity`): exact pinned bundle name,
+        exact pinned manifest digest, exact pinned source digest, the accepted
+        D-047 research authorization, and the authored admission identity. This
+        API performs no authorization of its own and confers no new authority; it
+        binds consumption to bytes that admission already authenticated.
+        """
+        from ai.packaging import verify_accepted_real_artifact_bytes
+
+        verified = verify_accepted_real_artifact_bytes(
+            bundle_dir,
+            trusted_local_root=trusted_local_root,
+            signing_key=signing_key,
+            manifest_sha256=manifest_sha256,
+            captured=captured,
+            verified_real_artifact_context=verified_real_artifact_context,
+            require_real_artifact=True,
+        )
+        return cls._construct_from_sources(
+            verified,
+            lambda: verified.preprocessing,
+            lambda: verified.calibration,
+            lambda: verified.shap_background,
+            lambda: io.BytesIO(verified.buffers[MODEL_FILENAME]),
+        )
+
+    @classmethod
     def from_verified_synthetic_bytes(
         cls, bundle_dir: Path, *, trusted_local_root: Path, signing_key: bytes,
         manifest_sha256: str, captured: Mapping[str, bytes],
@@ -380,60 +421,22 @@ class ResearchCadPredictor:
         or real-artifact identity; non-synthetic admission is unconditionally
         refused.
         """
-        if (type(signing_key) is not bytes or not 32 <= len(signing_key) <= 4096
-                or type(manifest_sha256) is not str or len(manifest_sha256) != 64
-                or any(c not in "0123456789abcdef" for c in manifest_sha256)
-                or type(captured) is not dict or set(captured) != {MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES}):
-            raise BundleIntegrityError("captured_bundle_invalid", "Invalid captured bundle.")
-        # Snapshot the mapping before verification; mutable bytearray is refused.
-        buffers = dict(captured)
-        if (any(type(v) is not bytes or len(v) > MAX_BUNDLE_FILE_BYTES for v in buffers.values())
-                or sum(map(len, buffers.values())) > 128 * 1024 * 1024):
-            raise BundleIntegrityError("captured_bundle_invalid", "Captured bundle exceeds its bounds.")
-        verified = verify_trusted_local_bundle(Path(bundle_dir), trusted_local_root=Path(trusted_local_root), signing_key=signing_key)
-        if (not verified.producer_authenticated or not verified.safe_for_pickle_deserialization
-                or verified.integrity_verified_only_not_authenticated):
-            raise BundleIntegrityError("bundle_not_authenticated_for_deserialization", "Bundle authentication failed.")
-        raw = buffers[MANIFEST_FILENAME]
-        if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), manifest_sha256):
-            raise BundleIntegrityError("captured_manifest_mismatch", "Captured manifest digest mismatch.")
-        def unique(pairs):
-            output = {}
-            for key, value in pairs:
-                if key in output:
-                    raise ValueError("duplicate key")
-                output[key] = value
-            return output
-        def reject_constant(_value):
-            raise ValueError("nonfinite value")
-        try:
-            manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
-            if type(manifest) is not dict or manifest != dict(verified.manifest):
-                raise ValueError("manifest substitution")
-            attestation = manifest["local_producer_attestation"]
-            core = {k: v for k, v in manifest.items() if k != "local_producer_attestation"}
-            canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
-            if (attestation["scheme"] != ATTESTATION_SCHEME
-                    or not hmac.compare_digest(attestation["key_id"], hashlib.sha256(signing_key).hexdigest()[:16])
-                    or not hmac.compare_digest(attestation["hmac_sha256"], hmac.new(signing_key, canonical, hashlib.sha256).hexdigest())):
-                raise ValueError("manifest authentication")
-            if manifest["eligibility"].get("synthetic_only") is not True or manifest.get("research_authorization") is not None:
-                raise BundleIntegrityError("real_byte_admission_not_authorized", "Only synthetic bundles may use this seam.")
-            for name in REQUIRED_SIBLING_FILES:
-                data = buffers[name]
-                record = manifest["files"][name]
-                if (type(record["size_bytes"]) is not int or record["size_bytes"] != len(data)
-                        or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), record["sha256"])
-                        or verified.verified_files[name] != record["sha256"]):
-                    raise ValueError("sibling mismatch")
-            prep = json.loads(buffers[PREPROCESSING_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
-            cal = json.loads(buffers[CALIBRATION_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
-            bg = json.loads(buffers[SHAP_BG_FILENAME].decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
-        except BundleIntegrityError:
-            raise
-        except (ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
-            raise BundleIntegrityError("captured_bundle_invalid", "Captured bundle verification failed.") from None
-        return cls._construct_from_sources(verified, lambda: prep, lambda: cal, lambda: bg, lambda: io.BytesIO(buffers[MODEL_FILENAME]))
+        verified = verify_accepted_real_artifact_bytes(
+            bundle_dir,
+            trusted_local_root=trusted_local_root,
+            signing_key=signing_key,
+            manifest_sha256=manifest_sha256,
+            captured=captured,
+            verified_real_artifact_context=None,
+            require_real_artifact=False,
+        )
+        return cls._construct_from_sources(
+            verified,
+            lambda: verified.preprocessing,
+            lambda: verified.calibration,
+            lambda: verified.shap_background,
+            lambda: io.BytesIO(verified.buffers[MODEL_FILENAME]),
+        )
 
     @classmethod
     def _construct_from_sources(cls, verified, prep_source, cal_source, bg_source, model_source):

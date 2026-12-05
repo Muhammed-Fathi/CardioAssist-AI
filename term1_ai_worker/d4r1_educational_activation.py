@@ -31,6 +31,7 @@ already-validated, already-authorized result. ``DEFAULT_STATE`` remains
 
 from __future__ import annotations
 
+import hmac
 import json
 import uuid
 from collections.abc import Mapping
@@ -389,17 +390,60 @@ class ActivationGate:
     ``assert_active`` re-queries the database every time it is called, so a
     revocation between verification and loading is observed. It also pins the
     deployment identity: an activation minted for another deployment refuses.
+
+    D4-R2 F01: the gate can additionally be bound to the EXACT reviewed revision
+    it was activated for. When it is, every check below also compares the
+    persisted reviewed commit/tree, and the recovered grant identity is
+    RECOMPUTED from those persisted values and compared with the stored digest —
+    so an activation row edited after the fact (a swapped commit, a swapped tree,
+    a swapped deployment) no longer verifies. The binding is opt-in only in the
+    sense that the legacy construction is still legal; the genuine educational
+    path never constructs the gate without it.
     """
 
-    def __init__(self, *, database: Any, deployment_id: str) -> None:
+    def __init__(
+        self, *, database: Any, deployment_id: str,
+        reviewed_commit_sha: str | None = None,
+        reviewed_tree_sha: str | None = None,
+    ) -> None:
         _require(type(deployment_id) is str and 8 <= len(deployment_id) <= 64,
                  "deployment_id_invalid")
+        for name, value in (
+            ("reviewed_commit_sha", reviewed_commit_sha),
+            ("reviewed_tree_sha", reviewed_tree_sha),
+        ):
+            _require(
+                value is None or (
+                    type(value) is str and len(value) == 40
+                    and all(c in "0123456789abcdef" for c in value)
+                ),
+                f"{name}_invalid",
+            )
+        _require(
+            (reviewed_commit_sha is None) == (reviewed_tree_sha is None),
+            "reviewed_revision_binding_incomplete",
+        )
         self._database = database
         self._deployment_id = deployment_id
+        self._reviewed_commit_sha = reviewed_commit_sha
+        self._reviewed_tree_sha = reviewed_tree_sha
 
     @property
     def deployment_id(self) -> str:
         return self._deployment_id
+
+    @property
+    def reviewed_commit_sha(self) -> str | None:
+        return self._reviewed_commit_sha
+
+    @property
+    def reviewed_tree_sha(self) -> str | None:
+        return self._reviewed_tree_sha
+
+    @property
+    def is_revision_bound(self) -> bool:
+        """True only when this gate also pins the reviewed revision."""
+        return self._reviewed_commit_sha is not None
 
     def state(self) -> dict[str, Any]:
         from sqlalchemy import text
@@ -445,6 +489,27 @@ class ActivationGate:
                  and grant["reviewed_tree"] == activation["reviewed_tree"]
                  and grant["epoch"] == activation["revocation_epoch"],
                  "publication_grant_not_bound")
+
+        if self._reviewed_commit_sha is not None:
+            # The persisted row must be the revision this gate was opened for.
+            _require(activation["reviewed_commit"] == self._reviewed_commit_sha,
+                     "activation_reviewed_commit_mismatch")
+            _require(activation["reviewed_tree"] == self._reviewed_tree_sha,
+                     "activation_reviewed_tree_mismatch")
+            # ...and the stored grant digest must be the digest those persisted
+            # values actually produce, so a hand-edited row cannot pass.
+            recomputed_id, recomputed_sha = compute_grant_identity(
+                reviewed_commit_sha=activation["reviewed_commit"],
+                reviewed_tree_sha=activation["reviewed_tree"],
+                deployment_id=activation["deployment_id"],
+            )
+            _require(
+                hmac.compare_digest(recomputed_id, str(activation["grant_id"]))
+                and hmac.compare_digest(
+                    recomputed_sha, str(activation["grant_sha256"])
+                ),
+                "activation_grant_identity_does_not_recompute",
+            )
         return snapshot
 
 

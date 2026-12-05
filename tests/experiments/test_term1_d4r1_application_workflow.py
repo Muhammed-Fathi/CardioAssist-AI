@@ -217,6 +217,23 @@ def pinned_head(monkeypatch):
     return commit, tree
 
 
+def _gate(database, *, commit: str | None = None, tree: str | None = None):
+    """A revision-bound durable gate, exactly as the local procedure builds it.
+
+    D4-R2 F01: the genuine gate is always bound to the reviewed revision, so the
+    fixture reads the revision the activation decision was minted from. Passing
+    ``commit``/``tree`` explicitly overrides it for negative controls.
+    """
+    if commit is None or tree is None:
+        commit, tree = _git("rev-parse", "HEAD"), _git("rev-parse", "HEAD^{tree}")
+    return act.ActivationGate(
+        database=database,
+        deployment_id=FABRICATED_DEPLOYMENT_ID,
+        reviewed_commit_sha=commit,
+        reviewed_tree_sha=tree,
+    )
+
+
 def _apply_candidate(url: str) -> None:
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
@@ -257,7 +274,14 @@ def activated_url(migrated_url, pinned_head):
 
 @pytest.fixture()
 def app(activated_url, demo_secrets):
-    application = create_app(database_url=activated_url, term1_clock=lambda: 1000.0)
+    # D4-R2 F03: the prepared A3 stage is selected explicitly, exactly as the
+    # bounded local integration procedure does; the ordinary default refuses it
+    # (asserted separately in the startup-gate tests).
+    application = create_app(
+        database_url=activated_url,
+        term1_clock=lambda: 1000.0,
+        allow_prepared_integration_stage=True,
+    )
     try:
         yield application
     finally:
@@ -644,7 +668,7 @@ def test_a_freshly_computed_score_equal_to_a_historical_one_is_not_refused(
     """Freshness is provenance, NOT numerical inequality (supersedes D4)."""
     database = app.state.term1.database
     ids, binding, clock = _running_binding(database)
-    gate = act.ActivationGate(database=database, deployment_id=FABRICATED_DEPLOYMENT_ID)
+    gate = _gate(database)
     first = execute_educational_from_binding(
         binding=binding, admitted=admitted.admitted, activation=gate
     )
@@ -666,7 +690,7 @@ def test_a_freshly_computed_score_equal_to_a_historical_one_is_not_refused(
 def test_completion_refuses_the_same_execution_twice(app, admitted):
     database = app.state.term1.database
     _ids, binding, clock = _running_binding(database)
-    gate = act.ActivationGate(database=database, deployment_id=FABRICATED_DEPLOYMENT_ID)
+    gate = _gate(database)
     execution = execute_educational_from_binding(
         binding=binding, admitted=admitted.admitted, activation=gate
     )
@@ -690,7 +714,7 @@ def test_completion_refuses_the_same_execution_twice(app, admitted):
 def test_completion_refuses_a_revoked_activation(app, admitted):
     database = app.state.term1.database
     _ids, binding, clock = _running_binding(database)
-    gate = act.ActivationGate(database=database, deployment_id=FABRICATED_DEPLOYMENT_ID)
+    gate = _gate(database)
     execution = execute_educational_from_binding(
         binding=binding, admitted=admitted.admitted, activation=gate
     )
@@ -701,9 +725,7 @@ def test_completion_refuses_a_revoked_activation(app, admitted):
     ) as session:
         complete_educational(
             session=session, clock=clock, execution=execution,
-            activation=act.ActivationGate(
-                database=database, deployment_id=FABRICATED_DEPLOYMENT_ID
-            ),
+            activation=_gate(database),
         )
     assert excinfo.value is not None
     with read_transaction(database) as session:
@@ -738,7 +760,7 @@ def test_completion_refuses_an_identity_that_is_not_the_admitted_one(
 ):
     database = app.state.term1.database
     _ids, binding, _clock = _running_binding(database)
-    gate = act.ActivationGate(database=database, deployment_id=FABRICATED_DEPLOYMENT_ID)
+    gate = _gate(database)
     execution = execute_educational_from_binding(
         binding=binding, admitted=admitted.admitted, activation=gate
     )
@@ -817,9 +839,7 @@ def _start_worker(app, admitted):
         "admitted": admitted.admitted,
         "database": app.state.term1.database,
         "clock": app.state.term1.clock,
-        "activation": act.ActivationGate(
-            database=app.state.term1.database, deployment_id=FABRICATED_DEPLOYMENT_ID
-        ),
+        "activation": _gate(app.state.term1.database),
         "expected_identity": dict(admitted.artifact_identity),
     }
     worker = worker_module.EducationalWorker(0, token, context)
@@ -907,12 +927,12 @@ def _fresh_url(tmp_path, name: str) -> str:
     return url
 
 
-def _schema_accepts(url: str) -> bool:
+def _schema_accepts(url: str, *, allow_prepared_stage: bool = True) -> bool:
     from backend.app.storage.database import Database
 
     database = Database(url)
     try:
-        database.verify_schema()
+        database.verify_schema(allow_prepared_stage=allow_prepared_stage)
         return True
     except RuntimeError:
         return False
@@ -979,3 +999,77 @@ def test_an_extra_table_beyond_the_one_stage_table_is_refused(tmp_path):
     _apply_candidate(url)
     _execute(url, "CREATE TABLE d4r1_undeclared (x INTEGER PRIMARY KEY)")
     assert not _schema_accepts(url)
+
+
+# --------------------------------------------------------------------------- #
+# D4-R2 F03 — the prepared stage is SELECTED, never silently accepted
+# --------------------------------------------------------------------------- #
+
+
+def test_a_prepared_database_is_refused_by_the_ordinary_default(tmp_path):
+    """The prepared stage is not a general production deployment."""
+    url = _fresh_url(tmp_path, "stage_default.sqlite3")
+    _apply_candidate(url)
+    assert _schema_accepts(url)  # ...when the procedure selects it
+    assert not _schema_accepts(url, allow_prepared_stage=False)
+
+
+def test_the_ordinary_default_still_accepts_the_reviewed_head(tmp_path):
+    url = _fresh_url(tmp_path, "head_default.sqlite3")
+    assert _schema_accepts(url, allow_prepared_stage=False)
+
+
+def test_application_startup_refuses_a_prepared_database_without_the_opt_in(
+    tmp_path,
+):
+    """``create_app`` without the explicit opt-in must not start."""
+    from fastapi.testclient import TestClient
+
+    url = _fresh_url(tmp_path, "stage_app.sqlite3")
+    _apply_candidate(url)
+    application = create_app(database_url=url, term1_clock=lambda: 1000.0)
+    try:
+        with pytest.raises(RuntimeError) as excinfo:
+            with TestClient(application, raise_server_exceptions=True):
+                pass
+        assert "prepared A3 actual-integration stage" in str(excinfo.value)
+    finally:
+        application.state.term1.database.dispose()
+
+
+def test_the_opt_in_still_refuses_a_stage_missing_its_reviewed_guard(tmp_path):
+    """Selection is not a bypass: the literal pins are still enforced."""
+    url = _fresh_url(tmp_path, "stage_bad_guard.sqlite3")
+    _apply_candidate(url)
+    _execute(
+        url,
+        "DROP TRIGGER tr_result_insert_guard",
+        "CREATE TRIGGER tr_result_insert_guard BEFORE INSERT ON inference_result "
+        "FOR EACH ROW BEGIN SELECT 1; END",
+    )
+    assert not _schema_accepts(url)
+
+
+def test_the_opt_in_still_refuses_a_stage_whose_grant_table_was_altered(tmp_path):
+    url = _fresh_url(tmp_path, "stage_bad_table.sqlite3")
+    _apply_candidate(url)
+    _execute(url, "ALTER TABLE a3_publication_grant ADD COLUMN smuggled VARCHAR(8)")
+    assert not _schema_accepts(url)
+
+
+def test_the_opt_in_does_not_accept_a_database_with_no_stage_and_no_head(tmp_path):
+    url = _fresh_url(tmp_path, "stage_none.sqlite3")
+    _apply_candidate(url)
+    # remove the guard and do NOT restore the barrier
+    _execute(url, "DROP TRIGGER tr_result_insert_guard")
+    assert not _schema_accepts(url)
+
+
+def test_the_opt_in_is_not_reachable_from_a_request(client):
+    """No HTTP surface selects the stage; it is a startup-time decision only."""
+    source = (ROOT / "backend" / "app" / "main.py").read_text(encoding="utf-8")
+    assert "allow_prepared_integration_stage" in source
+    # the flag is a keyword of create_app, never parsed from a request/header
+    assert "request.headers" not in source.split("allow_prepared_integration_stage")[0][-400:]
+    openapi = client.get("/openapi.json").json()
+    assert "prepared" not in json.dumps(openapi).lower()

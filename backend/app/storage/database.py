@@ -321,11 +321,16 @@ class Database:
         finally:
             session.close()
 
-    def verify_schema(self) -> None:
+    def verify_schema(self, *, allow_prepared_stage: bool = False) -> None:
         """Fail closed unless the database matches the current migration head.
 
         This is a read-only startup check. Migrations and repairs remain
         explicit operator actions; this method never creates or upgrades schema.
+
+        ``allow_prepared_stage`` defaults to ``False``, so every ordinary caller
+        — application startup above all — accepts the reviewed head only. The
+        prepared A3 integration stage exists for one bounded, local, explicitly
+        selected procedure; passing ``True`` is that selection and nothing more.
         """
         from alembic.autogenerate import compare_metadata
         from alembic.migration import MigrationContext
@@ -405,6 +410,22 @@ class Database:
             from .integration_stage_verification import detect_stage
 
             stage = detect_stage(connection) if connection.dialect.name == "sqlite" else None
+            # D4-R2 F03: the prepared integration stage is a bounded LOCAL
+            # procedure, never a general production deployment, so it is
+            # SELECTED explicitly by the caller. A detected-but-unselected
+            # prepared database is refused outright rather than silently
+            # accepted, and ordinary application startup (no opt-in) keeps the
+            # strict head-only contract. This adds no new authority: the stage's
+            # literal triggers, grant table and activation pins are still
+            # verified exactly by the unchanged verifiers below.
+            if stage is not None and not allow_prepared_stage:
+                raise RuntimeError(
+                    "Database is at the prepared A3 actual-integration stage. That "
+                    "stage is only valid under the bounded local integration "
+                    "procedure and is never selected by ordinary application "
+                    "startup; refusing to start. Restore the reviewed head "
+                    "barrier or run the owner-local procedure explicitly."
+                )
             differences = compare_metadata(
                 MigrationContext.configure(connection, opts={"compare_type": True}),
                 Base.metadata,

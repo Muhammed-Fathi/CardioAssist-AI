@@ -73,6 +73,7 @@ def create_app(
     database_url: str | None = None,
     term1_settings: Term1Settings | None = None,
     term1_clock: Callable[[], object] | None = None,
+    allow_prepared_integration_stage: bool = False,
 ) -> FastAPI:
     contracts = ContractFiles()
     database = Database(database_url)
@@ -84,7 +85,16 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             # Do not silently create/upgrade tables at service startup.
-            database.verify_schema()
+            #
+            # D4-R2 F03: the prepared A3 actual-integration stage is selected
+            # ONLY by an explicit opt-in from the bounded local integration
+            # procedure. The ordinary application default refuses it, so a
+            # prepared database can never be mistaken for a production
+            # deployment. The stage's literal trigger/grant/activation pins are
+            # still verified exactly by the unchanged verifiers.
+            database.verify_schema(
+                allow_prepared_stage=allow_prepared_integration_stage
+            )
             # Read-only identity-key verification. A populated database whose
             # key material no longer matches its key-check metadata refuses to
             # start. Unconfigured operator secrets are not a startup failure:

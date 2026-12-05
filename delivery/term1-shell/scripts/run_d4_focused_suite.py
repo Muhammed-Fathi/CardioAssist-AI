@@ -54,7 +54,10 @@ SUITES: tuple[Suite, ...] = (
                 "activation checked BEFORE the bundle is opened",
                 "admission document refuses widened scope/tampering/wrong key",
                 "no producer key is created",
-                "expected pin never derived from the artifact being verified"),
+                "expected pin never derived from the artifact being verified",
+                "F01: activation is MANDATORY and revision-bound (no None path)",
+                "F02: only the AUTHENTICATED captured bytes are deserialized",
+                "F02: substituted model/manifest/sibling bytes are refused"),
     ),
     Suite(
         path="tests/experiments/test_term1_d4r1_educational_activation.py",
@@ -66,7 +69,9 @@ SUITES: tuple[Suite, ...] = (
                 "gate re-reads durably: unbound/revoked/wrong-epoch refused",
                 "revocation restores the default refusal",
                 "result-insert guard still aborts unauthorized inserts",
-                "the application never activates itself"),
+                "the application never activates itself",
+                "F01: bound gate refuses another commit/tree, unbound/incomplete",
+                "F01: a hand-edited grant identity does not recompute"),
     ),
     Suite(
         path="tests/experiments/test_term1_d4r1_application_workflow.py",
@@ -78,7 +83,9 @@ SUITES: tuple[Suite, ...] = (
                 "authorized doctor projection (RESEARCH_ONLY)",
                 "freshly computed score equal to a historical one is admitted",
                 "revoked activation / double completion / forged identity refused",
-                "ML dependencies never imported by the application process"),
+                "ML dependencies never imported by the application process",
+                "F03: prepared stage SELECTED explicitly, refused by default",
+                "F03: selection is not a bypass (guard/table tampering refused)"),
     ),
     Suite(
         path="tests/experiments/test_term1_d3_scientific_adapter.py",
@@ -184,7 +191,15 @@ def main(argv: list[str] | None = None) -> int:
 
     outcomes = [run_suite(suite, junit_dir=args.junit) for suite in SUITES]
 
-    for evidence_class in ("ARENA-FIXTURE", "ARENA-CONTRACT"):
+    # Print EVERY evidence class that actually ran, in declaration order. The
+    # D4-R1 suites carry their own classes ("FABRICATED-REAL-SHAPED" and the
+    # combined "GENUINE-APPLICATION + FABRICATED-REAL-SHAPED"); a hardcoded pair
+    # silently hid their result lines while still counting them in the summary.
+    evidence_classes: list[str] = []
+    for outcome in outcomes:
+        if outcome.suite.evidence_class not in evidence_classes:
+            evidence_classes.append(outcome.suite.evidence_class)
+    for evidence_class in evidence_classes:
         print(f"== {evidence_class} ==")
         for outcome in outcomes:
             if outcome.suite.evidence_class != evidence_class:

@@ -543,6 +543,18 @@ def _expected_manifest_sha256() -> str:
     return pinned
 
 
+def _require_authorized(activation: Any, missing_code: str) -> None:
+    """Re-assert the mandatory, revision-bound durable activation gate (F01)."""
+    _require(activation is not None, missing_code)
+    check = getattr(activation, "assert_active", None)
+    _require(callable(check), "activation_invalid")
+    # A gate that is not bound to the reviewed revision cannot authorize the
+    # genuine educational path: ACTIVE alone is not attribution.
+    _require(getattr(activation, "is_revision_bound", False) is True,
+             "activation_not_revision_bound")
+    check()
+
+
 def admit_educational_artifact(
     *,
     bundle_dir: Path,
@@ -577,10 +589,10 @@ def admit_educational_artifact(
 
     # --- authorization gate 2: the durable, owner-controlled activation row ---
     # (a caller-supplied predictor/identity/consent boolean can never replace it)
-    if activation is not None:
-        check = getattr(activation, "assert_active", None)
-        _require(callable(check), "activation_invalid")
-        check()
+    # D4-R2 F01: this gate is MANDATORY. There is no path through this function
+    # that reaches an artifact byte without it, and the gate must also be bound to
+    # the exact reviewed revision (revision-bound), not merely ACTIVE.
+    _require_authorized(activation, "activation_required")
 
     # --- identity pins, from the independent pin + admission document only ---
     expected = APPROVED_EDUCATIONAL_ARTIFACT
@@ -649,12 +661,36 @@ def admit_educational_artifact(
                  f"artifact_sibling_digest_mismatch:{name}")
 
     # --- revocation is re-checked immediately before the load ---
-    if activation is not None:
-        activation.assert_active()
+    _require_authorized(activation, "activation_required")
 
-    # --- the EXISTING trusted load path (re-verifies before joblib.load) ---
-    predictor = ResearchCadPredictor.from_verified_bundle(
-        root, trusted_local_root=trusted_local_root, signing_key=signing_key
+    # --- D4-R2 F02: the AUTHENTICATED captured bytes ARE the consumed bytes ---
+    # ``from_verified_bundle`` re-authenticated the directory and then REOPENED
+    # every file by path, so the verified read and the deserialized read were not
+    # provably the same read. The real-artifact byte loader re-authenticates
+    # exactly the buffers captured above against the same signed manifest and all
+    # six signed sibling digests, and deserializes ONLY those buffers
+    # (``io.BytesIO``, never a reopened path). The synthetic-only refusal in the
+    # byte seam is lifted only for this caller-supplied verified identity context,
+    # which is this function's own verified admission identity.
+    predictor = ResearchCadPredictor.from_verified_real_bytes(
+        root,
+        trusted_local_root=trusted_local_root,
+        signing_key=signing_key,
+        manifest_sha256=expected_manifest,
+        captured=captured,
+        verified_real_artifact_context=MappingProxyType({
+            "bundle_dir_name": identity["bundle_dir_name"],
+            "manifest_sha256": expected_manifest,
+            "source_sha256": identity["source_sha256"],
+            "dataset_id": identity["dataset_id"],
+            "panel_id": identity["panel_id"],
+            "panel_contract_sha256": identity["panel_contract_sha256"],
+            "model_id": identity["model_id"],
+            "model_version": identity["model_version"],
+            "protocol_id": identity["protocol_id"],
+            "execution_profile": identity["execution_profile"],
+            "model_family": identity["model_family"],
+        }),
     )
 
     # --- calibration + sibling material, from the authenticated bytes only ---

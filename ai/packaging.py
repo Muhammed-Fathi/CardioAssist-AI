@@ -154,6 +154,36 @@ def _validate_signing_key_bytes(key: bytes) -> bytes:
     return bytes(key)
 
 
+def default_local_signing_key_path() -> Path:
+    """The reviewed location of the owner's local producer key (read-only API)."""
+    return _default_local_signing_key_path()
+
+
+def read_existing_local_signing_key(key_path: Path | None = None) -> bytes:
+    """Read and VERIFY the owner's existing local signing key. Never creates one.
+
+    D4-R2 F04. ``get_or_create_local_signing_key`` will silently initialize a
+    fresh 32-byte key when none exists — which, during an owner-local run, would
+    quietly produce a *replacement* key and invalidate every artifact the owner
+    actually signed. An owner run must therefore use this function: the key must
+    already exist, it must pass the same symlink/repository/ACL/custody
+    verification, and there is no fallback of any kind. A missing key is a hard
+    refusal, not a new key.
+    """
+    path = Path(key_path) if key_path is not None else _default_local_signing_key_path()
+    if not path.parent.exists():
+        raise BundleIntegrityError(
+            "signing_key_missing",
+            f"No local producer signing key at {path}; this step never creates one.",
+        )
+    if not path.exists():
+        raise BundleIntegrityError(
+            "signing_key_missing",
+            f"No local producer signing key at {path}; this step never creates one.",
+        )
+    return _load_and_verify_local_signing_key(path)
+
+
 def get_or_create_local_signing_key(key_path: Path | None = None) -> bytes:
     """Load or atomically initialize a user-private local HMAC signing key.
 
@@ -196,6 +226,12 @@ def get_or_create_local_signing_key(key_path: Path | None = None) -> bytes:
                 f"Failed to initialize private local signing key: {exc}",
             ) from exc
 
+    return _load_and_verify_local_signing_key(path)
+
+
+def _load_and_verify_local_signing_key(path: Path) -> bytes:
+    """The shared custody verification both key entry points use."""
+    path = Path(path)
     if is_reparse_or_symlink(path) or not path.is_file():
         raise BundleIntegrityError(
             "invalid_signing_key_file",
@@ -1351,3 +1387,258 @@ def verify_trusted_local_bundle(
         producer_authenticated=True,
         safe_for_pickle_deserialization=True,
     )
+
+
+@dataclass(frozen=True)
+class AuthenticatedBundleBytes:
+    """Authenticated captured bytes plus the descriptor they were proven against.
+
+    D4-R2 F02: ``descriptor`` is the trusted-local verification result; ``buffers``
+    is the immutable snapshot that was independently re-authenticated against the
+    exact pinned manifest digest and all six signed sibling digests. Consumers
+    deserialize ``buffers`` — never a reopened path — so the bytes that were
+    authenticated are provably the bytes that are consumed.
+    """
+
+    descriptor: VerifiedBundleDescriptor
+    buffers: Mapping[str, bytes]
+    preprocessing: Mapping[str, Any]
+    calibration: Mapping[str, Any]
+    shap_background: Mapping[str, Any]
+
+    @property
+    def panel(self) -> ResearchPanelContract:
+        return self.descriptor.panel
+
+    @property
+    def manifest(self) -> Mapping[str, Any]:
+        return self.descriptor.manifest
+
+    @property
+    def verified_files(self) -> Mapping[str, str]:
+        return self.descriptor.verified_files
+
+    @property
+    def bundle_dir(self) -> Path:
+        return self.descriptor.bundle_dir
+
+
+_REAL_ARTIFACT_CONTEXT_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "bundle_dir_name",
+        "manifest_sha256",
+        "source_sha256",
+        "dataset_id",
+        "panel_id",
+        "panel_contract_sha256",
+        "model_id",
+        "model_version",
+        "protocol_id",
+        "execution_profile",
+        "model_family",
+    }
+)
+
+
+def _authenticated_json(raw: bytes) -> Any:
+    """Strict JSON parse of already-authenticated bytes (no duplicate keys/NaN)."""
+
+    def unique(pairs: Any) -> dict[str, Any]:
+        output: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in output:
+                raise ValueError("duplicate key")
+            output[key] = value
+        return output
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("nonfinite value")
+
+    return json.loads(
+        raw.decode("utf-8"),
+        object_pairs_hook=unique,
+        parse_constant=reject_constant,
+    )
+
+
+def verify_accepted_real_artifact_bytes(
+    bundle_dir: Any,
+    *,
+    trusted_local_root: Any,
+    signing_key: bytes,
+    manifest_sha256: str,
+    captured: Mapping[str, bytes],
+    verified_real_artifact_context: Mapping[str, Any] | None,
+    require_real_artifact: bool,
+) -> AuthenticatedBundleBytes:
+    """Authenticate caller-captured immutable bundle bytes before deserialization.
+
+    D4-R2 F02. One reviewed mechanism serves both byte loaders:
+
+    * ``require_real_artifact=False`` (synthetic seam): a non-synthetic manifest is
+      unconditionally refused with ``real_byte_admission_not_authorized`` — the
+      historical gate stays closed exactly as before.
+    * ``require_real_artifact=True`` (owner-local educational artifact): the
+      refusal is lifted ONLY when the caller supplies a
+      ``verified_real_artifact_context`` that is the output of the full
+      educational verification chain, and every value in it agrees with the
+      signed manifest that was just authenticated.
+
+    In both cases the trusted-local path verification is re-run at call time, the
+    captured manifest digest must equal the caller's exact pinned digest, the
+    local producer attestation must authenticate under ``signing_key``, and every
+    required sibling must match its signed record AND the descriptor's own
+    verified digest. The returned ``buffers`` snapshot is what must be
+    deserialized — never a reopened path.
+    """
+    if (
+        type(signing_key) is not bytes
+        or not 32 <= len(signing_key) <= 4096
+        or type(manifest_sha256) is not str
+        or len(manifest_sha256) != 64
+        or any(c not in "0123456789abcdef" for c in manifest_sha256)
+        or type(captured) is not dict
+        or set(captured) != {MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES}
+    ):
+        raise BundleIntegrityError("captured_bundle_invalid", "Invalid captured bundle.")
+    buffers = dict(captured)
+    if (
+        any(type(v) is not bytes or len(v) > MAX_BUNDLE_FILE_BYTES for v in buffers.values())
+        or sum(map(len, buffers.values())) > 128 * 1024 * 1024
+    ):
+        raise BundleIntegrityError("captured_bundle_invalid", "Captured bundle exceeds its bounds.")
+
+    verified = verify_trusted_local_bundle(
+        Path(bundle_dir), trusted_local_root=Path(trusted_local_root), signing_key=signing_key
+    )
+    if (
+        not verified.producer_authenticated
+        or not verified.safe_for_pickle_deserialization
+        or verified.integrity_verified_only_not_authenticated
+    ):
+        raise BundleIntegrityError(
+            "bundle_not_authenticated_for_deserialization", "Bundle authentication failed."
+        )
+    raw = buffers[MANIFEST_FILENAME]
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), manifest_sha256):
+        raise BundleIntegrityError("captured_manifest_mismatch", "Captured manifest digest mismatch.")
+
+    try:
+        manifest = _authenticated_json(raw)
+        if type(manifest) is not dict or manifest != dict(verified.manifest):
+            raise ValueError("manifest substitution")
+        attestation = manifest["local_producer_attestation"]
+        core = {k: v for k, v in manifest.items() if k != "local_producer_attestation"}
+        canonical = json.dumps(
+            core, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("utf-8")
+        if (
+            attestation["scheme"] != ATTESTATION_SCHEME
+            or not hmac.compare_digest(
+                attestation["key_id"], hashlib.sha256(signing_key).hexdigest()[:16]
+            )
+            or not hmac.compare_digest(
+                attestation["hmac_sha256"],
+                hmac.new(signing_key, canonical, hashlib.sha256).hexdigest(),
+            )
+        ):
+            raise ValueError("manifest authentication")
+        if require_real_artifact:
+            _require_verified_real_artifact_context(
+                verified=verified, manifest=manifest,
+                context=verified_real_artifact_context,
+                manifest_sha256=manifest_sha256,
+            )
+        elif (
+            manifest["eligibility"].get("synthetic_only") is not True
+            or manifest.get("research_authorization") is not None
+        ):
+            raise BundleIntegrityError(
+                "real_byte_admission_not_authorized", "Only synthetic bundles may use this seam."
+            )
+        for name in REQUIRED_SIBLING_FILES:
+            data = buffers[name]
+            record = manifest["files"][name]
+            if (
+                type(record["size_bytes"]) is not int
+                or record["size_bytes"] != len(data)
+                or not hmac.compare_digest(hashlib.sha256(data).hexdigest(), record["sha256"])
+                or verified.verified_files[name] != record["sha256"]
+            ):
+                raise ValueError("sibling mismatch")
+        prep = _authenticated_json(buffers[PREPROCESSING_FILENAME])
+        cal = _authenticated_json(buffers[CALIBRATION_FILENAME])
+        bg = _authenticated_json(buffers[SHAP_BG_FILENAME])
+    except BundleIntegrityError:
+        raise
+    except (ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError):
+        raise BundleIntegrityError(
+            "captured_bundle_invalid", "Captured bundle verification failed."
+        ) from None
+
+    return AuthenticatedBundleBytes(
+        descriptor=verified,
+        buffers=MappingProxyType(buffers),
+        preprocessing=prep,
+        calibration=cal,
+        shap_background=bg,
+    )
+
+
+def _require_verified_real_artifact_context(
+    *, verified: VerifiedBundleDescriptor, manifest: Mapping[str, Any],
+    context: Mapping[str, Any] | None, manifest_sha256: str,
+) -> None:
+    """Lift the synthetic gate for exactly one verified real-artifact identity."""
+    if type(context) is not dict and not isinstance(context, MappingProxyType):
+        raise BundleIntegrityError(
+            "real_artifact_context_required",
+            "A verified real-artifact context is mandatory to load real bytes.",
+        )
+    context = dict(context)
+    if set(context) != _REAL_ARTIFACT_CONTEXT_KEYS:
+        raise BundleIntegrityError(
+            "real_artifact_context_invalid", "Real-artifact context has an unexpected shape."
+        )
+    eligibility = manifest["eligibility"]
+    model = manifest["model"]
+    auth = manifest["research_authorization"]
+    if (
+        eligibility.get("synthetic_only") is not False
+        or eligibility.get("execution_mode") != "INTERNAL_EXPLORATORY_RESEARCH"
+        or eligibility.get("serving_eligibility") != "RESEARCH_ONLY"
+        or eligibility.get("approved_for_serving") is not False
+        or eligibility.get("clinical_use_authorized") is not False
+        or type(auth) is not dict
+        or auth.get("governance_decision_id") != "D-047"
+    ):
+        raise BundleIntegrityError(
+            "real_artifact_provenance_invalid",
+            "Manifest is not the authorized internal exploratory RESEARCH_ONLY artifact.",
+        )
+    # The context's manifest digest must be the digest of the very bytes that
+    # were just authenticated (compared to the caller's pin before parsing).
+    if not hmac.compare_digest(str(context["manifest_sha256"]), manifest_sha256):
+        raise BundleIntegrityError(
+            "real_artifact_identity_mismatch",
+            "Real-artifact context manifest digest does not match the consumed bytes.",
+        )
+    if context["bundle_dir_name"] != verified.bundle_dir.name:
+        raise BundleIntegrityError(
+            "real_artifact_identity_mismatch", "Bundle directory identity does not match."
+        )
+    if (
+        context["source_sha256"] != auth.get("expected_source_sha256")
+        or context["dataset_id"] != auth.get("dataset_id")
+        or context["panel_id"] != auth.get("panel_id")
+        or context["panel_contract_sha256"] != manifest["panel_contract"]["contract_sha256"]
+        or context["model_id"] != model.get("model_id")
+        or context["model_version"] != model.get("model_version")
+        or context["protocol_id"] != model.get("protocol_id")
+        or context["execution_profile"] != model.get("execution_profile")
+        or context["model_family"] != model.get("selected_model_family")
+    ):
+        raise BundleIntegrityError(
+            "real_artifact_identity_mismatch",
+            "Declared real-artifact identity does not match the signed manifest.",
+        )

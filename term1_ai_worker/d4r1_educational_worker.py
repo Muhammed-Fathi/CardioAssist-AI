@@ -247,30 +247,77 @@ class _EducationalHandler(BaseHTTPRequestHandler):
             threading.Timer(0.25, self.server.shutdown).start()
 
 
+def resolve_running_revision(repo_root: Path) -> tuple[str, str]:
+    """Resolve the EXACT clean running revision (D4-R2 F01).
+
+    Deliberately NOT a second mechanism: this delegates to the same resolver the
+    activation decision uses (``d4r1_educational_activation.resolve_running_revision``),
+    so the revision the worker runs on, the revision the durable grant was minted
+    for, and the revision the signed admission names are resolved by one function
+    with one cleanliness rule. A dirty or unreadable checkout refuses here, before
+    any admission or artifact access.
+    """
+    from term1_ai_worker.d4r1_educational_activation import (
+        resolve_running_revision as _activation_resolver,
+    )
+
+    return _activation_resolver(Path(repo_root))
+
+
 def admitted_context(
     *, database: Any, clock: Any, admission_path: Path, signing_key: bytes,
-    bundle_dir: Path, trusted_local_root: Path, deployment_id: str,
+    bundle_dir: Path, trusted_local_root: Path, deployment_id: str | None,
     expected_identity: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Build the worker context: admission -> activation gate -> admission of the artifact.
+    """Build the worker context: revision -> admission -> activation -> artifact.
 
-    Order matters: the authorization document and the durable activation gate are
-    both satisfied BEFORE the artifact is opened, so an unauthorized worker never
-    touches bundle bytes.
+    D4-R2 F01: the exact running revision is resolved first and is then bound to
+    everything downstream. The signed admission must carry that commit/tree, the
+    durable activation row must carry the same commit/tree and deployment, and
+    the recovered grant identity must recompute from those persisted values. Any
+    disagreement refuses BEFORE the artifact is opened, so an unauthorized or
+    misattributed worker never touches bundle bytes.
     """
-    from term1_ai_worker.d4r1_educational_activation import ActivationGate
+    from term1_ai_worker.d4r1_educational_activation import (
+        ActivationGate,
+        resolve_deployment_id,
+    )
     from term1_ai_worker.d4r1_educational_admission import (
         ADMISSION_CONFIRMATION,
         admit_educational_artifact,
         load_admission,
     )
 
+    # No caller-supplied identity can substitute for the local one: when the
+    # caller does not name a deployment, the reviewed resolver supplies it.
+    if deployment_id is None:
+        deployment_id = resolve_deployment_id()
+
+    running_commit, running_tree = resolve_running_revision(
+        Path(repo_root) if repo_root is not None else _repository_root()
+    )
+
     admission = load_admission(
         admission_path, signing_key=signing_key,
         operator_confirmation=ADMISSION_CONFIRMATION,
+        expected_commit_sha=running_commit,
+        expected_tree_sha=running_tree,
     )
-    gate = ActivationGate(database=database, deployment_id=deployment_id)
-    gate.assert_active()
+    gate = ActivationGate(
+        database=database, deployment_id=deployment_id,
+        reviewed_commit_sha=running_commit, reviewed_tree_sha=running_tree,
+    )
+    # admission deployment == activation deployment == running deployment
+    if admission.deployment_id != deployment_id:
+        from term1_ai_worker.d4r1_educational_admission import (
+            EducationalAdmissionRefused,
+        )
+
+        raise EducationalAdmissionRefused("admission_deployment_mismatch")
+    # the revision-bound gate re-checks state, epoch, deployment and recomputes
+    # the grant identity from the persisted values
+    snapshot = gate.assert_active()
     admitted = admit_educational_artifact(
         bundle_dir=bundle_dir, trusted_local_root=trusted_local_root,
         signing_key=signing_key, admission=admission, activation=gate,
@@ -281,7 +328,17 @@ def admitted_context(
         "admitted": admitted,
         "activation": gate,
         "expected_identity": expected_identity,
+        "running_revision": {
+            "commit_sha": running_commit,
+            "tree_sha": running_tree,
+            "deployment_id": deployment_id,
+            "grant_id": snapshot["grant"]["grant_id"],
+        },
     }
+
+
+def _repository_root() -> Path:
+    return Path(__file__).resolve().parents[1]
 
 
 def request_sha256(payload: dict[str, Any]) -> str:
@@ -296,4 +353,5 @@ __all__ = [
     "EducationalWorkerRefused",
     "admitted_context",
     "request_sha256",
+    "resolve_running_revision",
 ]

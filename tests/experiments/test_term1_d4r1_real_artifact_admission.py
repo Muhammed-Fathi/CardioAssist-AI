@@ -29,6 +29,14 @@ from pathlib import Path
 
 import pytest
 
+from ai.inference import ResearchCadPredictor
+from ai.packaging import (
+    EVALUATION_FILENAME,
+    MANIFEST_FILENAME,
+    MODEL_FILENAME,
+    REQUIRED_SIBLING_FILES,
+    BundleIntegrityError,
+)
 from term1_ai_worker import d4r1_educational_admission as admission
 from term1_ai_worker.d4r1_educational_admission import (
     APPROVED_EDUCATIONAL_ARTIFACT,
@@ -37,6 +45,7 @@ from term1_ai_worker.d4r1_educational_admission import (
     build_admission_document,
     load_admission,
 )
+from term1_ai_worker.d4r1_educational_executor import EducationalExecutionRefused
 from tests.experiments.d4r1_fabricated_real_artifact import (
     FABRICATED_DEPLOYMENT_ID,
     build_fabricated_real_artifact,
@@ -47,11 +56,17 @@ TREE = "b1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
 
 
 class _Gate:
-    """Minimal activation gate double: records calls, can be made to refuse."""
+    """Minimal activation gate double: records calls, can be made to refuse.
 
-    def __init__(self, *, active: bool = True) -> None:
+    D4-R2 F01: the genuine path requires a gate that is BOUND to the reviewed
+    revision, so the default double is revision-bound and the unbound case is
+    exercised explicitly below.
+    """
+
+    def __init__(self, *, active: bool = True, revision_bound: bool = True) -> None:
         self.active = active
         self.calls = 0
+        self.is_revision_bound = revision_bound
 
     def assert_active(self) -> None:
         self.calls += 1
@@ -438,3 +453,301 @@ def test_admission_is_not_a_general_purpose_authority(artifact, admission_doc):
     assert admission.SERVING_ELIGIBILITY == "RESEARCH_ONLY"
     assert admission.CLINICAL_USE_AUTHORIZED is False
     assert scope.scope_id == admission.SCOPE_ID
+
+
+# --------------------------------------------------------------------------- #
+# D4-R2 F01: mandatory, revision-bound authorization
+# --------------------------------------------------------------------------- #
+
+
+def test_admission_refuses_a_gate_that_is_not_bound_to_the_reviewed_revision(
+    artifact, admission_doc
+):
+    """ACTIVE is not authorization: an unbound gate must never reach artifact bytes."""
+    path, _document = admission_doc
+    scope = load_admission(path, signing_key=artifact.signing_key)
+    with pytest.raises(EducationalAdmissionRefused) as excinfo:
+        admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=_Gate(revision_bound=False),
+        )
+    assert "activation_not_revision_bound" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("missing", [None, object(), "not-a-gate", 0, False, ""])
+def test_admission_refuses_every_absent_or_non_gate_activation(
+    artifact, admission_doc, missing
+):
+    """``activation=None`` is no longer a legal way to skip the durable gate."""
+    path, _document = admission_doc
+    scope = load_admission(path, signing_key=artifact.signing_key)
+    with pytest.raises(EducationalAdmissionRefused) as excinfo:
+        admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=missing,
+        )
+    assert "activation" in str(excinfo.value)
+
+
+def test_admission_checks_the_gate_before_touching_any_artifact_byte(
+    artifact, admission_doc
+):
+    """A refusing gate must stop the call before the bundle is even read."""
+    path, _document = admission_doc
+    scope = load_admission(path, signing_key=artifact.signing_key)
+    gate = _Gate(active=False)
+    with pytest.raises(RuntimeError) as excinfo:
+        admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir / "does-not-exist",
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=gate,
+        )
+    # the gate refused, not the missing bundle
+    assert "activation_not_active" in str(excinfo.value)
+    assert gate.calls == 1
+
+
+def test_the_execution_boundary_is_never_reached_without_a_revision_bound_gate():
+    """F01: the executor refuses any activation that is absent or unbound.
+
+    The gate is also re-asserted twice (before inference and after it) so a
+    revocation observed mid-execution cannot yield a usable result; the
+    double counts those reads without needing a real artifact.
+    """
+    from term1_ai_worker.d4r1_educational_executor import _require_activation
+
+    with pytest.raises(EducationalExecutionRefused) as excinfo:
+        _require_activation(None)
+    assert "activation_required" in str(excinfo.value)
+
+    with pytest.raises(EducationalExecutionRefused) as excinfo:
+        _require_activation(_Gate(revision_bound=False))
+    assert "activation_not_revision_bound" in str(excinfo.value)
+
+    gate = _Gate()
+    _require_activation(gate)
+    assert gate.calls == 1
+
+
+def test_the_execution_refuses_to_run_without_an_activation_argument(
+    artifact, admission_doc
+):
+    """The executor's ``activation`` is a required keyword, not optional."""
+    import inspect
+
+    from term1_ai_worker.d4r1_educational_executor import (
+        execute_educational_from_binding,
+    )
+
+    signature = inspect.signature(execute_educational_from_binding)
+    assert signature.parameters["activation"].default is inspect.Parameter.empty
+
+
+# --------------------------------------------------------------------------- #
+# D4-R2 F02 — authenticated artifact consumption (captured bytes == loaded bytes)
+# --------------------------------------------------------------------------- #
+
+
+def _capture(artifact) -> dict[str, bytes]:
+    """Capture the bundle exactly as the admission does: bounded, non-reparse."""
+    root = Path(artifact.bundle_dir)
+    captured = {MANIFEST_FILENAME: (root / MANIFEST_FILENAME).read_bytes()}
+    for name in REQUIRED_SIBLING_FILES:
+        captured[name] = (root / name).read_bytes()
+    return captured
+
+
+def _real_context(artifact) -> dict:
+    identity = artifact.identity
+    return {
+        "bundle_dir_name": identity["bundle_dir_name"],
+        "manifest_sha256": identity["manifest_sha256"],
+        "source_sha256": identity["source_sha256"],
+        "dataset_id": identity["dataset_id"],
+        "panel_id": identity["panel_id"],
+        "panel_contract_sha256": identity["panel_contract_sha256"],
+        "model_id": identity["model_id"],
+        "model_version": identity["model_version"],
+        "protocol_id": identity["protocol_id"],
+        "execution_profile": identity["execution_profile"],
+        "model_family": identity["model_family"],
+    }
+
+
+def _load_real(artifact, captured, context):
+    return ResearchCadPredictor.from_verified_real_bytes(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+        manifest_sha256=artifact.identity["manifest_sha256"],
+        captured=captured,
+        verified_real_artifact_context=context,
+    )
+
+
+def test_the_real_byte_loader_loads_the_authenticated_bytes(artifact):
+    """The positive case: genuine captured bytes + the verified identity load."""
+    predictor = _load_real(artifact, _capture(artifact), _real_context(artifact))
+    assert predictor.model_id == artifact.identity["model_id"]
+    assert predictor.model_version == artifact.identity["model_version"]
+
+
+def test_the_real_byte_loader_requires_a_verified_context(artifact):
+    """No context, no load: the synthetic-only refusal is not simply deleted."""
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, _capture(artifact), None)
+    assert excinfo.value.code == "real_artifact_context_required"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("bundle_dir_name", "some_other_bundle"),
+        ("manifest_sha256", "0" * 64),
+        ("source_sha256", "1" * 64),
+        ("dataset_id", "OTHER-DATASET"),
+        ("panel_id", "other_panel_v1"),
+        ("panel_contract_sha256", "2" * 64),
+        ("model_id", "other_model"),
+        ("model_version", "9.9.9"),
+        ("protocol_id", "OTHER-PROTOCOL"),
+        ("execution_profile", "OTHER_PROFILE"),
+        ("model_family", "other_family"),
+    ],
+)
+def test_the_real_byte_loader_refuses_any_context_disagreement(artifact, field, value):
+    context = _real_context(artifact)
+    context[field] = value
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, _capture(artifact), context)
+    assert excinfo.value.code in {
+        "real_artifact_identity_mismatch",
+        "captured_manifest_mismatch",
+    }
+
+
+def test_the_real_byte_loader_refuses_a_context_of_the_wrong_shape(artifact):
+    context = _real_context(artifact)
+    context["unexpected"] = "value"
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, _capture(artifact), context)
+    assert excinfo.value.code == "real_artifact_context_invalid"
+
+
+def test_substituted_model_bytes_are_refused_before_deserialization(artifact):
+    """THE F02 defect: bytes swapped after capture must never be loaded."""
+    captured = _capture(artifact)
+    captured[MODEL_FILENAME] = b"not the model that was authenticated"
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, captured, _real_context(artifact))
+    assert excinfo.value.code == "captured_bundle_invalid"
+
+
+def test_substituted_manifest_bytes_are_refused(artifact):
+    captured = _capture(artifact)
+    captured[MANIFEST_FILENAME] = b'{"not": "the manifest"}'
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, captured, _real_context(artifact))
+    assert excinfo.value.code == "captured_manifest_mismatch"
+
+
+@pytest.mark.parametrize(
+    "sibling",
+    [n for n in REQUIRED_SIBLING_FILES if n != MODEL_FILENAME],
+)
+def test_substituted_sibling_bytes_are_refused(artifact, sibling):
+    captured = _capture(artifact)
+    captured[sibling] = b"{}"
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, captured, _real_context(artifact))
+    assert excinfo.value.code == "captured_bundle_invalid"
+
+
+def test_a_mutable_buffer_is_refused(artifact):
+    captured = _capture(artifact)
+    captured[MODEL_FILENAME] = bytearray(b"mutated later")
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, captured, _real_context(artifact))
+    assert excinfo.value.code == "captured_bundle_invalid"
+
+
+def test_an_incomplete_capture_is_refused(artifact):
+    captured = _capture(artifact)
+    del captured[EVALUATION_FILENAME]
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        _load_real(artifact, captured, _real_context(artifact))
+    assert excinfo.value.code == "captured_bundle_invalid"
+
+
+def test_the_real_byte_loader_refuses_an_untrusted_signing_key(artifact):
+    with pytest.raises(BundleIntegrityError):
+        ResearchCadPredictor.from_verified_real_bytes(
+            artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=b"x" * 32,
+            manifest_sha256=artifact.identity["manifest_sha256"],
+            captured=_capture(artifact),
+            verified_real_artifact_context=_real_context(artifact),
+        )
+
+
+def test_the_real_byte_loader_refuses_a_bundle_outside_the_trusted_root(artifact, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    captured = _capture(artifact)
+    with pytest.raises(BundleIntegrityError):
+        ResearchCadPredictor.from_verified_real_bytes(
+            outside,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            manifest_sha256=artifact.identity["manifest_sha256"],
+            captured=captured,
+            verified_real_artifact_context=_real_context(artifact),
+        )
+
+
+def test_the_synthetic_loader_still_refuses_a_real_artifact_with_a_full_context(artifact):
+    """The synthetic seam's refusal is a property of the seam, not of the caller."""
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        ResearchCadPredictor.from_verified_synthetic_bytes(
+            artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            manifest_sha256=artifact.identity["manifest_sha256"],
+            captured=_capture(artifact),
+        )
+    assert excinfo.value.code == "real_byte_admission_not_authorized"
+
+
+def test_admission_consumes_the_captured_bytes_and_never_reopens_by_path():
+    """F02 contract: the admission path must call the byte loader, not the path loader.
+
+    The genuine success path needs the real artifact, so this asserts the contract
+    at the source level (as the other suites do for boundaries that cannot be
+    exercised end to end here): the captured buffers are handed to the
+    authenticated byte loader, the path-reopening loader is gone, and the
+    synthetic seam is not used for real bytes.
+    """
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "term1_ai_worker" / "d4r1_educational_admission.py"
+    ).read_text(encoding="utf-8")
+    assert "from_verified_real_bytes(" in source
+    assert "from_verified_bundle(" not in source
+    assert "from_verified_synthetic_bytes(" not in source
+    # the buffers are captured first, then consumed
+    capture_at = source.index("captured[name] = data")
+    load_at = source.index("from_verified_real_bytes(")
+    assert capture_at < load_at
+    # every captured buffer is bound to the descriptor's verified digests
+    assert "descriptor.verified_files.get(name)" in source
+    assert "captured=captured" in source
+    assert "manifest_sha256=expected_manifest" in source
