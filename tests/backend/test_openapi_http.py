@@ -2,9 +2,9 @@
 
 import ast
 import json
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 from openapi_spec_validator import validate as validate_openapi
 
