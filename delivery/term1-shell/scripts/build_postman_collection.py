@@ -436,9 +436,20 @@ def build() -> dict:
         "/openapi.json",
         auth=False,
         expect=200,
-        description="No auth. Confirms 45 operations / 43 paths.",
+        description=(
+            "No auth. Confirms the served surface still COVERS the published shell "
+            "contract (45 operations / 43 paths). Later additive routes are expected; "
+            "a shrink is a failure."
+        ),
         tests=[
-            "pm.test('45 operations / 43 paths', () => { const d = pm.response.json(); const ops = Object.values(d.paths).reduce((n, i) => n + Object.keys(i).filter(m => ['get','post','put','patch','delete'].includes(m)).length, 0); pm.expect(ops).to.eql(45); pm.expect(Object.keys(d.paths).length).to.eql(43); });",
+            (
+            "pm.test('served surface covers the published contract', () => {"
+            " const d = pm.response.json();"
+            " const ops = Object.values(d.paths).reduce((n, i) => n + Object.keys(i)"
+            ".filter(m => ['get','post','put','patch','delete'].includes(m)).length, 0);"
+            " pm.expect(ops).to.be.at.least(45);"
+            " pm.expect(Object.keys(d.paths).length).to.be.at.least(43); });"
+            ),
         ],
     )
 

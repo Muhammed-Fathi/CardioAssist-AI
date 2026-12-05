@@ -2,7 +2,10 @@
 
 The script walks the same path a client application walks:
 
-1. ``GET /openapi.json`` and verify the served inventory (45 operations / 43 paths);
+1. ``GET /openapi.json`` and verify the served inventory is a SUPERSET of the
+   published shell contract (45 operations / 43 paths) -- the shell file is a
+   frozen artifact, so later additive routes are expected and are reported
+   rather than failed;
 2. log in as the bootstrapped local administrator;
 3. provision a synthetic doctor (temporary password -> ``POST /v1/me/password``);
 4. doctor attests a verified visit and issues a patient invitation;
@@ -95,10 +98,27 @@ def main(argv: list[str] | None = None) -> int:
                 if method.lower() in {"get", "post", "put", "patch", "delete"}
             )
             record("GET /openapi.json", "PASS", f"{operations} operations / {len(paths)} paths")
-            if (operations, len(paths)) != (45, 43):
-                record("served inventory matches the published contract", "BLOCKED",
-                       f"expected 45/43, observed {operations}/{len(paths)}")
+            # The published shell contract is frozen at 45/43 and is checked
+            # byte-identically elsewhere. The live surface has since grown
+            # additively (D5-A01's doctor scientific read and D5-D §5's patient
+            # scientific read), so the invariant that actually matters here is
+            # that nothing was REMOVED. A shrink is a hard failure; growth is
+            # reported, because a route that exists cannot be un-existed by a
+            # client.
+            published_operations, published_paths = 45, 43
+            if operations < published_operations or len(paths) < published_paths:
+                record("served inventory still covers the published contract", "BLOCKED",
+                       f"expected at least {published_operations}/{published_paths}, "
+                       f"observed {operations}/{len(paths)}")
                 hard_failures += 1
+            elif (operations, len(paths)) != (published_operations, published_paths):
+                record(
+                    "served inventory covers the published contract (45/43)",
+                    "PASS",
+                    f"{operations}/{len(paths)}; "
+                    f"+{operations - published_operations} operations, "
+                    f"+{len(paths) - published_paths} paths, additive",
+                )
             else:
                 record("served inventory matches the published contract (45/43)", "PASS")
         else:

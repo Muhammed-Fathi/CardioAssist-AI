@@ -33,8 +33,8 @@ Areas
    present, byte-exact, and no conditional ``tr_result_insert_guard`` exists.
 7. ``startup``      — fail-closed startup: a mismatched revision stamp and a
    missing C3 table both refuse; the genuine head starts clean.
-8. ``routes``       — the served surface is exactly 45 operations over 43
-   paths (11 of them C3), the bundled OpenAPI validates, every ``$ref``
+8. ``routes``       — the served surface is exactly 47 operations over 45
+   paths (12 of them C3), the bundled OpenAPI validates, every ``$ref``
    resolves, and the 37-key stored result contract is unchanged.
 9. ``contracts``    — review / document-acknowledgement / follow-up / messages
    / notifications / history contracts are served, and the patient projection
@@ -82,9 +82,14 @@ PREDECESSOR = "20261128_08"
 SCAFFOLD = "20261201_09"
 RESERVED_SUCCESSOR = "20261202_11"
 
-EXPECTED_OPERATIONS = 45
-EXPECTED_PATHS = 43
-EXPECTED_C3_OPERATIONS = 11
+# The served surface, which this script is the reproducible evidence for. It grew
+# additively from 45/43/11 by two authorization-gated scientific reads: D5-A01's
+# doctor read and D5-D §5's patient read. Both are counted in C3 because both are
+# part of the C3 doctor/patient workflow contract, and both refuse closed by
+# default, so a bare count cannot pass while a route is silently served ungated.
+EXPECTED_OPERATIONS = 47
+EXPECTED_PATHS = 45
+EXPECTED_C3_OPERATIONS = 12
 EXPECTED_TRIGGERS = 42
 EXPECTED_C3_TABLES = (
     "assessment_review",
@@ -1016,7 +1021,7 @@ AREAS: tuple[tuple[str, str, Callable[[Area, Path], None]], ...] = (
     ("triggers", "complete inventory; missing/modified/unexpected refuse", check_triggers),
     ("barrier", "unconditional result-insert barrier", check_barrier),
     ("startup", "fail-closed startup on a mismatched database", check_startup),
-    ("routes", "45 operations / 43 paths / 11 C3, 37-key contract", check_routes),
+    ("routes", "47 operations / 45 paths / 12 C3, 37-key contract", check_routes),
     ("contracts", "review, doc-ack, follow-up, messages, notifications, history", check_contracts),
     ("workflow", "completion writer vs. C3 review transaction", check_workflow),
 )

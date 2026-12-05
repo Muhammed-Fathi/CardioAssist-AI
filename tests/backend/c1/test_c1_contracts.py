@@ -85,7 +85,9 @@ def test_c1_operation_counts():
     # 2 legacy + 20 C1 + 12 C2 + 12 C3 on the unified Term 1 candidate.
     # C3 became 12 when D5-A added the additive scientific-read, which 812601f
     # registered in the mirror but did not reflect in this guard.
-    assert len(openapi.SERVED_OPERATIONS) == 46  # unique (method, path) pairs
+    # 47 unique (method, path) pairs: the accepted surface plus D5-A01's doctor
+    # scientific read and D5-D §5's patient scientific read, both additive.
+    assert len(openapi.SERVED_OPERATIONS) == 47
     assert set(openapi.C1_OPERATIONS) <= set(openapi.SERVED_OPERATIONS)
     # Legacy ops are not C1.
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(set(openapi.C1_OPERATIONS))

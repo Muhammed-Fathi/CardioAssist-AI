@@ -19,8 +19,15 @@ routes depend on authorization that is not granted, and what a client may rely o
 today.
 
 Source of truth: `backend/app/term1/openapi.py::SERVED_OPERATIONS`
-(**46 operations over 44 paths**), asserted by
+(**47 operations over 45 paths**), asserted by
 `tests/backend/c1/test_c1_contracts.py::test_c1_operation_counts`.
+
+The surface grew additively by exactly one route since this handoff was written:
+D5-D §5's `GET /v1/me/assessments/{assessment_id}/scientific-read`, the
+authorization-gated patient scientific read. It is the second half of the
+two-arm union described in section 6; it refuses closed for every patient who
+has not been granted display B, so its presence does not widen what a client may
+rely on today. D5-A01's doctor read was already counted in the 46.
 
 Do not infer the surface from the YAML contracts or from this document: the
 inventory above is authoritative and machine-checked.

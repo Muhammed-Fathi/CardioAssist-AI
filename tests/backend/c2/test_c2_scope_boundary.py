@@ -34,8 +34,11 @@ def test_create_app_registers_the_integrated_document_routes():
     assert served == set(SERVED_OPERATIONS)
     # 2 legacy + 20 C1 + 5 core C2 + 7 DOC + 12 C3 = 46 served operations.
     # The twelfth C3 operation is D5-A01's additive doctor scientific read.
-    assert len(served) == 46
-    assert len(set(SERVED_OPERATIONS)) == 46
+    # 47: the accepted surface plus D5-A01's doctor scientific read and D5-D §5's
+    # patient scientific read, both additive. Asserted against the live route table
+    # immediately above, so this count cannot drift from the application.
+    assert len(served) == 47
+    assert len(set(SERVED_OPERATIONS)) == 47
     # Seven accepted DOC operations plus C3's two document-facing ones
     # (doctor document content + acknowledgement).
     c3_document_ops = {
