@@ -175,9 +175,6 @@ def unexpected_failure_json(error: BaseException) -> JSONResponse:
     # Exception messages/tracebacks can contain SQL parameters, submitted
     # identifiers, credentials or key material. Never attach the exception
     # object (including exc_info) to the operational log.
-    import os, traceback
-    if os.environ.get("CAI_PROBE_TRACEBACK"):
-        traceback.print_exception(type(error), error, error.__traceback__)
     logger.error("term1 operation failed unexpectedly: internal_error")
     return error_response_json(_INTERNAL_ERROR)
 

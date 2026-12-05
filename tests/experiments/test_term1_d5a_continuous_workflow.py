@@ -544,7 +544,6 @@ def test_continuous_journey(journey):
             headers=_auth(dtoken),
         )
         journey["scientific_read_status"] = read.status_code
-        open("/tmp/probe5b.json","w").write(json.dumps({"status":read.status_code,"body":read.text[:300]}))
         # 200 means the authorized projection plus a rendered explanation came
         # back. 422 explanation_unavailable means the authorization and the
         # scientific projection succeeded but the PINNED IBEE package declined to
