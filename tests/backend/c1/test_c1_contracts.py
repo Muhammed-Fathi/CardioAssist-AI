@@ -82,8 +82,10 @@ def test_c1_operations_match_contract_modules():
 
 def test_c1_operation_counts():
     assert len(openapi.C1_OPERATIONS) == 20
-    # 2 legacy + 20 C1 + 12 C2 + 11 C3 on the unified Term 1 candidate.
-    assert len(openapi.SERVED_OPERATIONS) == 45  # unique (method, path) pairs
+    # 2 legacy + 20 C1 + 12 C2 + 12 C3 on the unified Term 1 candidate.
+    # C3 became 12 when D5-A added the additive scientific-read, which 812601f
+    # registered in the mirror but did not reflect in this guard.
+    assert len(openapi.SERVED_OPERATIONS) == 46  # unique (method, path) pairs
     assert set(openapi.C1_OPERATIONS) <= set(openapi.SERVED_OPERATIONS)
     # Legacy ops are not C1.
     assert set(openapi.LEGACY_OPERATIONS).isdisjoint(set(openapi.C1_OPERATIONS))
