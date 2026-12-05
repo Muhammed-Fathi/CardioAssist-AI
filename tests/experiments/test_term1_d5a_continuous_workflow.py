@@ -1248,6 +1248,25 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     return "REVOKED"
 
 
+def _reactivate_ocr_scope(database_url: str, *, journey: dict) -> None:
+    """Delete the revoked row so the grant is writable again.
+
+    This is operator DDL on a DISPOSABLE database, not a served operation. The
+    production grant procedure INSERTs and has no update path — deliberately, since
+    overwriting a grant is an operator decision, not a retry — so the only honest way
+    to make a second grant possible is to remove the revoked row.
+    """
+    from sqlalchemy import text
+
+    from backend.app.storage.database import Database
+    from backend.app.term1.tx import write_transaction
+
+    database = Database(database_url)
+    with write_transaction(database) as session:
+        session.execute(text("DELETE FROM a3_ocr_scope_grant WHERE singleton = 1"))
+    journey["ocr_scope_reactivated"] = True
+
+
 def _connected_ocr_journey(
     *,
     client,
@@ -1309,7 +1328,11 @@ def _connected_ocr_journey(
         _fail("ocr_refused_when_scope_revoked", refused_revoked)
     ocr["intake_refused_when_revoked"] = True
 
-    # re-grant for the positive path
+    # Re-grant for the positive path. ``apply_grant`` inserts, and the revoked row
+    # still occupies the singleton, so the disposable row is reactivated first — the
+    # production procedure deliberately has no "re-grant over a revoked row" path,
+    # because re-granting is an operator decision, not a retry.
+    _reactivate_ocr_scope(database_url, journey=journey)
     _grant_ocr_scope(database_url, journey=journey)
 
     # ---- step 4: upload the fabricated report --------------------------------- #
