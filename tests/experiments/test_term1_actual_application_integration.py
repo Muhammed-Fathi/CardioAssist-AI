@@ -98,6 +98,54 @@ TOKEN = "cd" * 32
 BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=timezone.utc)
 NOW = "2026-12-02T12:00:00Z"
 
+
+def _git_identity() -> tuple[str, str]:
+    """``(HEAD commit, HEAD tree)`` of THIS checkout — the real reviewed identity.
+
+    Read with git rather than hardcoded so the fixture cannot drift from the
+    revision under review. If git is unavailable the pins fall back to values no
+    resolver can ever return, which fails the suite loudly rather than silently
+    pinning a fiction.
+    """
+    import subprocess
+
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        tree = subprocess.run(
+            ["git", "rev-parse", "HEAD^{tree}"],
+            cwd=ROOT, capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return "!" * 40, "!" * 40
+    return commit, tree
+
+
+_GIT_IDENTITY = _git_identity()
+
+
+@pytest.fixture(autouse=True)
+def _pin_running_revision(request, monkeypatch):
+    """Make the read boundary see THIS checkout's identity.
+
+    D5-C §6 made ``result_view`` require that the executing checkout IS the
+    reviewed revision. This suite activates the disposable database at the
+    checkout under review, so it pins the resolver to exactly that identity —
+    the same test seam the accepted read-boundary suite uses. Production code is
+    untouched: the real resolver still shells out to git and still refuses a
+    dirty tree, and ``test_the_real_resolver_is_not_a_private_git_call`` (in the
+    read-boundary suite) proves no re-implementation crept in.
+    """
+    if "no_running_revision_pin" in request.keywords:
+        return
+    from backend.app.term1 import running_revision
+
+    monkeypatch.setattr(
+        running_revision, "resolve_running_identity", lambda: _GIT_IDENTITY
+    )
+
 # Central Engineering migration ordering (2026-12-02): 20261201_09 ->
 # C3 20261202_10 (Arena 2) -> A3 20261202_11 (the prepared delta). The
 # C3 revision is Arena 2-owned and NOT in this branch's operative graph;
@@ -107,13 +155,23 @@ NOW = "2026-12-02T12:00:00Z"
 CANDIDATE_REVISION = "20261202_11"
 CANDIDATE_DOWN_REVISION = "20261202_10"
 
-# Fixed canonical activation pins for the disposable-fixture ACTIVE row
-# (test-side fixture manipulation only; no application path can write
-# a3_activation_state).
+# Activation pins for the disposable-fixture ACTIVE row (test-side fixture
+# manipulation only; no application path can write a3_activation_state).
+#
+# D5-C §6: the REVIEWED COMMIT/TREE are no longer arbitrary literals. The read
+# boundary now also requires the running checkout to BE the reviewed revision, so
+# a fixture pinned to ``"a"*40`` would model a database that no real deployment
+# can ever legitimately produce: the read would refuse for the right reason and
+# the suite would be testing the refusal instead of the workflow. These pins are
+# therefore THIS checkout's actual identity, which is what a real activation row
+# names. The resolver is additionally pinned per-test (see
+# ``_pin_running_revision``) because the checkout is legitimately dirty while a
+# change is in flight — a dirty tree is refused by the production resolver, and
+# the activation fixture must not depend on the developer's working state.
 ACTIVATION_GRANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 ACTIVATION_GRANT_SHA = "e" * 64
-ACTIVATION_COMMIT = "a" * 40
-ACTIVATION_TREE = "b" * 40
+ACTIVATION_COMMIT = _GIT_IDENTITY[0]
+ACTIVATION_TREE = _GIT_IDENTITY[1]
 ACTIVATION_DEPLOYMENT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 
 # The INDEPENDENTLY AUTHENTICATED artifact identity fixture for the fast

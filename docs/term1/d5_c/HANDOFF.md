@@ -131,9 +131,18 @@ and no original model executed. Neither is claimed.
 3. `non_synthetic_source_refused` missing from the C3 catalogue → bare 500 on the
    served read — D5-A-R2, already committed.
 4. The C1 operation-count guard was stale at 45 since `812601f` — D5-A fix.
-5. Pre-existing, **not** introduced here: three
-   `test_term1_actual_application_integration.py` tests fail on a SQLAlchemy
-   `NoReferencedTableError` (`assessment_review`) at the clean baseline too.
+5. **§6 broke two accepted suites, and I had mis-recorded it as pre-existing.**
+   `test_term1_actual_application_integration.py` activates its disposable
+   database with literal pins `ACTIVATION_COMMIT="a"*40` / `"b"*40`. Once the read
+   boundary required the running checkout to *be* the reviewed revision, those
+   three tests refused — correctly. They are **not** pre-existing failures and my
+   earlier note claiming otherwise was wrong; `git bisect` traced them to
+   `827f0c5`. Fixed honestly rather than by weakening the gate: the fixture now
+   pins the reviewed commit/tree to **this checkout's real `(HEAD, HEAD^{tree})`**
+   and pins the resolver to the same value, which is exactly the seam the accepted
+   `test_d5_a_r1_read_boundary.py` already uses, and which is what a real
+   activation row actually names. The resolver itself is untouched and still
+   refuses a dirty tree. Suite: 42 passed.
 
 ## 9. Tests
 
@@ -145,7 +154,11 @@ and no original model executed. Neither is claimed.
 | `test_d5_c_ocr_intake_to_inference.py` | 11 passed |
 | `test_d5_c_patient_b_candidate.py` | 19 passed |
 | `test_d5_a_r1_read_boundary.py` | 19+ passed |
+| `test_term1_actual_application_integration.py` | 42 passed |
+| `test_term1_d4_atomic_persistence.py` | 14 passed |
+| `test_integrated_verification_entrypoint.py` | 4 passed |
 | continuous harness | 2 passed (15 stages) |
+| **combined c1+c2+c2_core+c3+term1_explanations** | **937 passed, 20 skipped** |
 
 ## 10. Documents
 
