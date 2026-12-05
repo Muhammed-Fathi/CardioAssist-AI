@@ -1120,7 +1120,8 @@ def test_zz_continuous_report(journey):
     # not PASS this is what says why, in the application's terms.
     print("\nD5A_OCR_FINDINGS " + json.dumps(
         {k: v for k, v in (journey.get("ocr") or {}).items()
-         if k in {"dispatch_refusal", "worker_refusal", "terminal_status",
+         if k in {"dispatch_refusal", "worker_refusal", "worker_tail",
+                  "terminal_status",
                   "terminal_reason_code",
                   "evidence_kind", "provenance_kinds", "scope_before",
                   "scientific_read_status", "evidence_class",
@@ -1286,6 +1287,15 @@ def _worker_refusal(worker_log: Path) -> str:
         )
     ]
     return " | ".join(interesting[-4:])[-600:] if interesting else text[-400:]
+
+
+def _worker_tail(worker_log: Path, lines: int = 12) -> str:
+    """The last lines of the worker log: whether it was asked to execute at all."""
+    try:
+        text = worker_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "worker_log_unavailable"
+    return " | ".join(text.strip().splitlines()[-lines:])[-900:]
 
 
 def _last_dispatch_refusal(app_log: Path) -> str:
@@ -1556,6 +1566,7 @@ def _connected_ocr_journey(
         # real cause instead of a guess.
         ocr["dispatch_refusal"] = _last_dispatch_refusal(journey_app_log)
         ocr["worker_refusal"] = _worker_refusal(journey_worker_log)
+        ocr["worker_tail"] = _worker_tail(journey_worker_log)
         stages["12_ocr_intake_candidate"] = f"FAIL_TERMINAL_{terminal['status']}"
         stages["13_ocr_provenance"] = (
             f"FAIL_TERMINAL_{terminal['status']}"
