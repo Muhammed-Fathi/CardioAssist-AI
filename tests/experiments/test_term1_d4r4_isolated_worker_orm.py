@@ -351,7 +351,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         doctor_email = f"doctor-{suffix}@example.test"
         created = client.post(
             "/v1/admin/doctors",
-            headers=_auth(admin_token),
+            headers={**_auth(admin_token), "Idempotency-Key": f"doctor-{suffix}"},
             json={
                 "email": doctor_email,
                 "display_name": "D4R4 Synthetic Doctor",
@@ -417,6 +417,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         patient_password = "D4R4-patient-password-" + suffix
         registered = client.post(
             "/v1/patients/register",
+            headers={"Idempotency-Key": f"register-{suffix}"},
             json={
                 "access_code": access_code,
                 "identifier": subject_identifier,
