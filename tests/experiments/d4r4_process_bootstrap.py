@@ -74,6 +74,42 @@ from ai.packaging import (
     write_new_private_file,
 )
 
+# ---- TEST-ONLY pin substitution (the established D4-R3 pattern) ---------- #
+# The authenticated fabricated real-shaped artifact is not the ratified D-047
+# original. Re-point the approved pins at it in THIS interpreter, before any
+# activation or admission statement reads them, so every derived digest in this
+# process is internally consistent. Exactly the three statements the D4-R3 suite
+# substitutes; the production pin on disk is never touched.
+from types import MappingProxyType
+from ai import diagnostic_scope
+from term1_ai_worker import d4r1_educational_admission as _admission
+
+_identity = json.loads(os.environ["D4R4_FIXTURE_IDENTITY"])
+_admission.APPROVED_EDUCATIONAL_ARTIFACT = MappingProxyType(
+    {
+        key: _identity[key]
+        for key in _admission.APPROVED_EDUCATIONAL_ARTIFACT
+        if key in _identity
+    }
+)
+_admission._expected_manifest_sha256 = lambda: _identity["manifest_sha256"]
+_target = dict(diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE)
+_target.update(
+    {
+        "expected_bundle_dir_name": _identity["bundle_dir_name"],
+        "expected_source_sha256": _identity["source_sha256"],
+        "expected_panel_contract_sha256": _identity["panel_contract_sha256"],
+        "expected_model_id": _identity["model_id"],
+        "expected_protocol_id": _identity["protocol_id"],
+        "expected_model_version": _identity["model_version"],
+        "expected_execution_profile": _identity["execution_profile"],
+        "expected_model_family": _identity["model_family"],
+        "expected_selected_c": _identity["selected_c"],
+    }
+)
+diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE = MappingProxyType(_target)
+
+
 settings = load_settings()
 database = Database(url)
 report = {}
@@ -112,37 +148,7 @@ try:
 finally:
     database.dispose()
 
-# 6. the signed admission for THIS revision and deployment. TEST-ONLY pin
-# substitution, identical to the established D4-R3 pattern, so the document
-# describes the authenticated fabricated artifact this regression uses.
-from types import MappingProxyType
-from ai import diagnostic_scope
-
-_identity = json.loads(os.environ["D4R4_FIXTURE_IDENTITY"])
-admission.APPROVED_EDUCATIONAL_ARTIFACT = MappingProxyType(
-    {
-        key: _identity[key]
-        for key in admission.APPROVED_EDUCATIONAL_ARTIFACT
-        if key in _identity
-    }
-)
-admission._expected_manifest_sha256 = lambda: _identity["manifest_sha256"]
-_target = dict(diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE)
-_target.update(
-    {
-        "expected_bundle_dir_name": _identity["bundle_dir_name"],
-        "expected_source_sha256": _identity["source_sha256"],
-        "expected_panel_contract_sha256": _identity["panel_contract_sha256"],
-        "expected_model_id": _identity["model_id"],
-        "expected_protocol_id": _identity["protocol_id"],
-        "expected_model_version": _identity["model_version"],
-        "expected_execution_profile": _identity["execution_profile"],
-        "expected_model_family": _identity["model_family"],
-        "expected_selected_c": _identity["selected_c"],
-    }
-)
-diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE = MappingProxyType(_target)
-
+# 6. the signed admission for THIS revision and deployment.
 document = admission.build_admission_document(
     signing_key=read_existing_local_signing_key(),
     reviewed_execution_commit_sha=decision.reviewed_commit_sha,
@@ -216,9 +222,10 @@ from backend.app.term1 import actual_integration
 
 # ---- TEST-ONLY pin substitution (the established D4-R3 pattern) ---------- #
 # The authenticated fabricated real-shaped artifact is not the ratified D-047
-# original, so the approved pins are re-pointed at it for this child only. This
-# touches the SAME three statements the D4-R3 suite substitutes and nothing
-# else; the production pin is untouched on disk.
+# original. Re-point the approved pins at it in THIS interpreter, before any
+# activation or admission statement reads them, so every derived digest in this
+# process is internally consistent. Exactly the three statements the D4-R3 suite
+# substitutes; the production pin on disk is never touched.
 from types import MappingProxyType
 from ai import diagnostic_scope
 from term1_ai_worker import d4r1_educational_admission as _admission
