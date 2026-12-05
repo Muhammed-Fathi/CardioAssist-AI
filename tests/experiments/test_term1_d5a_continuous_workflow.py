@@ -1487,8 +1487,13 @@ def _connected_ocr_journey(
     # ---- step 9: authorization + source binding, then the AI worker ----------- #
     terminal = _poll_until_terminal(client, dtoken, ocr_assessment_id)
     ocr["terminal_status"] = terminal["status"]
+    ocr["terminal_reason_code"] = terminal.get("reason_code")
     if terminal["status"] != "PENDING_REVIEW":
         stages["12_ocr_intake_candidate"] = f"FAIL_TERMINAL_{terminal['status']}"
+        stages["13_ocr_provenance"] = (
+            f"FAIL_TERMINAL_{terminal['status']}"
+            f"_{terminal.get('reason_code') or 'unknown'}"
+        )
         return ocr
 
     # ---- step 10: ONE durable result, ONE bound evidence record --------------- #
