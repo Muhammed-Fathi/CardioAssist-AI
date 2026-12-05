@@ -321,5 +321,25 @@ server = worker_module.EducationalWorker(
 )
 report["worker_port"] = server.server_address[1]
 print("D4R4_REPORT " + json.dumps(report), flush=True)
+
+# Diagnostics: log every request the worker receives and every outcome it sends.
+import logging
+logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                    format="%(levelname)-7s %(name)s: %(message)s")
+_log = logging.getLogger("cardioassist.d4r4.worker")
+
+_original_serve = server.serve_execution
+def _logged_serve(pointer):
+    _log.info("received pointer: %s", sorted(pointer))
+    try:
+        outcome = _original_serve(pointer)
+    except BaseException as error:
+        _log.exception("serve_execution failed")
+        raise
+    _log.info("served outcome status=%s result_id=%s",
+              outcome.get("status"), outcome.get("result_id"))
+    return outcome
+server.serve_execution = _logged_serve
+_log.info("worker listening on %s", server.server_address)
 server.serve_forever()
 """
