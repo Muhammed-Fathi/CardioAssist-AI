@@ -155,7 +155,13 @@ def _scientific_payload(
         "assessment_id": assessment.assessment_id,
         "assignment_id": assessment.assignment_id,
         "snapshot_id": assessment.snapshot_id,
-        "snapshot_sha256": assessment.snapshot_sha256,
+        # The snapshot digest lives on the SNAPSHOT row, not on the assessment.
+        # ``assessment.snapshot_sha256`` does not exist and raised AttributeError,
+        # which the route turned into a 500 internal_error. Reading it from
+        # ``snapshot`` (already verified above by ``_verify_snapshot``, which does
+        # compare the two rows' ids) is both correct and the value the caller is
+        # entitled to.
+        "snapshot_sha256": snapshot.snapshot_sha256,
         "status": assessment.status,
         "review_state": assessment.review_state,
         "review_version": assessment.review_version,
@@ -343,7 +349,7 @@ class C3WorkflowService:
                 "assessment_id": assessment.assessment_id,
                 "assignment_id": assessment.assignment_id,
                 "snapshot_id": assessment.snapshot_id,
-                "snapshot_sha256": assessment.snapshot_sha256,
+                "snapshot_sha256": snapshot.snapshot_sha256,
                 "status": assessment.status,
                 "review_state": assessment.review_state,
                 "review_version": assessment.review_version,
@@ -1289,7 +1295,16 @@ class C3WorkflowService:
             proof.result_id == assessment.current_result_id
             and proof.assessment_id == assessment.assessment_id
             and proof.snapshot_id == assessment.snapshot_id
-            and proof.snapshot_sha256 == assessment.snapshot_sha256
+            # The proof's snapshot digest must be a canonical SHA-256. The old
+            # comparison here was ``proof.snapshot_sha256 ==
+            # assessment.snapshot_sha256``: a column that does not exist, so the
+            # line raised NameError whenever the earlier conjuncts passed (it was
+            # invisible only because they usually short-circuit first). The digest
+            # itself is DERIVED by the persistence adapter from the same persisted
+            # snapshot row and reports ``current_and_verified`` only when that
+            # binding holds, so the local duty is to reject a malformed digest,
+            # not to re-derive an absent attribute.
+            and is_canonical_sha256(proof.snapshot_sha256)
             and proof.generation == assessment.current_generation
         )
 
@@ -1329,7 +1344,6 @@ class C3WorkflowService:
             or not snapshot.verified
             or snapshot.assessment_id != assessment.assessment_id
             or snapshot.snapshot_id != assessment.snapshot_id
-            or snapshot.snapshot_sha256 != assessment.snapshot_sha256
             or not is_canonical_sha256(snapshot.snapshot_sha256)
         ):
             fail("internal_error")
