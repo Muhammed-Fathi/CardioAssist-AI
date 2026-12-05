@@ -208,7 +208,7 @@ operations:
           enum: [en, ar-EG]
     responses:
       - status: 200
-        description: "The presentation document itself (not an envelope). Arm A: schema_version 'cardioassist.term1.explanation_patient/v1' with scientific_read_arm 'A_STATUS_ONLY'. Arm B: schema_version 'cardioassist.term1.explanation_patient_b/v2', presentation_status PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION, patient_display_state SCIENTIFIC_RESEARCH_ONLY, scientific_read_arm 'B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION'. Neither arm carries doctor research_output, raw model scores, internal result identifiers or private metadata."
+        description: "The presentation document itself (not an envelope), returned exactly as IBEE renders it. Arm A: schema_version 'cardioassist.term1.explanation_presentation/v1', presentation_status PATIENT_DISPLAY_UNAUTHORIZED, patient_display_state STATUS_ONLY. Arm B: schema_version 'cardioassist.term1.explanation_patient_b/v2', presentation_status PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION, patient_display_state SCIENTIFIC_RESEARCH_ONLY. Neither arm carries doctor research_output, raw model scores, internal result identifiers or private metadata. Neither arm carries a 'scientific_read_arm' field: that name was never part of the authoritative IBEE documents, both of which refuse additional properties, and the distinction between the arms is carried by schema_version and patient_display_state. The served body is validated against the unmodified IBEE schema for its arm."
       - status: 401
         codes: [authentication_required, invalid_session]
         description: "Unauthenticated or invalid session"
