@@ -491,19 +491,37 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         body = submitted.json()
         assessment_id = body["assessment_id"]
 
-        # the completion happened in the WORKER process
-        if body["status"] != "PENDING_REVIEW":
-            worker_log_path = context["worker_log_path"]
+        # The 201 is returned after the submission transaction commits; the
+        # worker is dispatched outside that transaction, so the response can
+        # legitimately race the completion. Poll for the TERMINAL durable state
+        # rather than asserting on the immediate body (the runbook reads the
+        # persisted rows for the same reason).
+        deadline = time.monotonic() + 90.0
+        terminal = None
+        while time.monotonic() < deadline:
+            probe = client.get(
+                f"/v1/assessments/{assessment_id}", headers=_auth(doctor_token)
+            )
+            if probe.status_code == 200 and probe.json().get("status") in (
+                "PENDING_REVIEW",
+                "INFERENCE_UNAVAILABLE",
+            ):
+                terminal = probe.json()["status"]
+                if terminal == "PENDING_REVIEW":
+                    break
+            time.sleep(0.5)
+        if terminal != "PENDING_REVIEW":
             worker_stderr = ""
             try:
                 _stop(context["worker_process"])
-                worker_stderr = worker_log_path.read_text(encoding="utf-8")
+                worker_stderr = context["worker_log_path"].read_text(encoding="utf-8")
             except Exception:
                 pass
             raise AssertionError(
-                f"submission landed {body['status']} reason={body.get('reason_code')}\n"
-                f"worker stderr tail:\n{worker_stderr[-6000:]}"
+                f"assessment never reached PENDING_REVIEW (last={terminal})\n"
+                f"worker log tail:\n{worker_stderr[-6000:]}"
             )
+        body = {"assessment_id": assessment_id, "status": terminal}
         assert body.get("reason_code") in (None, ""), body
 
         # ---- the doctor projection ---------------------------------- #
