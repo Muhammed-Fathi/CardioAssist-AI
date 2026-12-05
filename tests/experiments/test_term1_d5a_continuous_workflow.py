@@ -247,13 +247,17 @@ def _start_ocr_worker(private_doc_dir: Path, ipc_token: str, workspace: Path):
     allowed.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     allowed["CARDIOASSIST_OCR_IPC_TOKEN"] = ipc_token
     allowed["CARDIOASSIST_PRIVATE_DOC_DIR"] = str(private_doc_dir)
-    allowed["PYTHONPATH"] = str(ROOT)
+    # The worker refuses ANY variable outside its allowlist, so PYTHONPATH cannot
+    # be passed; the module is reached through the interpreter's own sys.path via
+    # the ``-m`` form plus an explicit chdir to the repository root.
+    allowed.pop("LC_CTYPE", None)
 
     process = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "backend.app.term1_c2_documents.worker",
+            "-c",
+            "import sys; sys.path.insert(0, '.') ; "
+            "from backend.app.term1_c2_documents.worker import main; main()",
             "--port",
             str(port),
         ],
