@@ -301,7 +301,8 @@ def identity_card() -> None:
         ),
         eyebrow=str(conn.base_url or ""),
     )
-    st.caption(state.t("connected.role_fixed"))
+    # The role-fixed note is printed once by the sidebar, next to the identity
+    # card, so it is not repeated under the card as well.
 
 
 def sign_out_button(key: str = "sidebar_signout") -> None:
@@ -1019,82 +1020,92 @@ def scientific_screen() -> None:
 
 
 def _render_presentation(payload: dict[str, Any]) -> None:
-    """Draw one IBEE presentation. Values are printed; none is recomputed."""
+    """Draw one IBEE presentation. Every value is printed; none is recomputed.
+
+    The IBEE presentation carries ``scientific`` as the flat
+    ``actual_integration.result_view`` mapping: ``calibrated_research_score``,
+    ``raw_model_log_odds``, ``calibrated_log_odds``, ``model_id``,
+    ``model_version``, ``protocol_id``, ``execution_profile``, ``result_sha256``
+    and ``shap`` (``method``/``scale``/``base_value``/``attributions``/...).
+    Nothing here divides, sums or rounds a served number.
+    """
 
     scientific = payload.get("scientific") or {}
-    score = scientific.get("research_score") or {}
-    if score:
+
+    # The presentation's own prose, rendered before any number.
+    if payload.get("overall_explanation"):
+        st.write(str(payload["overall_explanation"]))
+    if payload.get("content_review_notice"):
+        st.caption(str(payload["content_review_notice"]))
+    for notice in payload.get("notices") or []:
+        ui.banner(str(notice), tone="warn", glyph="!")
+
+    score_value = scientific.get("calibrated_research_score")
+    if score_value is not None:
         left, right = st.columns([2, 3])
         with left:
             ui.card(
                 state.t("doctor.scientific.score"),
-                ui.kv([("value", str(score.get("value"))), ("scale", "0.0 – 1.0")])
-                + ui.paragraph(str(score.get("text") or "")),
+                ui.kv(
+                    [
+                        ("score", str(score_value)),
+                        ("raw_model_score", str(scientific.get("raw_model_score", "—"))),
+                        ("interpretation", str(scientific.get("score_interpretation") or "—")),
+                        ("eligibility", str(scientific.get("serving_eligibility") or "—")),
+                        ("clinical_use", str(scientific.get("clinical_use_authorized")).lower()),
+                    ]
+                ),
             )
-            if scientific.get("raw_model_log_odds") is not None:
-                # Printed exactly as served; a missing member is shown as missing,
-                # never coerced to zero.
-                calibrated = scientific.get("calibrated_log_odds")
-                st.caption(
-                    f"raw_model_log_odds = {scientific['raw_model_log_odds']:+.6f} · "
-                    f"calibrated_log_odds = "
-                    + ("—" if calibrated is None else f"{float(calibrated):+.6f}")
-                )
+            raw_log_odds = scientific.get("raw_model_log_odds")
+            calibrated_log_odds = scientific.get("calibrated_log_odds")
+            st.caption(
+                "raw_model_log_odds = "
+                + ("—" if raw_log_odds is None else f"{float(raw_log_odds):+.6f}")
+                + " · calibrated_log_odds = "
+                + ("—" if calibrated_log_odds is None else f"{float(calibrated_log_odds):+.6f}")
+            )
         with right:
-            model = scientific.get("model_identity") or {}
+            identity = [
+                ("model_id", scientific.get("model_id")),
+                ("model_version", scientific.get("model_version")),
+                ("protocol_id", scientific.get("protocol_id")),
+                ("execution_profile", scientific.get("execution_profile")),
+                ("result_sha256", scientific.get("result_sha256")),
+            ]
             ui.card(
                 state.t("doctor.scientific.model_identity"),
-                ui.kv([(k, str(v)) for k, v in model.items()]),
+                ui.kv([(key, "—" if value is None else str(value)) for key, value in identity]),
                 eyebrow="RESEARCH_ONLY",
             )
+            for limitation in scientific.get("limitations") or []:
+                st.caption(str(limitation))
 
     shap = scientific.get("shap") or {}
     if shap:
         st.markdown(f"### {state.t('doctor.scientific.shap_title')}")
-        st.caption(str(shap.get("definition") or ""))
+        st.caption(
+            f"method = {shap.get('method', '—')} · scale = {shap.get('scale', '—')} · "
+            f"base_value = {shap.get('base_value', '—')} · target = {shap.get('target', '—')}"
+        )
+        attributions = shap.get("attributions") or {}
+        # Only the served attribution is printed. A relative share is a *derived*
+        # scientific quantity; when the presentation does not carry one, the
+        # dashboard does not compute it.
         rows = [
             {
-                state.t("doctor.scientific.shap_value"): f"{float(item.get('value', 0)):+.6f}",
-                state.t("doctor.scientific.shap_relative"): f"{float(item.get('relative_magnitude', 0)):.6f}",
-                "feature_id": item.get("feature_id"),
-                "direction": item.get("direction"),
-                "rank": item.get("rank"),
+                "feature_id": name,
+                state.t("doctor.scientific.shap_value"): f"{float(value):+.6f}",
             }
-            for item in shap.get("attributions") or []
+            for name, value in attributions.items()
         ]
         st.dataframe(rows, hide_index=True, width="stretch")
-        st.caption(f"visualization.measure = {(shap.get('visualization') or {}).get('measure', '—')}")
+        st.caption(
+            f"sum_check_passed = {str(shap.get('sum_check_passed')).lower()} · "
+            f"max_abs_discrepancy = {shap.get('max_abs_discrepancy', '—')} · "
+            f"additive_on_calibrated_probability = "
+            f"{str(shap.get('additive_on_calibrated_probability')).lower()}"
+        )
 
-    for card in payload.get("feature_explanations") or []:
-        with st.expander(str(card.get("label") or card.get("feature_id") or "")):
-            for key in ("what_this_feature_means", "general_medical_relevance", "heart_relationship"):
-                if card.get(key):
-                    st.write(card[key])
-            contribution = card.get("model_contribution") or {}
-            if contribution:
-                st.caption(f"shap_value = {contribution.get('shap_value')} · "
-                           f"relative_magnitude = {contribution.get('relative_magnitude')}")
-                st.caption(str(contribution.get("relative_magnitude_definition") or ""))
-
-    lime = scientific.get("lime")
-    if lime is not None:
-        st.markdown(f"### {state.t('doctor.scientific.lime_title')}")
-        availability = str(lime.get("availability") or "")
-        if availability == "CERTIFIED":
-            st.markdown(ui.badge(state.t("doctor.scientific.lime_certified"), "ok", "✓"), unsafe_allow_html=True)
-        else:
-            ui.banner(state.t("doctor.scientific.lime_withheld"), tone="warn", glyph="⊘")
-        if lime.get("text"):
-            st.write(lime["text"])
-        st.caption(state.t("doctor.scientific.lime_not_accuracy"))
-
-    if scientific.get("limitations"):
-        st.markdown(f"### {state.t('doctor.scientific.limitations_title')}")
-        ui.limitation_list(list(scientific["limitations"]))
-    ui.banner(state.t("doctor.scientific.review_notice"), tone="warn", glyph="!")
-
-
-# ------------------------------------------------------------------- enrolment
 def enrolment_screen() -> None:
     st.subheader(state.t("connected.enrolment.title"))
     st.write(state.t("connected.enrolment.lead"))
@@ -1250,6 +1261,8 @@ def sidebar_identity_and_nav() -> None:
     """
 
     identity_card()
+    # One note, printed once, next to the identity card that explains itself.
+    st.caption(state.t("connected.role_fixed"))
     if client.connection().password_change_required:
         st.caption(state.t("connected.password_change_required"))
         sign_out_button("sidebar_signout")

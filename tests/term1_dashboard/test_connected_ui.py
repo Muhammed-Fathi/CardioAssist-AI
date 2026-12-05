@@ -471,7 +471,7 @@ def test_scientific_withholding_remains_intact():
         assert "WITHHELD_NO_RESULT" in text
         assert "not \u201cno result exists\u201d" in text or "no result exists" in text
         assert "0.65" not in text  # no score may appear
-        assert "relative_magnitude" not in text
+        assert "linear_shap" not in text
 
 
 def test_an_unverified_result_is_withheld_rather_than_presented():
@@ -501,7 +501,8 @@ def test_a_null_provenance_flag_is_rendered_as_unknown_and_withheld():
         _assert_clean(app)
         assert "<dd>null (unknown)</dd>" in text
         assert "WITHHELD_UNVERIFIED" in text
-        assert "relative_magnitude" not in text
+        assert "linear_shap_interventional" not in text
+        assert "0.6547534606063192" not in text
 
 
 def test_a_fabricated_result_is_presented_and_labelled():
@@ -515,7 +516,13 @@ def test_a_fabricated_result_is_presented_and_labelled():
         assert "fabricated test science" in text
         # the served value is printed verbatim, not recomputed
         assert "0.6547534606063192" in text
-        assert "abs(shap_value) / sum(abs(shap_value) for all five panel features)" in text
+        assert "cardioassist_ibee_fabricated_presentation_fixture" in text
+        assert "CAI-IBEE-FABRICATED-PRESENTATION-TEST-V1" in text
+        # the real flat SHAP shape: served attributions, and no derived share
+        assert "linear_shap_interventional" in text
+        assert "+0.200000" in text and "+0.490000" in text
+        assert "relative_magnitude" not in text
+        assert "educational explanation over a fabricated research result" in text.lower()
 
 
 def test_switching_language_reissues_no_request():

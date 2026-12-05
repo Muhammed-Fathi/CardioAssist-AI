@@ -182,8 +182,10 @@ def css(language: str) -> str:
   .tone-violet {{ background: var(--cai-violet-soft); color: var(--cai-violet); border-color: #c9c4ea; }}
 
   /* ---------- key/value rows ---------- */
-  .cai-kv {{ display: grid; grid-template-columns: minmax(120px, 34%) 1fr; gap: 4px 14px; font-size: .87rem; }}
-  .cai-kv dt {{ color: var(--cai-muted); font-weight: 600; margin: 0; }}
+  .cai-kv {{ display: grid; grid-template-columns: minmax(min-content, max-content) 1fr; gap: 4px 18px; font-size: .87rem; align-items: baseline; }}
+  /* Long identifiers must not break mid-token in the key column. */
+  /* Keys keep their own line width: a long token is never broken mid-word. */
+  .cai-kv dt {{ color: var(--cai-muted); font-weight: 600; margin: 0; white-space: nowrap; }}
   .cai-kv dd {{ margin: 0; color: var(--cai-ink); word-break: break-word; }}
   .cai-mono {{
     font-family: 'Cascadia Mono', 'Consolas', 'SFMono-Regular', ui-monospace, monospace;

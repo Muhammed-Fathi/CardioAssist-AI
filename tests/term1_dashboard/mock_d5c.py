@@ -111,6 +111,110 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
+
+# --------------------------------------------------------------- served payloads
+#: The five-field panel, in the order the pinned snapshot records it.
+PANEL: tuple[str, ...] = ("age", "sex", "cp", "trestbps", "restecg")
+
+#: The pinned fixture score. It is the value the served result carries verbatim;
+#: the dashboard prints it and never recomputes it.
+FIXTURE_SCORE = 0.6547534606063192
+
+#: The pinned fixture's SHAP attributions, straight from
+#: ``data/ibee/presentation_input.json`` (``result.shap.attributions``).
+SHAP_ATTRIBUTIONS: dict[str, float] = {
+    "age": 0.2, "sex": -0.05, "cp": 0.1, "trestbps": 0.0, "restecg": 0.49,
+}
+
+
+def _result_view() -> dict[str, Any]:
+    """``actual_integration.result_view`` — the real, flat scientific payload."""
+
+    return {
+        "contract_version": CONTRACT_VERSION,
+        "result_id": "d1000000-0000-4000-8000-000000000001",
+        "assessment_id": "d2000000-0000-4000-8000-000000000001",
+        "snapshot_id": "a1000000-0000-4000-8000-000000000001",
+        "panel_id": "da_a2_resting_v1",
+        "panel_version": "1.0.0",
+        "serving_eligibility": "RESEARCH_ONLY",
+        "clinical_use_authorized": False,
+        "score_interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK",
+        "raw_model_score": 0.598687660112452,
+        "raw_model_log_odds": 0.4,
+        "calibrated_research_score": FIXTURE_SCORE,
+        "calibrated_log_odds": 0.64,
+        "calibration_meta": {"method": "platt", "population": "synthetic_demo"},
+        "shap": {
+            "method": "linear_shap_interventional",
+            "model_family": "l2_logistic_regression",
+            "faithful_to_model_family": True,
+            "synthetic_placeholder": False,
+            "additive_on_calibrated_probability": False,
+            "linked_probability_value": FIXTURE_SCORE,
+            "scale": "calibrated_log_odds",
+            "explained_quantity": "calibrated_log_odds",
+            "base_value": -0.1,
+            "attributions": dict(SHAP_ATTRIBUTIONS),
+            "target": 0.64,
+            "sum_check_passed": True,
+            "max_abs_discrepancy": 0.0,
+        },
+        "lime_status": "UNAVAILABLE",
+        "lime": None,
+        "lime_meta": {"reason": "not_produced_for_the_fixture"},
+        "fold_dispersion": {"describe": "descriptive_cv_split_sensitivity_only"},
+        "limitations": [
+            "RESEARCH_ONLY output: not approved for clinical diagnosis, triage, "
+            "treatment, or patient self-assessment.",
+            "SHAP attributions are not additive in calibrated probability units.",
+        ],
+        "result_sha256": "c" * 64,
+        "published_at": "2026-12-02T09:05:00Z",
+        "model_id": "cardioassist_ibee_fabricated_presentation_fixture",
+        "model_version": "test-v1",
+        "protocol_id": "CAI-IBEE-FABRICATED-PRESENTATION-TEST-V1",
+        "execution_profile": "IBEE_FABRICATED_PRESENTATION_TEST_ONLY",
+        "bundle_dir_name": "cad_tabular_demo_bundle",
+    }
+
+
+def _presentation(language: str) -> dict[str, Any]:
+    """One served IBEE presentation projection (``scientific`` + the KB cards)."""
+
+    arabic = language == "ar-EG"
+    return {
+        "schema_version": "presentation/1",
+        "language": language,
+        "direction": "rtl" if arabic else "ltr",
+        "role": "doctor",
+        "presentation_status": "PRESENTED_FIXTURE",
+        "fixture_status": "FABRICATED_FIXTURE",
+        "content_review_notice": "PROTOTYPE_COPY_PENDING_CLINICAL_CONTENT_REVIEW",
+        "scientific": _result_view(),
+        "feature_explanations": [
+            {
+                "feature_id": "age",
+                "general_medical_relevance": (
+                    "العمر عامل من عوامل كتير ممكن الطبيب ياخدها في الاعتبار، والعمر لوحده مش بيحدد حالة."
+                    if arabic else
+                    "Age is one factor among several; age alone cannot establish a condition."
+                ),
+                "heart_relationship": (
+                    "المدخل ده مش بيوصف حالة قلب فرد معين."
+                    if arabic else
+                    "This input does not describe the condition of an individual heart."
+                ),
+            }
+        ],
+        "overall_explanation": (
+            "شرح تعليمي مبني على نتيجة بحثية مُصطنعة." if arabic
+            else "An educational explanation over a fabricated research result."
+        ),
+        "notices": ["RESEARCH_ONLY"],
+    }
+
+
 class MockState:
     """All mutable state, so a test can inspect and perturb it."""
 
@@ -415,62 +519,16 @@ def _handler_factory(state: MockState):
                     "evidence_basis": "synthetic_demo_fixture_descriptor",
                     "values_are_fabricated": fabricated,
                     "scientific_presentation": presentation_key,
-                    "research_output": {
-                        "research_score": {"value": 0.6547534606063192, "interpretation": "research_only"},
-                        "calibrated_log_odds": 0.64,
-                        "raw_model_log_odds": 0.4,
-                        "model_identity": {"model_id": "cad-tabular-demo", "model_version": "1.0.0"},
-                        "shap": {
-                            "definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
-                            "visualization": {"measure": "relative_magnitude"},
-                            "attributions": [
-                                {"feature_id": "age", "value": 0.31, "relative_magnitude": 0.42,
-                                 "direction": "positive", "rank": 1},
-                                {"feature_id": "cp", "value": -0.18, "relative_magnitude": 0.24,
-                                 "direction": "negative", "rank": 2},
-                            ],
-                        },
-                        "lime": {"availability": "CERTIFIED", "scale": "calibrated_log_odds",
-                                 "text": "LIME describes a local surrogate around this input."},
-                        "limitations": ["RESEARCH_ONLY output: not approved for clinical use."],
-                    },
+                    # research_output == the pinned actual_integration.result_view,
+                    # byte-for-byte in shape: flat, no nested "research_score"
+                    # wrapper, shap.attributions as a name->value mapping with NO
+                    # relative share (a derived science the dashboard must not make).
+                    "research_output": _result_view(),
+                    # One served envelope per language; the dashboard renders the
+                    # chosen one verbatim and refetches nothing.
                     "explanations": {
-                        "en": {
-                            "scientific": {
-                                "research_score": {"value": 0.6547534606063192,
-                                                   "text": "A research-scale value, not a probability."},
-                                "shap": {
-                                    "definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
-                                    "visualization": {"measure": "relative_magnitude"},
-                                    "attributions": [
-                                        {"feature_id": "age", "value": 0.31,
-                                         "relative_magnitude": 0.42, "direction": "positive", "rank": 1}
-                                    ],
-                                },
-                                "lime": {"availability": "CERTIFIED", "text": "A local surrogate."},
-                                "limitations": ["RESEARCH_ONLY output: not approved for clinical use."],
-                            },
-                            "feature_explanations": [
-                                {"feature_id": "age", "label": "Age",
-                                 "what_this_feature_means": "Age at assessment, in years."}
-                            ],
-                        },
-                        "ar-EG": {
-                            "scientific": {
-                                "research_score": {"value": 0.6547534606063192,
-                                                   "text": "قيمة على مقياس بحثي، مش احتمال."},
-                                "shap": {"definition": "abs(shap_value) / sum(|shap_value|)",
-                                         "visualization": {"measure": "relative_magnitude"},
-                                         "attributions": []},
-                                "lime": {"availability": "CERTIFIED",
-                                         "text": "LIME بيوصف تقريب محلي حوالين المدخلات."},
-                                "limitations": ["مخرجات بحثية فقط: مش معتمدة للاستخدام الإكلينيكي."],
-                            },
-                            "feature_explanations": [
-                                {"feature_id": "age", "label": "السن",
-                                 "what_this_feature_means": "السن وقت التقييم، بالسنين."}
-                            ],
-                        },
+                        "en": _presentation("en"),
+                        "ar-EG": _presentation("ar-EG"),
                     },
                 })
             if path == "/v1/me/documents":
@@ -966,9 +1024,17 @@ def main() -> None:  # pragma: no cover - operator entry point
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--withheld", action="store_true",
+                        help="serve WITHHELD_NO_RESULT so the withholding screen can be seen")
+    parser.add_argument("--unverified", action="store_true",
+                        help="serve values_are_fabricated=null / WITHHELD_UNVERIFIED")
     args = parser.parse_args()
     state = MockState()
     state.seed_ready_assessment()
+    state.scientific_withheld = bool(args.withheld)
+    if args.unverified:
+        state.scientific_tristate = True
+        state.scientific_fabricated = None
     server = ThreadingHTTPServer((args.host, args.port), _handler_factory(state))
     print(f"mock D5-C listening on http://{args.host}:{args.port}")
     print("accounts: " + ", ".join(f"{email}" for email in ACCOUNTS))
