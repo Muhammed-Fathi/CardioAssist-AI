@@ -70,7 +70,9 @@ Nothing outside the three roots was touched. No Arena 3 branch was modified. The
 frozen `delivery/term1-shell/openapi.json` and every accepted backend file are
 untouched by the transfer.
 
-### Integration-specific modifications — exactly 7 files
+### Integration-specific modifications — exactly 9 files
+
+Inside the transferred dashboard tree, 7 files:
 
 | Path | Why |
 | --- | --- |
@@ -82,8 +84,22 @@ untouched by the transfer.
 | `tests/term1_dashboard/test_patient_science_ui.py` | asserted the default build sends nothing |
 | `tests/term1_dashboard/test_transport_contract.py` | asserted `PENDING_D5_D` |
 
-Six of the seven are the honest consequence of the route existing. The seventh
+Six of those are the honest consequence of the route existing. The seventh
 builds something that did not exist and that §7 required.
+
+Outside the dashboard tree, 2 files — both consequences of the §11a defect, and
+neither of them dashboard work:
+
+| Path | Why |
+| --- | --- |
+| `term1_ai_worker/d4r1_educational_worker.py` | drain the request stream before closing, so the one-shot worker can hand its fixed port to its successor (`6a47e50`) |
+| `tests/experiments/test_term1_d5a_worker_port_handover.py` | **new** — pins that handover so it cannot regress silently (`9f34fb9`) |
+
+No accepted backend file was overwritten. The worker change is additive: a
+constant, a bounded drain, and no change to the one-shot claim, the token check,
+the request validation, the admission path or the persistence path. The rest of
+that file is byte-for-byte as delivered, deliberately — `ruff format` would
+rewrite unrelated lines and it is not format-gated in this repository.
 
 ---
 
@@ -241,6 +257,13 @@ reviewed-state claims are Central's to reconcile; and harness stage
 `6_bilingual_explanation` remains `PENDING` because R2 makes the renderer refuse
 the fabricated fixture — rendering it would mean faking evidence.
 
+One item moved the other way and is worth stating plainly, because it was
+previously reported as infrastructure noise. The continuous harness failure
+described in §11a was a **product defect in the one-shot worker**, not leaked
+test state. It is fixed (`6a47e50`) and pinned (`9f34fb9`). It would have broken
+the *second* assessment of the owner's Windows session. It is the only item in
+this document that was once judged benign and turned out not to be.
+
 ---
 
 ## 9. React and Flutter — the shared contract
@@ -298,19 +321,84 @@ be reproduced from a commit.
 | `test_urc_response_schema.py` | 11 passed |
 | `test_urc_authorization_closure.py` | 8 passed |
 | `test_urc_ocr_scope_transition.py` | 4 passed |
-| continuous harness | see §11a |
+| continuous harness `test_term1_d5a_continuous_workflow.py` | **2 passed** — 18 stages `PASS`, 1 `PENDING` |
+| new `test_term1_d5a_worker_port_handover.py` | 1 passed (fails at generation 2 against the unfixed worker) |
+| `test_term1_d4r1_application_workflow.py`, `test_term1_d4r4_isolated_worker_orm.py` | 36 passed together with the two above |
 | live HTTP client run | see §6 |
 
 Per §8 of the instruction, the full backend and experiments suites were **not**
 re-run; only directly affected suites were.
 
-### 11a. Harness note
+### 11a. The harness failure was a real defect, and it is fixed
 
-An earlier harness run failed with `Address already in use`. The cause was **eight
-orphaned worker processes** leaked by previous harness runs holding their ports —
-not a product defect. After clearing them the harness was re-run. This is worth
-recording because the symptom (`real_ai_not_authorized`, stages 9–14 null) looks
-exactly like a dispatch regression and is not one.
+The harness failed for a long time with
+
+```
+AssertionError: child never reported (exit=1)
+OSError: [Errno 98] Address already in use
+```
+
+The first explanation offered here was **leaked worker processes from earlier
+runs**. That explanation was wrong. The orphans were real, but clearing every one
+of them (and confirming `ss -ltnp` showed nothing) did not change the outcome. The
+failure reproduced on a clean machine.
+
+The actual cause is in the worker's response path, not in its dispatch. The
+educational worker is one-shot and binds with `allow_reuse_address = False`, so
+the **second** assessment needs a **new process on the same port** — the
+application reads its worker origin from an environment variable fixed at start.
+A port cannot be rebound while a connection on it is in `TIME_WAIT`, and
+`SO_REUSEADDR` does not rescue a `TIME_WAIT` from a *completed* connection. The
+worker closed its side first, so it always owned the `TIME_WAIT` and the
+successor always died in its constructor. Measured on one fixed port, 8 successive
+generations of the real worker:
+
+| | generations that bound |
+| --- | --- |
+| closing first (as delivered) | **1 of 8** — generation 2 could not bind |
+| draining the request stream first (fix) | **8 of 8** |
+
+The fix is `6a47e50`: drain the request stream before closing, bounded by
+`DRAIN_SECONDS`, falling through to a normal close so a slow client cannot wedge
+the worker. The isolation properties are untouched — still one socket per
+execution, still one execution per process, still a refusal rather than a retry.
+
+This mattered beyond the harness. Section 7's supervisor restarts the worker on a
+fixed port between assessments, so the same defect would have made the **second
+assessment of the owner's Windows session fail** — the exact undisclosed manual
+intervention the runbook must not depend on. Verified through the supervisor
+against the real worker, four generations, each driven by a real request:
+
+| | supervisor outcome |
+| --- | --- |
+| with the fix | 4/4 workers `exited 0` |
+| without it | generation 1 `exited 0`, generations 2–4 `exited 1` (`Address already in use`) |
+
+`test_term1_d5a_worker_port_handover.py` pins this. It is deliberately falsifying:
+it was first written with a fresh port per generation, which passed against the
+unfixed worker and therefore proved nothing; it now shares one port and fails at
+generation 2 without the fix.
+
+The harness report itself:
+
+```
+0_default_ocr_denial            PASS      10_read_acknowledgement        PASS
+1_upload_and_binding            PASS      11_restart_durability         PASS
+2_assessment                    PASS      12_ocr_intake_candidate       PASS
+3_authorized_inference          PASS      13_ocr_provenance             PASS
+4_durable_result                PASS      14_patient_b_denial           PASS
+5_doctor_scientific_read        PASS      15_evidence_class_distinct    PASS
+6_bilingual_explanation         PENDING   16_withholding_is_honest      PASS
+7_review                        PASS      17_patient_b_authorized_read  PASS_REFUSED_WITHOUT_CAPABILITY
+8_follow_up                     PASS      18_restart_durable_evidence   PASS
+9_notification_inbox            PASS
+```
+
+`6_bilingual_explanation` stays `PENDING` for the reason given in §8: R2's
+renderer refuses the fabricated fixture, and rendering a substituted document
+would be presenting derived material as genuine output. `17` is
+`PASS_REFUSED_WITHOUT_CAPABILITY` because Patient Display B is not authorized;
+the harness treats an honest refusal as the pass condition, not as a skip.
 
 ---
 
