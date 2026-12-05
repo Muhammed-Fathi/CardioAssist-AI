@@ -1121,7 +1121,7 @@ def test_zz_continuous_report(journey):
     print("\nD5A_OCR_FINDINGS " + json.dumps(
         {k: v for k, v in (journey.get("ocr") or {}).items()
          if k in {"dispatch_refusal", "worker_refusal", "worker_tail",
-                  "terminal_status",
+                  "create_response", "terminal_status",
                   "terminal_reason_code",
                   "evidence_kind", "provenance_kinds", "scope_before",
                   "scientific_read_status", "evidence_class",
