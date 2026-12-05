@@ -598,13 +598,22 @@ def test_continuous_journey(journey):
             "PASS" if items and messages.status_code == 200 else "FAIL"
         )
         journey["notification_id"] = items[0]["notification_id"] if items else None
+        # acknowledge at the notification's OWN current version, not an assumed 0
+        journey["notification_version"] = (
+            items[0].get("notification_version", items[0].get("version", 0))
+            if items
+            else 0
+        )
 
         # --- 10. read acknowledgement ------------------------------------- #
         if journey["notification_id"]:
             read_mark = client.post(
                 f"/v1/me/notifications/{journey['notification_id']}/read",
                 headers=_both(ptoken, f"read-{suffix}"),
-                json={"contract_version": "v1", "expected_version": 0},
+                json={
+                    "contract_version": "v1",
+                    "expected_version": journey["notification_version"],
+                },
             )
             STAGES["10_read_acknowledgement"] = (
                 "PASS" if read_mark.status_code in (200, 201) else "FAIL"
