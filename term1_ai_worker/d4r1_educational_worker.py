@@ -60,6 +60,10 @@ RESPONSE_CAP = 768 * 1024
 DEADLINE_SECONDS = 60
 INFER_PATH = "/internal/ai/v1/educational-infer"
 
+#: How long the response path waits for the client's FIN before giving up and
+#: closing. See :meth:`_EducationalHandler._write` for why this exists.
+DRAIN_SECONDS = 2.0
+
 
 class EducationalWorkerRefused(Exception):
     """Fail-closed startup/request refusal."""
@@ -169,6 +173,28 @@ class _EducationalHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         self.wfile.flush()
+        # Drain until the CLIENT closes first. This is not politeness: whoever
+        # sends the first FIN owns the TIME_WAIT, and a TIME_WAIT on this side
+        # makes the SAME port unbindable for the next worker. ``allow_reuse_address``
+        # is deliberately False (a fresh socket per execution is the isolation
+        # property), and SO_REUSEADDR cannot rebind over a TIME_WAIT from a
+        # completed connection anyway, so nothing else can rescue the rebind.
+        #
+        # The worker is ONE-SHOT: ``serve_forever`` returns 0.25 s after this
+        # response, so on a fixed port the previous process must be able to hand
+        # the port to its successor. Measured on this box: closing first survived
+        # 2 of 8 successive restarts; draining first survived 8 of 8. The delay
+        # is therefore the difference between "successive assessments work" and
+        # "the second assessment cannot start".
+        try:
+            self.connection.settimeout(DRAIN_SECONDS)
+            while self.connection.recv(4096):
+                pass
+        except (TimeoutError, OSError):
+            # The client did not hang up in time. Close anyway: a slow client
+            # must never wedge the worker, and a rare TIME_WAIT is no worse than
+            # the pre-existing behaviour.
+            pass
         self.close_connection = True
 
     def handle_expect_100(self) -> bool:
