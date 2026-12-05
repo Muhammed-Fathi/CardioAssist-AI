@@ -346,18 +346,22 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         )
         if login.status_code != 200:
             _fail("admin login", login)
-        admin_token = login.json()["access_token"]
+        admin_token = login.json()["session_token"]
 
+        doctor_email = f"doctor-{suffix}@example.test"
         created = client.post(
             "/v1/admin/doctors",
             headers=_auth(admin_token),
-            json={"email": f"doctor-{suffix}@example.test"},
+            json={
+                "email": doctor_email,
+                "display_name": "D4R4 Synthetic Doctor",
+                "temp_password_policy": "STANDARD",
+            },
         )
         if created.status_code != 201:
             _fail("POST /v1/admin/doctors", created)
-        doctor_email = f"doctor-{suffix}@example.test"
-        temp_password = created.json().get("temporary_password")
-        assert temp_password
+        temp_password = created.json()["temp_secret"]
+        doctor_id = created.json()["doctor_id"]
 
         temp = client.post(
             "/v1/auth/login",
@@ -365,7 +369,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         )
         if temp.status_code != 200:
             _fail("doctor temporary login", temp)
-        doctor_token = temp.json()["access_token"]
+        doctor_token = temp.json()["session_token"]
         doctor_password = "D4R4-doctor-password-" + suffix
 
         changed = client.post(
@@ -382,17 +386,18 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         )
         if relogin.status_code != 200:
             _fail("doctor login after password change", relogin)
-        doctor_token = relogin.json()["access_token"]
+        doctor_token = relogin.json()["session_token"]
 
         # ---- verified visit + invitation ------------------------------ #
+        subject_identifier = f"SUBJ-{suffix.upper()}"
         visit = client.post(
             "/v1/doctor/verified-visits",
-            headers=_auth(doctor_token),
+            headers={**_auth(doctor_token), "Idempotency-Key": f"visit-{suffix}"},
             json={
-                "patient_first_name": "Synthetic",
-                "patient_last_name": "Patient",
-                "patient_date_of_birth": "1970-01-01",
-                "patient_reference": f"ref-{suffix}",
+                "visit_ref": f"VISIT-{suffix.upper()}",
+                "subject_identifier": subject_identifier,
+                "asserted_visit_at": "2026-11-30T09:00:00Z",
+                "attestation_code": "VERIFIED_IN_PERSON",
             },
         )
         if visit.status_code != 201:
@@ -402,64 +407,28 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         invitation = client.post(
             f"/v1/doctor/verified-visits/{visit_id}/invitations",
             headers={**_auth(doctor_token), "Idempotency-Key": f"inv-{suffix}"},
-            json={"channel": "PRINTED"},
+            json={"subject_identifier": subject_identifier, "ttl_seconds": 86400},
         )
         if invitation.status_code != 201:
             _fail("POST invitations", invitation)
-        invite_code = (
-            invitation.json().get("invitation_code")
-            or invitation.json().get("code")
-            or invitation.json().get("token")
-        )
+        access_code = invitation.json()["access_code"]
 
         patient_email = f"patient-{suffix}@example.test"
         patient_password = "D4R4-patient-password-" + suffix
         registered = client.post(
             "/v1/patients/register",
             json={
-                "invitation_code": invite_code,
+                "access_code": access_code,
+                "identifier": subject_identifier,
                 "email": patient_email,
                 "password": patient_password,
-                "invitation_id": invitation.json().get("invitation_id"),
+                "consent_ack": True,
             },
         )
         if registered.status_code not in (200, 201):
             _fail("POST /v1/patients/register", registered)
-
-        patient_login = client.post(
-            "/v1/auth/login",
-            json={"email": patient_email, "password": patient_password},
-        )
-        if patient_login.status_code != 200:
-            _fail("patient login", patient_login)
-        patient_token = patient_login.json()["access_token"]
-
-        assignments = client.get("/v1/me/assignments", headers=_auth(patient_token))
-        if assignments.status_code != 200:
-            _fail("GET /v1/me/assignments", assignments)
-        items = (
-            assignments.json().get("items")
-            or assignments.json().get("assignments")
-            or []
-        )
-        assert items, "no assignment after registration"
-        assignment_id = items[0]["assignment_id"]
-
-        profile = client.patch(
-            "/v1/me/health-profile",
-            headers={**_auth(patient_token), "Idempotency-Key": f"profile-{suffix}"},
-            json={
-                "contract_version": "v1",
-                "panel_id": "da_a2_resting_v1",
-                "panel_version": "1.0.0",
-                "inputs": PANEL_INPUTS,
-                "units": PANEL_UNITS,
-                "missing_reasons": {},
-            },
-        )
-        if profile.status_code != 200:
-            _fail("PATCH /v1/me/health-profile", profile)
-        health_profile_id = profile.json()["health_profile_id"]
+        assignment_id = registered.json()["assignment_id"]
+        patient_token = registered.json()["session_token"]
 
         # ---- the actual assessment ---------------------------------- #
         submitted = client.post(
