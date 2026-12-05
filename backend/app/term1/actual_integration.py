@@ -89,7 +89,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from typing import Any, Mapping
+from typing import Any, Final, Mapping
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select, text
@@ -261,6 +261,61 @@ def _publication_grant_bound(
         and tree == activation.reviewed_tree
         and epoch == activation.revocation_epoch
     )
+
+
+#: Read-side publication-authorization status, returned by
+#: :func:`_read_publication_status`. Distinct values because a caller may need to
+#: tell "this deployment never carried a grant table" (the accepted operative
+#: head) apart from "a grant table exists but does not authorize this row".
+READ_GRANT_BOUND: Final = "GRANT_BOUND"
+READ_GRANT_UNBOUND: Final = "GRANT_UNBOUND"
+READ_GRANT_TABLES_ABSENT: Final = "GRANT_TABLES_ABSENT"
+
+
+def _read_publication_status(
+    session: Session, activation: A3ActivationState
+) -> str:
+    """Publication-grant binding as it applies to a READ (D5-A-R1).
+
+    The write path (:func:`complete_success`) uses :func:`_publication_grant_bound`
+    and refuses on ``False``. It deliberately tolerates ``None`` (grant table
+    absent) because at the accepted operative head the *write* is already barred
+    by the unconditional ``tr_result_insert_forbidden`` barrier, so no result can
+    be produced there.
+
+    The read path has no such barrier. ``result_view`` is reachable at the
+    accepted head — both tables are absent there, but a caller could also present
+    a database carrying an activation row and a stale or mismatched grant — so
+    "grant table absent" MUST NOT be read as "authorized". This function is
+    therefore fail-closed and never returns a servable status for ``None``:
+
+    * ``GRANT_BOUND`` — the grant table exists AND a non-revoked ``GRANTED``
+      singleton row is bound to this activation row on every pin (grant id,
+      grant digest, deployment, reviewed commit, reviewed tree, epoch). This is
+      the only status :func:`result_view` will serve.
+    * ``GRANT_UNBOUND`` — the table exists but the row is absent, revoked,
+      mismatched, or bound to a different deployment/reviewed revision.
+    * ``GRANT_TABLES_ABSENT`` — the grant table does not exist (the accepted
+      operative head). Nothing can bind, so nothing is served.
+
+    This closes the gap Central identified: ``result_view`` previously called
+    only ``_activation_active``, which proves the activation row's canonical pin
+    *shape* but says nothing about the durable publication grant. Canonical shape
+    is not authorization.
+
+    NOTE on the running revision: neither this function nor the activation row
+    can establish that the *process now running* is the reviewed revision. The
+    activation row's ``reviewed_commit``/``reviewed_tree`` are authenticated
+    against the grant, so they bind the REVIEWED source, but the repository
+    deliberately has no runtime-revision self-report to compare against, and
+    inventing one would be an unauthenticated assertion. See
+    ``docs/term1/d5_b/REVISION_BOUND_READ_POLICY.md``.
+    """
+    if not sa_inspect(session.get_bind()).has_table(GRANT_TABLE):
+        return READ_GRANT_TABLES_ABSENT
+    if _publication_grant_bound(session, activation) is True:
+        return READ_GRANT_BOUND
+    return READ_GRANT_UNBOUND
 
 
 def _snapshot_integrity(
@@ -438,7 +493,13 @@ def result_view(session: Session, *, assessment: Assessment) -> dict[str, Any] |
       ``assessments.get_assessment`` patient projection remains untouched and
       continues to project ``research_output: None``.
     """
-    if not _activation_active(session):
+    activation = _activation_pinned_row(session)
+    if activation is None:
+        return None
+    # D5-A-R1: the durable publication grant is cross-bound to the activation row
+    # BEFORE any assessment or result is read. Canonical pin SHAPE alone is not
+    # authorization, and an absent grant table is not authorization either.
+    if _read_publication_status(session, activation) != READ_GRANT_BOUND:
         return None
     if assessment.status not in (
         constants.ASSESSMENT_INFERENCE_SUCCEEDED,
