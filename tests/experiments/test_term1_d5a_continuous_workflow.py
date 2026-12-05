@@ -508,6 +508,12 @@ def test_continuous_journey(journey):
         )
         journey["scientific_read_status"] = read.status_code
         print(f"D5A_DEBUG scientific_read={read.status_code} {read.text[:300]}")
+        if read.status_code == 500:
+            try:
+                log = (workspace / "app.log").read_text(encoding="utf-8")
+                print("D5A_APPLOG_TAIL " + log[-3000:])
+            except OSError as error:
+                print(f"D5A_APPLOG_UNAVAILABLE {error}")
         STAGES["5_doctor_scientific_read"] = (
             "PASS" if read.status_code == 200 else "FAIL"
         )
