@@ -558,11 +558,14 @@ def test_continuous_journey(journey):
             json={
                 "contract_version": "v1",
                 "review_id": journey["review_id"],
-                "educational_message": (
-                    "Educational demonstration only. Continue discussing "
-                    "cardiovascular risk factors with your clinician."
+                "note": (
+                    "Educational-only demonstration follow-up: continue "
+                    "discussing cardiovascular risk factors with your clinician."
                 ),
-                "follow_up_interval_days": 14,
+                "prescription_json": {
+                    "kind": "EDUCATIONAL_DEMO",
+                    "items": ["REVIEW_FABRICATED_REPORT"],
+                },
             },
         )
         if follow.status_code != 201:
