@@ -313,6 +313,23 @@ The continuous ledger, all stages:
 
 ---
 
+---
+
+## 8a. An operational note for whoever re-runs this
+
+`term1_ai_worker/d4r1_educational_activation.py::resolve_running_revision` refuses with
+`working_tree_not_clean` unless `git status --porcelain` is empty. This is a *correct*
+guard, and it has one operational consequence that is easy to misread: a full
+`pytest tests/experiments/` run performed **while** the branch is being edited will fail
+four module-scoped setup fixtures (`test_term1_d4r4_isolated_worker_orm.py` x2,
+`test_term1_d5a_continuous_workflow.py` x2) with `EducationalActivationRefused:
+working_tree_not_clean`.
+
+That is not a regression and must not be "fixed" by relaxing the check. Commit first,
+then run. Both §8 runs were executed on a clean tree.
+
+---
+
 ## 9. What this phase did not do
 
 No branch was merged. No force-push. No clinical use authorized. No production
