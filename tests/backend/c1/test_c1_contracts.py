@@ -168,7 +168,7 @@ def test_error_codes_closed_and_status_consistent():
             assert code in errors.ERROR_CATALOGUE, code
             assert str(errors.ERROR_CATALOGUE[code][0]) == status, (code, status)
             total += 1
-    assert total == 63
+    assert total == 64
     # Served catalogue covers every catalogue code exactly once per status.
     served = {c for codes in openapi.ERROR_CODES.values() for c in codes}
     assert served == set(errors.ERROR_CATALOGUE)

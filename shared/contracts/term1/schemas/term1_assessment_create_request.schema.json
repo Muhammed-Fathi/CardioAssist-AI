@@ -59,7 +59,8 @@
         "missing_reasons": {
           "type": "object"
         }
-      }
+      },
+      "description": "Required for 'manual'. For 'ocr_confirmed' it is accepted but IGNORED: the five feature values are read server-side from the patient-confirmed extraction, so no caller-supplied value can reach the snapshot."
     },
     "ocr_source": {
       "type": [
@@ -121,14 +122,14 @@
   "allOf": [
     {
       "if": {
-        "required": [
-          "input_mode"
-        ],
         "properties": {
           "input_mode": {
             "const": "manual"
           }
-        }
+        },
+        "required": [
+          "input_mode"
+        ]
       },
       "then": {
         "required": [
@@ -139,17 +140,26 @@
             "type": "null"
           }
         }
-      },
-      "else": {
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "input_mode": {
+            "const": "ocr_confirmed"
+          }
+        },
         "required": [
-          "ocr_source"
-        ],
+          "input_mode"
+        ]
+      },
+      "then": {
         "properties": {
           "ocr_source": {
-            "type": "object"
-          },
-          "panel_input": {
-            "description": "Ignored for ocr_confirmed: values are read server-side. Accepted only so a client may send the schema's shape."
+            "type": [
+              "object",
+              "null"
+            ]
           }
         }
       }

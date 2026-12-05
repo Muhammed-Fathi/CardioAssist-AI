@@ -202,6 +202,10 @@
       "status": 403,
       "message": "OCR-confirmed demo intake is not currently authorized for model inference."
     },
+    "ocr_source_not_acceptable": {
+      "status": 422,
+      "message": "The referenced OCR extraction cannot be used for this assessment."
+    },
     "password_change_required": {
       "status": 403,
       "message": "This account must change its temporary password before other operations."
@@ -331,6 +335,7 @@
       "validation_failed",
       "password_policy_violation",
       "password_unchanged",
+      "ocr_source_not_acceptable",
       "invalid_attestation",
       "invalid_demo_identifier",
       "active_pdf_content_rejected",
@@ -353,5 +358,9 @@
       "identity_key_configuration_error",
       "worker_unavailable"
     ]
+  },
+  "ocr_source_not_acceptable": {
+    "status": 422,
+    "message": "The referenced OCR extraction cannot be used for this assessment."
   }
 }

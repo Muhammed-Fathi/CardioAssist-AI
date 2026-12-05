@@ -794,12 +794,15 @@ def submit_assessment(
         # and the served refusal stay exactly as before.
         from . import ocr_inference_authorization as ocr_auth
 
+        # AUTHORIZATION PRECEDES PAYLOAD VALIDATION, deliberately. The refusal is
+        # a fixed 403 with no detail, so a caller cannot probe the OCR payload
+        # rules of a feature that is not authorized. Only once the decision is
+        # permitting does the shape of ``ocr_source`` matter.
         ocr_source = body.get("ocr_source")
-        if not isinstance(ocr_source, dict):
-            raise api_error("validation_failed")
-        ocr_bound_document_id = ocr_source.get("document_id")
-        ocr_extraction_id = ocr_source.get("extraction_id")
-        ocr_extraction_version = ocr_source.get("extraction_version")
+        if isinstance(ocr_source, dict):
+            ocr_bound_document_id = ocr_source.get("document_id")
+            ocr_extraction_id = ocr_source.get("extraction_id")
+            ocr_extraction_version = ocr_source.get("extraction_version")
         decision = ocr_auth.ocr_inference_decision(
             session,
             document_id=ocr_bound_document_id,
@@ -808,6 +811,8 @@ def submit_assessment(
         )
         if not ocr_auth.is_permitted(decision):
             raise api_error("ocr_inference_not_authorized")
+        if not isinstance(ocr_source, dict):
+            raise api_error("validation_failed")
     else:
         raise api_error("validation_failed")
 

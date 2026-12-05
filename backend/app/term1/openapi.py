@@ -596,6 +596,7 @@ ERROR_CODES: dict[str, list[str]] = {
         "validation_failed",
         "password_policy_violation",
         "password_unchanged",
+        "ocr_source_not_acceptable",
         "invalid_attestation",
         "invalid_demo_identifier",
         "active_pdf_content_rejected",
