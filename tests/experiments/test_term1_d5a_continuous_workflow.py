@@ -1107,6 +1107,16 @@ def test_zz_continuous_report(journey):
     """Emit the stage ledger. Fails loudly if any stage that must PASS did not."""
     report = dict(STAGES)
     print("\nD5A_CONTINUOUS_REPORT " + json.dumps(report, indent=2))
+    # The OCR journey's own findings, surfaced rather than buried: when a stage is
+    # not PASS this is what says why, in the application's terms.
+    print("\nD5A_OCR_FINDINGS " + json.dumps(
+        {k: v for k, v in (journey.get("ocr") or {}).items()
+         if k in {"dispatch_refusal", "terminal_status", "terminal_reason_code",
+                  "evidence_kind", "provenance_kinds", "scope_before",
+                  "scientific_read_status", "evidence_class",
+                  "scientific_presentation", "intake_refused_when_revoked"}},
+        indent=2, default=str,
+    ))
 
     # Stages that must be PASS for the harness to be meaningful here.
     required = [
