@@ -776,10 +776,42 @@ if ($LASTEXITCODE -ne 0) { throw "application submission failed (exit $LASTEXITC
 Pop-Location
 ```
 
+**D4-R4 — worker ORM registration (read this before §5d).** The worker is a separate
+process and does **not** import the FastAPI application, so it never inherits the
+application's registered SQLAlchemy metadata. Before D4-R4 it registered 25 tables instead
+of 35: `assessment_review` was missing, which left two unresolvable foreign keys on the
+`assessment` mapping. The completion transaction writes `inference_result` and mutates
+`assessment` in one flush, and SQLAlchemy resolves those foreign keys when it sorts tables
+for that flush — so the transaction died with `NoReferencedTableError` *before any refusal
+gate ran*. The worker's IPC error boundary then correctly collapsed it into one generic
+`actual_inference_not_available`, which is exactly what the D4-R3-R1 pass reported.
+
+Run this read-only check in the worker's own interpreter; it must report `35` and `True`
+before you submit anything:
+
+```powershell
+Push-Location $Integration
+& $Py -c @"
+import sys
+sys.path.insert(0, '.')
+from term1_ai_worker import d4r1_educational_worker as w   # the worker's own closure
+from backend.app.storage.models import Base
+print('REGISTERED_TABLES=', len(Base.metadata.tables))
+print('ASSESSMENT_REVIEW_REGISTERED=', 'assessment_review' in Base.metadata.tables)
+print('APP_MAIN_IMPORTED=', 'backend.app.main' in sys.modules)
+"@
+if ($LASTEXITCODE -ne 0) { throw "worker ORM check failed (exit $LASTEXITCODE)" }
+Pop-Location
+```
+
+Expected: `REGISTERED_TABLES= 35`, `ASSESSMENT_REVIEW_REGISTERED= True`,
+`APP_MAIN_IMPORTED= False`. Anything else is a blocker — paste it in §7, do not submit.
+
 Acceptance for §5d — **all** must hold:
 
 | # | Check | Expected |
 | --- | --- | --- |
+| 5d.0 | worker ORM | `35` tables, `assessment_review` registered, app never imported |
 | 5d.1 | worker startup | `admitted_context` succeeded; `revision:` echoes the reviewed commit/tree |
 | 5d.2 | IPC secret | written with a CSPRNG, never printed, never pasted between windows |
 | 5d.3 | submission | `assessment: 201` |
@@ -797,6 +829,24 @@ the snapshot digest, the fence token and the execution identity of *this* run.
 If the assessment ends `INFERENCE_UNAVAILABLE`, that is an honest refusal, not a pass: no
 result row is written, and the `reason_code` says why. Paste that code in §7 rather than
 retrying with something changed.
+
+**D4-R4 owner transition — after the candidate is verified.** Your D4-R3-R1 pass at
+`E:\CAI-A2-D4R3R1-Integration` / `E:\CAI-A2-D4R3R1-Pass-01` is **evidence, not a
+workspace**: leave the failed assessment `5169ed83-883f-41a9-90df-02a31e964361`, its
+attempt `9478bbbc-4f4c-45c1-a4b4-a1b1ee44df95`, the activation/audit rows and the worker
+log exactly as they are. Do not delete, reset, replay or repair them by hand.
+
+The minimal legitimate move is §4a again, with the D4-R3-R1 pass as the "previous" one:
+
+1. **revoke** the D4-R3-R1 grant from that pass's own checkout (auditable end of that
+   pass) — §4a;
+2. **copy** `E:\CAI-A2-D4R3R1-Pass-01` to a new evidence folder and never write to the
+   original again;
+3. **new disposable database** for this revision, then §2 → §4b → §5 with the new `$Head`;
+4. keep **both** installed virtual environments and the original producer key untouched —
+   the key is not regenerated, and the bundle is not rebuilt.
+
+The previous grant binds the previous revision and is deliberately unusable here.
 
 Finally, re-run the two affected suites **in the integration checkout** (explicit stage
 selection is exercised there, and the ordinary default is asserted too):
