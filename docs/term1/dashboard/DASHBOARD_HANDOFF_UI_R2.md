@@ -253,7 +253,7 @@ mock's scientific payload key-for-key with the pinned
   prints the served `calibrated_research_score` and the served
   `shap.attributions`, and computes no relative share of its own.
 
-Browser evidence: `screenshots/connected/` holds 19 captures taken with a real
+Browser evidence: `screenshots/connected/` holds 20 captures taken with a real
 headless Chromium against a running Streamlit server and the mock deployment —
 sign-in, all nine patient screens, the Arabic pass, sign-out, the three doctor
 screens, a recorded review, the scientific values, the withholding state from a
