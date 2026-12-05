@@ -664,3 +664,34 @@ def test_the_startup_allowance_lists_exactly_the_tables_the_delta_creates():
     assert integration_stage.GRANT_TABLE == module.GRANT_TABLE
     # and the grant table must stay first: detection and the row verifier key on it
     assert integration_stage.PREPARED_STAGE_TABLES[0] == module.GRANT_TABLE
+
+
+def test_the_startup_allowance_lists_exactly_the_triggers_the_delta_installs():
+    """The trigger half of the same drift.
+
+    ``verify_schema`` also refuses an *unexpected trigger*, so the prepared
+    stage's own evidence guards have to be named or a correctly prepared database
+    is refused at startup. Read from the candidate migration's literals, not
+    restated, so a fourth guard fails here instead of on the owner's machine.
+    """
+    import importlib.util
+
+    from backend.app.storage import integration_stage
+
+    delta = (
+        ROOT / "backend" / "migrations" / "candidates"
+        / "20261202_11_a3_actual_integration_candidate.py"
+    )
+    spec = importlib.util.spec_from_file_location("delta_triggers", delta)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    created = {
+        module.EVIDENCE_UPDATE_GUARD,
+        module.EVIDENCE_DELETE_GUARD,
+        module.EVIDENCE_RESULT_GUARD,
+    }
+    assert set(integration_stage.PREPARED_STAGE_TRIGGERS) == created
+    # the stage guard replaces the barrier and is handled separately; it must NOT
+    # be smuggled into this list, or the barrier check would stop being enforced
+    assert integration_stage.STAGE_GUARD not in integration_stage.PREPARED_STAGE_TRIGGERS
+    assert integration_stage.HEAD_BARRIER not in integration_stage.PREPARED_STAGE_TRIGGERS

@@ -25,6 +25,7 @@ from .integration_stage import (
     HEAD_BARRIER,
     STAGE_ACTIVATION_STATES,
     STAGE_GRANT_STATES,
+    PREPARED_STAGE_TRIGGERS,
     STAGE_GUARD,
 )
 
@@ -103,9 +104,16 @@ def stage_problems(connection, *, head_trigger_problems: list[str]) -> list[str]
             problems.append(f"prepared guard {STAGE_GUARD} is modified")
 
     # --- carry through every trigger complaint that is NOT the stage delta ---
+    #
+    # The stage's own delta is: the head barrier is gone (replaced by the guard)
+    # and the delta's triggers are new. D5-D added three evidence guards, so the
+    # tolerated set is enumerated from the reviewed stage inventory rather than
+    # restated here — an unlisted trigger still refuses.
     expected_delta = {
         f"expected triggers missing: {HEAD_BARRIER}",
         f"unexpected triggers: {STAGE_GUARD}",
+    } | {
+        f"unexpected triggers: {name}" for name in PREPARED_STAGE_TRIGGERS
     }
     combined = set(head_trigger_problems) - expected_delta
     # the verifier reports the two classes as comma-joined lists; split them so a

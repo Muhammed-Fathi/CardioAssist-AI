@@ -406,7 +406,10 @@ class Database:
                         f"(expected {expected_primary_key}; found {actual_primary_key})"
                     )
 
-            from .integration_stage import PREPARED_STAGE_TABLES
+            from .integration_stage import (
+                PREPARED_STAGE_TABLES,
+                PREPARED_STAGE_TRIGGERS,
+            )
             from .integration_stage_verification import detect_stage
 
             stage = detect_stage(connection) if connection.dialect.name == "sqlite" else None

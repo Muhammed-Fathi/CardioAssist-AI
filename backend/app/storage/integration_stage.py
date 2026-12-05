@@ -65,6 +65,20 @@ PREPARED_STAGE_TABLES: Final[tuple[str, ...]] = (
 #: The activation table (present at the head too; its stage rules differ).
 ACTIVATION_TABLE: Final[str] = "a3_activation_state"
 
+#: Every trigger the prepared stage adds beyond the accepted head, exactly as the
+#: delta creates it. ``STAGE_GUARD`` replaces the head barrier; the three evidence
+#: guards make the durable record append-only and result-bound.
+#:
+#: ``verify_schema`` reports an unexpected trigger as a schema difference, so this
+#: inventory has to name the stage's own triggers or a correctly prepared database
+#: is refused at startup. Enumerated exactly (never "any unexpected trigger") so
+#: the allowance cannot hide a trigger that the delta did not create.
+PREPARED_STAGE_TRIGGERS: Final[tuple[str, ...]] = (
+    "tr_execution_evidence_no_update",
+    "tr_execution_evidence_no_delete",
+    "tr_execution_evidence_requires_result",
+)
+
 #: The accepted head's unconditional barrier — must be ABSENT at this stage.
 HEAD_BARRIER: Final[str] = "tr_result_insert_forbidden"
 
@@ -134,6 +148,7 @@ __all__ = [
     "ACTIVATION_TABLE",
     "GRANT_TABLE",
     "PREPARED_STAGE_TABLES",
+    "PREPARED_STAGE_TRIGGERS",
     "GRANT_TABLE_CHECKS",
     "GRANT_TABLE_COLUMNS",
     "GUARD_SQL",
