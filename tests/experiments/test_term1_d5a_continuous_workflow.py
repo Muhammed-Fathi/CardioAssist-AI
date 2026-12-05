@@ -56,6 +56,7 @@ import pytest
 from tests.experiments.d4r4_process_bootstrap import APP, BANNER, PREPARE, WORKER
 
 ROOT = Path(__file__).resolve().parents[2]
+FIXTURES = ROOT / "backend" / "app" / "term1_c2_documents" / "fixtures"
 
 ADMIN_EMAIL = "demo.admin@cardioassist.local"
 ADMIN_PASSWORD = "demo admin password 001"
@@ -352,13 +353,21 @@ def test_continuous_journey(journey):
         dtoken, ptoken = doctor_token, patient_token
 
         # --- 1. upload a fabricated report and bind it -------------------- #
+        # multipart, per the accepted C2 document routes
         upload = client.post(
             "/v1/me/documents",
             headers=_both(ptoken, f"doc-{suffix}"),
-            json={
+            data={
+                "contract_version": "v1",
                 "document_kind": "resting_cardiac_report",
-                "fixture_id": "resting_text",
-                "declared_media_type": "application/pdf",
+                "fixture_template_id": "CAI-DEMO-RESTING-CARDIAC-REPORT-V1",
+            },
+            files={
+                "file": (
+                    "resting_text.pdf",
+                    (FIXTURES / "resting_text.pdf").read_bytes(),
+                    "application/pdf",
+                )
             },
         )
         if upload.status_code != 201:
