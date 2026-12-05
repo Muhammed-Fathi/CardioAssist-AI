@@ -73,6 +73,50 @@ def _explanation_refusal_types() -> tuple[type[BaseException], ...]:
 _EXPLANATION_REFUSALS: tuple[type[BaseException], ...] = _explanation_refusal_types()
 
 
+def _evidence_fields(scientific: dict[str, Any] | None) -> dict[str, Any]:
+    """Evidence labelling derived from the ACTUAL issued descriptor.
+
+    Central's §7 requirement: "a synthetic input source alone does not establish
+    whether a result is fabricated test science or genuine original-model
+    inference." So this never infers from `scientific is not None`.
+
+    The adapter mints no descriptor today (``evidence_provenance()`` returns
+    ``None``), because the D4 application execution persists no D3 receipt. IBEE's
+    classifier therefore reports ``UNVERIFIED_UPSTREAM_PROVENANCE``, and this
+    function reports exactly that. If a trusted execution boundary later issues a
+    descriptor, this follows it without any change here.
+    """
+    from term1_explanations.provenance import classify_provenance
+
+    if scientific is None:
+        return {
+            "presentation_evidence_class": "STATUS_ONLY",
+            "evidence_is_trusted_upstream": False,
+            "evidence_basis": "no_scientific_payload",
+            # Nothing is rendered, so nothing is asserted about fabrication.
+            "values_are_fabricated": None,
+            "scientific_presentation": "WITHHELD_NO_RESULT",
+        }
+
+    from backend.app.term1 import explanation_adapter
+
+    descriptor = classify_provenance(explanation_adapter.evidence_provenance())
+    fabricated = descriptor.classification == "FABRICATED_FIXTURE"
+    genuine = descriptor.classification == "GENUINE_EDUCATIONAL_INFERENCE"
+    return {
+        "presentation_evidence_class": descriptor.classification,
+        "evidence_is_trusted_upstream": descriptor.trusted_upstream,
+        "evidence_basis": descriptor.basis,
+        # True only when the evidence SAYS fabricated; None when unknown. Never a
+        # bare False, which would assert "this is real science".
+        "values_are_fabricated": True if fabricated else (False if genuine else None),
+        "scientific_presentation": (
+            "PRESENTED_FABRICATED" if fabricated
+            else ("PRESENTED_GENUINE" if genuine else "WITHHELD_UNVERIFIED")
+        ),
+    }
+
+
 def _scientific_payload(
     assessment: Any,
     snapshot: Any,
@@ -104,17 +148,34 @@ def _scientific_payload(
         "review_version": assessment.review_version,
         "current_result_id": assessment.current_result_id,
         "source_kind": source_kind,
-        # Truthful evidence labelling, derived from the PERSISTED rows: this is
-        # an actual authorized educational inference, not fabricated science.
-        "presentation_evidence_class": (
-            "AUTHORIZED_EDUCATIONAL_INFERENCE" if scientific is not None
-            else "STATUS_ONLY"
-        ),
-        "values_are_fabricated": False,
+        # D5-C §7: evidence class is DERIVED FROM ACTUAL EVIDENCE, never from the
+        # mere presence of a scientific payload.
+        #
+        # The previous derivation asserted AUTHORIZED_EDUCATIONAL_INFERENCE and
+        # values_are_fabricated=False whenever ``scientific is not None``. That is
+        # an unconditional assumption: a synthetic *input* source says nothing
+        # about whether a model executed, and the D4 application execution does
+        # not persist the D3 receipt that alone could establish it (see
+        # docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md).
+        #
+        # Now the descriptor comes from IBEE's own classifier over the evidence
+        # actually issued, so the label cannot outrun the evidence. With no
+        # verifiable upstream provenance this reports UNVERIFIED, and the
+        # scientific presentation is withheld below rather than asserted.
+        **_evidence_fields(scientific),
         "research_output": scientific,
         "explanations": None,
     }
     if scientific is None:
+        return payload
+
+    # When the evidence is not established, the scientific PRESENTATION is
+    # withheld even though ``research_output`` is populated: the caller gets the
+    # facts but no rendered scientific narrative that would imply verified
+    # execution. IBEE refuses to render in this case anyway; catching it here
+    # keeps the response shape honest instead of relying on a refusal.
+    if payload["scientific_presentation"] == "WITHHELD_UNVERIFIED":
+        payload["explanations"] = None
         return payload
 
     if language is None:

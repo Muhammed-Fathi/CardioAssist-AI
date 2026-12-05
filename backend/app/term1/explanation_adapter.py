@@ -183,7 +183,7 @@ def evidence_provenance() -> Any:
 
     The actual D4 application execution **does not persist that receipt**: the
     worker builds one, uses it to bind the completion, and discards it. The
-    persisted ``inference_result`` row has 41 columns and no receipt, receipt
+    persisted ``inference_result`` row has 40 columns and no receipt, receipt
     digest or evidence column at all. Verified by measurement, not assumption:
     see ``docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md`` §2.
 

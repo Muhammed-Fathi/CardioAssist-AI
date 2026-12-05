@@ -13,7 +13,8 @@ The distinction that matters for D5-A02 is exercised explicitly:
   consumes the ACTUAL nested provenance shape produced by
   ``assessments.build_snapshot_envelope`` — not the IBEE fixture's flat shape;
 * ``test_adapter_labels_a_real_result_as_authorized_not_fabricated`` proves a
-  projected result is labelled ``AUTHORIZED_EDUCATIONAL_INFERENCE``;
+  projected result carries an evidence class DERIVED from the actual issued
+  descriptor (D5-C §7), never assumed from the payload's presence;
 * ``test_ibee_fixture_notice_is_unconditional`` records the reported IBEE
   contract finding instead of papering over it.
 """
@@ -413,7 +414,11 @@ def test_route_returns_status_only_when_no_result_is_authorized(client, prepared
     assert body["research_output"] is None
     assert body["explanations"] is None
     assert body["presentation_evidence_class"] == "STATUS_ONLY"
-    assert body["values_are_fabricated"] is False
+    # D5-C §7: with no scientific payload there is nothing to say about
+    # fabrication, so the field is null (unknown) rather than a bare False, which
+    # would have asserted "this is real science".
+    assert body["values_are_fabricated"] is None
+    assert body["scientific_presentation"] == "WITHHELD_NO_RESULT"
     # no scientific value leaks through any key
     serialized = json.dumps(body)
     for forbidden in ("calibrated_research_score", "raw_model_score", "attributions"):
@@ -479,3 +484,85 @@ def test_constructing_every_catalogue_code_succeeds():
         error = C3WorkflowError(code)
         assert isinstance(error.status, int)
         assert set(error.envelope()) == {"code", "message"}
+
+
+# --------------------------------------------------------------------------- #
+# 7. D5-C §7 — the evidence class is derived from evidence, never assumed.
+# --------------------------------------------------------------------------- #
+
+
+def test_evidence_class_is_not_inferred_from_the_payload(monkeypatch):
+    """A scientific payload does NOT imply authorized inference.
+
+    Central's finding: the old derivation asserted
+    ``AUTHORIZED_EDUCATIONAL_INFERENCE`` and ``values_are_fabricated = False``
+    whenever ``scientific is not None``. A synthetic *input* source says nothing
+    about whether a model executed. The class must follow the issued descriptor.
+    """
+    from backend.app.term1_c3_doctor_workflow.service import _evidence_fields
+
+    fields = _evidence_fields({"result_id": "x"})
+    assert fields["presentation_evidence_class"] == "UNVERIFIED_UPSTREAM_PROVENANCE"
+    assert fields["presentation_evidence_class"] != "AUTHORIZED_EDUCATIONAL_INFERENCE"
+    assert fields["evidence_is_trusted_upstream"] is False
+    # crucially NOT a bare False, which would assert "this is real science"
+    assert fields["values_are_fabricated"] is None
+    assert fields["scientific_presentation"] == "WITHHELD_UNVERIFIED"
+
+
+def test_evidence_class_follows_a_fabricated_descriptor(monkeypatch):
+    """When the evidence SAYS fabricated, the label says fabricated."""
+    from backend.app.term1 import explanation_adapter
+    from backend.app.term1_c3_doctor_workflow.service import _evidence_fields
+    from term1_explanations.provenance import fabricated_fixture_provenance
+
+    monkeypatch.setattr(
+        explanation_adapter,
+        "evidence_provenance",
+        lambda: fabricated_fixture_provenance(),
+    )
+    fields = _evidence_fields({"result_id": "x"})
+    assert fields["presentation_evidence_class"] == "FABRICATED_FIXTURE"
+    assert fields["values_are_fabricated"] is True
+    assert fields["scientific_presentation"] == "PRESENTED_FABRICATED"
+
+
+def test_evidence_class_reports_genuine_only_from_a_trusted_descriptor():
+    """Genuine classification requires an issued trusted descriptor.
+
+    This asserts the SHAPE of the derivation, not that such a descriptor exists:
+    the D4 application execution persists no D3 receipt (see
+    docs/term1/d5_c/IBEE_R1_PROVENANCE_COMPATIBILITY.md), so nothing in this
+    repository can mint GENUINE_EDUCATIONAL_INFERENCE today.
+    """
+    from term1_explanations.provenance import (
+        GENUINE_EDUCATIONAL_INFERENCE,
+        classify_provenance,
+    )
+
+    descriptor = classify_provenance(None)
+    assert descriptor.classification != GENUINE_EDUCATIONAL_INFERENCE
+    assert descriptor.trusted_upstream is False
+
+
+def test_the_adapter_mints_no_evidence_descriptor_and_accepts_no_argument():
+    """No caller may hand in a receipt or an evidence-class string."""
+    import inspect
+
+    signature = inspect.signature(explanation_adapter.evidence_provenance)
+    assert list(signature.parameters) == []
+    assert explanation_adapter.evidence_provenance() is None
+
+
+def test_the_persisted_result_carries_no_receipt_column():
+    """The measured fact behind the honest classification.
+
+    If this ever changes — a receipt column appearing on the persisted result —
+    this test fails, which is the signal that genuine classification may become
+    reachable and the compatibility document needs revisiting.
+    """
+    from backend.app.term1.models import InferenceResult
+
+    columns = {column.name for column in InferenceResult.__table__.columns}
+    assert not {name for name in columns if "receipt" in name}
+    assert len(columns) == 40

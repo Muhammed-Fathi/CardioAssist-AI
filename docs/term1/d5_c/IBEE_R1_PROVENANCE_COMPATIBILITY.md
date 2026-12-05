@@ -47,7 +47,7 @@ d4_educational_completion.complete_educational
 and persists `InferenceResult`. Measured against the live model:
 
 ```
-InferenceResult columns: 41
+InferenceResult columns: 40
 receipt/provenance/evidence columns: 0
 ```
 
