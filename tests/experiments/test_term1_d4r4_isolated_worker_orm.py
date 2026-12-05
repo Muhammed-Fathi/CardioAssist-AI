@@ -431,6 +431,23 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         assignment_id = registered.json()["assignment_id"]
         patient_token = registered.json()["session_token"]
 
+        # ---- the closed research panel through the real route --------- #
+        profile = client.patch(
+            "/v1/me/health-profile",
+            headers={**_auth(patient_token), "Idempotency-Key": f"profile-{suffix}"},
+            json={
+                "contract_version": "v1",
+                "panel_id": "da_a2_resting_v1",
+                "panel_version": "1.0.0",
+                "inputs": PANEL_INPUTS,
+                "units": PANEL_UNITS,
+                "missing_reasons": {},
+            },
+        )
+        if profile.status_code != 200:
+            _fail("PATCH /v1/me/health-profile", profile)
+        health_profile_id = profile.json()["health_profile_id"]
+
         # ---- the actual assessment ---------------------------------- #
         submitted = client.post(
             "/v1/assessments",
