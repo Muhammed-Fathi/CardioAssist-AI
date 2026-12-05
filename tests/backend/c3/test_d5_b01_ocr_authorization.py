@@ -166,9 +166,12 @@ def test_revoked_scope_refuses_again(bound_grant_db):
 
     db = sqlite3.connect(_db_path(database))
     try:
+        # D5-D §4: the real table's consistency CHECK requires revoked_at when
+        # the state is REVOKED, so the revocation goes through the shared helper
+        # (which sets both) rather than a bare UPDATE.
         db.execute(
-            f"UPDATE {scope_support.SCOPE_TABLE} SET state='REVOKED' "
-            "WHERE singleton=1"
+            f"UPDATE {scope_support.SCOPE_TABLE} SET state='REVOKED', "
+            "revoked_at='2026-12-06T00:00:00Z' WHERE singleton=1"
         )
         db.commit()
     finally:

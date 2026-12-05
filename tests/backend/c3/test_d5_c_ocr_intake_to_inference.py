@@ -505,7 +505,11 @@ def test_revoked_scope_returns_to_refusal(scoped_client, scoped_patient):
 
     db = sqlite3.connect(str(_db_path(client)))
     try:
-        db.execute(f"UPDATE {scope_support.SCOPE_TABLE} SET state='REVOKED'")
+        # D5-D §4: the real table requires revoked_at alongside REVOKED.
+        db.execute(
+            f"UPDATE {scope_support.SCOPE_TABLE} SET state='REVOKED', "
+            "revoked_at='2026-12-06T00:00:00Z'"
+        )
         db.commit()
     finally:
         db.close()

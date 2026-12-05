@@ -44,7 +44,19 @@ CREATE TABLE IF NOT EXISTS {SCOPE_TABLE} (
 
 
 def create_scope_table(session: Session) -> None:
-    """Create the candidate scope table on a disposable database."""
+    """Create the candidate scope table on a disposable database.
+
+    D5-D §4: the real table is now created by the candidate migration
+    ``20261202_11``, with the bounded scope expressed as CHECK constraints. A test
+    that has already applied that delta therefore already has the table, and this
+    helper is a no-op. It still creates the table when the delta has NOT been
+    applied, so the narrow tests that only exercise the decision function keep
+    working on their minimal databases.
+    """
+    from sqlalchemy import inspect as sa_inspect
+
+    if sa_inspect(session.get_bind()).has_table(SCOPE_TABLE):
+        return
     session.execute(text(_SCOPE_DDL))
 
 
@@ -106,8 +118,20 @@ def bind_scope(
 
 
 def revoke_scope(session: Session) -> None:
-    """Flip the singleton row to REVOKED."""
-    session.execute(text(f"UPDATE {SCOPE_TABLE} SET state='REVOKED' WHERE singleton=1"))
+    """Flip the singleton row to REVOKED.
+
+    D5-D §4: the real table's consistency CHECK requires ``revoked_at`` to be set
+    whenever ``state='REVOKED'``, so this sets both — the same transition the
+    production ``ocr_scope_grant.revoke_grant`` performs (that one also bumps the
+    epoch; here the epoch is left alone because several tests assert that a
+    revocation with an UNCHANGED epoch still refuses, which is the stricter case).
+    """
+    session.execute(
+        text(
+            f"UPDATE {SCOPE_TABLE} SET state='REVOKED', "
+            "revoked_at='2026-12-06T00:00:00Z' WHERE singleton=1"
+        )
+    )
 
 
 def scope_table_present(session: Session) -> bool:

@@ -85,6 +85,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 GRANT_TABLE = "a3_publication_grant"
 EVIDENCE_TABLE = "a3_execution_evidence"
+OCR_SCOPE_TABLE = "a3_ocr_scope_grant"
+PATIENT_B_TABLE = "a3_patient_b_grant"
 BARRIER_NAME = "tr_result_insert_forbidden"
 GUARD_NAME = "tr_result_insert_guard"
 EVIDENCE_UPDATE_GUARD = "tr_execution_evidence_no_update"
@@ -228,6 +230,86 @@ def upgrade() -> None:
     )
     for statement in EVIDENCE_IMMUTABILITY_SQL:
         op.execute(sa.text(statement))
+    # D5-D §5: the prepared Patient Display B grant. Separate from the OCR scope
+    # because they authorize DIFFERENT things — an OCR scope says "OCR-sourced
+    # intake is allowed", this says "a patient may see a scientific projection".
+    # Conflating them would let one grant imply the other.
+    op.create_table(
+        PATIENT_B_TABLE,
+        sa.Column("singleton", sa.Integer, primary_key=True),
+        sa.Column("scope_id", sa.String(48), nullable=False),
+        sa.Column("state", sa.String(16), nullable=False),
+        sa.Column("grant_id", sa.String(36), nullable=False),
+        sa.Column("grant_sha256", sa.String(64), nullable=False),
+        sa.Column("reviewed_commit", sa.String(40), nullable=False),
+        sa.Column("reviewed_tree", sa.String(40), nullable=False),
+        sa.Column("deployment_id", sa.String(36), nullable=False),
+        sa.Column("revocation_epoch", sa.Integer, nullable=False),
+        sa.Column("created_at", sa.String(32), nullable=False),
+        sa.Column("revoked_at", sa.String(32), nullable=True),
+        sa.CheckConstraint("singleton = 1", name="ck_a3_patient_b_singleton"),
+        sa.CheckConstraint(
+            "state IN ('GRANTED','REVOKED')", name="ck_a3_patient_b_state"
+        ),
+        sa.CheckConstraint(
+            "scope_id = 'EXC-TERM1-PATIENT-B-DISPLAY-V1'",
+            name="ck_a3_patient_b_scope",
+        ),
+        sa.CheckConstraint(
+            "(state = 'GRANTED' AND revoked_at IS NULL) "
+            "OR (state = 'REVOKED' AND revoked_at IS NOT NULL)",
+            name="ck_a3_patient_b_consistency",
+        ),
+    )
+    # D5-D §4: the prepared OCR scope grant. Central APPROVED IMPLEMENTATION of
+    # the proposed narrow EXC-TERM1-OCR-DEMO-V1 mechanism — this is implementation
+    # approval, not owner operational ratification, so the table is created EMPTY
+    # and no code path can seed it. An absent row means the served
+    # 403 ocr_inference_not_authorized is unchanged.
+    op.create_table(
+        OCR_SCOPE_TABLE,
+        sa.Column("singleton", sa.Integer, primary_key=True),
+        sa.Column("scope_id", sa.String(48), nullable=False),
+        sa.Column("state", sa.String(16), nullable=False),
+        sa.Column("grant_id", sa.String(36), nullable=False),
+        sa.Column("grant_sha256", sa.String(64), nullable=False),
+        sa.Column("reviewed_commit", sa.String(40), nullable=False),
+        sa.Column("reviewed_tree", sa.String(40), nullable=False),
+        sa.Column("deployment_id", sa.String(36), nullable=False),
+        sa.Column("revocation_epoch", sa.Integer, nullable=False),
+        sa.Column("template_id", sa.String(64), nullable=False),
+        sa.Column("panel_id", sa.String(32), nullable=False),
+        sa.Column("panel_version", sa.String(16), nullable=False),
+        sa.Column("source_kind", sa.String(40), nullable=False),
+        sa.Column("created_at", sa.String(32), nullable=False),
+        sa.Column("revoked_at", sa.String(32), nullable=True),
+        sa.CheckConstraint("singleton = 1", name="ck_a3_ocr_scope_singleton"),
+        sa.CheckConstraint(
+            "state IN ('GRANTED','REVOKED')", name="ck_a3_ocr_scope_state"
+        ),
+        sa.CheckConstraint(
+            "revocation_epoch >= 1", name="ck_a3_ocr_scope_epoch"
+        ),
+        # The bounded scope is a CONSTRAINT, not a convention: a row claiming any
+        # other template, panel or source cannot be written at all.
+        sa.CheckConstraint(
+            "template_id = 'CAI-DEMO-RESTING-CARDIAC-REPORT-V1'",
+            name="ck_a3_ocr_scope_template",
+        ),
+        sa.CheckConstraint(
+            "panel_id = 'da_a2_resting_v1' AND panel_version = '1.0.0'",
+            name="ck_a3_ocr_scope_panel",
+        ),
+        sa.CheckConstraint(
+            "source_kind = 'synthetic_demo_ocr_confirmed'",
+            name="ck_a3_ocr_scope_source_kind",
+        ),
+        sa.CheckConstraint(
+            "(state = 'GRANTED' AND revoked_at IS NULL) "
+            "OR (state = 'REVOKED' AND revoked_at IS NOT NULL)",
+            name="ck_a3_ocr_scope_consistency",
+        ),
+    )
     op.execute(sa.text(f"DROP TRIGGER IF EXISTS {BARRIER_NAME}"))
     op.execute(sa.text(GUARD_SQL))
 
@@ -292,6 +374,25 @@ def downgrade() -> None:
             "in-place downgrade is supported only on disposable databases that "
             "never completed an authorized assessment."
         )
+    ocr_rows = connection.execute(
+        sa.text(f"SELECT COUNT(*) FROM {OCR_SCOPE_TABLE}")
+    ).scalar_one()
+    if ocr_rows != 0:
+        raise RuntimeError(
+            "Prepared A3 actual-integration delta downgrade refused: OCR scope "
+            "grant rows exist. In-place downgrade is supported only on disposable "
+            "databases that never carried a grant."
+        )
+    db_rows = connection.execute(
+        sa.text(f"SELECT COUNT(*) FROM {PATIENT_B_TABLE}")
+    ).scalar_one()
+    if db_rows != 0:
+        raise RuntimeError(
+            "Prepared A3 actual-integration delta downgrade refused: Patient "
+            "Display B grant rows exist."
+        )
+    op.drop_table(PATIENT_B_TABLE)
+    op.drop_table(OCR_SCOPE_TABLE)
     for name in (EVIDENCE_UPDATE_GUARD, EVIDENCE_DELETE_GUARD, EVIDENCE_RESULT_GUARD):
         op.execute(sa.text(f"DROP TRIGGER IF EXISTS {name}"))
     op.drop_table(EVIDENCE_TABLE)

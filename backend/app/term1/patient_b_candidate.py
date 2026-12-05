@@ -1,39 +1,20 @@
-"""D5-C §8 — the bounded future Patient Display B projection CANDIDATE.
+"""D5-C Patient B candidate - RETIRED by D5-D section 5.
 
-**B is NOT authorized. This module authorizes nothing.**
+Central inspected this module and found it is not the renderer the assignment
+asked for: it expects ``shap.contributions`` (a list) instead of IBEE's accepted
+``shap.attributions`` mapping, it duplicates attribution ranking with its own
+definition, it lacks the complete bilingual medical text the contract requires,
+and it was never a served operation.
 
-It is implementation preparation only: the projection exists, is tested in
-isolation, and is reachable by no served route. ``build_patient_b_projection``
-requires an explicit ``authorization`` argument that production code cannot
-construct — see §3.
+The authoritative replacement is ``backend.app.term1.patient_b_projection``, which
+emits the ACTUAL proposed IBEE contract from
+``term1_explanations/schema/patient_b_proposed.schema.json`` using IBEE's own
+knowledge base and message catalog.
 
-Shape of the projection
------------------------
-Derived from IBEE-R1's ``patient_b_proposed.schema.json`` and its bilingual
-design fixtures, which Central asked to be read. It contains:
+This file is kept - not deleted - because it is the evidence of the defect Central
+found. Nothing may import it to serve a patient response.
 
-* calibrated research score on an explicit zero-to-one scale;
-* clear research-score limitations;
-* a dynamic overall explanation;
-* five individual feature cards;
-* input definitions and general medical relevance;
-* actual signed contribution direction;
-* relative contribution magnitude and rank;
-* certified or withheld LIME availability;
-* manual/OCR provenance;
-* the actual doctor-review state;
-* Egyptian Arabic and English.
-
-It deliberately contains NONE of: raw model scores, internal artifact details,
-doctor-only identifiers, training background, clinical risk bands, diagnosis,
-treatment recommendation, individual disease probability, or future-event
-probability.
-
-Why the shape is enforced rather than reviewed by eye
------------------------------------------------------
-A future B decision must not be able to widen this quietly. ``PROHIBITED_KEYS``
-and ``PROHIBITED_SUBSTRINGS`` are asserted over the serialized projection, so
-adding a forbidden field fails a test rather than shipping.
+The retired source follows unchanged below.
 """
 
 from __future__ import annotations
