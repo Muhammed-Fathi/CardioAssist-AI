@@ -448,14 +448,14 @@ def test_continuous_journey(journey):
             headers=_both(ptoken, f"doc-{suffix}"),
             data={
                 "contract_version": "v1",
-                "document_kind": "resting_cardiac_report",
+                "document_kind": "RESTING_CARDIAC_DEMO_REPORT",
                 "fixture_template_id": "CAI-DEMO-RESTING-CARDIAC-REPORT-V1",
             },
             files={
                 "file": (
                     "resting_text.pdf",
                     (FIXTURES / "resting_text.pdf").read_bytes(),
-                    "application/pdf",
+                    "application/octet-stream",
                 )
             },
         )
