@@ -803,14 +803,24 @@ def test_continuous_journey(journey):
             if read.status_code != 200:
                 _fail(f"patient_scientific_read_not_served:{read.status_code}", read)
             document = read.json()
-            if document.get("scientific_read_arm") != "A_STATUS_ONLY":
+            # Arm membership is judged from the discriminators the authoritative
+            # schema declares. The old bespoke "scientific_read_arm" marker is
+            # gone: both IBEE schemas are additionalProperties:false, so carrying
+            # it made the served body invalid for a strict client.
+            from backend.app.term1.patient_scientific_read import arm_of
+
+            if "scientific_read_arm" in document:
+                _fail("patient_read_carries_undeclared_marker", read)
+            if arm_of(document) != (
+                "cardioassist.term1.explanation_presentation/v1"
+            ):
                 _fail("patient_scientific_read_served_arm_b_without_grant", read)
             # and no doctor payload reached the patient
             for forbidden in ("research_output", "shap_json", "lime_json",
                               "model_id", "result_id", "attempt_id"):
                 if forbidden in json.dumps(document):
                     _fail(f"patient_read_leaked:{forbidden}", read)
-            journey["patient_read_arm"] = document["scientific_read_arm"]
+            journey["patient_read_arm"] = arm_of(document)
             journey["patient_read_schema_version"] = document.get("schema_version")
 
         # The capability itself must refuse a non-mint. There is no public

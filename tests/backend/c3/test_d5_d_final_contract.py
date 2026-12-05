@@ -242,9 +242,15 @@ def test_the_r2_constants_are_the_ones_the_contract_names():
     # and our route module names the same two arms it serves
     from backend.app.term1 import patient_scientific_read
 
-    assert patient_scientific_read.ARM_STATUS_ONLY == "A_STATUS_ONLY"
+    # The arm markers ARE the schemas' own ``schema_version`` consts. Deriving them
+    # rather than inventing new ones is what lets the served body validate against
+    # the unmodified schema: additionalProperties:false leaves no room for a marker
+    # of our own.
+    assert patient_scientific_read.ARM_STATUS_ONLY == (
+        "cardioassist.term1.explanation_presentation/v1"
+    )
     assert patient_scientific_read.ARM_PATIENT_B == (
-        "B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION"
+        "cardioassist.term1.explanation_patient_b/v2"
     )
 
 

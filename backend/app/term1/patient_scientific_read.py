@@ -3,8 +3,12 @@
 The route is ``GET /v1/me/assessments/{assessment_id}/scientific-read``.
 
 The response body is **the presentation document itself** — not an invented
-envelope. Which document depends on whether B is authorized, and that is a
-documented union of exactly two arms:
+envelope, and not a decorated one. Which document depends on whether B is
+authorized, and that is a documented union of exactly two arms. Both authoritative
+IBEE schemas are ``additionalProperties: false``, so neither arm is tagged with a
+bespoke marker: the two are told apart by ``schema_version`` (a distinct ``const``
+in each schema), which :func:`arm_of` implements, with the schema-pinned
+``patient_display_state`` as a cross-check.
 
 **Arm A — status-only (the default).**  IBEE's existing
 ``build_patient_presentation``. It reports the assessment's status and nothing
@@ -54,9 +58,45 @@ from __future__ import annotations
 
 from typing import Any, Final
 
-#: The two arms, as a value the contract document and the tests share.
-ARM_STATUS_ONLY: Final[str] = "A_STATUS_ONLY"
-ARM_PATIENT_B: Final[str] = "B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION"
+#: The two arms. These are *derived*, not injected: each is the ``schema_version``
+#: that the authoritative IBEE schema for that arm pins as a ``const``. Both schemas
+#: are ``additionalProperties: false``, so the served document may not carry a
+#: bespoke ``scientific_read_arm`` marker -- a strict client validating the whole
+#: response would reject it. The arms stay distinguishable by the discriminators the
+#: schemas already mandate, and these constants name exactly those.
+ARM_STATUS_ONLY: Final[str] = "cardioassist.term1.explanation_presentation/v1"
+ARM_PATIENT_B: Final[str] = "cardioassist.term1.explanation_patient_b/v2"
+
+
+def arm_of(document: dict[str, Any]) -> str:
+    """Which arm is this, judged only by properties the schemas declare.
+
+    ``schema_version`` is a ``const`` in both authoritative schemas and differs
+    between them, so it alone is decisive; ``presentation_status`` and
+    ``patient_display_state`` are carried as a cross-check because a document whose
+    three discriminators disagree is a shape error, not an arm.
+    """
+    version = document.get("schema_version")
+    if version == ARM_PATIENT_B:
+        # In the R2 schema all three discriminators are ``const``, so a document
+        # that claims arm B but disagrees about its own status or display state is
+        # malformed and must not be passed to a client that will trust it.
+        if (
+            document.get("presentation_status")
+            != "PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION"
+            or document.get("patient_display_state") != "SCIENTIFIC_RESEARCH_ONLY"
+        ):
+            raise PatientLeakageRefused("arm_discriminators_disagree")
+        return ARM_PATIENT_B
+    if version == ARM_STATUS_ONLY:
+        # In the presentation schema only ``patient_display_state`` is ``const``;
+        # ``presentation_status`` is an unpinned string there. Check only what the
+        # schema actually pins -- a guard that compared a value with itself would
+        # look like a check and be none.
+        if document.get("patient_display_state") != "STATUS_ONLY":
+            raise PatientLeakageRefused("arm_discriminators_disagree")
+        return ARM_STATUS_ONLY
+    raise PatientLeakageRefused("unrecognised_schema_version")
 
 SUPPORTED_LANGUAGES: Final[tuple[str, ...]] = ("en", "ar-EG")
 DEFAULT_LANGUAGE: Final[str] = "en"
@@ -154,15 +194,16 @@ def normalize_language(raw: str | None) -> str:
 def _status_only_document(*, source: dict[str, Any], language: str) -> dict[str, Any]:
     """Arm A: IBEE's existing patient presentation, unchanged.
 
-    The authoritative status-only renderer. Not re-implemented here — this only
-    calls it and tags which arm the caller received, so the client can tell the two
-    document shapes apart without parsing ``schema_version``.
+    The authoritative status-only renderer. Not re-implemented and not decorated:
+    the document is returned exactly as IBEE emits it, because the authoritative
+    schema is ``additionalProperties: false`` and a strict client validates the
+    whole body. The caller distinguishes the arms from ``schema_version`` /
+    ``presentation_status`` / ``patient_display_state``, which the schema already
+    requires -- see :func:`arm_of`.
     """
     from term1_explanations.engine import build_patient_presentation
 
-    document = build_patient_presentation(source, language=language)
-    document["scientific_read_arm"] = ARM_STATUS_ONLY
-    return document
+    return build_patient_presentation(source, language=language)
 
 
 def read_patient_scientific(
@@ -201,12 +242,26 @@ def read_patient_scientific(
 
     assessment = _assessment_row(session, assessment_id)
     snapshot = _snapshot_row(session, assessment.snapshot_id)
+
     source = explanation_adapter.build_doctor_presentation_input(
         assessment=assessment, snapshot=snapshot, result=_result_view(session, assessment)
     )
 
     # -- everything below is the B gate chain; any failure -> Arm A ---------
     try:
+        # gate 3: LIVE assignment and LIVE consent. Deliberately inside this block.
+        # ``get_assessment`` above establishes ownership and snapshot integrity and
+        # nothing more; it does not re-check that the assignment and the consent the
+        # assessment was created under are still live. Patient Display B is a
+        # *scientific* disclosure about a specific doctor-patient relationship, so a
+        # relationship that has been revoked must stop publishing under yesterday's
+        # authority.
+        #
+        # It degrades to Arm A rather than refusing, because a revoked relationship
+        # is not an attack on the route: the patient may still legitimately see the
+        # status of their own assessment. Erroring here would break that, and would
+        # also turn the route into an oracle for *which* gate lapsed.
+        _require_live_authorization(session, assessment=assessment)
         return _patient_b_document(
             session=session,
             assessment=assessment,
@@ -280,11 +335,61 @@ def _patient_b_document(
     document = build_patient_b_presentation(
         source, authorization=capability, language=language, provenance=provenance
     )
-    document["scientific_read_arm"] = ARM_PATIENT_B
+    # Returned exactly as R2 emits it: no wrapper, no marker. R2's schema is
+    # ``additionalProperties: false`` and the final client validates the whole
+    # response, so an added key is a rejection, not a convenience.
+    #
     # Arena-2 side of the boundary: the wiring must not carry doctor-side or
     # internal metadata, even if the renderer one day started emitting it.
     _assert_no_private_leakage(document)
     return document
+
+
+def _require_live_authorization(session: Any, *, assessment: Any) -> None:
+    """Refuse unless the assessment's assignment and consent are BOTH still live.
+
+    Written with the accepted C2 authorization primitives, deliberately:
+
+    * the assignment is read with :func:`c2_authz.require_owned_assignment` bound to
+      the assessment's own ``patient_id``, which is the same "is this relationship
+      still the patient's" question the doctor-side reads ask, and which reports a
+      revoked or foreign assignment as not-owned;
+    * consent is probed with :func:`c2_authz.active_consent_exists`, the non-raising
+      form, because consent revocation is a *patient choice*, not a client error.
+      Raising ``consent_required`` here would tell the caller why B stopped, which
+      is exactly the oracle the non-enumerating design avoids.
+
+    Both refusals surface as :class:`PatientReadRefused`, so the caller degrades to
+    the status-only arm with no indication of which condition failed.
+    """
+    from backend.app.term1 import c2_authz
+
+    try:
+        c2_authz.require_owned_assignment(
+            session,
+            assignment_id=assessment.assignment_id,
+            patient_id=assessment.patient_id,
+        )
+    except Exception:  # noqa: BLE001 - revoked/foreign assignment -> status only
+        raise PatientReadRefused("assignment_not_live") from None
+
+    if not c2_authz.active_consent_exists(session, patient_id=assessment.patient_id):
+        raise PatientReadRefused("consent_not_live")
+
+    # The consent the assessment was created under must be the live one, not merely
+    # "some consent exists". A patient who withdrew and later re-consented under a
+    # new row has not re-authorized the old assessment's disclosure.
+    from sqlalchemy import select
+
+    from backend.app.term1 import models
+
+    row = session.execute(
+        select(models.ConsentRecord.revoked_at).where(
+            models.ConsentRecord.consent_id == assessment.consent_id
+        )
+    ).first()
+    if row is None or row[0] is not None:
+        raise PatientReadRefused("consent_not_live")
 
 
 def _assessment_row(session: Any, assessment_id: str) -> Any:
@@ -313,6 +418,7 @@ __all__ = [
     "PatientLeakageRefused",
     "PatientReadRefused",
     "PatientRequestRefused",
+    "arm_of",
     "normalize_language",
     "read_patient_scientific",
 ]

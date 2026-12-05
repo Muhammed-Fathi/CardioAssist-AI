@@ -93,7 +93,12 @@ def test_the_patient_read_serves_the_status_only_arm_by_default(client, prepared
     assert response.status_code == 200, response.text
     body = response.json()
 
-    assert body["scientific_read_arm"] == patient_scientific_read.ARM_STATUS_ONLY
+    # Arm membership is judged by the discriminators the schema declares. The
+    # former bespoke ``scientific_read_arm`` marker is gone: both authoritative
+    # schemas are additionalProperties:false, so injecting it made the served body
+    # unvalidatable by a strict client even though every boundary was correct.
+    assert patient_scientific_read.arm_of(body) == patient_scientific_read.ARM_STATUS_ONLY
+    assert "scientific_read_arm" not in _serialized(body)
     # Both arms are IBEE documents and both carry these two fields, so the honest
     # assertion is on their VALUES, not on the keys. Arm A says exactly what the
     # governance state is: Patient Display B is not authorized for this read.
@@ -275,10 +280,11 @@ def test_a_present_but_empty_grant_table_issues_nothing(c2_app, client, prepared
         )
     assert issued is None
 
-    # and the route still serves arm A
+    # and the route still serves arm A -- judged by the discriminators the
+    # authoritative schema actually declares, not by a bespoke marker.
     response = _read(client, prepared["patient_token"], prepared["assessment_id"])
     if response.status_code == 200:
-        assert response.json()["scientific_read_arm"] == (
+        assert patient_scientific_read.arm_of(response.json()) == (
             patient_scientific_read.ARM_STATUS_ONLY
         )
 
@@ -349,9 +355,11 @@ def test_no_request_input_can_select_arm_b(client, prepared):
     Every plausible "please give me B" request input is sent. Whatever the route does,
     it must not return arm B — because none of these reaches the authorization decision.
     """
-    attempts = [
-        {"assessment_id": prepared["assessment_id"]},
-    ]
+    # Seeded with the plain read; every entry here is a RESPONSE body, never a
+    # request parameter dict. (An earlier version seeded a parameter mapping, which
+    # was invisible while the arm check only asked for a missing key, and became a
+    # failure once arm membership was judged from the schema's discriminators.)
+    attempts = []
     for params in (
         {"role": "admin"},
         {"patient_display_b": "true"},
@@ -365,10 +373,15 @@ def test_no_request_input_can_select_arm_b(client, prepared):
         )
         attempts.append(response.json() if response.status_code == 200 else {})
 
+    plain = _read(client, prepared["patient_token"], prepared["assessment_id"])
+    assert plain.status_code == 200, plain.text
+    attempts.append(plain.json())
+
     for body in attempts:
         if body:
-            assert body.get("scientific_read_arm") != (
-                patient_scientific_read.ARM_PATIENT_B
+            assert (
+                patient_scientific_read.arm_of(body)
+                != patient_scientific_read.ARM_PATIENT_B
             ), body
 
 
