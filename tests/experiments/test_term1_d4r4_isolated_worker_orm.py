@@ -618,27 +618,35 @@ def _fixture_assessment(payload: dict):
 
 
 def _fixture_snapshot(payload: dict):
-    """Wrap IBEE's flat fixture snapshot as the persisted snapshot record shape."""
+    """Wrap IBEE's flat fixture snapshot as the PERSISTED snapshot shape.
 
+    The persisted envelope is nested (``provenance.provenance_fields``) and
+    carries the real schema version and synthetic-demo marker; IBEE's fixture is
+    flat. This rebuilds the persisted shape from the fixture so the adapter's
+    own validation runs for real, rather than being bypassed.
+    """
+    from backend.app.term1 import constants
     from backend.app.term1_c3_doctor_workflow.types import SnapshotRecord
 
     return SnapshotRecord(
         assessment_id=payload["assessment_id"],
         snapshot_id=payload["snapshot_id"],
-        snapshot_sha256="0" * 64,
+        snapshot_sha256=payload["snapshot_sha256"],
         snapshot_json={
             "snapshot_id": payload["snapshot_id"],
-            "schema_version": "term1.assessment.snapshot/v1",
+            "schema_version": constants.SNAPSHOT_SCHEMA_VERSION,
+            "panel": dict(payload["panel"]),
+            "source_contract_version": payload["source_contract_version"],
             "source_kind": payload["source_kind"],
+            "synthetic_demo": payload["synthetic_demo"],
+            "inputs": dict(payload["inputs"]),
+            "units": dict(payload["units"]),
+            "missing_reasons": dict(payload["missing_reasons"]),
             "provenance": {
                 "source_kind": payload["source_kind"],
                 "source_contract_version": payload["source_contract_version"],
                 "provenance_fields": dict(payload["provenance"]),
             },
-            "inputs": dict(payload["inputs"]),
-            "units": dict(payload["units"]),
-            "missing_reasons": dict(payload["missing_reasons"]),
-            "panel": dict(payload["panel"]),
         },
         verified=True,
     )
