@@ -1246,6 +1246,33 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     return "REVOKED"
 
 
+def _last_dispatch_refusal(database_url: str, assessment_id: str) -> str | None:
+    """The refusal code the application wrote when the worker dispatch failed.
+
+    Diagnostics only: it reads the app's own audit row rather than inferring a cause.
+    """
+    from sqlalchemy import text
+
+    from backend.app.storage.database import Database
+    from backend.app.term1.tx import read_transaction
+
+    database = Database(database_url)
+    with read_transaction(database) as session:
+        row = session.execute(
+            text(
+                "SELECT payload FROM audit_event WHERE subject_id = :a "
+                "AND outcome = 'FAILURE' ORDER BY rowid DESC LIMIT 1"
+            ),
+            {"a": assessment_id},
+        ).first()
+    if row is None or not row[0]:
+        return None
+    try:
+        return json.loads(row[0]).get("refusal_code")
+    except (TypeError, ValueError):
+        return None
+
+
 #: The extraction provenance kinds this harness knows how to describe honestly. A
 #: new kind is UNCLASSIFIED rather than being quietly bucketed, so a change in how
 #: documents are read cannot pass as either raster OCR or text-layer parsing.
@@ -1489,6 +1516,9 @@ def _connected_ocr_journey(
     ocr["terminal_status"] = terminal["status"]
     ocr["terminal_reason_code"] = terminal.get("reason_code")
     if terminal["status"] != "PENDING_REVIEW":
+        # Read the dispatch refusal the app itself recorded, so the report names the
+        # real cause instead of a guess.
+        ocr["dispatch_refusal"] = _last_dispatch_refusal(database_url, ocr_assessment_id)
         stages["12_ocr_intake_candidate"] = f"FAIL_TERMINAL_{terminal['status']}"
         stages["13_ocr_provenance"] = (
             f"FAIL_TERMINAL_{terminal['status']}"
