@@ -403,17 +403,20 @@ def journey(tmp_path_factory):
         "CARDIOASSIST_OCR_WORKER_URL": ocr_url,
         "CARDIOASSIST_OCR_IPC_TOKEN": ocr_ipc_token,
     }
-    app_process = _spawn(
-        APP,
-        {
-            **common,
-            **doc_env,
-            "D4R4_APP_PORT": str(app_port),
-            "CARDIOASSIST_EDUCATIONAL_WORKER_URL": f"http://127.0.0.1:{worker_port}",
-            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
-        },
-        stderr_path=workspace / "app.log",
-    )
+    # The app's FULL environment, kept so a restart is the SAME deployment. Omitting
+    # it from the restart made the second process a differently configured deployment:
+    # it had no educational worker, so every assessment submitted after the restart
+    # terminated ``INFERENCE_UNAVAILABLE / real_ai_not_authorized``. That is a harness
+    # defect, not application behaviour, and it had been silently limiting what the
+    # post-restart stages could prove.
+    app_env = {
+        **common,
+        **doc_env,
+        "D4R4_APP_PORT": str(app_port),
+        "CARDIOASSIST_EDUCATIONAL_WORKER_URL": f"http://127.0.0.1:{worker_port}",
+        "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
+    }
+    app_process = _spawn(APP, dict(app_env), stderr_path=workspace / "app.log")
     app_report = _read_report(app_process, timeout=240)
     base = f"http://127.0.0.1:{app_port}"
     _wait_for_http(f"{base}/openapi.json")
@@ -438,6 +441,8 @@ def journey(tmp_path_factory):
         "worker_port": worker_port,
         "secrets_env": secrets_env,
         "common": common,
+        # the app's full environment, so a restart reproduces the SAME deployment
+        "app_env": app_env,
         "doc_env": doc_env,
         "ocr_process": ocr_process,
         "ocr_url": ocr_url,
@@ -872,11 +877,14 @@ def test_continuous_journey(journey):
     # --- 11. restart durability: a genuinely NEW application process ------ #
     _stop(journey["app_process"])
     app_port = _free_port()
-    app_process = _spawn(
-        APP,
-        {**journey["common"], **journey["doc_env"], "D4R4_APP_PORT": str(app_port)},
-        stderr_path=workspace / "app-restarted.log",
-    )
+    # Same environment as the first process, only the port differs. A restart has to
+    # reproduce the deployment, or "durable history survives a restart" is tested
+    # against a different application than the one that wrote it.
+    restarted_env = {
+        **journey["app_env"],
+        "D4R4_APP_PORT": str(app_port),
+    }
+    app_process = _spawn(APP, restarted_env, stderr_path=workspace / "app-restarted.log")
     _read_report(app_process, timeout=240)
     base2 = f"http://127.0.0.1:{app_port}"
     _wait_for_http(f"{base2}/openapi.json")
