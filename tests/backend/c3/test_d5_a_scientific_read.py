@@ -149,8 +149,8 @@ def test_result_view_keys_match_the_pinned_ibee_allowlist_exactly(c2_app, review
     to IBEE's own ``_RESULT_KEYS`` allowlist, not to a hand-copied list.
     """
     from backend.app.term1 import actual_integration
-    from backend.app.term1.tx import read_transaction
     from backend.app.term1.models import Assessment
+    from backend.app.term1.tx import read_transaction
     from term1_explanations.engine import _RESULT_KEYS
 
     database = c2_app.state.database
