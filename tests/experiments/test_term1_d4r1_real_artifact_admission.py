@@ -819,3 +819,504 @@ def test_the_runbook_never_creates_key_material():
     # the only checkout operation is a clone + detached worktree: never a switch
     assert "git clone" in executable
     assert "--detach" in executable
+
+
+# --------------------------------------------------------------------------- #
+# D4-R3 — the authenticated identity projection, exercised END TO END
+#
+# The defect this suite pins: ``verify_accepted_bundle_identity`` returns the
+# historical diagnostic mapping (``selected_model_family``; no ``source_sha256``,
+# ``dataset_id``, ``model_id``, ``model_version``, ``protocol_id``,
+# ``model_family``). ``admit_educational_artifact`` indexed those absent fields,
+# so the genuine path would have failed before model loading. Everything below
+# calls the REAL function, through its REAL verifier and its REAL byte loader.
+# Only the module pin is substituted, and only for the lifetime of the call.
+# --------------------------------------------------------------------------- #
+
+
+def _pinned_to(artifact, monkeypatch):
+    """Re-point the approved pin at the authenticated fixture (test-only)."""
+    from types import MappingProxyType
+
+    pinned = {
+        "bundle_dir_name": artifact.identity["bundle_dir_name"],
+        "manifest_sha256": artifact.identity["manifest_sha256"],
+        "source_sha256": artifact.identity["source_sha256"],
+        "dataset_id": artifact.identity["dataset_id"],
+        "panel_id": artifact.identity["panel_id"],
+        "panel_contract_sha256": artifact.identity["panel_contract_sha256"],
+        "model_id": artifact.identity["model_id"],
+        "model_version": artifact.identity["model_version"],
+        "protocol_id": artifact.identity["protocol_id"],
+        "execution_profile": artifact.identity["execution_profile"],
+        "model_family": artifact.identity["model_family"],
+        "selected_c": artifact.identity["selected_c"],
+    }
+    monkeypatch.setattr(
+        admission, "APPROVED_EDUCATIONAL_ARTIFACT", MappingProxyType(pinned)
+    )
+    # _expected_manifest_sha256() is independently pinned; it must agree.
+    monkeypatch.setattr(
+        admission, "_expected_manifest_sha256",
+        lambda: artifact.identity["manifest_sha256"],
+    )
+    # The module pin is cross-checked against the RATIFIED diagnostic target, so
+    # a substitution that did not cover that statement would (correctly) refuse
+    # with ``approved_artifact_pins_disagree``. Both statements are substituted
+    # together here, for the lifetime of the call, and nothing else is touched.
+    from ai import diagnostic_scope
+
+    target = dict(diagnostic_scope.DIAGNOSTIC_TARGET_BUNDLE)
+    target.update(
+        {
+            "expected_bundle_dir_name": pinned["bundle_dir_name"],
+            "expected_source_sha256": pinned["source_sha256"],
+            "expected_panel_contract_sha256": pinned["panel_contract_sha256"],
+            "expected_model_id": pinned["model_id"],
+            "expected_protocol_id": pinned["protocol_id"],
+            "expected_model_version": pinned["model_version"],
+            "expected_execution_profile": pinned["execution_profile"],
+            "expected_model_family": pinned["model_family"],
+            "expected_selected_c": pinned["selected_c"],
+        }
+    )
+    monkeypatch.setattr(
+        diagnostic_scope, "DIAGNOSTIC_TARGET_BUNDLE", MappingProxyType(target)
+    )
+    return pinned
+
+
+def _admit_for_real(artifact, admission_doc, monkeypatch):
+    """Call the ACTUAL admit_educational_artifact on the authenticated artifact.
+
+    Order matters and mirrors the owner's procedure: the pin is installed
+    first, then the admission document is BUILT under that pin (it reads the
+    module pin), then it is loaded for real, then the real function runs. The
+    shared ``admission_doc`` fixture was rendered against the real pin, so a
+    document describing THIS artifact has to be rendered here instead.
+    """
+    _pinned_to(artifact, monkeypatch)
+    _path, _document = admission_doc
+    from ai.packaging import write_new_private_file
+
+    document = admission.build_admission_document(
+        signing_key=artifact.signing_key,
+        reviewed_execution_commit_sha=COMMIT,
+        reviewed_execution_tree_sha=TREE,
+        deployment_id=FABRICATED_DEPLOYMENT_ID,
+    )
+    target = Path(_path).parent / "educational_admission_d4r3.json"
+    if target.exists():
+        target.chmod(0o600)
+        target.unlink()
+    write_new_private_file(
+        target,
+        (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    scope = load_admission(target, signing_key=artifact.signing_key)
+    return admit_educational_artifact(
+        bundle_dir=artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+        admission=scope,
+        activation=_Gate(),
+    )
+
+
+def test_the_diagnostic_verifier_mapping_really_lacks_the_educational_fields(artifact):
+    """Pins the CAUSE: the historical mapping is not the educational identity."""
+    from ai.diagnostic_inference import (
+        DIAGNOSTIC_TARGET_BUNDLE,
+        DiagnosticScopeContext,
+        verify_accepted_bundle_identity,
+    )
+    from ai.packaging import verify_trusted_local_bundle
+
+    descriptor = verify_trusted_local_bundle(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+    )
+    target = DIAGNOSTIC_TARGET_BUNDLE
+    scope = DiagnosticScopeContext(
+        scope_id="D4R3-MAPPING-FIXTURE",
+        governance_pr_number=0,
+        governance_baseline_commit_sha="0" * 40,
+        approved_implementation_commit_sha="0" * 40,
+        activation_merge_commit_sha="0" * 40,
+        governance_document_relative_path="",
+        frozen_governance_document_sha256="0" * 64,
+        ratified_by="D4R3_FIXTURE",
+        expected_manifest_sha256=artifact.identity["manifest_sha256"],
+        expected_bundle_dir_name=artifact.identity["bundle_dir_name"],
+        expected_source_sha256=artifact.identity["source_sha256"],
+        expected_dataset_id=artifact.identity["dataset_id"],
+        expected_panel_id=target["expected_panel_id"],
+        expected_execution_profile=artifact.identity["execution_profile"],
+        expected_model_family=artifact.identity["model_family"],
+        expected_selected_c=artifact.identity["selected_c"],
+        expected_model_id=artifact.identity["model_id"],
+        expected_protocol_id=artifact.identity["protocol_id"],
+        expected_model_version=artifact.identity["model_version"],
+        approved_operations=("local_educational_synthetic_inference",),
+    )
+    mapping = verify_accepted_bundle_identity(descriptor, scope=scope)
+    # the eight keys it actually returns — unchanged historical contract
+    assert set(mapping) == {
+        "bundle_dir_name",
+        "manifest_sha256",
+        "panel_id",
+        "panel_contract_sha256",
+        "ordered_feature_names",
+        "execution_profile",
+        "selected_model_family",
+        "selected_c",
+        "producer_authenticated",
+        "post_run_acceptance_verified",
+        "quarantine_marker_absent",
+        "verified_artifact_hashes",
+    }
+    # ...and exactly the fields the admission used to index are absent
+    for absent in (
+        "source_sha256",
+        "dataset_id",
+        "model_id",
+        "model_version",
+        "protocol_id",
+        "model_family",
+    ):
+        assert absent not in mapping, f"{absent} must not appear in the diagnostic mapping"
+    assert "selected_model_family" in mapping
+
+
+def test_the_projection_supplies_every_field_from_the_signed_manifest(artifact):
+    from ai.packaging import (
+        AUTHENTICATED_IDENTITY_PROJECTION_KEYS,
+        project_authenticated_identity,
+        verify_trusted_local_bundle,
+    )
+
+    descriptor = verify_trusted_local_bundle(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+    )
+    projected = project_authenticated_identity(
+        descriptor, manifest_sha256=artifact.identity["manifest_sha256"]
+    )
+    assert set(projected) == set(AUTHENTICATED_IDENTITY_PROJECTION_KEYS)
+    assert len(projected) == 11
+    for key in AUTHENTICATED_IDENTITY_PROJECTION_KEYS:
+        assert isinstance(projected[key], str) and projected[key]
+        assert projected[key] == artifact.identity[key], key
+
+
+def test_the_projection_refuses_a_manifest_that_does_not_carry_a_field(
+    artifact, monkeypatch
+):
+    """A missing field is a REFUSAL, never an invented value."""
+    from ai.packaging import project_authenticated_identity, verify_trusted_local_bundle
+
+    descriptor = verify_trusted_local_bundle(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+    )
+    for key in ("model_id", "model_version", "protocol_id", "execution_profile",
+                "selected_model_family"):
+        manifest = dict(descriptor.manifest)
+        model = dict(manifest["model"])
+        model.pop(key)
+        manifest["model"] = model
+        damaged = type(descriptor)(
+            bundle_dir=descriptor.bundle_dir,
+            manifest=manifest,
+            panel=descriptor.panel,
+            verified_files=descriptor.verified_files,
+            producer_authenticated=True,
+            safe_for_pickle_deserialization=True,
+            integrity_verified_only_not_authenticated=False,
+        )
+        with pytest.raises(BundleIntegrityError) as excinfo:
+            project_authenticated_identity(
+                damaged, manifest_sha256=artifact.identity["manifest_sha256"]
+            )
+        assert "identity_projection_field_missing" in excinfo.value.code
+
+
+def test_the_projection_refuses_authorization_fields_it_cannot_source(artifact):
+    from ai.packaging import project_authenticated_identity, verify_trusted_local_bundle
+
+    descriptor = verify_trusted_local_bundle(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+    )
+    for key in ("source_sha256", "dataset_id"):
+        manifest = dict(descriptor.manifest)
+        auth = dict(manifest["research_authorization"])
+        auth.pop("expected_source_sha256" if key == "source_sha256" else "dataset_id")
+        manifest["research_authorization"] = auth
+        damaged = type(descriptor)(
+            bundle_dir=descriptor.bundle_dir,
+            manifest=manifest,
+            panel=descriptor.panel,
+            verified_files=descriptor.verified_files,
+            producer_authenticated=True,
+            safe_for_pickle_deserialization=True,
+            integrity_verified_only_not_authenticated=False,
+        )
+        with pytest.raises(BundleIntegrityError) as excinfo:
+            project_authenticated_identity(
+                damaged, manifest_sha256=artifact.identity["manifest_sha256"]
+            )
+        assert "identity_projection_field_missing" in excinfo.value.code
+
+
+def test_the_projection_refuses_a_manifest_that_is_not_the_authenticated_one(artifact):
+    from ai.packaging import project_authenticated_identity, verify_trusted_local_bundle
+
+    descriptor = verify_trusted_local_bundle(
+        artifact.bundle_dir,
+        trusted_local_root=artifact.trusted_root,
+        signing_key=artifact.signing_key,
+    )
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        project_authenticated_identity(descriptor, manifest_sha256="0" * 64)
+    assert excinfo.value.code == "identity_projection_manifest_mismatch"
+
+
+def test_the_projection_refuses_a_non_descriptor():
+    from ai.packaging import project_authenticated_identity
+
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        project_authenticated_identity(
+            {"manifest": {}}, manifest_sha256="a" * 64
+        )
+    assert excinfo.value.code == "identity_projection_descriptor_required"
+
+
+# --- THE CALL-SITE REGRESSION ---------------------------------------------- #
+
+
+def test_the_real_admission_returns_the_full_eleven_key_identity(
+    artifact, admission_doc, monkeypatch
+):
+    """The genuine path end to end: real verifier, real byte loader, real identity."""
+    from ai.packaging import AUTHENTICATED_IDENTITY_PROJECTION_KEYS
+
+    admitted = _admit_for_real(artifact, admission_doc, monkeypatch)
+
+    identity = dict(admitted.authenticated_identity)
+    assert set(identity) == set(AUTHENTICATED_IDENTITY_PROJECTION_KEYS)
+    for key in AUTHENTICATED_IDENTITY_PROJECTION_KEYS:
+        assert identity[key] == artifact.identity[key], key
+    # the predictor really loaded through the authenticated byte path
+    assert admitted.predictor is not None
+    assert admitted.predictor.model_id == artifact.identity["model_id"]
+    assert len(admitted.sibling_sha256s) == 6
+
+
+def test_the_real_admission_satisfies_the_seven_key_downstream_contract(
+    artifact, admission_doc, monkeypatch
+):
+    """The admitted identity satisfies the executor AND the completion contracts."""
+    from ai.packaging import AUTHENTICATED_IDENTITY_PROJECTION_KEYS
+    from backend.app.term1.actual_integration import (
+        AUTHENTICATED_IDENTITY_KEYS as COMPLETION_KEYS,
+    )
+    from term1_ai_worker.d4r1_educational_completion import (
+        AUTHENTICATED_IDENTITY_KEYS as BRIDGE_KEYS,
+    )
+    from term1_ai_worker.d4r1_educational_completion import (
+        IDENTITY_SURFACE_KEYS,
+    )
+
+    admitted = _admit_for_real(artifact, admission_doc, monkeypatch)
+    identity = dict(admitted.authenticated_identity)
+
+    for key in BRIDGE_KEYS:
+        assert key in identity, f"completion bridge needs {key}"
+        assert isinstance(identity[key], str) and identity[key]
+    for key in COMPLETION_KEYS:
+        assert key in identity, f"completion gate needs {key}"
+    # The bridge's wire surface also renders the two governance literals. They
+    # are NOT part of the pinned identity, so they are projected from the same
+    # signed manifest into their own field and must be present there.
+    governance = dict(admitted.authenticated_governance)
+    for key in IDENTITY_SURFACE_KEYS:
+        assert key in identity or key in governance, (
+            f"the wire identity surface needs {key}"
+        )
+    assert governance["serving_eligibility"] == "RESEARCH_ONLY"
+    assert governance["clinical_use_authorized"] is False
+    assert governance["approved_for_serving"] is False
+    # the pinned surface stays exactly the eleven projected fields
+    assert set(identity) == set(AUTHENTICATED_IDENTITY_PROJECTION_KEYS)
+    assert "serving_eligibility" not in identity
+    assert "sibling_sha256s" not in identity
+    assert set(BRIDGE_KEYS) == set(COMPLETION_KEYS)
+
+
+def test_the_real_admission_identity_matches_the_approved_pin(
+    artifact, admission_doc, monkeypatch
+):
+    admitted = _admit_for_real(artifact, admission_doc, monkeypatch)
+    identity = dict(admitted.authenticated_identity)
+    pinned = dict(admission.APPROVED_EDUCATIONAL_ARTIFACT)
+    for key in ("manifest_sha256", "model_id", "model_family", "source_sha256",
+                "dataset_id", "protocol_id"):
+        assert identity[key] == pinned[key], key
+
+
+def test_the_real_admission_refuses_when_the_projection_is_not_the_pin(
+    artifact, admission_doc, monkeypatch
+):
+    """A pin that disagrees with the authenticated manifest refuses, it is not coerced."""
+    from types import MappingProxyType
+
+    _pinned_to(artifact, monkeypatch)
+    pinned = dict(admission.APPROVED_EDUCATIONAL_ARTIFACT)
+    pinned["model_version"] = "9.9.9"
+    monkeypatch.setattr(
+        admission, "APPROVED_EDUCATIONAL_ARTIFACT", MappingProxyType(pinned)
+    )
+    from ai.packaging import write_new_private_file as _write_private
+
+    path, _document = admission_doc
+    document = admission.build_admission_document(
+        signing_key=artifact.signing_key,
+        reviewed_execution_commit_sha=COMMIT,
+        reviewed_execution_tree_sha=TREE,
+        deployment_id=FABRICATED_DEPLOYMENT_ID,
+    )
+    target = Path(path).parent / "educational_admission_d4r3_badpin.json"
+    if target.exists():
+        target.chmod(0o600)
+        target.unlink()
+    _write_private(
+        target, (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+    )
+    scope = load_admission(target, signing_key=artifact.signing_key)
+    # Refused by ONE of the two independent checks — the historical verifier or
+    # the projection's pin comparison. Either way it is a refusal: the identity
+    # is never silently coerced to the broken pin.
+    from ai.diagnostic_inference import DiagnosticIntegrityError
+
+    with pytest.raises((EducationalAdmissionRefused, DiagnosticIntegrityError)) as excinfo:
+        admit_educational_artifact(
+            bundle_dir=artifact.bundle_dir,
+            trusted_local_root=artifact.trusted_root,
+            signing_key=artifact.signing_key,
+            admission=scope,
+            activation=_Gate(),
+        )
+    # Three independent checks can stop this, and any one of them is a refusal:
+    # the pin-drift guard, the historical verifier, or the projection's own pin
+    # comparison. What must never happen is a silent coercion to the broken pin.
+    message = str(excinfo.value)
+    assert any(
+        marker in message
+        for marker in (
+            "artifact_identity_pin_mismatch:model_version",
+            "does not match the accepted Cleveland bundle",
+            "approved_artifact_pins_disagree",
+        )
+    ), message
+
+
+def test_the_real_admission_does_not_index_the_diagnostic_mapping(
+    artifact, admission_doc, monkeypatch
+):
+    """A regressed call site would raise KeyError here; it must not."""
+    admitted = _admit_for_real(artifact, admission_doc, monkeypatch)
+    identity = dict(admitted.authenticated_identity)
+    # every key the diagnostic mapping lacks is present, with a real value
+    for strict in ("source_sha256", "dataset_id", "model_id", "model_version",
+                   "protocol_id", "model_family"):
+        assert strict in identity
+        assert identity[strict] == artifact.identity[strict]
+    # and the diagnostic-only key is NOT leaked into the educational surface
+    assert "selected_model_family" not in identity
+    assert "verified_artifact_hashes" not in identity
+
+
+# --------------------------------------------------------------------------- #
+# D4-R3 — the admission document is a VERIFIED PRIVATE FILE
+# --------------------------------------------------------------------------- #
+
+
+def _private_document(artifact, target: Path) -> Path:
+    from ai.filesystem_security import write_new_private_file
+
+    document = admission.build_admission_document(
+        signing_key=artifact.signing_key,
+        reviewed_execution_commit_sha=COMMIT,
+        reviewed_execution_tree_sha=TREE,
+        deployment_id=FABRICATED_DEPLOYMENT_ID,
+    )
+    if target.exists():
+        target.chmod(0o600)
+        target.unlink()
+    write_new_private_file(
+        target, (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
+    )
+    return target
+
+
+def test_a_private_admission_document_loads(artifact, tmp_path):
+    target = _private_document(artifact, tmp_path / "admission.json")
+    scope = load_admission(target, signing_key=artifact.signing_key)
+    assert scope.reviewed_execution_commit_sha == COMMIT
+
+
+@pytest.mark.skipif(
+    __import__("os").name == "nt", reason="POSIX mode semantics; Windows is DACL-based"
+)
+def test_a_world_readable_admission_document_is_refused(artifact, tmp_path):
+    """A document anyone could have written is not an authority statement."""
+    target = _private_document(artifact, tmp_path / "admission.json")
+    target.chmod(0o644)
+    with pytest.raises(EducationalAdmissionRefused) as excinfo:
+        load_admission(target, signing_key=artifact.signing_key)
+    assert excinfo.value.code == "admission_document_not_private"
+
+
+def test_a_symlinked_admission_document_is_refused(artifact, tmp_path):
+    target = _private_document(artifact, tmp_path / "admission.json")
+    link = tmp_path / "admission-link.json"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):  # pragma: no cover
+        pytest.skip("symlinks unavailable on this platform")
+    with pytest.raises(EducationalAdmissionRefused) as excinfo:
+        load_admission(link, signing_key=artifact.signing_key)
+    assert excinfo.value.code in {
+        "admission_document_untrusted",
+        "diagnostic_local_file_untrusted",
+    }
+
+
+def test_a_missing_admission_document_is_refused(tmp_path):
+    with pytest.raises((EducationalAdmissionRefused, Exception)) as excinfo:
+        load_admission(tmp_path / "absent.json", signing_key=b"k" * 32)
+    assert excinfo.value is not None
+
+
+def test_the_protection_check_runs_before_the_bytes_are_parsed(artifact, tmp_path):
+    """Protection is verified BEFORE the document is read or parsed."""
+    source = (
+        Path(__file__).resolve().parents[2]
+        / "term1_ai_worker" / "d4r1_educational_admission.py"
+    ).read_text(encoding="utf-8")
+    body = source[source.index("def load_admission("):]
+    assert body.index("_verify_private_admission_file(path)") < body.index(
+        "_read_private_local_json("
+    )
+    # and it never repairs the file it is checking
+    guard = source[
+        source.index("def _verify_private_admission_file("):
+        source.index("def load_admission(")
+    ]
+    assert "protect_private_file" not in guard
+    assert "chmod" not in guard

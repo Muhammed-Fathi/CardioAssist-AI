@@ -1642,3 +1642,195 @@ def _require_verified_real_artifact_context(
             "real_artifact_identity_mismatch",
             "Declared real-artifact identity does not match the signed manifest.",
         )
+
+
+# --------------------------------------------------------------------------- #
+# D4-R3 — the authenticated identity projection
+# --------------------------------------------------------------------------- #
+
+#: The identity surface the educational chain needs, projected ONLY from the
+#: authenticated descriptor and the authenticated signed manifest. This is the
+#: reconciliation point between the historical diagnostic verifier's return
+#: mapping (which deliberately exposes eight different keys, including
+#: ``selected_model_family`` and no ``source_sha256``) and the seven-key
+#: downstream contract shared by the executor and the completion bridge.
+#: A field that the signed manifest does not actually carry is a REFUSAL, never
+#: a default: nothing here is invented, constant, or caller-supplied.
+AUTHENTICATED_IDENTITY_PROJECTION_KEYS: Final[tuple[str, ...]] = (
+    "bundle_dir_name",
+    "manifest_sha256",
+    "source_sha256",
+    "dataset_id",
+    "panel_id",
+    "panel_contract_sha256",
+    "model_id",
+    "model_version",
+    "protocol_id",
+    "execution_profile",
+    "model_family",
+)
+
+
+def project_authenticated_identity(
+    descriptor: VerifiedBundleDescriptor,
+    *,
+    manifest_sha256: str,
+) -> dict[str, str]:
+    """Project the authenticated identity from the descriptor + signed manifest.
+
+    Every value is READ from data that was already authenticated by the
+    trusted-local verification path:
+
+    * ``bundle_dir_name`` — the verified bundle directory's own name;
+    * ``manifest_sha256`` — the digest of the manifest bytes that were verified
+      (passed in, and re-derived here so the two must agree);
+    * ``source_sha256`` / ``dataset_id`` / ``panel_id`` — the signed
+      ``research_authorization`` block;
+    * ``panel_contract_sha256`` — the signed ``panel_contract`` block, which must
+      equal the panel the descriptor itself parsed;
+    * ``model_id`` / ``model_version`` / ``protocol_id`` /
+      ``execution_profile`` / ``model_family`` — the signed ``model`` block
+      (``model_family`` is the manifest's ``selected_model_family``; this is a
+      field NAME mapping, not a value invention).
+
+    No key is defaulted, inferred from the caller, or copied from a fixture.
+    A missing, non-string or empty field refuses.
+    """
+    if type(descriptor) is not VerifiedBundleDescriptor:
+        raise BundleIntegrityError(
+            "identity_projection_descriptor_required",
+            "The authenticated identity is projected from a verified descriptor only.",
+        )
+    if (
+        type(manifest_sha256) is not str
+        or len(manifest_sha256) != 64
+        or any(c not in "0123456789abcdef" for c in manifest_sha256)
+    ):
+        raise BundleIntegrityError(
+            "identity_projection_digest_invalid",
+            "The authenticated manifest digest is required to project identity.",
+        )
+
+    root = Path(descriptor.bundle_dir)
+    manifest_path = root / MANIFEST_FILENAME
+    if is_reparse_or_symlink(manifest_path) or not manifest_path.is_file():
+        raise BundleIntegrityError(
+            "identity_projection_manifest_unreadable",
+            "The authenticated manifest could not be re-read for projection.",
+        )
+    observed = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    if not hmac.compare_digest(observed, manifest_sha256):
+        raise BundleIntegrityError(
+            "identity_projection_manifest_mismatch",
+            "The manifest on disk is not the authenticated manifest.",
+        )
+
+    manifest = descriptor.manifest
+    model = manifest.get("model")
+    panel_block = manifest.get("panel_contract")
+    authorization = manifest.get("research_authorization")
+    if not isinstance(model, Mapping) or not isinstance(panel_block, Mapping):
+        raise BundleIntegrityError(
+            "identity_projection_manifest_incomplete",
+            "The signed manifest lacks the model or panel_contract block.",
+        )
+    if not isinstance(authorization, Mapping):
+        raise BundleIntegrityError(
+            "identity_projection_manifest_incomplete",
+            "The signed manifest lacks the research_authorization block.",
+        )
+
+    projected: dict[str, str] = {
+        "bundle_dir_name": root.name,
+        "manifest_sha256": manifest_sha256,
+        "source_sha256": authorization.get("expected_source_sha256"),
+        "dataset_id": authorization.get("dataset_id"),
+        "panel_id": panel_block.get("panel_id"),
+        "panel_contract_sha256": panel_block.get("contract_sha256"),
+        "model_id": model.get("model_id"),
+        "model_version": model.get("model_version"),
+        "protocol_id": model.get("protocol_id"),
+        "execution_profile": model.get("execution_profile"),
+        "model_family": model.get("selected_model_family"),
+    }
+    for key in AUTHENTICATED_IDENTITY_PROJECTION_KEYS:
+        value = projected[key]
+        if type(value) is not str or not value.strip():
+            raise BundleIntegrityError(
+                f"identity_projection_field_missing:{key}",
+                f"The signed manifest does not carry a usable {key}; refusing "
+                "rather than inventing one.",
+            )
+        projected[key] = value.strip()
+
+    # the projection must agree with what the verifier itself concluded
+    panel = descriptor.panel
+    if (
+        projected["panel_id"] != panel.panel_id
+        or projected["panel_contract_sha256"] != panel.contract_sha256
+    ):
+        raise BundleIntegrityError(
+            "identity_projection_panel_mismatch",
+            "Projected panel identity disagrees with the verified panel.",
+        )
+    return {key: projected[key] for key in AUTHENTICATED_IDENTITY_PROJECTION_KEYS}
+
+
+#: The governance literals the completion bridge renders onto the wire, projected
+#: from the SAME authenticated signed manifest as the identity (never constants
+#: invented at the call site, never caller assertions).
+AUTHENTICATED_GOVERNANCE_PROJECTION_KEYS: Final[tuple[str, ...]] = (
+    "serving_eligibility",
+    "clinical_use_authorized",
+    "approved_for_serving",
+    "synthetic_only",
+    "execution_mode",
+)
+
+
+def project_authenticated_governance(
+    descriptor: VerifiedBundleDescriptor,
+) -> dict[str, Any]:
+    """Project the governance declaration from the authenticated signed manifest.
+
+    The unsigned/historical diagnostic verifier does not return these at all, so
+    they cannot be carried over from it. They are read from the signed
+    ``eligibility`` block and REQUIRED to be the accepted research-only shape:
+    a manifest that claims serving, clinical use, or non-synthetic input refuses
+    here rather than being sanitised downstream.
+    """
+    if type(descriptor) is not VerifiedBundleDescriptor:
+        raise BundleIntegrityError(
+            "identity_projection_descriptor_required",
+            "Governance is projected from a verified descriptor only.",
+        )
+    eligibility = descriptor.manifest.get("eligibility")
+    if not isinstance(eligibility, Mapping):
+        raise BundleIntegrityError(
+            "identity_projection_manifest_incomplete",
+            "The signed manifest lacks its eligibility block.",
+        )
+    projected = {
+        "serving_eligibility": eligibility.get("serving_eligibility"),
+        "clinical_use_authorized": eligibility.get("clinical_use_authorized"),
+        "approved_for_serving": eligibility.get("approved_for_serving"),
+        "synthetic_only": eligibility.get("synthetic_only"),
+        "execution_mode": eligibility.get("execution_mode"),
+    }
+    for key in AUTHENTICATED_GOVERNANCE_PROJECTION_KEYS:
+        if projected[key] is None:
+            raise BundleIntegrityError(
+                f"governance_projection_field_missing:{key}",
+                f"The signed manifest does not carry {key}; refusing.",
+            )
+    if (
+        projected["serving_eligibility"] != "RESEARCH_ONLY"
+        or projected["clinical_use_authorized"] is not False
+        or projected["approved_for_serving"] is not False
+        or projected["execution_mode"] != "INTERNAL_EXPLORATORY_RESEARCH"
+    ):
+        raise BundleIntegrityError(
+            "governance_projection_not_research_only",
+            "The signed manifest does not declare the accepted research-only boundary.",
+        )
+    return projected

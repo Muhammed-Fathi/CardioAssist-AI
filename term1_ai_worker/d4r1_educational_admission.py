@@ -55,7 +55,7 @@ import hashlib
 import json
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -211,6 +211,12 @@ class AdmittedArtifact:
     sibling_sha256s: Mapping[str, Any]
     captured: Mapping[str, bytes]
     descriptor_verified_files: Mapping[str, str]
+    #: D4-R3: the governance literals projected from the SAME signed manifest as
+    #: ``authenticated_identity``. Separate field: the identity pin says nothing
+    #: about them, so they must not be smuggled into the pinned surface.
+    authenticated_governance: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -320,6 +326,24 @@ def build_admission_document(
     return document
 
 
+def _verify_private_admission_file(path: Path) -> None:
+    """Fail closed unless the admission document is a verified private file.
+
+    Never mutates the file: a document that is readable by other users is a
+    refusal, because the owner is being asked to trust an authority statement
+    that anyone on the machine could have written.
+    """
+    from ai.filesystem_security import is_reparse_or_symlink, verify_access_control
+
+    if is_reparse_or_symlink(path) or not path.is_file():
+        raise EducationalAdmissionRefused("admission_document_untrusted")
+    check = verify_access_control(path, expect_directory=False, strict_private=True)
+    if not check.ok:
+        if check.reason_category == "owner":
+            raise EducationalAdmissionRefused("admission_document_untrusted_owner")
+        raise EducationalAdmissionRefused("admission_document_not_private")
+
+
 def load_admission(
     path: Path, *, signing_key: bytes, repo_root: Path | None = None,
     expected_commit_sha: str | None = None,
@@ -363,6 +387,16 @@ def load_admission(
                 cwd=str(root), capture_output=True, text=True, check=False,
             )
             _require(probe.returncode == 0, "admission_document_in_repository")
+
+    # D4-R3: the admission document is the authority statement for the whole
+    # run, so it must satisfy the SAME private-file primitive as the producer
+    # key BEFORE its bytes are read — not merely "not a symlink". On Windows this
+    # is the verified NTFS ``D:PAI`` user-only DACL; on POSIX it is 0600 + UID.
+    # The reader below does reparse/bounded-size/strict-JSON checks but no
+    # access-control check, so the check is done here, explicitly, and it never
+    # repairs: an over-permissive document refuses and the operator is told how
+    # to protect it.
+    _verify_private_admission_file(path)
 
     document = _read_private_local_json(
         path, repo_root=root, max_bytes=64 * 1024, field="educational_admission"
@@ -575,9 +609,12 @@ def admit_educational_artifact(
     from ai.filesystem_security import is_reparse_or_symlink
     from ai.inference import ResearchCadPredictor
     from ai.packaging import (
+        AUTHENTICATED_IDENTITY_PROJECTION_KEYS,
         BUNDLE_ACCEPTANCE_MARKER_FILENAME,
         MANIFEST_FILENAME,
         REQUIRED_SIBLING_FILES,
+        project_authenticated_governance,
+        project_authenticated_identity,
         verify_trusted_local_bundle,
     )
 
@@ -638,7 +675,55 @@ def admit_educational_artifact(
         expected_model_version=expected["model_version"],
         approved_operations=(ADMISSION_OPERATION,),
     )
-    identity = verify_accepted_bundle_identity(descriptor, scope=scope)
+    # The historical diagnostic verifier keeps its OWN return mapping unchanged
+    # (that is a published contract: eight keys, including
+    # ``selected_model_family``, and no ``source_sha256``). It is used here as a
+    # verifier and a cross-check, NOT as the identity surface: indexing its
+    # mapping for the educational fields was the D4-R3 defect. Its declared
+    # manifest/model/panel identity must agree with the independent projection
+    # below, and then the projection is what flows downstream.
+    diagnostic_identity = verify_accepted_bundle_identity(descriptor, scope=scope)
+    _require(type(diagnostic_identity) is dict, "diagnostic_identity_invalid")
+
+    identity = project_authenticated_identity(
+        descriptor, manifest_sha256=expected_manifest
+    )
+    _require(type(identity) is dict
+             and set(identity) == set(AUTHENTICATED_IDENTITY_PROJECTION_KEYS),
+             "artifact_identity_projection_invalid")
+
+    # --- the two independent sources must agree on the shared surface ---
+    _require(diagnostic_identity.get("bundle_dir_name") == identity["bundle_dir_name"],
+             "artifact_identity_crosscheck:bundle_dir_name")
+    _require(diagnostic_identity.get("manifest_sha256") == identity["manifest_sha256"],
+             "artifact_identity_crosscheck:manifest_sha256")
+    _require(diagnostic_identity.get("panel_id") == identity["panel_id"],
+             "artifact_identity_crosscheck:panel_id")
+    _require(diagnostic_identity.get("panel_contract_sha256")
+             == identity["panel_contract_sha256"],
+             "artifact_identity_crosscheck:panel_contract_sha256")
+    _require(diagnostic_identity.get("execution_profile")
+             == identity["execution_profile"],
+             "artifact_identity_crosscheck:execution_profile")
+    _require(diagnostic_identity.get("selected_model_family")
+             == identity["model_family"],
+             "artifact_identity_crosscheck:model_family")
+
+    # --- the projection is the approved pin, field for field ---
+    for key in AUTHENTICATED_IDENTITY_PROJECTION_KEYS:
+        _require(identity[key] == expected[key],
+                 f"artifact_identity_pin_mismatch:{key}")
+
+    # The governance literals are projected from the same signed manifest; they
+    # are NOT part of the pinned identity (the identity pin has no claim about
+    # them) but the completion bridge re-renders them onto the wire.
+    governance = project_authenticated_governance(descriptor)
+    _require(governance["serving_eligibility"] == SERVING_ELIGIBILITY,
+             "artifact_governance_not_research_only")
+    _require(governance["clinical_use_authorized"] is CLINICAL_USE_AUTHORIZED,
+             "artifact_governance_claims_clinical_use")
+    _require(governance["approved_for_serving"] is False,
+             "artifact_governance_claims_serving")
 
     # --- the authenticated bytes ARE the loaded bytes ---
     root = descriptor.bundle_dir
@@ -678,19 +763,7 @@ def admit_educational_artifact(
         signing_key=signing_key,
         manifest_sha256=expected_manifest,
         captured=captured,
-        verified_real_artifact_context=MappingProxyType({
-            "bundle_dir_name": identity["bundle_dir_name"],
-            "manifest_sha256": expected_manifest,
-            "source_sha256": identity["source_sha256"],
-            "dataset_id": identity["dataset_id"],
-            "panel_id": identity["panel_id"],
-            "panel_contract_sha256": identity["panel_contract_sha256"],
-            "model_id": identity["model_id"],
-            "model_version": identity["model_version"],
-            "protocol_id": identity["protocol_id"],
-            "execution_profile": identity["execution_profile"],
-            "model_family": identity["model_family"],
-        }),
+        verified_real_artifact_context=MappingProxyType(dict(identity)),
     )
 
     # --- calibration + sibling material, from the authenticated bytes only ---
@@ -708,6 +781,7 @@ def admit_educational_artifact(
         sibling_sha256s=MappingProxyType(sibling_digests),
         captured=MappingProxyType(captured),
         descriptor_verified_files=MappingProxyType(dict(descriptor.verified_files)),
+        authenticated_governance=MappingProxyType(dict(governance)),
     )
 
 

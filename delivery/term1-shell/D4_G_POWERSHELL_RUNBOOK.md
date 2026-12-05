@@ -241,7 +241,81 @@ Pop-Location
 
 ---
 
-## 4. The owner activation (writes the two rows, by the owner tool)
+## 4. Revision transition (§4a ONLY if you already activated the previous revision)
+
+**Read this first if you already completed the D4-R2 activation.** Your existing database
+holds an `ACTIVE` activation with a `GRANTED` publication grant, and that grant binds the
+**previous** reviewed commit/tree. It must not be silently reused, and it must not be edited
+to authorize this revision — a grant is a statement about one exact revision.
+
+Two facts, both verified against the actual tooling:
+
+* `apply_activation` sets the grant to `GRANTED` **once** for a revision. After any
+  revocation the row is `REVOKED`, and a second `apply_activation` refuses with
+  `activation_already_applied`. There is **no** in-place re-activation, and this correction
+  adds none (that would be new authorization infrastructure).
+* Therefore, transitioning revisions legitimately means: **revoke**, **preserve**, then
+  perform the activation on a **new** disposable database. Nothing is rebuilt, nothing is
+  retrained, and no completed check is repeated.
+
+```powershell
+# 4a. Revoke the previous grant (this is the correct, auditable end of THAT pass).
+#     Run this with the PREVIOUS pass's variables, from the checkout that pass used.
+Push-Location $Integration            # the checkout the previous activation was minted in
+$env:CAI_DB_OLD = "E:\CAI-A2-D4R2-Pass-01\d4r2.sqlite3"   # <<< EDIT: the PREVIOUS pass DB
+
+& $Py -c @"
+import os, pathlib, sys
+sys.path.insert(0, '.')
+from backend.app.storage.database import Database
+from backend.app.term1.tx import write_transaction
+from term1_ai_worker import d4r1_educational_activation as act
+
+db_path = pathlib.Path(os.environ['CAI_DB_OLD'])
+if not db_path.exists():
+    raise SystemExit('refusing: previous database not found at ' + str(db_path))
+database = Database('sqlite:///' + db_path.as_posix())
+try:
+    with write_transaction(database) as session:
+        record = act.revoke_activation(
+            session,
+            audit_path=db_path.parent / 'docs-private' / 'activation-audit.jsonl')
+    print('revoked:', record['event'], 'epoch', record['revocation_epoch'])
+finally:
+    database.dispose()
+"@
+if ($LASTEXITCODE -ne 0) { throw "revocation failed (exit $LASTEXITCODE)" }
+Pop-Location
+```
+
+**Expect** `revoked: EDUCATIONAL_ACTIVATION_REVOKED epoch 2`.
+
+Preserve that pass's evidence **in place** — copy the whole folder, never overwrite it:
+
+```powershell
+$EvidenceOld = "E:\CAI-A2-D4R2-Pass-01-evidence"
+if (Test-Path $EvidenceOld) { throw "Refusing: $EvidenceOld exists. Pick a new name; never overwrite evidence." }
+Copy-Item -Recurse -Path "E:\CAI-A2-D4R2-Pass-01" -Destination $EvidenceOld
+Write-Host "previous pass preserved at $EvidenceOld"
+```
+
+Then continue with §0–§3 and §4b below, using a **new** `$Pass` (for example
+`E:\CAI-A2-D4R3-Pass-01`) and a **new** `$Integration`. You do **not** re-run the dependency
+checks (§1), you do not rebuild either runtime, and you do **not** re-apply migrations to the
+old database.
+
+### Why not just point the old database at the new revision?
+
+Because that is exactly the silent reuse this procedure forbids. The old grant's
+`grant_sha256` is recomputed from `(reviewed_commit, reviewed_tree, deployment, epoch)` and
+the revision-bound gate compares it field by field, so a database whose grant names the
+previous revision would be **refused** by the admission gate — loudly, before any artifact
+byte. Refusing is correct; hand-editing the row to match is not, and this runbook never does
+it.
+
+---
+
+## 4b. The owner activation (writes the two rows, by the owner tool)
 
 Run **§4–§5c in this one window**, from `$Integration`. The activation binds the actual
 reviewed commit and tree, the actual local deployment identity, and the exact approved model
@@ -376,7 +450,16 @@ document = admission.build_admission_document(
     deployment_id=deployment,
 )
 target = docs / 'educational_admission.json'
-target.write_text(json.dumps(document, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+# Write through the EXISTING private-file primitive: exclusive create, 0600 /
+# verified NTFS D:PAI user-only DACL, and a verification that fails closed.
+# load_admission() re-verifies this protection before it reads a byte, so a
+# world-readable authority document can never be loaded.
+from ai.filesystem_security import write_new_private_file
+write_new_private_file(
+    target,
+    (json.dumps(document, indent=2, sort_keys=True) + '\n').encode('utf-8'))
+if target.exists() is False:
+    raise SystemExit('refusing: the admission document was not written')
 print('admission document:', target)
 print()
 print('approved identity this document pins (ratified target, NOT derived from your bundle):')
