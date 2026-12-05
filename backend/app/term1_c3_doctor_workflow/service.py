@@ -51,6 +51,71 @@ from .validation import (
     validate_review_body,
 )
 
+# --------------------------------------------------------------------------- D5-A01/A02
+# The scientific-read response assembly lives outside the class so it is pure and
+# directly testable. It performs NO authorization: it is only ever reached after
+# ``get_doctor_scientific_read`` has completed every existing check.
+_ADAPTER_LANGUAGES = ("en", "ar-EG")
+
+
+def _scientific_payload(
+    assessment: Any,
+    snapshot: Any,
+    scientific: dict[str, Any] | None,
+    *,
+    language: str | None,
+) -> dict[str, Any]:
+    """Assemble the doctor scientific-read response.
+
+    ``research_output`` carries ``actual_integration.result_view`` unchanged when
+    a real authorized result exists, and is ``None`` otherwise. The scientific
+    payload is never synthesized, partially filled or fabricated here.
+    """
+    from backend.app.term1 import explanation_adapter
+
+    source_kind = snapshot.snapshot_json["source_kind"]
+    if not str(source_kind).startswith("synthetic_demo_"):
+        # Only the synthetic-demo educational family may cross this boundary.
+        fail("non_synthetic_source_refused")
+
+    payload: dict[str, Any] = {
+        "contract_version": C.CONTRACT_VERSION,
+        "assessment_id": assessment.assessment_id,
+        "assignment_id": assessment.assignment_id,
+        "snapshot_id": assessment.snapshot_id,
+        "snapshot_sha256": assessment.snapshot_sha256,
+        "status": assessment.status,
+        "review_state": assessment.review_state,
+        "review_version": assessment.review_version,
+        "current_result_id": assessment.current_result_id,
+        "source_kind": source_kind,
+        # Truthful evidence labelling, derived from the PERSISTED rows: this is
+        # an actual authorized educational inference, not fabricated science.
+        "presentation_evidence_class": (
+            "AUTHORIZED_EDUCATIONAL_INFERENCE" if scientific is not None
+            else "STATUS_ONLY"
+        ),
+        "values_are_fabricated": False,
+        "research_output": scientific,
+        "explanations": None,
+    }
+    if scientific is None:
+        return payload
+
+    if language is None:
+        payload["explanations"] = explanation_adapter.render_doctor_explanation_pair(
+            assessment=assessment, snapshot=snapshot, result=scientific
+        )
+    else:
+        payload["explanations"] = {
+            language: explanation_adapter.render_doctor_explanation(
+                assessment=assessment,
+                snapshot=snapshot,
+                result=scientific,
+                language=language,
+            )
+        }
+    return payload
 
 class C3WorkflowService:
     """Candidate implementation for D1-D4, M1-M3, H2-H3 and DOC8-DOC9."""
@@ -197,6 +262,62 @@ class C3WorkflowService:
                 "created_at": assessment.created_at,
                 "updated_at": assessment.updated_at,
             }
+
+    # ------------------------------------------------------------------ D5-A01
+    def get_doctor_scientific_read(
+        self,
+        *,
+        actor_user_id: str,
+        assessment_id: str,
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """D5-A01/D5-A02 — the authorized doctor scientific read.
+
+        Every authorization step is the EXISTING one, in the existing order:
+
+        1. authenticated doctor principal (``_principal`` with ROLE_DOCTOR);
+        2. the assessment is the doctor's own, through the live assignment
+           (``_assessment_for_doctor`` — non-enumerating ``assessment_not_found``
+           for a wrong doctor, a revoked assignment or a mismatched patient);
+        3. the applicable consent policy (``_require_consent``);
+        4. snapshot integrity (``_verify_snapshot``);
+        5. review-projection consistency (``_assert_review_projection``).
+
+        Only then is the scientific projection requested, and it comes from
+        ``actual_integration.result_view`` through the backend port — the single
+        activation-gated result producer. ``result_view`` is NOT treated as role
+        authorization; it runs strictly after all of the above.
+
+        The bilingual presentation is produced by the pinned IBEE package through
+        the thin adapter, from the SAME persisted projection. Language selection
+        cannot execute inference: this method has no executor, and the adapter is
+        a pure transformation.
+        """
+        assessment_id = require_uuid(assessment_id, field="assessment_id")
+        if language is not None:
+            requested = language.strip()
+            if requested not in _ADAPTER_LANGUAGES:
+                fail("unsupported_language")
+        else:
+            requested = None
+
+        with self._backend.transaction(write=False) as uow:
+            actor = self._principal(uow, actor_user_id, C.ROLE_DOCTOR)
+            assessment, _assignment = self._assessment_for_doctor(
+                uow, actor, assessment_id, replay=False
+            )
+            self._require_consent(uow, assessment.patient_id)
+            snapshot = uow.snapshot(assessment.assessment_id)
+            self._verify_snapshot(assessment, snapshot)
+            review = uow.review_for_assessment(assessment.assessment_id)
+            self._assert_review_projection(assessment, review)
+
+            # the ONE scientific producer, after every authorization step above
+            scientific = uow.authorized_scientific_view(assessment.assessment_id)
+
+        return _scientific_payload(
+            assessment, snapshot, scientific, language=requested
+        )
 
     # ------------------------------------------------------------------ D3
     def record_review(

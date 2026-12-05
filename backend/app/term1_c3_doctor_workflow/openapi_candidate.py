@@ -10,6 +10,7 @@ from .api import (
     OP_D2,
     OP_D3,
     OP_D4,
+    OP_D5A1,
     OP_DOC8,
     OP_DOC9,
     OP_H2,
@@ -42,6 +43,8 @@ C3_OPERATIONS: tuple[tuple[str, str], ...] = tuple(
                     "documents/{document_id}/acknowledge"
                 ),
             ),
+            # D5-A01 (additive): the authorized doctor scientific read.
+            ("get", "/v1/doctor/assessments/{assessment_id}/scientific-read"),
         ),
         key=lambda item: (item[1], item[0]),
     )
@@ -249,6 +252,57 @@ C3_SCHEMAS: dict[str, dict[str, Any]] = {
             ],
         )
     ),
+    # D5-A01: the authorized doctor scientific read. Deliberately expressed with
+    # permissive inner schemas for the pass-through scientific payload and the
+    # bilingual explanation documents: those are owned by
+    # ``actual_integration.result_view`` and the pinned IBEE package
+    # respectively, and duplicating their structure here would create a second
+    # contract that could silently drift from the producers.
+    "term1_c3_d5a1_response": _envelope(
+        {
+            "assessment_id": _UUID,
+            "assignment_id": _UUID,
+            "snapshot_id": _UUID,
+            "snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "status": {"type": "string"},
+            "review_state": {"type": "string"},
+            "review_version": {"type": "integer", "minimum": 0},
+            "current_result_id": {"type": ["string", "null"], "format": "uuid"},
+            "source_kind": {
+                "enum": [
+                    "synthetic_demo_patient_manual",
+                    "synthetic_demo_ocr_confirmed",
+                ]
+            },
+            "presentation_evidence_class": {
+                "enum": ["AUTHORIZED_EDUCATIONAL_INFERENCE", "STATUS_ONLY"]
+            },
+            "values_are_fabricated": {"const": False},
+            "research_output": {
+                "type": ["object", "null"],
+                "description": "actual_integration.result_view projected unchanged.",
+            },
+            "explanations": {
+                "type": ["object", "null"],
+                "description": "Pinned IBEE render per language ('en', 'ar-EG').",
+            },
+        },
+        [
+            "assessment_id",
+            "assignment_id",
+            "snapshot_id",
+            "snapshot_sha256",
+            "status",
+            "review_state",
+            "review_version",
+            "current_result_id",
+            "source_kind",
+            "presentation_evidence_class",
+            "values_are_fabricated",
+            "research_output",
+            "explanations",
+        ],
+    ),
     "term1_c3_d3_request": _envelope(
         {
             "expected_review_state": {"const": "NOT_REVIEWED"},
@@ -393,6 +447,11 @@ C3_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 _OPS: dict[tuple[str, str], dict[str, Any]] = {
+    ("get", "/v1/doctor/assessments/{assessment_id}/scientific-read"): {
+        "id": OP_D5A1,
+        "summary": "Authorized doctor scientific read with bilingual explanations",
+        "response": "term1_c3_d5a1_response",
+    },
     ("get", "/v1/doctor/patients"): {
         "id": OP_D1,
         "summary": "List active assigned patients",

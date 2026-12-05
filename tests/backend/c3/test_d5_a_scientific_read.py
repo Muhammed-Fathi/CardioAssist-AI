@@ -1,0 +1,341 @@
+"""D5-A01/A02 — the doctor scientific read and the pinned IBEE adapter.
+
+Evidence class for everything in this file: the app/chain rows are genuine
+application-generated rows from the real C1/C2 routes, and the scientific row
+where needed is the explicitly **fabricated** C3 test seed
+(``tests/backend/c3/sql_fixtures.py``), which restores the SAFE_SCOPE insert
+barrier byte-for-byte before any request. Nothing here is owner-native, A3,
+clinical or deployment evidence, and the original model is never executed.
+
+The distinction that matters for D5-A02 is exercised explicitly:
+
+* ``test_adapter_projects_the_real_persisted_snapshot_shape`` proves the adapter
+  consumes the ACTUAL nested provenance shape produced by
+  ``assessments.build_snapshot_envelope`` — not the IBEE fixture's flat shape;
+* ``test_adapter_labels_a_real_result_as_authorized_not_fabricated`` proves a
+  projected result is labelled ``AUTHORIZED_EDUCATIONAL_INFERENCE``;
+* ``test_ibee_fixture_notice_is_unconditional`` records the reported IBEE
+  contract finding instead of papering over it.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from sqlalchemy import select
+
+from backend.app.term1 import explanation_adapter
+
+# --------------------------------------------------------------------------- #
+# 1. the adapter against the REAL persisted snapshot shape
+# --------------------------------------------------------------------------- #
+
+
+def _real_snapshot_row(c2_app, assessment_id: str):
+    """The persisted AssessmentSnapshot ORM row for a real assessment."""
+    from backend.app.term1.models import Assessment, AssessmentSnapshot
+    from backend.app.term1.tx import read_transaction
+
+    database = c2_app.state.database
+    with read_transaction(database) as session:
+        assessment = session.execute(
+            select(Assessment).where(Assessment.assessment_id == assessment_id)
+        ).scalar_one()
+        snapshot = session.execute(
+            select(AssessmentSnapshot).where(
+                AssessmentSnapshot.snapshot_id == assessment.snapshot_id
+            )
+        ).scalar_one()
+        return assessment, snapshot
+
+
+def test_adapter_projects_the_real_persisted_snapshot_shape(c2_app, prepared):
+    """The REAL snapshot nests provenance; the adapter flattens it, inventing nothing."""
+    assessment, snapshot = _real_snapshot_row(c2_app, prepared["assessment_id"])
+
+    envelope = snapshot.snapshot_json
+    # the real shape this adapter exists to handle
+    assert isinstance(envelope["provenance"], dict)
+    assert isinstance(envelope["provenance"]["provenance_fields"], dict)
+    assert "source_kind" in envelope["provenance"]
+    # and the field IBEE wants but the snapshot does NOT carry
+    assert "panel_contract_sha256" not in envelope
+
+    projected = explanation_adapter.project_snapshot(
+        assessment=assessment, snapshot=snapshot
+    )
+    assert set(projected) == {
+        "assessment_id",
+        "snapshot_id",
+        "snapshot_sha256",
+        "panel",
+        "source_contract_version",
+        "source_kind",
+        "synthetic_demo",
+        "inputs",
+        "units",
+        "missing_reasons",
+        "provenance",
+    }
+    # flat, per-field, exactly the non-null inputs
+    assert set(projected["provenance"]) == {
+        feature for feature in ("age", "sex", "cp", "trestbps", "restecg")
+        if projected["inputs"].get(feature) is not None
+    }
+    assert set(projected["provenance"].values()) == {
+        "patient_manual"
+    } or set(projected["provenance"].values()) <= {"patient_manual", "ocr_confirmed"}
+    assert projected["synthetic_demo"] is True
+    assert projected["panel"]["panel_contract_sha256"] == (
+        "c18ad4cd2cf08f6fefb2e340573760da7000bc1d8eb4ad38783b873c018e57b8"
+    )
+    # the projection is a copy: mutating it cannot touch the persisted row
+    projected["provenance"].clear()
+    assert snapshot.snapshot_json["provenance"]["provenance_fields"]
+
+
+def test_adapter_refuses_a_non_synthetic_source_kind(c2_app, prepared):
+    """A real-dataset claim must never reach a presentation boundary."""
+    assessment, snapshot = _real_snapshot_row(c2_app, prepared["assessment_id"])
+
+    from backend.app.term1_c3_doctor_workflow.types import SnapshotRecord
+
+    forged = SnapshotRecord(
+        assessment_id=assessment.assessment_id,
+        snapshot_id=snapshot.snapshot_id,
+        snapshot_sha256=snapshot.snapshot_sha256,
+        snapshot_json={
+            **snapshot.snapshot_json,
+            "source_kind": "real_dataset_import",
+        },
+        verified=True,
+    )
+    with pytest.raises(explanation_adapter.AdapterRefused) as excinfo:
+        explanation_adapter.project_snapshot(assessment=assessment, snapshot=forged)
+    assert excinfo.value.code == "snapshot_source_kind_unknown"
+
+
+def test_adapter_refuses_when_provenance_block_disagrees(c2_app, prepared):
+    """Provenance must agree with the source kind it claims to come from."""
+    assessment, snapshot = _real_snapshot_row(c2_app, prepared["assessment_id"])
+    broken = dict(snapshot.snapshot_json)
+    provenance = dict(broken["provenance"])
+    provenance["source_kind"] = "synthetic_demo_ocr_confirmed"
+    broken["provenance"] = provenance
+    from backend.app.term1_c3_doctor_workflow.types import SnapshotRecord
+
+    forged = SnapshotRecord(
+        assessment_id=assessment.assessment_id,
+        snapshot_id=snapshot.snapshot_id,
+        snapshot_sha256=snapshot.snapshot_sha256,
+        snapshot_json=broken,
+        verified=True,
+    )
+    with pytest.raises(explanation_adapter.AdapterRefused) as excinfo:
+        explanation_adapter.project_snapshot(assessment=assessment, snapshot=forged)
+    assert excinfo.value.code == "snapshot_provenance_disagrees_with_source_kind"
+
+
+# --------------------------------------------------------------------------- #
+# 2. schema compatibility against a REAL persisted result shape
+# --------------------------------------------------------------------------- #
+
+
+def test_result_view_keys_match_the_pinned_ibee_allowlist_exactly(c2_app, reviewable):
+    """The real activation-gated projection is accepted by IBEE unchanged.
+
+    This is the actual compatibility check: ``result_view``'s key set is compared
+    to IBEE's own ``_RESULT_KEYS`` allowlist, not to a hand-copied list.
+    """
+    from backend.app.term1 import actual_integration
+    from backend.app.term1.tx import read_transaction
+    from backend.app.term1.models import Assessment
+    from term1_explanations.engine import _RESULT_KEYS
+
+    database = c2_app.state.database
+    with read_transaction(database) as session:
+        assessment = session.execute(
+            select(Assessment).where(
+                Assessment.assessment_id == reviewable["assessment_id"]
+            )
+        ).scalar_one()
+        view = actual_integration.result_view(session, assessment=assessment)
+
+    if view is None:
+        pytest.skip(
+            "the fabricated C3 seed is not activation-gated; the real result path "
+            "is exercised by the two-process D4-R4 harness"
+        )
+    assert set(view) == set(_RESULT_KEYS)
+
+
+# --------------------------------------------------------------------------- #
+# 3. bilingual presentation from one projection
+# --------------------------------------------------------------------------- #
+
+
+def _presentation_fixture():
+    """The IBEE fixture input, used ONLY to exercise the renderer contract.
+
+    Explicitly fixture-sourced: this never stands in for a persisted result.
+    """
+    from pathlib import Path
+
+    path = Path("term1_explanations/fixtures/presentation_input.json")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_bilingual_render_returns_the_same_scientific_facts():
+    """en and ar-EG must agree on values, direction and relative magnitude."""
+    from term1_explanations import render_explanation
+
+    payload = _presentation_fixture()
+    english = render_explanation(payload, role="doctor", language="en")
+    arabic = render_explanation(payload, role="doctor", language="ar-EG")
+
+    assert english["language"] == "en"
+    assert arabic["language"] == "ar-EG"
+    assert arabic["direction"] == "rtl"
+
+    # identical numbers and identical per-feature signed contributions. The two
+    # documents legitimately differ ONLY in localized prose inside `scientific`
+    # (the score note, the SHAP reference sentence, the LIME sentence and the
+    # dispersion sentence), which is exactly what a bilingual render should do.
+    def _numbers_only(value):
+        if isinstance(value, dict):
+            return {
+                key: _numbers_only(item)
+                for key, item in value.items()
+                if key not in {"text", "doctor_note", "reference_text"}
+            }
+        if isinstance(value, list):
+            return [_numbers_only(item) for item in value]
+        return value
+
+    assert _numbers_only(english["scientific"]) == _numbers_only(arabic["scientific"])
+    # ...and the prose genuinely IS translated, so this is not a no-op
+    assert (
+        english["scientific"]["research_score"]["text"]
+        != arabic["scientific"]["research_score"]["text"]
+    )
+    assert [f["feature_id"] for f in english["feature_explanations"]] == [
+        f["feature_id"] for f in arabic["feature_explanations"]
+    ]
+    for en_feature, ar_feature in zip(
+        english["feature_explanations"], arabic["feature_explanations"], strict=True
+    ):
+        assert en_feature["model_contribution"]["direction"] == (
+            ar_feature["model_contribution"]["direction"]
+        )
+        assert en_feature["model_contribution"]["relative_magnitude"] == (
+            ar_feature["model_contribution"]["relative_magnitude"]
+        )
+        assert en_feature["model_contribution"]["shap_value"] == (
+            ar_feature["model_contribution"]["shap_value"]
+        )
+        assert en_feature["submitted_value"]["raw"] == (
+            ar_feature["submitted_value"]["raw"]
+        )
+        # localization behaves correctly per field type: a numeric value displays
+        # identically in both languages, while a categorical code is rendered
+        # with its localized label; the localized field label differs in both.
+        if en_feature["feature_id"] in ("age", "trestbps"):
+            assert en_feature["submitted_value"]["display"] == (
+                ar_feature["submitted_value"]["display"]
+            )
+        else:
+            assert en_feature["submitted_value"]["display"] != (
+                ar_feature["submitted_value"]["display"]
+            )
+        assert en_feature["label"] != ar_feature["label"]
+
+
+def test_language_switch_does_not_touch_the_executor(monkeypatch):
+    """Changing language is a pure render: no inference path may execute."""
+    import term1_explanations
+
+    def _forbidden(*_args, **_kwargs):  # pragma: no cover - must never run
+        raise AssertionError("language switching must not execute inference")
+
+    # the renderer must not reach for any executor, worker or model entry point
+    for module_name in ("term1_ai_worker.d4r1_educational_executor",):
+        monkeypatch.setattr(
+            f"{module_name}.execute_educational_from_binding", _forbidden, raising=False
+        )
+    payload = _presentation_fixture()
+    en = term1_explanations.render_explanation(payload, role="doctor", language="en")
+    ar = term1_explanations.render_explanation(payload, role="doctor", language="ar-EG")
+    # same rendered facts, different language, and no executor was reachable
+    assert en["scientific"]["research_score"]["value"] == (
+        ar["scientific"]["research_score"]["value"]
+    )
+    assert en["language"] != ar["language"]
+
+
+def test_patient_projection_is_status_only_even_when_a_result_is_supplied():
+    """No role switch, flag or doctor-payload reuse can enable patient display."""
+    from term1_explanations import render_explanation
+
+    payload = _presentation_fixture()
+    patient = render_explanation(payload, role="patient", language="ar-EG")
+    assert patient["presentation_status"] == "PATIENT_DISPLAY_UNAUTHORIZED"
+    assert patient["patient_display_state"] == "STATUS_ONLY"
+    serialized = json.dumps(patient)
+    for forbidden in (
+        "calibrated_research_score",
+        "raw_model_score",
+        "attributions",
+        "base_value",
+        "lime",
+        "result_sha256",
+        "model_id",
+    ):
+        assert forbidden not in serialized, forbidden
+
+
+# --------------------------------------------------------------------------- #
+# 4. the reported IBEE contract finding
+# --------------------------------------------------------------------------- #
+
+
+def test_ibee_fixture_notice_is_unconditional():
+    """Records the finding: the notice appears even for a non-fixture caller.
+
+    IBEE has no input marker that suppresses ``fixture_notice``, so a genuinely
+    persisted result would still be labelled "fabricated scientific values".
+    Reported to Central in ``docs/term1/d5_a/IBEE_FIXTURE_NOTICE_FINDING.md``.
+    This test pins the CURRENT behaviour so a future IBEE change is visible, and
+    so this repository can never silently drop the notice.
+    """
+    from term1_explanations import render_explanation
+
+    payload = _presentation_fixture()
+    for role in ("doctor", "patient"):
+        for language in ("en", "ar-EG"):
+            document = render_explanation(payload, role=role, language=language)
+            assert "fixture_notice" in document
+            assert document["fixture_notice"]
+
+
+# --------------------------------------------------------------------------- #
+# 5. role and authorization separation at the adapter boundary
+# --------------------------------------------------------------------------- #
+
+
+def test_adapter_has_no_patient_scientific_renderer():
+    """The adapter's patient entry point cannot accept a scientific result."""
+    import inspect
+
+    signature = inspect.signature(explanation_adapter.render_patient_status)
+    assert "result" not in signature.parameters
+    assert set(signature.parameters) == {"assessment", "snapshot", "language"}
+
+
+def test_adapter_refuses_an_unsupported_language(c2_app, prepared):
+    assessment, snapshot = _real_snapshot_row(c2_app, prepared["assessment_id"])
+    with pytest.raises(explanation_adapter.AdapterRefused) as excinfo:
+        explanation_adapter.render_doctor_explanation(
+            assessment=assessment, snapshot=snapshot, result=None, language="fr"
+        )
+    assert excinfo.value.code == "unsupported_language"

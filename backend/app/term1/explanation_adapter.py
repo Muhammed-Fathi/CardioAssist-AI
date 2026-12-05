@@ -1,0 +1,237 @@
+"""D5-A02 — the thin adapter from the persisted Term 1 projection to IBEE.
+
+This module contains NO explanation algorithm. It does exactly three things:
+
+1. project the **persisted** ``assessment_snapshot`` row into IBEE's ``snapshot``
+   object, mapping the real nested provenance to IBEE's flat per-field map;
+2. project the assessment's status/review pointers into IBEE's ``assessment``;
+3. pass the authorized ``actual_integration.result_view`` payload through
+   unchanged as IBEE's ``result``.
+
+Everything scientific — SHAP sign and magnitude, LIME quality, score semantics,
+bilingual text — is IBEE's, imported unmodified from the pinned package. Nothing
+here recomputes, rescales, rounds or invents a value.
+
+Two real-shape facts this adapter exists to encode (both verified against the
+persisted snapshot builder, ``backend/app/term1/assessments.py``):
+
+* the snapshot's provenance is NESTED — ``provenance.provenance_fields`` is the
+  per-field map, while ``provenance`` also carries the contract version, source
+  kind, health-profile identity and the confirmed-values digest. IBEE's contract
+  wants only the flat per-field map. Passing the nested object would fail
+  IBEE's exact-key check; inventing fields would violate the no-invention rule.
+* ``panel_contract_sha256`` is NOT carried in the snapshot envelope. It is a
+  constant of the accepted panel (``constants.PANEL_CONTRACT_SHA256``), and IBEE
+  re-checks it against its own pinned value, so it is projected from the server
+  constant rather than read from a field that does not exist.
+
+Role separation is enforced here, not delegated: this adapter NEVER renders the
+patient projection. Patient scientific display is Decision B and stays
+NOT_AUTHORIZED; ``render_patient_status`` exists only to prove the status-only
+shape and receives no scientific payload at all.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
+from backend.app.term1 import constants
+
+#: Provenance values the snapshot builder is allowed to emit per field.
+ALLOWED_PROVENANCE_VALUES = frozenset({"patient_manual", "ocr_confirmed"})
+
+#: Statuses at which a persisted scientific result may exist.
+RESULT_READY_STATUSES = frozenset({"INFERENCE_SUCCEEDED", "PENDING_REVIEW"})
+
+LANGUAGES = ("en", "ar-EG")
+
+
+class AdapterRefused(Exception):
+    """Fail-closed projection refusal. Never leaks internals to the client."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _require(condition: Any, code: str) -> None:
+    if not condition:
+        raise AdapterRefused(code)
+
+
+def project_snapshot(
+    *,
+    assessment: Any,
+    snapshot: Any,
+) -> dict[str, Any]:
+    """Project the PERSISTED snapshot envelope into IBEE's ``snapshot`` object.
+
+    Reads only what the row actually stores. Raises ``AdapterRefused`` rather
+    than substituting anything that is absent.
+    """
+    envelope = snapshot.snapshot_json
+    _require(isinstance(envelope, Mapping), "snapshot_envelope_invalid")
+
+    # The snapshot's own declared identity must agree with the row and with the
+    # assessment before any of it is presented.
+    _require(envelope.get("schema_version") == constants.SNAPSHOT_SCHEMA_VERSION,
+             "snapshot_schema_version_mismatch")
+
+    source_kind = envelope.get("source_kind")
+    _require(source_kind in constants.SOURCE_KINDS, "snapshot_source_kind_unknown")
+    # The ONLY admissible sources here are the synthetic demo ones. A real
+    # dataset claim must never reach a presentation boundary.
+    _require(str(source_kind).startswith("synthetic_demo_"), "non_synthetic_source_refused")
+
+    provenance_block = envelope.get("provenance")
+    _require(isinstance(provenance_block, Mapping), "snapshot_provenance_absent")
+    _require(
+        provenance_block.get("source_kind") == source_kind,
+        "snapshot_provenance_disagrees_with_source_kind",
+    )
+    _require(
+        provenance_block.get("source_contract_version")
+        == constants.SOURCE_CONTRACT_VERSION,
+        "snapshot_provenance_contract_mismatch",
+    )
+    fields = provenance_block.get("provenance_fields")
+    _require(isinstance(fields, Mapping) and bool(fields), "snapshot_provenance_fields_absent")
+
+    # NESTED -> FLAT, value-checked. No field is added, moved or defaulted.
+    flat_provenance: dict[str, str] = {}
+    for feature, value in fields.items():
+        _require(isinstance(feature, str), "snapshot_provenance_key_invalid")
+        _require(value in ALLOWED_PROVENANCE_VALUES, "snapshot_provenance_value_invalid")
+        flat_provenance[feature] = value
+
+    return {
+        "assessment_id": assessment.assessment_id,
+        "snapshot_id": snapshot.snapshot_id,
+        "snapshot_sha256": snapshot.snapshot_sha256,
+        "panel": {
+            "panel_id": constants.PANEL_ID,
+            "panel_version": constants.PANEL_VERSION,
+            # a server constant, NOT a snapshot field — see the module docstring
+            "panel_contract_sha256": constants.PANEL_CONTRACT_SHA256,
+        },
+        "source_contract_version": envelope["source_contract_version"],
+        "source_kind": source_kind,
+        # The persisted source kind is the synthetic-demo family by the check
+        # above; this restates it explicitly for IBEE's mandatory flag.
+        "synthetic_demo": True,
+        "inputs": dict(envelope["inputs"]),
+        "units": dict(envelope["units"]),
+        "missing_reasons": dict(envelope["missing_reasons"]),
+        "provenance": flat_provenance,
+    }
+
+
+def project_assessment(assessment: Any) -> dict[str, Any]:
+    """Project assessment pointers into IBEE's ``assessment`` object."""
+    return {
+        "assessment_id": assessment.assessment_id,
+        "snapshot_id": assessment.snapshot_id,
+        "status": assessment.status,
+        "reason_code": assessment.reason_code,
+        "review_state": assessment.review_state,
+        "review_version": assessment.review_version,
+        "current_result_id": assessment.current_result_id,
+    }
+
+
+def build_doctor_presentation_input(
+    *,
+    assessment: Any,
+    snapshot: Any,
+    result: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Assemble IBEE's input from an AUTHORIZED persisted projection.
+
+    ``result`` must be the ``actual_integration.result_view`` payload the caller
+    already obtained after its own activation/assignment/identity checks. A
+    ``None`` result is legitimate (status-only assessment) and is passed as
+    ``None``; nothing is fabricated in its place.
+    """
+    _require(result is None or isinstance(result, Mapping), "result_projection_invalid")
+    payload: dict[str, Any] = {
+        "snapshot": project_snapshot(assessment=assessment, snapshot=snapshot),
+        "assessment": project_assessment(assessment),
+    }
+    # IBEE's contract requires the ``result`` key to be absent when there is no
+    # scientific result; its own status-only path then applies.
+    if result is not None:
+        payload["result"] = dict(result)
+    return payload
+
+
+def render_doctor_explanation(
+    *,
+    assessment: Any,
+    snapshot: Any,
+    result: Mapping[str, Any] | None,
+    language: str,
+) -> dict[str, Any]:
+    """Call the PINNED IBEE renderer once for the requested language.
+
+    Pure presentation: no inference, no model, no network. Changing ``language``
+    re-renders the same persisted facts and cannot execute inference, because
+    this function has no access to an executor.
+    """
+    from term1_explanations import render_explanation
+
+    _require(language in LANGUAGES, "unsupported_language")
+    payload = build_doctor_presentation_input(
+        assessment=assessment, snapshot=snapshot, result=result
+    )
+    return render_explanation(payload, role="doctor", language=language)
+
+
+def render_doctor_explanation_pair(
+    *,
+    assessment: Any,
+    snapshot: Any,
+    result: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Both languages from ONE projection of the same persisted facts."""
+    payload = build_doctor_presentation_input(
+        assessment=assessment, snapshot=snapshot, result=result
+    )
+    from term1_explanations import render_explanation
+
+    return {
+        "en": render_explanation(payload, role="doctor", language="en"),
+        "ar-EG": render_explanation(payload, role="doctor", language="ar-EG"),
+    }
+
+
+def render_patient_status(
+    *, assessment: Any, snapshot: Any, language: str,
+) -> dict[str, Any]:
+    """The status-only patient shape. Takes NO scientific result by design.
+
+    There is no parameter that could carry a result here, so no caller flag,
+    role switch or doctor-payload reuse can turn this into a scientific display.
+    """
+    from term1_explanations import render_explanation
+
+    _require(language in LANGUAGES, "unsupported_language")
+    payload = {
+        "snapshot": project_snapshot(assessment=assessment, snapshot=snapshot),
+        "assessment": project_assessment(assessment),
+    }
+    return render_explanation(payload, role="patient", language=language)
+
+
+__all__ = [
+    "ALLOWED_PROVENANCE_VALUES",
+    "LANGUAGES",
+    "RESULT_READY_STATUSES",
+    "AdapterRefused",
+    "build_doctor_presentation_input",
+    "project_assessment",
+    "project_snapshot",
+    "render_doctor_explanation",
+    "render_doctor_explanation_pair",
+    "render_patient_status",
+]

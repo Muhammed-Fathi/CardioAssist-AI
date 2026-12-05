@@ -55,6 +55,9 @@ OP_DOC9 = (
     "POST /v1/doctor/assignments/{assignment_id}/assessments/{assessment_id}/"
     "documents/{document_id}/acknowledge"
 )
+# D5-A01: the authorized doctor scientific read (additive; the S2 detail route is
+# unchanged and still projects research_output: null).
+OP_D5A1 = "GET /v1/doctor/assessments/{assessment_id}/scientific-read"
 
 
 def _json_response(status: int, body: dict[str, Any]) -> JSONResponse:
@@ -266,6 +269,29 @@ def register_c3_routes(app: FastAPI, *, handler: Term1Handler) -> None:
         except Exception as error:  # noqa: BLE001 - fixed/redacted C1 boundary
             return unexpected_failure_json(error)
 
+    @app.get("/v1/doctor/assessments/{assessment_id}/scientific-read")
+    async def d5a1_scientific_read(assessment_id: str, request: Request) -> JSONResponse:
+        """D5-A01 — the assigned doctor's authorized scientific read.
+
+        Additive: reuses every existing C3 authorization step and the single
+        activation-gated result producer. The C2 S2 detail route keeps its
+        documented ``research_output: null`` contract unchanged.
+        """
+        try:
+            language = request.query_params.get("language")
+            return await _run_json(
+                request,
+                operation=OP_D5A1,
+                method="get_doctor_scientific_read",
+                path_fields={"assessment_id": assessment_id, "language": language},
+            )
+        except C3WorkflowError as error:
+            return _c3_error_response(error)
+        except ApiError as error:
+            return error_response_json(error)
+        except Exception as error:  # noqa: BLE001 - fixed/redacted C1 boundary
+            return unexpected_failure_json(error)
+
     @app.post("/v1/assessments/{assessment_id}/reviews", status_code=201)
     async def d3_record_review(assessment_id: str, request: Request) -> JSONResponse:
         try:
@@ -459,6 +485,7 @@ __all__ = [
     "OP_D2",
     "OP_D3",
     "OP_D4",
+    "OP_D5A1",
     "OP_DOC8",
     "OP_DOC9",
     "OP_H2",

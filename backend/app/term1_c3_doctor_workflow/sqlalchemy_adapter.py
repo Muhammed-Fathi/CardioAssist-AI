@@ -462,6 +462,30 @@ class SQLAlchemyC3UnitOfWork(C3UnitOfWork):
             return False
         return True
 
+    def authorized_scientific_view(self, assessment_id: str) -> dict | None:
+        """D5-A01: delegate to the ONE existing result producer.
+
+        ``actual_integration.result_view`` already enforces the durable
+        activation row, the pinned grant set, the revocation epoch, the
+        assessment/attempt/snapshot composite binding, the terminal attempt
+        state, the persisted limitations vocabulary and a read-time digest
+        recheck. This method adds NO second producer and NO second gate: it
+        resolves the same ORM row and hands it to that function.
+
+        It is deliberately NOT an authorization check. By the time this is
+        called, :class:`C3WorkflowService` has already established the
+        authenticated doctor role, the live assignment, the patient binding and
+        the verified snapshot. ``None`` means "no authorized scientific view",
+        which the caller projects as an absent payload, never as a refusal code
+        that would enumerate.
+        """
+        from backend.app.term1 import actual_integration
+
+        assessment = self.session.get(Assessment, assessment_id)
+        if assessment is None or assessment.assessment_id != assessment_id:
+            return None
+        return actual_integration.result_view(self.session, assessment=assessment)
+
     def snapshot(self, assessment_id: str) -> SnapshotRecord | None:
         assessment = self.session.get(Assessment, assessment_id)
         if assessment is None:

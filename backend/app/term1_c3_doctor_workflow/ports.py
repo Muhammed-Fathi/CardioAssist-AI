@@ -69,6 +69,16 @@ class C3UnitOfWork(Protocol):
         self, assessment_id: str
     ) -> CurrentResultEvidence | None: ...
 
+    def authorized_scientific_view(self, assessment_id: str) -> dict | None:
+        """D5-A01: the EXISTING activation-gated scientific projection.
+
+        Delegates to ``backend.app.term1.actual_integration.result_view`` — the
+        single result producer — and returns ``None`` on every refusal path. It
+        is NOT authorization: the caller must already have passed the doctor,
+        assignment, consent and snapshot checks.
+        """
+        ...
+
     def snapshot(self, assessment_id: str) -> SnapshotRecord | None: ...
 
     def review_for_assessment(self, assessment_id: str) -> ReviewRecord | None: ...

@@ -42,6 +42,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from sqlalchemy import select
 
 from tests.experiments.d4r4_process_bootstrap import APP, BANNER, PREPARE, WORKER
 
@@ -599,3 +600,113 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
 
     # the doctor projection is research-only and clinically unauthorized
     assert projection.get("serving_eligibility") in (None, "RESEARCH_ONLY")
+
+
+def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes):
+    """D5-A01/A02 against a GENUINE persisted result from the two-process run.
+
+    Same proven process isolation as the test above (separate app and worker
+    interpreters, real loopback IPC, real admission). Here the point is the new
+    doctor scientific read: the payload must come from
+    ``actual_integration.result_view`` on a genuinely persisted row, and the
+    pinned IBEE package must render it in both languages from that single
+    projection — with the original model never executed by this check.
+    """
+    context = processes
+    override = os.environ.get("D4R4_DATABASE_URL")
+    if override:
+        context = {**context, "database_url": override}
+
+    # Re-read the assessment the end-to-end test produced.
+    from sqlalchemy import text
+
+    from backend.app.storage.database import Database
+    from backend.app.term1.tx import read_transaction
+
+    database = Database(context["database_url"])
+    try:
+        with read_transaction(database) as session:
+            row = session.execute(
+                text(
+                    "SELECT assessment_id, current_result_id FROM assessment "
+                    "WHERE status='PENDING_REVIEW' AND current_result_id IS NOT NULL "
+                    "ORDER BY created_at DESC LIMIT 1"
+                )
+            ).mappings().first()
+    finally:
+        database.dispose()
+    assert row is not None, "no completed assessment in this database"
+
+    # The adapter must consume the REAL persisted snapshot and result shape.
+    from backend.app.term1 import actual_integration, explanation_adapter
+    from backend.app.term1.models import Assessment, AssessmentSnapshot
+    from term1_explanations.engine import _RESULT_KEYS
+
+    database = Database(context["database_url"])
+    try:
+        with read_transaction(database) as session:
+            assessment = session.execute(
+                select(Assessment).where(Assessment.assessment_id == row["assessment_id"])
+            ).scalar_one()
+            snapshot = session.execute(
+                select(AssessmentSnapshot).where(
+                    AssessmentSnapshot.snapshot_id == assessment.snapshot_id
+                )
+            ).scalar_one()
+            view = actual_integration.result_view(session, assessment=assessment)
+    finally:
+        database.dispose()
+
+    assert view is not None, "the activation-gated result projection refused"
+    assert set(view) == set(_RESULT_KEYS)
+
+    projected = explanation_adapter.project_snapshot(
+        assessment=assessment, snapshot=snapshot
+    )
+    # the real nested provenance was flattened, inventing nothing
+    assert set(projected["provenance"]) == {
+        feature for feature in ("age", "sex", "cp", "trestbps", "restecg")
+        if projected["inputs"].get(feature) is not None
+    }
+
+    both = explanation_adapter.render_doctor_explanation_pair(
+        assessment=assessment, snapshot=snapshot, result=view
+    )
+    assert set(both) == {"en", "ar-EG"}
+    en, ar = both["en"], both["ar-EG"]
+    assert en["language"] == "en" and ar["language"] == "ar-EG"
+    assert ar["direction"] == "rtl"
+
+    # same scientific facts, both languages
+    assert en["scientific"]["research_score"]["value"] == (
+        ar["scientific"]["research_score"]["value"]
+    )
+    for en_feature, ar_feature in zip(
+        en["feature_explanations"], ar["feature_explanations"], strict=True
+    ):
+        assert en_feature["feature_id"] == ar_feature["feature_id"]
+        assert en_feature["model_contribution"]["shap_value"] == (
+            ar_feature["model_contribution"]["shap_value"]
+        )
+        assert en_feature["model_contribution"]["direction"] == (
+            ar_feature["model_contribution"]["direction"]
+        )
+        assert en_feature["model_contribution"]["relative_magnitude"] == (
+            ar_feature["model_contribution"]["relative_magnitude"]
+        )
+
+    # the values come from the PERSISTED row, not from a fixture
+    assert en["scientific"]["research_score"]["value"] == (
+        view["calibrated_research_score"]
+    )
+    assert en["binding"]["result_sha256"] == view["result_sha256"]
+
+    # and the patient shape remains status-only for the same real result
+    patient = explanation_adapter.render_patient_status(
+        assessment=assessment, snapshot=snapshot, language="ar-EG"
+    )
+    assert patient["presentation_status"] == "PATIENT_DISPLAY_UNAUTHORIZED"
+    assert patient["patient_display_state"] == "STATUS_ONLY"
+    serialized = json.dumps(patient)
+    for forbidden in ("calibrated_research_score", "attributions", "result_sha256"):
+        assert forbidden not in serialized, forbidden
