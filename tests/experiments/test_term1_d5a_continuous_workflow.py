@@ -671,6 +671,7 @@ def test_continuous_journey(journey):
             suffix=suffix,
             journey=journey,
             journey_app_log=journey["app_log"],
+            journey_worker_log=journey["worker_log"],
         )
 
         # --- 8b. Patient Display B: default denial ------------------------ #
@@ -1111,7 +1112,8 @@ def test_zz_continuous_report(journey):
     # not PASS this is what says why, in the application's terms.
     print("\nD5A_OCR_FINDINGS " + json.dumps(
         {k: v for k, v in (journey.get("ocr") or {}).items()
-         if k in {"dispatch_refusal", "terminal_status", "terminal_reason_code",
+         if k in {"dispatch_refusal", "worker_refusal", "terminal_status",
+                  "terminal_reason_code",
                   "evidence_kind", "provenance_kinds", "scope_before",
                   "scientific_read_status", "evidence_class",
                   "scientific_presentation", "intake_refused_when_revoked"}},
@@ -1261,6 +1263,23 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     return "REVOKED"
 
 
+def _worker_refusal(worker_log: Path) -> str:
+    """The worker's own refusal line, which is where a refused execution is named."""
+    try:
+        text = worker_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return "worker_log_unavailable"
+    interesting = [
+        line.strip()
+        for line in text.splitlines()
+        if any(
+            token in line
+            for token in ("refus", "refused", "code", "error", "denied", "reject")
+        )
+    ]
+    return " | ".join(interesting[-4:])[-600:] if interesting else text[-400:]
+
+
 def _last_dispatch_refusal(app_log: Path) -> str:
     """The refusal code from the application's own log, for diagnosis only.
 
@@ -1337,6 +1356,7 @@ def _connected_ocr_journey(
     suffix: str,
     journey: dict,
     journey_app_log: Path,
+    journey_worker_log: Path,
 ) -> dict:
     """The full OCR journey, end to end, against the real served surface.
 
@@ -1527,6 +1547,7 @@ def _connected_ocr_journey(
         # Read the dispatch refusal the app itself recorded, so the report names the
         # real cause instead of a guess.
         ocr["dispatch_refusal"] = _last_dispatch_refusal(journey_app_log)
+        ocr["worker_refusal"] = _worker_refusal(journey_worker_log)
         stages["12_ocr_intake_candidate"] = f"FAIL_TERMINAL_{terminal['status']}"
         stages["13_ocr_provenance"] = (
             f"FAIL_TERMINAL_{terminal['status']}"
