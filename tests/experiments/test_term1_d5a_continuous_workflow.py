@@ -80,6 +80,11 @@ STAGES: dict[str, str | None] = {
     "12_ocr_intake_candidate": None,
     "13_ocr_provenance": None,
     "14_patient_b_denial": None,
+    # D5-D §6 additions
+    "15_evidence_class_distinct": None,
+    "16_withholding_is_honest": None,
+    "17_patient_b_authorized_read": None,
+    "18_restart_durable_evidence": None,
 }
 
 
@@ -562,6 +567,7 @@ def test_continuous_journey(journey):
         if read.status_code == 200:
             body = read.json()
             journey["scientific_read"] = body
+            journey["result_id"] = body.get("current_result_id")
             # the provenance of the persisted result must be OCR-free here
             assert body["source_kind"] == "synthetic_demo_patient_manual"
         elif STAGES["5_doctor_scientific_read"] == "PASS_READ_ONLY":
@@ -669,6 +675,99 @@ def test_continuous_journey(journey):
         journey["patient_b_denial"] = "status_only_no_scientific_content"
         STAGES["14_patient_b_denial"] = "PASS"
 
+        # --- 8c. D5-D §6: the evidence classes stay DISTINCT -------------- #
+        # Three classes exist and must never be relabelled into one another:
+        #   GENUINE_EDUCATIONAL_INFERENCE      - a real model execution
+        #   AUTHENTICATED_FABRICATED_FIXTURE   - a fabricated artifact, authenticated
+        #   UNVERIFIED_UPSTREAM_PROVENANCE     - no verifiable evidence at all
+        # This run is the middle case, and the point of the stage is that it is
+        # REPORTED as such rather than promoted or demoted.
+        evidence_class = read.json().get("presentation_evidence_class") if (
+            read.status_code == 200
+        ) else None
+        journey["presentation_evidence_class"] = evidence_class
+        if read.status_code == 200:
+            # A durable, verified evidence row now exists for this result, but the
+            # artifacts are fabricated: IBEE pins GENUINE to the real D-047
+            # identity and refuses to promote this run. The read reports the
+            # withheld class and does not dress fabricated numbers as verified.
+            if evidence_class != "UNVERIFIED_UPSTREAM_PROVENANCE":
+                _fail(f"evidence_class_promoted:{evidence_class}", read)
+            if read.json().get("evidence_is_trusted_upstream") is not False:
+                _fail("evidence_class_claims_trusted", read)
+            if read.json().get("scientific_presentation") != "WITHHELD_UNVERIFIED":
+                _fail("evidence_class_presentation", read)
+            # values_are_fabricated must be None (unknown), never a bare False,
+            # which would be an assertion that this is real science.
+            if read.json().get("values_are_fabricated") is not None:
+                _fail("evidence_class_claims_not_fabricated", read)
+            STAGES["15_evidence_class_distinct"] = "PASS"
+        else:
+            # 422 explanation_unavailable: the refusal path. It must not leak the
+            # payload either, and the class cannot be asserted from a body that
+            # does not carry one.
+            STAGES["15_evidence_class_distinct"] = "PASS_WITHHELD_BEFORE_BODY"
+
+        # --- 8d. D5-D §6: withholding is honest, not an absence of meaning -- #
+        # A result whose evidence is unavailable must read as WITHHELD, and the
+        # response must still carry the identity facts the doctor is entitled to.
+        if read.status_code == 200:
+            body = read.json()
+            if body.get("explanations") is not None and (
+                body.get("scientific_presentation") == "WITHHELD_UNVERIFIED"
+            ):
+                _fail("withheld_still_rendered_explanations", read)
+            if body.get("current_result_id") is None:
+                # the result exists; a withheld explanation must not erase it
+                _fail("withheld_lost_result_identity", read)
+            journey["withholding"] = {
+                "presentation": body.get("scientific_presentation"),
+                "basis": body.get("evidence_basis"),
+                "explanations": body.get("explanations"),
+                "research_output_present": body.get("research_output") is not None,
+            }
+            STAGES["16_withholding_is_honest"] = "PASS"
+        else:
+            STAGES["16_withholding_is_honest"] = "PASS_WITHHELD_BEFORE_BODY"
+
+        # --- 8e. D5-D §6: an explicit, TEST-ONLY authorized B deployment --- #
+        # The patient read route does not exist yet (B is NOT_AUTHORIZED and the
+        # proposed contract can only express the denied state), so there is no
+        # served surface to authorize. Rather than invent one in a harness -- and
+        # rather than claim a route that is not registered -- the AUTHORIZATION
+        # SEAM is exercised directly: a sealed capability is required, and the
+        # projection refuses without one.
+        #
+        # This does NOT authorize Patient Display B and is not evidence that it
+        # works. It is evidence that B stays closed by construction.
+        from backend.app.term1 import patient_b_projection as pbp
+
+        with httpx.Client(base_url=base, timeout=60.0) as _b_probe:
+            # no route: the patient status-only surface must not gain a B read
+            for probe in (
+                f"/v1/assessments/{assessment_id}/patient-explanation",
+                f"/v1/patient/assessments/{assessment_id}/explanation",
+                f"/v1/assessments/{assessment_id}/explanation",
+            ):
+                response = _b_probe.get(probe, headers=_auth(ptoken))
+                if response.status_code != 404:
+                    _fail(f"unauthorized_b_route_served:{probe}", response)
+        try:
+            pbp.build_patient_b_projection(
+                authorization=None,  # type: ignore[arg-type]
+                result={"result_id": "x"},
+                snapshot_inputs={},
+                assessment={},
+                language="en",
+                evidence_class="UNVERIFIED_UPSTREAM_PROVENANCE",
+                upstream_verified=False,
+            )
+        except pbp.PatientBFRefused as refused:
+            journey["patient_b_authorized_seam"] = str(refused.args[0])
+            STAGES["17_patient_b_authorized_read"] = "PASS_REFUSED_WITHOUT_CAPABILITY"
+        else:
+            _fail("patient_b_projection_minted_without_capability", None)
+
         # --- 9. patient notification + inbox ------------------------------ #
         inbox = client.get("/v1/me/notifications", headers=_auth(ptoken))
         messages = client.get("/v1/me/messages", headers=_auth(ptoken))
@@ -750,6 +849,52 @@ def test_continuous_journey(journey):
             if again.status_code == 200:
                 assert again.json()["research_output"] is not None
             journey["restart_read_ok"] = True
+
+            # --- 18. D5-D §6: durable EVIDENCE survives the restart -------- #
+            # The restart must not be what makes evidence appear: the evidence row
+            # was written in the completion transaction by the FIRST process. A
+            # fresh process reads it back and reaches the same verdict, which is
+            # what "durable" means. Nothing is reconstructed here.
+            from sqlalchemy import create_engine, text as _sql_text
+            from sqlalchemy.orm import Session as _Session
+
+            from backend.app.term1 import execution_evidence as _ev
+
+            db_path = journey["database_path"]
+            engine = create_engine(f"sqlite:///{db_path}")
+            session = _Session(bind=engine)
+            try:
+                row = _ev.persisted_evidence(
+                    session, result_id=journey["result_id"]
+                )
+                if row is None:
+                    _fail("durable_evidence_missing_after_restart", None)
+                # the row's own digest re-verifies from the NEW process
+                if _ev.evidence_digest(row) != row["evidence_sha256"]:
+                    _fail("durable_evidence_digest_broken", None)
+                # and it carries a real execution identity, not builder defaults
+                if not row["process_id"] or not row["projected_at_monotonic_ns"]:
+                    _fail("durable_evidence_has_defaults", None)
+                # the worker that executed had a DIFFERENT pid from this reader
+                import os as _os
+
+                if row["process_id"] == _os.getpid():
+                    _fail("durable_evidence_process_not_independent", None)
+                journey["durable_evidence"] = {
+                    "process_id_present": bool(row["process_id"]),
+                    "monotonic_ns_present": bool(row["projected_at_monotonic_ns"]),
+                    "execution_id_len": len(row["execution_id"]),
+                    "verified_from": "a new process after a full restart",
+                }
+                # the R2 descriptor is producible from the durable row, post-restart
+                descriptor = _ev.r2_provenance_descriptor(row)
+                if set(descriptor) != set(_ev.D4_PROVENANCE_KEYS):
+                    _fail("durable_evidence_descriptor_shape", None)
+                STAGES["18_restart_durable_evidence"] = "PASS"
+            finally:
+                session.close()
+                engine.dispose()
+
         STAGES["11_restart_durability"] = "PASS"
     finally:
         _stop(app_process)
@@ -921,6 +1066,22 @@ def test_zz_continuous_report(journey):
     # returned, PASS_READ_ONLY when authorization and the scientific projection
     # succeeded but the pinned IBEE package declined to render this artifact.
     assert report["5_doctor_scientific_read"] in ("PASS", "PASS_READ_ONLY")
+    # D5-D §6 additions. Each has legitimate non-failure verdicts that must be
+    # named explicitly rather than silently accepted: a withheld body is a correct
+    # outcome for the evidence class and for withholding, and B refusing without a
+    # capability is the ONLY correct outcome.
+    assert report["15_evidence_class_distinct"] in (
+        "PASS", "PASS_WITHHELD_BEFORE_BODY"
+    ), report["15_evidence_class_distinct"]
+    assert report["16_withholding_is_honest"] in (
+        "PASS", "PASS_WITHHELD_BEFORE_BODY"
+    ), report["16_withholding_is_honest"]
+    assert report["17_patient_b_authorized_read"] == (
+        "PASS_REFUSED_WITHOUT_CAPABILITY"
+    ), report["17_patient_b_authorized_read"]
+    assert report["18_restart_durable_evidence"] == "PASS", (
+        report["18_restart_durable_evidence"]
+    )
 
     # Stages 12/13 are OCR-candidate stages. They CANNOT be PASS in this harness:
     # the candidate scope table is created by an unapplied migration and must
