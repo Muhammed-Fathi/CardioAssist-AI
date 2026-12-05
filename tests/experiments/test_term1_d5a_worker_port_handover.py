@@ -89,7 +89,7 @@ def _start(port: int, stderr_path: Path) -> subprocess.Popen:
         cwd=str(ROOT),
         env=environment,
         stdout=subprocess.PIPE,
-        stderr=open(stderr_path, "w", encoding="utf-8"),  # noqa: SIM115 - owned by child
+        stderr=open(stderr_path, "w", encoding="utf-8"),
         text=True,
     )
 
