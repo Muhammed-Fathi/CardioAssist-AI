@@ -263,6 +263,11 @@ def complete_educational(
         execution_receipt=dict(execution.receipt),
         execution_id=execution.provenance.execution_id,
         dispatched_request_sha256=execution.provenance.dispatched_request_sha256,
+        # D5-D §3: the full in-process provenance, so the durable row retains every
+        # field IBEE-R2's typed descriptor requires. ``as_dict()`` deliberately
+        # omits the two live object ids; they are process-local and meaningless
+        # outside the execution.
+        execution_provenance=execution.provenance.as_dict(),
     )
 
 

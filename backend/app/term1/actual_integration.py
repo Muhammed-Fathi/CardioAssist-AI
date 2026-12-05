@@ -626,6 +626,26 @@ def result_view(session: Session, *, assessment: Assessment) -> dict[str, Any] |
     }
 
 
+def _provenance_field(
+    provenance: Mapping[str, Any] | None, supplied: str | None, name: str
+) -> str:
+    """Resolve one field from the provenance, refusing a contradictory extra.
+
+    The completion accepts ``execution_id``/``dispatched_request_sha256`` as
+    keywords for historical callers, AND receives the full provenance from the
+    D4 completion path. Both describe the same execution. Silently preferring
+    one would let a caller assert an execution identity the executing process
+    never produced; so they must agree, and a lone keyword is passed through
+    unchanged for the pre-D5-D callers.
+    """
+    if provenance is None:
+        return supplied or ""
+    value = str(provenance.get(name, "") or "")
+    if supplied and value and supplied != value:
+        raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+    return supplied or value
+
+
 def _stored_digest_view(result: InferenceResult) -> dict[str, Any]:
     """Rebuild the canonical §5.3 stored mapping from persisted columns.
 
@@ -694,6 +714,7 @@ def complete_success(
     execution_receipt: Mapping[str, Any] | None = None,
     execution_id: str | None = None,
     dispatched_request_sha256: str | None = None,
+    execution_provenance: Mapping[str, Any] | None = None,
     result_id: str | None = None,
 ) -> dict[str, Any]:
     """Actual successful-completion transaction candidate (DISABLED by default).
@@ -896,6 +917,24 @@ def complete_success(
     )
     if evidence_present and execution_receipt is None:
         raise ActualIntegrationRefusal(REFUSAL_EVIDENCE_REQUIRED, 503)
+    # D5-D §3: execution_provenance is OPTIONAL, and its absence is not
+    # authority. The D4-R1 worker supplies the full in-process
+    # ``ExecutionProvenance``; the older D4-B executor has no equivalent (its
+    # "provenance" is an in-process object-identity guard, not an execution
+    # identity), and refusing it here would silently delete accepted D4-B
+    # behaviour. So the completion accepts either:
+    #
+    #   * with provenance  -> the row carries the D4 execution identity and
+    #     ``execution_evidence.r2_provenance_descriptor`` can issue IBEE-R2's
+    #     typed descriptor from it;
+    #   * without provenance -> the row still binds the receipt, the result and
+    #     the activation, but the D4 columns keep their ""/0 defaults and the
+    #     descriptor producer REFUSES it (``d4_provenance_incomplete``).
+    #
+    # The asymmetry is deliberate and is the safe direction: omitting provenance
+    # can only ever make the evidence WEAKER. It cannot grant a patient
+    # explanation, because the descriptor — the only material IBEE-R2 accepts —
+    # is unreachable without it. Nothing is relabelled.
 
     # -- gate 6: exactly-once completion eligibility -------------------------
     existing = session.execute(
@@ -1044,8 +1083,45 @@ def complete_success(
                     snapshot_id=assessment.snapshot_id,
                     generation=attempt.generation,
                     snapshot_sha256=snapshot.snapshot_sha256,
-                    execution_id=execution_id or "",
-                    dispatched_request_sha256=dispatched_request_sha256 or "",
+                    # D5-D §3: the provenance is AUTHORITATIVE for the fields it
+                    # carries. ``execution_id`` and ``dispatched_request_sha256``
+                    # also arrive as separate keywords; when both are supplied
+                    # they must agree, because two independent claims about one
+                    # execution identity mean at least one of them is wrong.
+                    execution_id=_provenance_field(
+                        execution_provenance, execution_id, "execution_id"
+                    ),
+                    dispatched_request_sha256=_provenance_field(
+                        execution_provenance,
+                        dispatched_request_sha256,
+                        "dispatched_request_sha256",
+                    ),
+                    executed_request_sha256=(
+                        execution_provenance or {}
+                    ).get("executed_request_sha256", ""),
+                    fence_token_sha256=(
+                        execution_provenance or {}
+                    ).get("fence_token_sha256", ""),
+                    worker_id=(
+                        execution_provenance or {}
+                    ).get("worker_id", ""),
+                    admission_scope_id=(
+                        execution_provenance or {}
+                    ).get("admission_scope_id", ""),
+                    admission_deployment_id=(
+                        execution_provenance or {}
+                    ).get("admission_deployment_id", ""),
+                    artifact_manifest_sha256=(
+                        execution_provenance or {}
+                    ).get("artifact_manifest_sha256", ""),
+                    process_id=int(
+                        (execution_provenance or {}).get("process_id", 0) or 0
+                    ),
+                    projected_at_monotonic_ns=int(
+                        (execution_provenance or {}).get(
+                            "projected_at_monotonic_ns", 0
+                        ) or 0
+                    ),
                     scope_id=execution_receipt["scope_id"],
                     reviewed_commit=activation.reviewed_commit,
                     reviewed_tree=activation.reviewed_tree,

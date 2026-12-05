@@ -68,6 +68,8 @@ pytestmark = pytest.mark.skipif(
     reason="Requires the reserved actual-integration candidate (rev 20261202_11).",
 )
 
+_NO_PROVENANCE = object()
+
 BASE = datetime(2026, 12, 2, 12, 0, 0, tzinfo=UTC)
 NOW = "2026-12-02T12:00:00Z"
 
@@ -329,7 +331,45 @@ def _evidence_for(ids, *, stored, digest, receipt=None, **overrides):
     )
 
 
-def _complete(database, ids, stored, digest, *, receipt=None, clock=None):
+class _Admission:
+    """The admission view the D4 provenance ledger reads its pins from."""
+
+    scope_id = "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY"
+    deployment_id = ACTIVATION_DEPLOYMENT
+    reviewed_execution_commit_sha = ACTIVATION_COMMIT
+    reviewed_execution_tree_sha = ACTIVATION_TREE
+
+
+def _provenance_for(ids, *, clock=None):
+    """Produce the REAL in-process D4 provenance, through the REAL ledger.
+
+    Hand-writing a provenance dict would prove nothing: the seam is only real if
+    the object the executing process actually builds satisfies IBEE-R2. This
+    drives ``ProvenanceLedger.observe`` — the same call the D4 worker makes after
+    an execution — and returns ``as_dict()``, which is exactly what
+    ``d4r1_educational_completion`` forwards to the completion.
+    """
+    from term1_ai_worker.d4r1_execution_provenance import ProvenanceLedger
+
+    executed_request = {
+        **_request_for(ids),
+        "fence_token": ids.fence_token,
+        "worker_id": ids.worker_id,
+    }
+    ledger = ProvenanceLedger()
+    provenance = ledger.observe(
+        result=object(),
+        projection=object(),
+        dispatched_request=executed_request,
+        executed_request=executed_request,
+        admission=_Admission(),
+        artifact_manifest_sha256=FABRICATED_IDENTITY["manifest_sha256"],
+    )
+    return provenance.as_dict()
+
+
+def _complete(database, ids, stored, digest, *, receipt=None, clock=None,
+              execution_provenance=_NO_PROVENANCE):
     """Complete, passing the execution receipt the transaction will persist."""
     clock = clock or _fixed_clock()
     with write_transaction(database) as session:
@@ -343,6 +383,11 @@ def _complete(database, ids, stored, digest, *, receipt=None, clock=None):
             wire_result_sha256=digest,
             authenticated_identity=FABRICATED_IDENTITY,
             execution_receipt=receipt,
+            execution_provenance=(
+                _provenance_for(ids)
+                if execution_provenance is _NO_PROVENANCE
+                else execution_provenance
+            ),
         )
 
 

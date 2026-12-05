@@ -198,6 +198,17 @@ def upgrade() -> None:
         sa.Column("snapshot_sha256", sa.String(64), nullable=False),
         sa.Column("execution_id", sa.String(64), nullable=False),
         sa.Column("dispatched_request_sha256", sa.String(64), nullable=False),
+        # D5-D §3: the rest of IBEE-R2's typed D4 descriptor. The R2 helper
+        # requires the exact key set of ExecutionProvenance.as_dict() plus the
+        # completion-bound result identity, so every field is retained durably.
+        sa.Column("executed_request_sha256", sa.String(64), nullable=False),
+        sa.Column("fence_token_sha256", sa.String(64), nullable=False),
+        sa.Column("worker_id", sa.String(64), nullable=False),
+        sa.Column("admission_scope_id", sa.String(64), nullable=False),
+        sa.Column("admission_deployment_id", sa.String(64), nullable=False),
+        sa.Column("artifact_manifest_sha256", sa.String(64), nullable=False),
+        sa.Column("process_id", sa.Integer, nullable=False),
+        sa.Column("projected_at_monotonic_ns", sa.Integer, nullable=False),
         sa.Column("normalized_inputs_sha256", sa.String(64), nullable=False),
         sa.Column("envelope_sha256", sa.String(64), nullable=False),
         sa.Column("record_index", sa.Integer, nullable=False),

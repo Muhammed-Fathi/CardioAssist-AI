@@ -71,6 +71,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Final
 
 from sqlalchemy.orm import Session
@@ -81,6 +82,42 @@ EVIDENCE_TABLE: Final[str] = "a3_execution_evidence"
 #: Schema literal for the persisted evidence record. Bumped only by an
 #: identified contract change.
 EVIDENCE_SCHEMA_VERSION: Final[str] = "cai.term1.a3_execution_evidence/v1"
+
+#: The one admission scope a D4 educational execution may run under. IBEE-R2
+#: requires this EXACT value; any other scope is a different admission.
+D4_EDUCATIONAL_SCOPE: Final[str] = "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY"
+
+#: IBEE-R2's typed D4 provenance schema. The descriptor produced for R2 must
+#: carry EXACTLY these keys; IBEE rejects anything else.
+D4_PROVENANCE_SCHEMA_VERSION: Final[str] = "cai.term1.d4_execution_provenance/v1"
+
+#: IBEE-R2's exact descriptor key set. Duplicated here deliberately so a silent
+#: divergence from the pinned IBEE package fails this module's own assertion
+#: rather than producing a descriptor IBEE would refuse at the last moment.
+D4_PROVENANCE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "schema_version",
+        "execution_id",
+        "dispatched_request_sha256",
+        "executed_request_sha256",
+        "snapshot_sha256",
+        "assessment_id",
+        "attempt_id",
+        "snapshot_id",
+        "generation",
+        "fence_token_sha256",
+        "worker_id",
+        "admission_scope_id",
+        "admission_deployment_id",
+        "reviewed_execution_commit_sha",
+        "reviewed_execution_tree_sha",
+        "artifact_manifest_sha256",
+        "process_id",
+        "projected_at_monotonic_ns",
+        "result_id",
+        "result_sha256",
+    }
+)
 
 #: Every column the evidence row carries, in storage order. This is also the
 #: exact inventory a verification reads; a fragment is a refusal.
@@ -94,6 +131,20 @@ EVIDENCE_COLUMNS: Final[tuple[str, ...]] = (
     "snapshot_sha256",
     "execution_id",
     "dispatched_request_sha256",
+    # D5-D §3: the remaining fields of IBEE-R2's typed D4 descriptor
+    # (``cai.term1.d4_execution_provenance/v1``) that the receipt does not carry.
+    # IBEE-R2's ``trusted_d4_educational_provenance`` requires the EXACT key set
+    # of ``ExecutionProvenance.as_dict()`` plus ``result_id`` and
+    # ``result_sha256`` — so the durable row must retain all of it, not just the
+    # subset the D3 receipt happened to duplicate.
+    "executed_request_sha256",
+    "fence_token_sha256",
+    "worker_id",
+    "admission_scope_id",
+    "admission_deployment_id",
+    "artifact_manifest_sha256",
+    "process_id",
+    "projected_at_monotonic_ns",
     "normalized_inputs_sha256",
     "envelope_sha256",
     "record_index",
@@ -193,7 +244,15 @@ def build_evidence_row(
     snapshot_sha256: str,
     execution_id: str,
     dispatched_request_sha256: str,
-    scope_id: str,
+    executed_request_sha256: str = "",
+    fence_token_sha256: str = "",
+    worker_id: str = "",
+    admission_scope_id: str = "",
+    admission_deployment_id: str = "",
+    artifact_manifest_sha256: str = "",
+    process_id: int = 0,
+    projected_at_monotonic_ns: int = 0,
+    scope_id: str = "",
     reviewed_commit: str,
     reviewed_tree: str,
     deployment_id: str,
@@ -225,6 +284,14 @@ def build_evidence_row(
         "snapshot_sha256": snapshot_sha256,
         "execution_id": execution_id,
         "dispatched_request_sha256": dispatched_request_sha256,
+        "executed_request_sha256": executed_request_sha256,
+        "fence_token_sha256": fence_token_sha256,
+        "worker_id": worker_id,
+        "admission_scope_id": admission_scope_id,
+        "admission_deployment_id": admission_deployment_id,
+        "artifact_manifest_sha256": artifact_manifest_sha256,
+        "process_id": process_id,
+        "projected_at_monotonic_ns": projected_at_monotonic_ns,
         "normalized_inputs_sha256": receipt["normalized_inputs_sha256"],
         "envelope_sha256": receipt["envelope_sha256"],
         "record_index": receipt["record_index"],
@@ -356,6 +423,126 @@ def verify_evidence_row(
     return receipt
 
 
+_HEX40: Final = re.compile(r"[0-9a-f]{40}\Z")
+_HEX64: Final = re.compile(r"[0-9a-f]{64}\Z")
+_UUID: Final = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
+
+
+def _validate_d4_values(row: dict[str, Any]) -> None:
+    """Refuse a row whose D4 fields could not describe a real execution.
+
+    These are IBEE-R2's own admission conditions, restated at the producer so a
+    descriptor is either fully well-formed or not produced at all. Restating
+    rather than importing is deliberate: R2 is a *pinned external package*, and
+    the Arena 2 side must fail closed against the contract it targets even when
+    R2 is not installed in this process.
+    """
+    for name in ("assessment_id", "attempt_id", "snapshot_id", "result_id"):
+        _require(_UUID.fullmatch(row[name] or "") is not None,
+                 f"d4_provenance_incomplete:{name}")
+    for name in ("execution_id", "dispatched_request_sha256",
+                 "executed_request_sha256", "snapshot_sha256",
+                 "fence_token_sha256", "artifact_manifest_sha256",
+                 "result_sha256"):
+        _require(_HEX64.fullmatch(row[name] or "") is not None,
+                 f"d4_provenance_incomplete:{name}")
+    for name in ("reviewed_commit", "reviewed_tree"):
+        _require(_HEX40.fullmatch(row[name] or "") is not None,
+                 f"d4_provenance_incomplete:{name}")
+    for name in ("worker_id", "admission_deployment_id"):
+        _require(isinstance(row[name], str) and bool(row[name]),
+                 f"d4_provenance_incomplete:{name}")
+    _require(
+        row["admission_scope_id"] == D4_EDUCATIONAL_SCOPE,
+        "d4_provenance_incomplete:admission_scope_id",
+    )
+    _require(type(row["generation"]) is int and row["generation"] >= 0,
+             "d4_provenance_incomplete:generation")
+    # A default 0 here is not "unknown", it is a row that never crossed the
+    # execution boundary. R2 requires a positive monotonic instant and a real
+    # worker PID, so these two are where a synthetic envelope would slip through.
+    _require(type(row["process_id"]) is int and row["process_id"] > 0,
+             "d4_provenance_incomplete:process_id")
+    _require(
+        type(row["projected_at_monotonic_ns"]) is int
+        and row["projected_at_monotonic_ns"] > 0,
+        "d4_provenance_incomplete:projected_at_monotonic_ns",
+    )
+    # The dispatched and executed requests must be the SAME bytes: an execution
+    # that ran something other than what was dispatched is a different event.
+    _require(
+        row["dispatched_request_sha256"] == row["executed_request_sha256"],
+        "d4_dispatch_execution_mismatch",
+    )
+
+
+def r2_provenance_descriptor(
+    row: dict[str, Any],
+) -> dict[str, Any]:
+    """Project a verified evidence row into IBEE-R2's typed D4 descriptor.
+
+    This is the Arena 2 half of the R2 seam. IBEE-R2's
+    ``trusted_d4_educational_provenance()`` accepts only the EXACT key set
+    ``cai.term1.d4_execution_provenance/v1`` = ``ExecutionProvenance.as_dict()``
+    plus ``result_id`` and ``result_sha256``.
+
+    Two properties matter and both are enforced here rather than assumed:
+
+    * The descriptor is built from a **persisted** row, so it is captured at the
+      completion boundary and transported — never manufactured at read time from
+      the result's source or model fields.
+    * It is built from a **verified** row. The caller must have run
+      :func:`verify_evidence_row` first; this function re-checks the row's own
+      digest so a tampered row cannot become a descriptor even if the caller
+      forgot.
+
+    Note what the descriptor deliberately does NOT contain: ``result_object_id``
+    and ``projection_object_id``. Those are live CPython object identities from
+    the executing process and are meaningless outside it. ``as_dict()`` excludes
+    them for exactly that reason, and R2's key list matches ``as_dict()``.
+    """
+    _require(isinstance(row, dict), "evidence_row_invalid")
+    _require(set(row) == set(EVIDENCE_COLUMNS), "evidence_row_shape_invalid")
+    _require(row["evidence_sha256"] == evidence_digest(row),
+             "evidence_digest_mismatch")
+    # SHAPE, not just presence. ``build_evidence_row`` defaults these to ""/0 so
+    # a caller that never ran under D4 can still persist the evidence it does
+    # have. Such a row cannot honestly describe an R2 execution, and handing R2
+    # a half-empty envelope would be worse than withholding: R2 would refuse it
+    # as ``untrusted_d4_provenance`` and the failure would look like bad
+    # evidence rather than absent evidence. Refuse here, precisely.
+    _validate_d4_values(row)
+    descriptor = {
+        "schema_version": D4_PROVENANCE_SCHEMA_VERSION,
+        "execution_id": row["execution_id"],
+        "dispatched_request_sha256": row["dispatched_request_sha256"],
+        "executed_request_sha256": row["executed_request_sha256"],
+        "snapshot_sha256": row["snapshot_sha256"],
+        "assessment_id": row["assessment_id"],
+        "attempt_id": row["attempt_id"],
+        "snapshot_id": row["snapshot_id"],
+        "generation": row["generation"],
+        "fence_token_sha256": row["fence_token_sha256"],
+        "worker_id": row["worker_id"],
+        "admission_scope_id": row["admission_scope_id"],
+        "admission_deployment_id": row["admission_deployment_id"],
+        "reviewed_execution_commit_sha": row["reviewed_commit"],
+        "reviewed_execution_tree_sha": row["reviewed_tree"],
+        "artifact_manifest_sha256": row["artifact_manifest_sha256"],
+        "process_id": row["process_id"],
+        "projected_at_monotonic_ns": row["projected_at_monotonic_ns"],
+        "result_id": row["result_id"],
+        "result_sha256": row["result_sha256"],
+    }
+    _require(
+        set(descriptor) == set(D4_PROVENANCE_KEYS),
+        "d4_descriptor_shape_invalid",
+    )
+    return descriptor
+
+
 def persisted_evidence(connection: Any, *, result_id: str) -> dict[str, Any] | None:
     """Read the evidence row for a result, or ``None`` when none was persisted.
 
@@ -390,6 +577,9 @@ def persisted_evidence(connection: Any, *, result_id: str) -> dict[str, Any] | N
 
 
 __all__ = [
+    "D4_EDUCATIONAL_SCOPE",
+    "D4_PROVENANCE_KEYS",
+    "D4_PROVENANCE_SCHEMA_VERSION",
     "EVIDENCE_COLUMNS",
     "EVIDENCE_SCHEMA_VERSION",
     "EVIDENCE_TABLE",
@@ -397,5 +587,6 @@ __all__ = [
     "build_evidence_row",
     "evidence_digest",
     "persisted_evidence",
+    "r2_provenance_descriptor",
     "verify_evidence_row",
 ]

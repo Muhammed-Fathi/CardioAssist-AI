@@ -800,9 +800,54 @@ def _receipt_for(ids: SimpleNamespace) -> dict:
     return receipt
 
 
+class _D4Admission:
+    """The admission view the D4 provenance ledger reads its pins from."""
+
+    scope_id = "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY"
+    deployment_id = ACTIVATION_DEPLOYMENT
+    reviewed_execution_commit_sha = ACTIVATION_COMMIT
+    reviewed_execution_tree_sha = ACTIVATION_TREE
+
+
+def _provenance_for(ids: SimpleNamespace) -> dict:
+    """The REAL in-process D4 provenance, produced through the REAL ledger.
+
+    D5-D §3: the durable evidence row must retain the execution identity, not
+    just the D3 receipt — the receipt has no request digest, fence token, worker,
+    admission scope/deployment, artifact manifest, PID or projection instant.
+    Driving ``ProvenanceLedger.observe`` here is the same call the D4 worker
+    makes after an execution, so the tests exercise the real seam.
+    """
+    from term1_ai_worker.d4r1_execution_provenance import ProvenanceLedger
+
+    request = {
+        "assessment_id": ids.assessment_id,
+        "attempt_id": ids.attempt_id,
+        "snapshot_id": ids.snapshot_id,
+        "generation": ids.generation,
+        "snapshot_sha256": ids.snapshot_sha256,
+        "panel_id": constants.PANEL_ID,
+        "panel_contract_sha256": constants.PANEL_CONTRACT_SHA256,
+        "inputs": dict(ic.FABRICATED_INPUTS),
+        "fence_token": ids.fence_token,
+        "worker_id": ids.worker_id,
+    }
+    return ProvenanceLedger().observe(
+        result=object(),
+        projection=object(),
+        dispatched_request=request,
+        executed_request=request,
+        admission=_D4Admission(),
+        artifact_manifest_sha256=(
+            "b" * 64  # FABRICATED_IDENTITY["manifest_sha256"]
+        ),
+    ).as_dict()
+
+
 def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
               *, clock: Clock | None = None,
-              authenticated_identity=_UNSET, execution_receipt=_UNSET):
+              authenticated_identity=_UNSET, execution_receipt=_UNSET,
+              execution_provenance=_UNSET):
     clock = clock or _fixed_clock()
     with write_transaction(database) as session:
         return ai.complete_success(
@@ -822,6 +867,11 @@ def _complete(database, ids: SimpleNamespace, stored: dict, digest: str,
                 _receipt_for(ids)
                 if execution_receipt is _UNSET
                 else execution_receipt
+            ),
+            execution_provenance=(
+                _provenance_for(ids)
+                if execution_provenance is _UNSET
+                else execution_provenance
             ),
         )
 

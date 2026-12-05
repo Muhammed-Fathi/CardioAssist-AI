@@ -385,7 +385,62 @@ def complete(database, ids: SimpleNamespace, stored: dict, digest: str,
             execution_receipt=execution_receipt(
                 ids, activation_commit=activation_commit
             ),
+            execution_provenance=execution_provenance(
+                database, ids, stored=stored
+            ),
         )
+
+
+def execution_provenance(database, ids: SimpleNamespace, *, stored: dict) -> dict:
+    """The REAL in-process D4 provenance for an A1 completion.
+
+    D5-D §3: the frozen completion now also requires the execution identity, not
+    just the D3 receipt — the receipt carries no request digest, fence token,
+    worker, admission scope/deployment, artifact manifest, PID or projection
+    instant. Producing it through the real ``ProvenanceLedger`` keeps the A1
+    compatibility path exercising the same seam the D4 worker uses.
+
+    The pins are read from the activation row the A1 fixture actually wrote,
+    rather than guessed: that fixture generates a random deployment id, and a
+    guessed pin would silently be a different admission.
+    """
+    from sqlalchemy import text as _text
+
+    from term1_ai_worker.d4r1_execution_provenance import ProvenanceLedger
+
+    with read_transaction(database) as session:
+        pins = session.execute(
+            _text(
+                "SELECT deployment_id, reviewed_commit, reviewed_tree "
+                "FROM a3_activation_state WHERE singleton=1"
+            )
+        ).mappings().one()
+
+    class _Admission:
+        scope_id = "CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY"
+        deployment_id = pins["deployment_id"]
+        reviewed_execution_commit_sha = pins["reviewed_commit"]
+        reviewed_execution_tree_sha = pins["reviewed_tree"]
+
+    request = {
+        "assessment_id": ids.assessment_id,
+        "attempt_id": ids.attempt_id,
+        "snapshot_id": ids.snapshot_id,
+        "generation": getattr(ids, "generation", 1),
+        "snapshot_sha256": ids.snapshot_sha256,
+        "fence_token": ids.fence_token,
+        "worker_id": ids.worker_id,
+    }
+    return ProvenanceLedger().observe(
+        result=object(),
+        projection=object(),
+        dispatched_request=request,
+        executed_request=request,
+        admission=_Admission(),
+        # The manifest digest the stored mapping claims; the evidence row and the
+        # ledger must name the same artifacts.
+        artifact_manifest_sha256=stored["manifest_sha256"],
+    ).as_dict()
 
 
 def receipt(completion: dict) -> dict:
