@@ -88,7 +88,9 @@ def test_active_served_document_is_unchanged_by_the_candidate(
     assert "/v1/me/notifications" not in paths
     assert "/v1/me/history" not in paths
     assert "/v1/assessments/{assessment_id}/reviews" not in paths
-    assert len(paths) == 32  # accepted C1/C2 (+2 legacy) served operations
+    # 33: the accepted C1/C2 paths (+2 legacy) plus D5-D §5's patient scientific
+    # read, which is additive to the served surface like the doctor read was.
+    assert len(paths) == 33
 
     candidate_paths = candidate_document["paths"]
     assert set(candidate_paths) - set(paths) == {path for _m, path in C3_OPERATIONS}

@@ -74,6 +74,12 @@ _AREA_RULES: Final[tuple[tuple[str, str], ...]] = (
     ("/v1/me/messages", "notifications_and_history"),
     ("/v1/me/history", "notifications_and_history"),
     ("/v1/me/assessments", "notifications_and_history"),
+    # D5-D §5: the patient's own scientific read. It is a PATIENT surface, but not
+    # a status-only one — it can serve the R2 research presentation when an
+    # operator has granted Patient Display B. Classifying it as
+    # ``patient_status_only`` would misdescribe it; it belongs to the same area as
+    # the doctor scientific read, which is what it is the patient-side counterpart of.
+    ("/v1/me/assessments/{assessment_id}/scientific-read", "doctor_scientific_read"),
     ("/v1/me/assignments", "review_and_followup"),
     ("/v1/me/consent", "review_and_followup"),
     ("/v1/me/health-profile", "manual_intake"),

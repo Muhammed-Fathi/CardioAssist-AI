@@ -392,13 +392,15 @@ def test_the_offline_research_layer_added_no_provider_and_no_route(http_app):
     served = {path for path in paths if path.startswith("/v1")}
     assert {CAD, MON} <= served
     assert served == {path for _method, path in SERVED_OPERATIONS}
-    # exact operation inventory: 45 accepted operations plus the single additive
-    # D5-A01 doctor scientific read, which is registered through C3_OPERATIONS so
-    # this inventory stays the single source of truth for the served surface.
-    assert len(SERVED_OPERATIONS) == 46
-    # 32 unique C1/C2 paths plus the twelve C3 paths' two unique additions
-    # already counted, plus the ten C3-only paths that are new here.
-    assert len(served) == 44
+    # The served surface is now 47 operations over 45 paths: the accepted C1/C2
+    # surface, the twelve C3 doctor operations including D5-A01, and D5-D §5's
+    # patient scientific read (S5). The exact counts are asserted here rather than
+    # described in prose so a route cannot appear without this line changing.
+    assert len(SERVED_OPERATIONS) == 47
+    assert len(served) == 45
+    # ...and the set identity above is the real guard: it proves the counts are not
+    # the only thing holding the inventory together.
+    assert {p for _m, p in SERVED_OPERATIONS} == served
     # C1 consent withdrawal is a patient-wide consent operation, not a synthetic
     # research facade, so it is the single allowed exception to the "synth"
     # substring guard. Every other forbidden marker remains fully guarded.

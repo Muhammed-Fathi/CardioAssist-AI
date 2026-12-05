@@ -22,8 +22,19 @@ from .engine import (
 )
 from .errors import ExplanationRefusal
 from .knowledge_base import get_feature, get_knowledge_base
-from .messages import get_message_catalog, message
+from .messages import get_message_catalog, message, messages
+from .patient_b import (
+    PATIENT_B_DISPLAY_STATE,
+    PATIENT_B_PRESENTATION_STATUS,
+    PATIENT_B_SCHEMA_VERSION,
+    PatientBAuthorization,
+    build_patient_b_presentation,
+    validate_patient_b_presentation,
+)
 from .provenance import (
+    D4_EDUCATIONAL_SCOPE,
+    D4_PROVENANCE_BASIS,
+    D4_PROVENANCE_SCHEMA_VERSION,
     EvidenceDescriptor,
     FABRICATED_FIXTURE,
     GENUINE_EDUCATIONAL_INFERENCE,
@@ -31,6 +42,7 @@ from .provenance import (
     UNVERIFIED_UPSTREAM_PROVENANCE,
     classify_provenance,
     fabricated_fixture_provenance,
+    trusted_d4_educational_provenance,
     trusted_educational_provenance,
 )
 
@@ -48,16 +60,27 @@ __all__ = [
     "MESSAGE_CATALOG_VERSION",
     "PACKAGE_VERSION",
     "PRESENTATION_SCHEMA_VERSION",
+    "D4_EDUCATIONAL_SCOPE",
+    "D4_PROVENANCE_BASIS",
+    "D4_PROVENANCE_SCHEMA_VERSION",
+    "PatientBAuthorization",
+    "PATIENT_B_DISPLAY_STATE",
+    "PATIENT_B_PRESENTATION_STATUS",
+    "PATIENT_B_SCHEMA_VERSION",
     "build_doctor_presentation",
+    "build_patient_b_presentation",
     "build_patient_presentation",
     "canonical_json",
     "get_feature",
     "get_knowledge_base",
     "get_message_catalog",
     "message",
+    "messages",
     "classify_provenance",
     "fabricated_fixture_provenance",
+    "trusted_d4_educational_provenance",
     "trusted_educational_provenance",
     "render_explanation",
+    "validate_patient_b_presentation",
     "validate_presentation_input",
 ]

@@ -67,9 +67,48 @@ never become a rerun.
 
 ### `doctor_scientific_read` — GATED
 
+This area now holds **two** routes, one per role. They are counterparts, not
+duplicates: each reads the same persisted result and the same snapshot, under the
+same activation gate, and each withholds unless genuine evidence is established. The
+doctor route serves the approved doctor payload; the patient route serves the R2
+patient presentation and never the doctor payload.
+
 | method | path | in contract | declares 500 |
 | --- | --- | --- | --- |
 | GET | `/v1/doctor/assessments/{assessment_id}/scientific-read` | yes | yes |
+| GET | `/v1/me/assessments/{assessment_id}/scientific-read` | yes | yes |
+
+#### The patient read's two-arm union
+
+`GET /v1/me/assessments/{assessment_id}/scientific-read` returns **the presentation
+document itself**, not an envelope. Which document is a documented union:
+
+| arm | when | `scientific_read_arm` | `schema_version` |
+| --- | --- | --- | --- |
+| **A** | default; any authorization or evidence failure | `A_STATUS_ONLY` | `cardioassist.term1.explanation_patient/v1` |
+| **B** | every gate passes | `B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION` | `cardioassist.term1.explanation_patient_b/v2` |
+
+Arm B additionally carries `presentation_status =
+PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION` and `patient_display_state =
+SCIENTIFIC_RESEARCH_ONLY`, and is validated against
+`term1_explanations/schema/patient_b.schema.json`.
+
+Arm A is IBEE's existing patient presentation and is what every patient receives on
+every deployment without an operator grant (`PATIENT_DISPLAY_B = NOT_AUTHORIZED`).
+A request cannot move a caller from A to B: the only query parameter is `language`,
+which selects a locale and nothing else. Authorization comes from durable grant rows
+read inside the backend boundary.
+
+Authorization failures are **non-enumerating**: wrong patient, wrong role, absent
+grant, revoked grant, missing evidence, altered evidence and a non-existent
+assessment all produce the same `404 assessment_not_found`. The caller never learns
+which gate failed or whether the assessment exists.
+
+Neither arm carries doctor `research_output`, raw model scores beyond R2's own single
+calibrated research score, internal result identifiers, attempt/worker/fence
+identifiers, or private metadata. R2's own forbidden-key guard enforces this from the
+renderer side; `patient_scientific_read._assert_no_private_leakage` enforces it again
+over the assembled document from the wiring side.
 
 ### `manual_intake` — GATED
 

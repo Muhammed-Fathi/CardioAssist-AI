@@ -2,7 +2,10 @@
   "schema_version": "cardioassist.term1.explanation_messages/v1",
   "title": "IBEE bilingual message catalog",
   "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
-  "languages": ["en", "ar-EG"],
+  "languages": [
+    "en",
+    "ar-EG"
+  ],
   "messages": {
     "fixture_notice": {
       "en": "SYNTHETIC DEMONSTRATION ONLY: this preview uses fabricated scientific values and is not a patient result.",
@@ -159,6 +162,90 @@
     "content_review": {
       "en": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
       "ar-EG": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي."
+    },
+    "patient_b_score_explanation": {
+      "en": "This calibrated educational research score is {value} on a scale from zero to one. It is not a personal chance of having heart disease, not a prediction of a future heart event, and not a diagnosis, treatment instruction, or clinical decision.",
+      "ar-EG": "الدرجة البحثية التعليمية المُعايرة دي {value} على مقياس من صفر لواحد. مش احتمال شخصي لوجود مرض في القلب، ومش توقع لحدث قلبي في المستقبل، ومش تشخيص ولا تعليمات علاج ولا قرار إكلينيكي."
+    },
+    "patient_b_overall_top": {
+      "en": "In this model result, the strongest relative contributors are: {contributors}. These directions describe the model output relative to its reference background, not a medical direction or effect.",
+      "ar-EG": "في نتيجة النموذج دي، أقوى العوامل نسبيًا هي: {contributors}. الاتجاهات دي بتوصف ناتج النموذج مقارنة بخلفيته المرجعية، ومش اتجاه أو تأثير طبي."
+    },
+    "patient_b_overall_none": {
+      "en": "All five model attributions are zero, so no relative contributor is highlighted. This is a model statement, not a medical conclusion.",
+      "ar-EG": "كل المساهمات الرياضية الخمسة في النموذج تساوي صفر، فمش هنعلم عامل باعتباره المساهم النسبي الأكبر. ده وصف للنموذج، ومش استنتاج طبي."
+    },
+    "patient_b_direction_positive": {
+      "en": "For this result, this feature moved the model output upward relative to the model reference background. That is not a medical effect or diagnosis.",
+      "ar-EG": "في النتيجة دي، العامل ده حرّك ناتج النموذج لفوق مقارنة بخلفية النموذج المرجعية. ده مش تأثير طبي ولا تشخيص."
+    },
+    "patient_b_direction_negative": {
+      "en": "For this result, this feature moved the model output downward relative to the model reference background. That is not a medical effect or diagnosis.",
+      "ar-EG": "في النتيجة دي، العامل ده حرّك ناتج النموذج لتحت مقارنة بخلفية النموذج المرجعية. ده مش تأثير طبي ولا تشخيص."
+    },
+    "patient_b_direction_neutral": {
+      "en": "For this result, this feature has zero model attribution relative to the model reference background. That is not a medical conclusion.",
+      "ar-EG": "في النتيجة دي، المساهمة الرياضية للعامل ده تساوي صفر مقارنة بخلفية النموذج المرجعية. ده مش استنتاج طبي."
+    },
+    "patient_b_relative_share": {
+      "en": "Relative magnitude is the absolute model-attribution share across all five panel features: {share}. Non-zero contribution rank: {rank}.",
+      "ar-EG": "الحجم النسبي هو نصيب القيمة المطلقة للمساهمة الرياضية من مجموع المساهمات المطلقة للعوامل الخمسة: {share}. الترتيب بين المساهمات غير الصفرية: {rank}."
+    },
+    "patient_b_relative_share_zero": {
+      "en": "All five attribution shares are zero because every model attribution is zero; no feature is ranked as a contributor.",
+      "ar-EG": "كل نسب المساهمة تساوي صفر لأن كل المساهمات الرياضية تساوي صفر؛ ومفيش عامل متصنف كمساهم."
+    },
+    "patient_b_reference_background": {
+      "en": "The direction and relative share are model-relative descriptions from the persisted model reference background. They are not medical directions, causal effects, or personal risk percentages.",
+      "ar-EG": "الاتجاه والحجم النسبي وصفين متعلقين بالنموذج وناشئين من خلفية النموذج المرجعية المسجلة. مش اتجاهات طبية ولا تأثيرات سببية ولا نسب خطر شخصية."
+    },
+    "patient_b_limitations": {
+      "en": [
+        "This is educational research output only. It is not approved for diagnosis, triage, treatment, or self-assessment.",
+        "The zero-to-one score is not a personal risk percentage, a clinical category, a diagnostic threshold, or a forecast of a future cardiovascular event.",
+        "Feature directions and relative shares describe this model output only. They are not medical effects, causes, or reasons to change care.",
+        "Each submitted value keeps the source panel meaning and provenance; a code is not a free-text symptom description or a diagnosis.",
+        "A manually entered value is not clinician-verified. OCR-confirmed input means a person confirmed what was extracted; it is still not clinician verification.",
+        "LIME is shown only as a certified-or-withheld state. Withheld LIME has no substitute weights, and the independent SHAP attribution is not relabeled as LIME.",
+        "The displayed review state is the recorded workflow state. This presentation does not turn a pending review into acceptance."
+      ],
+      "ar-EG": [
+        "ده ناتج بحثي تعليمي بس. مش معتمد للتشخيص أو الفرز أو العلاج أو التقييم الذاتي.",
+        "الدرجة من صفر لواحد مش نسبة خطر شخصية، ومش فئة إكلينيكية، ومش حد تشخيصي، ومش توقع لحدث قلبي أو وعائي في المستقبل.",
+        "اتجاهات العوامل وأحجامها النسبية بتوصف ناتج النموذج ده بس. مش تأثيرات طبية ولا أسباب ولا مبرر لتغيير الرعاية.",
+        "كل قيمة مسجلة محتفظة بمعنى خانة المصدر ومصدرها؛ والكود مش وصف حر للأعراض ومش تشخيص.",
+        "القيمة اللي اتكتبت يدويًا مش متأكد منها طبيب. وتأكيد الشخص لقيمة مستخرجة بـ OCR معناه إنه راجع اللي اتقرا، ولسه مش تحقق طبيب.",
+        "LIME بيتعرض كحالة معتمدة أو محجوبة بس. لو محجوب مفيش قيم بديلة، ومساهمة SHAP المستقلة مش بيتقال عليها LIME.",
+        "حالة المراجعة المعروضة هي الحالة المسجلة في سير العمل. العرض ده مايحوّلش المراجعة المستنية لقبول."
+      ]
+    },
+    "patient_b_evidence": {
+      "en": "Trusted educational inference from the upstream D4 execution and completion boundary, using synthetic educational inputs. Real clinical use is unsupported and unauthorized.",
+      "ar-EG": "استدلال تعليمي موثوق من حدود تنفيذ وإتمام D4 في المصدر، باستخدام مدخلات تعليمية صناعية. الاستخدام الإكلينيكي الحقيقي غير مدعوم وغير مصرح به."
+    },
+    "patient_b_ready_notice": {
+      "en": "This is a separately gated educational research presentation. It does not authorize clinical use or change the ordinary patient status-only path.",
+      "ar-EG": "ده عرض بحثي تعليمي منفصل ووراه بوابة صلاحية. مش تصريح لاستخدام إكلينيكي ومابيغيرش مسار المريض العادي اللي يفضل حالة فقط."
+    },
+    "patient_b_not_ranked": {
+      "en": "not ranked",
+      "ar-EG": "مش متصنف"
+    },
+    "patient_b_direction_word_positive": {
+      "en": "upward",
+      "ar-EG": "موجب"
+    },
+    "patient_b_direction_word_negative": {
+      "en": "downward",
+      "ar-EG": "سالب"
+    },
+    "patient_b_direction_word_neutral": {
+      "en": "neutral",
+      "ar-EG": "محايد"
+    },
+    "patient_b_summary_item": {
+      "en": "{label} ({direction} model direction)",
+      "ar-EG": "{label} (اتجاه {direction} في النموذج)"
     }
   }
 }

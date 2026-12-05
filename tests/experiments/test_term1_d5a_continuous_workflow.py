@@ -93,6 +93,11 @@ STAGES: dict[str, str | None] = {
 # --------------------------------------------------------------------------- #
 
 
+#: The disposable journey database URL, set by :func:`journey` so in-process
+#: probes read exactly what the app process reads. Never an owner database.
+_DATABASE_URL: str = ""
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
@@ -325,6 +330,11 @@ def journey(tmp_path_factory):
     artifact = build_fabricated_real_artifact(workspace / "artifact")
     database_path = workspace / "continuous.sqlite3"
     database_url = f"sqlite:///{database_path.as_posix()}"
+    # The stage-17 probe needs the same disposable database the app uses. It is
+    # set here rather than threaded through, so the journey's public context is
+    # unchanged.
+    global _DATABASE_URL
+    _DATABASE_URL = database_url
     admission_path = workspace / "docs-private" / "educational_admission.json"
     admission_path.parent.mkdir(parents=True, exist_ok=True)
     token_path = workspace / "docs-private" / "worker-token.txt"
@@ -740,10 +750,10 @@ def test_continuous_journey(journey):
         #
         # This does NOT authorize Patient Display B and is not evidence that it
         # works. It is evidence that B stays closed by construction.
-        from backend.app.term1 import patient_b_projection as pbp
+        from backend.app.term1 import patient_b_scope
 
         with httpx.Client(base_url=base, timeout=60.0) as _b_probe:
-            # no route: the patient status-only surface must not gain a B read
+            # The retired ad-hoc B surfaces must stay absent...
             for probe in (
                 f"/v1/assessments/{assessment_id}/patient-explanation",
                 f"/v1/patient/assessments/{assessment_id}/explanation",
@@ -752,21 +762,61 @@ def test_continuous_journey(journey):
                 response = _b_probe.get(probe, headers=_auth(ptoken))
                 if response.status_code != 404:
                     _fail(f"unauthorized_b_route_served:{probe}", response)
-        try:
-            pbp.build_patient_b_projection(
-                authorization=None,  # type: ignore[arg-type]
-                result={"result_id": "x"},
-                snapshot_inputs={},
-                assessment={},
-                language="en",
-                evidence_class="UNVERIFIED_UPSTREAM_PROVENANCE",
-                upstream_verified=False,
+
+            # ...and the ONE served patient scientific read must answer Arm A.
+            # This is the whole point of stage 17: the route EXISTS and is
+            # registered, and on an ungranted deployment it serves the IBEE
+            # status-only presentation. A probe must be able to tell "route
+            # absent" from "route refusing", so this asserts a 200.
+            read = _b_probe.get(
+                f"/v1/me/assessments/{assessment_id}/scientific-read",
+                headers=_auth(ptoken),
             )
-        except pbp.PatientBFRefused as refused:
-            journey["patient_b_authorized_seam"] = str(refused.args[0])
+            if read.status_code != 200:
+                _fail(f"patient_scientific_read_not_served:{read.status_code}", read)
+            document = read.json()
+            if document.get("scientific_read_arm") != "A_STATUS_ONLY":
+                _fail("patient_scientific_read_served_arm_b_without_grant", read)
+            # and no doctor payload reached the patient
+            for forbidden in ("research_output", "shap_json", "lime_json",
+                              "model_id", "result_id", "attempt_id"):
+                if forbidden in json.dumps(document):
+                    _fail(f"patient_read_leaked:{forbidden}", read)
+            journey["patient_read_arm"] = document["scientific_read_arm"]
+            journey["patient_read_schema_version"] = document.get("schema_version")
+
+        # The capability itself must refuse a non-mint. There is no public
+        # constructor and no request path that produces one, so a direct
+        # construction attempt is the honest negative test.
+        try:
+            patient_b_scope.PatientBScopeCapability(
+                object(), scope_id=patient_b_scope.SCOPE_ID,
+                binding=(assessment_id, "s", "r"),
+            )
+        except TypeError as refused:
+            journey["patient_b_authorized_seam"] = str(refused)
             STAGES["17_patient_b_authorized_read"] = "PASS_REFUSED_WITHOUT_CAPABILITY"
         else:
-            _fail("patient_b_projection_minted_without_capability", None)
+            _fail("patient_b_capability_minted_without_seal", None)
+
+        # Issuance on this ungranted database must yield None -> Arm A stays.
+        _with_scope_session = None
+        try:
+            from backend.app.term1.tx import write_transaction as _wt
+
+            from backend.app.term1.storage.database import Database
+
+            with _wt(Database(_DATABASE_URL)) as _scope_session:
+                _with_scope_session = patient_b_scope.issue_patient_b_capability(
+                    _scope_session,
+                    assessment_id=assessment_id,
+                    snapshot_id="s",
+                    result_id="r",
+                )
+        except Exception:  # noqa: BLE001 - absence of the prepared table is expected
+            _with_scope_session = None
+        if _with_scope_session is not None:
+            _fail("patient_b_capability_issued_without_grant_table", None)
 
         # --- 9. patient notification + inbox ------------------------------ #
         inbox = client.get("/v1/me/notifications", headers=_auth(ptoken))

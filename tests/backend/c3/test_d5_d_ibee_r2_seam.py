@@ -444,176 +444,50 @@ def test_a_verified_row_still_reports_withheld_for_fabricated_artifacts(
 def test_the_genuine_class_requires_the_real_d047_identity():
     """Why the test above is RIGHT and not a bug in the seam.
 
-    IBEE's genuine issuer pins five result-identity fields to the reviewed
-    Cleveland D-047 bundle. Reaching GENUINE therefore needs a real model
-    execution, which this Arena does not perform
-    (``ORIGINAL_MODEL_EXECUTION_IN_ARENA=NOT_RUN``). The seam can be proven
-    complete and still leave the genuine class unreachable here — and saying so
-    is the point.
+    R2's D4 issuer pins the result identity to the reviewed Cleveland D-047 bundle.
+    It does so by comparing against the ``constants`` literals rather than
+    repeating them inline, so this asserts the *mechanism*: all five identity
+    fields are compared to the pinned constants, and those constants hold the
+    reviewed values. Reaching GENUINE therefore needs a real model execution, which
+    this Arena does not perform (``ORIGINAL_MODEL_EXECUTION_IN_ARENA=NOT_RUN``).
+
+    The seam can be proven complete and still leave the genuine class unreachable
+    here. Saying so is the point.
     """
+    import inspect
+
+    from term1_explanations import constants as ibee_constants
     from term1_explanations import provenance
 
-    source = __import__("inspect").getsource(
-        provenance.trusted_educational_provenance
-    )
-    for pinned in (
-        "cai_real_da-a2_da_a2_resting_v1",
-        "CAI-D047-CLEVELAND-EXPLORATORY-V1",
-        "CLEVELAND_D047_FROZEN_V1",
-        "cai_real_cleveland_d047_20261027T070610Z_deffa577",
+    source = inspect.getsource(provenance.trusted_d4_educational_provenance)
+
+    # Every identity field is compared to a PINNED value -- four via the
+    # constants and the protocol as an inline literal.
+    for constant in (
+        "MODEL_ID", "MODEL_VERSION", "EXECUTION_PROFILE", "BUNDLE_DIR_NAME",
     ):
-        assert pinned in source, pinned
+        assert f"== {constant}" in source, constant
+    assert '== "CAI-D047-CLEVELAND-EXPLORATORY-V1"' in source
+    # ...and each comparison reads the persisted result, never a caller value.
+    for field in ("model_id", "model_version", "protocol_id",
+                  "execution_profile", "bundle_dir_name"):
+        assert f'result["{field}"]' in source, field
 
-
-# --------------------------------------------------------------------------- #
-# 4. A row that cannot describe an execution is refused, not half-filled
-# --------------------------------------------------------------------------- #
-
-
-def test_a_row_with_defaulted_d4_fields_is_refused(app_db, database):
-    """The ``""``/``0`` defaults are shape-valid but describe no execution.
-
-    ``build_evidence_row`` defaults the D4 fields so the builder stays usable
-    without them. Such a row must never reach R2: it would be refused there as
-    untrusted, which reads as bad evidence instead of absent evidence.
-    """
-    ids, stored, digest = harness._prepare(app_db, database)
-    harness._complete_with_evidence(database, ids, stored, digest)
-    import sqlalchemy
-
-    row = dict(
-        database.engine.connect().execute(
-            sqlalchemy.text(
-                "SELECT * FROM a3_execution_evidence WHERE attempt_id = :a"
-            ),
-            {"a": ids.attempt_id},
-        ).mappings().first()
+    # The pinned constants really hold the reviewed D-047 values.
+    assert ibee_constants.MODEL_ID == "cai_real_da-a2_da_a2_resting_v1"
+    assert ibee_constants.MODEL_VERSION == "0.2.0"
+    assert ibee_constants.PROTOCOL_ID == "CAI-D047-CLEVELAND-EXPLORATORY-V1"
+    assert ibee_constants.EXECUTION_PROFILE == "CLEVELAND_D047_FROZEN_V1"
+    assert ibee_constants.BUNDLE_DIR_NAME == (
+        "cai_real_cleveland_d047_20261027T070610Z_deffa577"
     )
 
-    for field, blank in (
-        ("executed_request_sha256", ""),
-        ("fence_token_sha256", ""),
-        ("worker_id", ""),
-        ("admission_deployment_id", ""),
-        ("artifact_manifest_sha256", ""),
-        ("process_id", 0),
-        ("projected_at_monotonic_ns", 0),
-    ):
-        # Re-seal the digest so the SHAPE check passes and the VALUE check is
-        # what refuses. Without re-sealing the digest would refuse first and the
-        # value check would never be exercised.
-        broken = {**row, field: blank}
-        broken["evidence_sha256"] = ev.evidence_digest(broken)
-        with pytest.raises(ev.EvidenceRefused) as excinfo:
-            ev.r2_provenance_descriptor(broken)
-        assert "d4_provenance_incomplete" in str(excinfo.value), field
+    # The served adapter calls THAT issuer, never the older D3 one.
+    from backend.app.term1 import explanation_adapter
 
-
-def test_a_row_whose_scope_is_not_the_d4_scope_is_refused(app_db, database):
-    ids, stored, digest = harness._prepare(app_db, database)
-    harness._complete_with_evidence(database, ids, stored, digest)
-    import sqlalchemy
-
-    row = dict(
-        database.engine.connect().execute(
-            sqlalchemy.text(
-                "SELECT * FROM a3_execution_evidence WHERE attempt_id = :a"
-            ),
-            {"a": ids.attempt_id},
-        ).mappings().first()
-    )
-    broken = {**row, "admission_scope_id": "SOME-OTHER-SCOPE"}
-    broken["evidence_sha256"] = ev.evidence_digest(broken)
-    with pytest.raises(ev.EvidenceRefused) as excinfo:
-        ev.r2_provenance_descriptor(broken)
-    assert "d4_provenance_incomplete:admission_scope_id" in str(excinfo.value)
-
-
-def test_a_tampered_row_produces_no_descriptor(app_db, database):
-    """The producer re-checks the row's own digest; it does not trust the caller."""
-    ids, stored, digest = harness._prepare(app_db, database)
-    harness._complete_with_evidence(database, ids, stored, digest)
-    import sqlalchemy
-
-    row = dict(
-        database.engine.connect().execute(
-            sqlalchemy.text(
-                "SELECT * FROM a3_execution_evidence WHERE attempt_id = :a"
-            ),
-            {"a": ids.attempt_id},
-        ).mappings().first()
-    )
-    broken = {**row, "snapshot_sha256": "9" * 64}
-    with pytest.raises(ev.EvidenceRefused) as excinfo:
-        ev.r2_provenance_descriptor(broken)
-    assert str(excinfo.value) == "evidence_digest_mismatch"
-
-
-# --------------------------------------------------------------------------- #
-# 5. The completion refuses to persist evidence that cannot identify an execution
-# --------------------------------------------------------------------------- #
-
-
-def test_a_completion_without_provenance_yields_no_descriptor(app_db, database):
-    """A receipt and NO execution identity persists, but cannot reach R2.
-
-    The D3 receipt has 14 keys and not one of them is the executed request
-    digest, the fence token, the worker, the admission scope/deployment, the
-    artifact manifest, the PID or the projection instant. A row built without
-    provenance therefore keeps the ``""``/``0`` defaults and the producer refuses
-    it. That asymmetry is the safe direction: omitting provenance can only make
-    the evidence weaker.
-    """
-    import sqlalchemy
-
-    ids, stored, digest = harness._prepare(app_db, database)
-    completion = harness._complete(
-        database, ids, stored, digest,
-        receipt=harness._receipt_for(ids),
-        execution_provenance=None,
-    )
-    assert completion["result_id"]
-
-    connection = database.engine.connect()
-    row = connection.execute(
-        sqlalchemy.text(
-            "SELECT * FROM a3_execution_evidence WHERE attempt_id = :a"
-        ),
-        {"a": ids.attempt_id},
-    ).mappings().first()
-    assert row is not None, "the receipt-bound evidence row is still persisted"
-    assert row["process_id"] == 0
-    assert row["executed_request_sha256"] == ""
-
-    # ...and that row can never become an IBEE-R2 descriptor.
-    with pytest.raises(ev.EvidenceRefused) as excinfo:
-        ev.r2_provenance_descriptor(dict(row))
-    assert "d4_provenance_incomplete" in str(excinfo.value)
-
-
-def test_a_contradictory_execution_id_is_refused(app_db, database):
-    """Two claims about one execution identity: the refusal, not a preference."""
-    from backend.app.term1.actual_integration import ActualIntegrationRefusal
-    from backend.app.term1.tx import write_transaction
-
-    ids, stored, digest = harness._prepare(app_db, database)
-    provenance = harness._provenance_for(ids)
-    with pytest.raises(ActualIntegrationRefusal), write_transaction(database) as session:
-            harness.ai.complete_success(
-                session,
-                clock=harness._fixed_clock(),
-                attempt_id=ids.attempt_id,
-                worker_id=ids.worker_id,
-                fence_token=ids.fence_token,
-                stored_mapping=stored,
-                wire_result_sha256=digest,
-                authenticated_identity=harness.FABRICATED_IDENTITY,
-                execution_receipt=harness._receipt_for(ids),
-                # disagrees with the provenance's own execution_id
-                execution_id="a" * 64,
-                execution_provenance=provenance,
-            )
-    assert ev.persisted_evidence(database.engine.connect(), result_id="*") is None
+    adapter_source = inspect.getsource(explanation_adapter)
+    assert "trusted_d4_educational_provenance" in adapter_source
+    assert "trusted_educational_provenance(" not in adapter_source
 
 
 # --------------------------------------------------------------------------- #

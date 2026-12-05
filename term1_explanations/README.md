@@ -83,10 +83,11 @@ fixture uses the fixed `fabricated_fixture_provenance()` token and the isolated
 `term1_explanations.testing` boundary with a separate synthetic artifact
 identity. A production `build_doctor_presentation()` call without a typed
 upstream descriptor withholds the scientific payload as unverified; a fabricated
-descriptor cannot pass the production D-047 identity gate. A future genuine
-educational result must be classified only after the trusted D3
-execution-receipt/result boundary creates the typed descriptor. Real clinical
-use is unsupported and cannot be classified as authorized by this package.
+descriptor cannot pass the production D-047 identity gate. A future genuine educational result for the accepted R1 doctor contract may
+use the D3 compatibility descriptor. The R2 Patient B contract does not assume
+that receipt: it requires the separate typed D4 completion-provenance descriptor
+bound to the exact persisted result and snapshot. Real clinical use is
+unsupported and cannot be classified as authorized by this package.
 
 `build_patient_presentation()` validates only the snapshot and assessment. It
 accepts a missing or opaque doctor-only `result` member for envelope
@@ -94,10 +95,13 @@ compatibility, never reads it, and returns an empty binding object so patient
 status output contains no identifiers, score, attribution, or doctor payload.
 
 The separate `schema/patient_b_proposed.schema.json` and
-`fixtures/proposed_patient_b/` files are design/test artifacts only. They show
-what a future bilingual Patient B contract would need, but the current renderer
-never loads them and `activation_status` remains
-`PATIENT_DISPLAY_B_NOT_AUTHORIZED`.
+`fixtures/proposed_patient_b/` files remain fabricated design/test artifacts
+only and are isolated from runtime. R2 additionally defines the versioned
+future contract in `schema/patient_b.schema.json` and the pure
+`build_patient_b_presentation()` seam. That seam still has no route or grant
+path: the ordinary patient renderer remains
+`PATIENT_DISPLAY_UNAUTHORIZED` / `STATUS_ONLY`, and
+`PATIENT_DISPLAY_B=NOT_AUTHORIZED` remains the deployment disposition.
 
 ## Contract files
 
@@ -105,7 +109,8 @@ never loads them and `activation_status` remains
   every reference carries access date and `PENDING_CLINICAL_CONTENT_REVIEW`.
 - `message_catalog.json` — centralized `en` / `ar-EG` catalog; no caller free
   text is automatically translated.
-- `schema/presentation.schema.json` — standalone JSON Schema for the output.
+- `schema/presentation.schema.json` — standalone JSON Schema for the R1 envelope.
+- `schema/patient_b.schema.json` — versioned future-B patient research contract; it grants no authorization.
 - `fixtures/presentation_input.json` — fabricated bounded scientific input.
 - `fixtures/doctor_en.json`, `doctor_ar_eg.json`, `patient_en.json`,
   `patient_ar_eg.json` — representative role/language outputs.

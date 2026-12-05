@@ -204,3 +204,51 @@ contract/schema and call the handoff sequence only in an isolated preparation
 branch. Any eventual live import, Patient B grant, or API mapping must be a
 separate Central review item because this branch explicitly performed no live
 integration.
+
+## IBEE-R2 final Patient B seam (future, separately gated)
+
+R2 is implemented under `term1_explanations/patient_b.py` with the versioned
+contract `cardioassist.term1.explanation_patient_b/v2` and schema
+`schema/patient_b.schema.json`. It is intentionally not wired into the active
+patient role or any route. `build_patient_presentation()` remains
+`PATIENT_DISPLAY_UNAUTHORIZED` / `STATUS_ONLY`.
+
+R2 was aligned to the actual Arena 2 D4 worker/completion path in reference
+commit `da7c5ea4a889f51d42a34ad773de01944edadb34`, not to an assumed D3 receipt.
+Arena 2's `EducationalExecution` carries an in-process
+`ExecutionProvenance`; `complete_educational()` reasserts that live execution
+and persists through the existing atomic completion path. The persisted read
+uses `shap.attributions`. IBEE's R2 renderer calls the accepted R1 validator and
+shared feature/ranking helpers and never runs inference or reads a model.
+
+The only future R2 provenance input is the typed
+`cai.term1.d4_execution_provenance/v1` compatibility envelope accepted by
+`trusted_d4_educational_provenance()`. Arena 2 must capture it at completion,
+bind it to the exact persisted result and immutable snapshot, and transport it
+with the trusted read. It includes the D4 execution/request/snapshot bindings
+and the exact persisted result binding. IBEE rejects absent, unverified,
+D3-shaped, source-only, model-identity-only, and mismatched provenance. It
+never creates a receipt at read time. The existing R1 D3 helper remains only for
+the accepted doctor compatibility path.
+
+Arena 2 also owns the typed `PatientBAuthorization` capability. Its
+void-returning exact-binding assertion is the only authorization seam accepted
+by R2; IBEE supplies no grant factory, route, role switch, boolean gate, or
+fabricated authorized label. The future call is:
+
+```python
+patient_b = build_patient_b_presentation(
+    {"snapshot": snapshot, "assessment": assessment, "result": result},
+    authorization=arena2_trusted_patient_b_capability,
+    language="en",  # or "ar-EG"
+    provenance=arena2_d4_provenance_descriptor,
+)
+```
+
+Arena 3 owns the UI. The reference commit inspected for this seam is
+`021ae91393e02b02b76ab12229a0672ed773b3eb`; no Arena 3 file was changed. Arena
+3 may consume the R2 schema only after Arena 2 has performed its trusted call.
+It must preserve bilingual numeric/direction parity, show the explicit zero to
+one scale, all five cards, source/manual/OCR semantics, review state, and
+certified-or-withheld LIME state without adding clinical labels. Live API/UI
+integration remains unperformed and requires Central review.

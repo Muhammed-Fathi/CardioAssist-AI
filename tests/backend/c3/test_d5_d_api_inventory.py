@@ -5,7 +5,7 @@ application: it listed ``POST /v1/me/documents/{id}/confirm`` for a route regist
 as ``POST /v1/me/documents/{document_id}/confirm``, it described
 ``/v1/assessments/{assessment_id}`` as a POST when the assessment-creation route is
 ``POST /v1/assessments`` and the parameterised one is a GET, and it accounted for 10
-of the 46 registered operations.
+of the 47 registered operations.
 
 A hand-maintained table will drift again. So the inventory is GENERATED from the
 application and these tests compare the generated truth against what a caller is
@@ -63,7 +63,7 @@ def test_the_operation_count_is_not_silently_shrinking(inventory):
     should require updating this number, while REMOVING one is the dangerous
     direction and should fail loudly.
     """
-    assert inventory["operation_count"] >= 46
+    assert inventory["operation_count"] >= 47
 
 
 def test_the_inventory_is_deterministic(app):
@@ -107,14 +107,29 @@ def test_no_registered_path_mentions_an_explanation(inventory):
         assert "explanation" not in entry["path"], entry
 
 
-def test_the_doctor_scientific_read_is_the_only_scientific_producer(inventory):
+def test_there_are_exactly_two_scientific_reads_and_both_are_gated(inventory):
+    """One doctor read, one patient read, both GATED.
+
+    D5-D §5 added the patient counterpart, so "the doctor read is the only
+    scientific route" is no longer true and would have become a stale guard. What
+    remains true — and is the property worth pinning — is that the scientific
+    surface is exactly these two, and neither is ``AUTHORIZED``: both require
+    per-read evidence and, for the patient arm B, a granted scope.
+
+    A third route appearing here fails loudly. That is the point.
+    """
     producers = [
         e for e in inventory["operations"]
         if "scientific-read" in e["path"]
     ]
-    assert len(producers) == 1
-    assert producers[0]["contract_area"] == "doctor_scientific_read"
-    assert producers[0]["authorization"] == "GATED"
+    assert len(producers) == 2, [e["path"] for e in producers]
+    assert {e["path"] for e in producers} == {
+        "/v1/doctor/assessments/{assessment_id}/scientific-read",
+        "/v1/me/assessments/{assessment_id}/scientific-read",
+    }
+    for entry in producers:
+        assert entry["contract_area"] == "doctor_scientific_read", entry
+        assert entry["authorization"] == "GATED", entry
 
 
 # --------------------------------------------------------------------------- #
@@ -200,23 +215,52 @@ def test_no_request_body_or_query_can_select_an_authorization_state(app):
     assert not offenders, offenders
 
 
-def test_the_only_language_parameter_is_the_scientific_read(app):
-    """A language parameter elsewhere would be a second, unaudited render path."""
+def test_the_only_operations_carrying_a_language_parameter_are_the_two_reads(app):
+    """A language parameter elsewhere would be a second, unaudited render path.
+
+    There are exactly TWO sanctioned language selectors, and they are the two
+    scientific reads: the doctor's (D5-A01) and the patient's (D5-D §5). Both are
+    declared now, because the patient route is a *contract* surface a client has to
+    be able to discover — unlike the doctor route, which reads
+    ``request.query_params`` directly.
+
+    The property that matters is not "no language parameter exists" but "no THIRD
+    operation can select a locale", because a locale selector on, say, the manual
+    intake path would imply a render path nobody audited. This asserts the exact
+    set, so adding one fails loudly.
+    """
     document = app.openapi()
-    carriers = []
+    carriers = set()
     for path, item in document.get("paths", {}).items():
         for method, operation in item.items():
             if method.lower() not in {"get", "post", "patch", "put", "delete"}:
                 continue
             for parameter in operation.get("parameters", []) or []:
                 if str(parameter.get("name", "")).lower() == "language":
-                    carriers.append(f"{method.upper()} {path}")
-    # It is read directly from ``request.query_params`` rather than declared, so
-    # it does not appear in the OpenAPI document at all. Asserting that emptiness
-    # is the stronger claim: no OTHER operation can carry a language selector, and
-    # this one cannot be discovered from the contract and used accidentally.
-    assert carriers == [], carriers
-    # and the source confirms the one place it is read
+                    carriers.add(f"{method.upper()} {path}")
+
+    assert carriers == {
+        "GET /v1/me/assessments/{assessment_id}/scientific-read",
+    }, carriers
+
+
+def test_the_doctor_language_selector_is_still_undeclared(app):
+    """The doctor read keeps reading ``query_params`` directly, not the contract.
+
+    Documented deliberately: declaring it would make the parameter discoverable and
+    invitable, and the accepted D5-A01 decision was that it is not. Asserting this
+    separately means the patient route's declaration did not quietly change the
+    doctor route's contract.
+    """
+    document = app.openapi()
+    doctor_path = "/v1/doctor/assessments/{assessment_id}/scientific-read"
+    operation = document["paths"][doctor_path]["get"]
+    names = {
+        str(parameter.get("name", "")).lower()
+        for parameter in operation.get("parameters", []) or []
+    }
+    assert "language" not in names, names
+
     import inspect
 
     from backend.app.term1_c3_doctor_workflow import api as doctor_api

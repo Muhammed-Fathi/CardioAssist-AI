@@ -193,3 +193,31 @@ operations:
       - status: 503
         codes: [identity_key_configuration_error]
         description: "Operator identity key material is not configured correctly for this database"
+  - id: S5
+    method: GET
+    path: /v1/me/assessments/{assessment_id}/scientific-read
+    authenticated: true
+    idempotent: false
+    summary: "The owning patient's scientific read. A documented two-arm union: Arm A is IBEE's existing status-only patient presentation and is served by default; Arm B is the IBEE R2 patient_b.schema.json scientific research presentation and requires a separately granted, exact-bound Patient Display B scope plus verified durable D4 evidence for this exact result. No request input can move a caller to Arm B."
+    path_parameters: [assessment_id]
+    request:
+      query:
+        language:
+          optional: true
+          default: en
+          enum: [en, ar-EG]
+    responses:
+      - status: 200
+        description: "The presentation document itself (not an envelope). Arm A: schema_version 'cardioassist.term1.explanation_patient/v1' with scientific_read_arm 'A_STATUS_ONLY'. Arm B: schema_version 'cardioassist.term1.explanation_patient_b/v2', presentation_status PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION, patient_display_state SCIENTIFIC_RESEARCH_ONLY, scientific_read_arm 'B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION'. Neither arm carries doctor research_output, raw model scores, internal result identifiers or private metadata."
+      - status: 401
+        codes: [authentication_required, invalid_session]
+        description: "Unauthenticated or invalid session"
+      - status: 403
+        codes: [forbidden, password_change_required, validation_failed]
+        description: "Wrong role (only a PATIENT may call this), password_change_required, or an unsupported language value"
+      - status: 404
+        codes: [assessment_not_found]
+        description: "Non-enumerating: the assessment does not exist, belongs to another patient, or an authorization gate failed"
+      - status: 500
+        codes: [internal_error]
+        description: "Unexpected failure; no internal detail is disclosed"

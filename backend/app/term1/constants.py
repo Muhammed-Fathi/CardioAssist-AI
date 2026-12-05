@@ -131,6 +131,9 @@ OP_HEALTH_PROFILE_PATCH = "PATCH /v1/me/health-profile"
 OP_ASSESSMENT_CREATE = "POST /v1/assessments"
 OP_ASSESSMENT_GET = "GET /v1/assessments/{assessment_id}"
 OP_ME_ASSESSMENTS = "GET /v1/me/assessments"
+#: D5-D §5. The patient's own scientific read. Arm A (status-only) unless an
+#: operator has separately granted Patient Display B for this deployment.
+OP_ME_SCIENTIFIC_READ = "GET /v1/me/assessments/{assessment_id}/scientific-read"
 
 # --- workflow audit vocabulary (metadata only) -------------------------------
 EVENT_ADMIN_BOOTSTRAPPED = "ADMIN_BOOTSTRAPPED"

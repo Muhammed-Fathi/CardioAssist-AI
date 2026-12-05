@@ -43,10 +43,28 @@ def message(key: str, language: str, **values: Any) -> str:
         template = _DOCUMENT["messages"][key][language]
     except KeyError as exc:
         raise ExplanationRefusal("unknown_message") from exc
+    if not isinstance(template, str):
+        raise ExplanationRefusal("message_not_scalar")
     try:
         return template.format(**values)
     except (KeyError, ValueError) as exc:
         raise ExplanationRefusal("message_rendering_failed") from exc
 
 
-__all__ = ["get_message_catalog", "message"]
+def messages(key: str, language: str, **values: Any) -> list[str]:
+    """Return a localized immutable-contract list of messages."""
+    if language not in LANGUAGES:
+        raise ExplanationRefusal("unsupported_language")
+    try:
+        template = _DOCUMENT["messages"][key][language]
+    except KeyError as exc:
+        raise ExplanationRefusal("unknown_message") from exc
+    if not isinstance(template, list) or any(not isinstance(item, str) for item in template):
+        raise ExplanationRefusal("message_not_list")
+    try:
+        return [item.format(**values) for item in template]
+    except (KeyError, ValueError) as exc:
+        raise ExplanationRefusal("message_rendering_failed") from exc
+
+
+__all__ = ["get_message_catalog", "message", "messages"]

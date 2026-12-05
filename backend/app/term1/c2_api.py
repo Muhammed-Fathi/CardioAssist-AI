@@ -37,7 +37,7 @@ from .c2_authz import (
     require_clinical_patient,
     require_owned_assignment,
 )
-from .errors import ApiError
+from .errors import ApiError, api_error
 from .tx import write_transaction
 
 _AUTHORIZATION_DENIAL_CODES = frozenset(
@@ -284,6 +284,67 @@ def register_c2_routes(
             return _response(200, envelope(**result))
         except ApiError as error:
             return error_response_json(error)
+
+    # ================================================ S5 patient scientific read
+    # D5-D §5. The patient's OWN scientific read. Additive: the C2 S2 detail route
+    # above keeps its documented ``research_output: null`` contract unchanged.
+    #
+    # The response body is the presentation document itself (a documented union of
+    # two arms), not an envelope around one. Arm A is IBEE's existing status-only
+    # patient presentation and is what every patient receives by default; Arm B is
+    # IBEE-R2's ``cardioassist.term1.explanation_patient_b/v2`` and requires an
+    # operator-granted Patient Display B scope bound to this exact result.
+    #
+    # Note there is NO parameter here that could move a caller to Arm B: ``language``
+    # selects a locale, nothing else. Authorization is read from durable grant rows
+    # inside the read, never from the request.
+    async def _impl_me_scientific_read(
+        assessment_id: str, request: Request
+    ) -> JSONResponse:
+        try:
+            handler.settings()
+            operation = constants.OP_ME_SCIENTIFIC_READ
+            from backend.app.term1 import patient_scientific_read
+
+            try:
+                language = patient_scientific_read.normalize_language(
+                    request.query_params.get("language")
+                )
+            except patient_scientific_read.PatientRequestRefused:
+                # A bad locale is a CLIENT error. Reporting it as
+                # ``assessment_not_found`` would disguise a typo as an
+                # authorization failure.
+                raise api_error("validation_failed") from None
+            with write_transaction(handler.database) as session:
+                actor = handler.authenticate(session, request, operation=operation)
+                if actor.account.role != constants.ROLE_PATIENT:
+                    # Doctors read through the doctor route; admin clinical
+                    # content is forbidden. Non-enumerating, like the detail route.
+                    raise api_error("assessment_not_found")
+                try:
+                    document = patient_scientific_read.read_patient_scientific(
+                        session=session,
+                        account=actor.account,
+                        assessment_id=assessment_id,
+                        language=language,
+                    )
+                except patient_scientific_read.PatientReadRefused:
+                    # Authorization or evidence failure: the caller must not learn
+                    # which gate failed, and must not learn whether the assessment
+                    # exists. Non-enumerating by construction.
+                    raise api_error("assessment_not_found") from None
+            return _response(200, document)
+        except ApiError as error:
+            return error_response_json(error)
+
+    @app.get("/v1/me/assessments/{assessment_id}/scientific-read")
+    async def me_scientific_read(assessment_id: str, request: Request) -> JSONResponse:
+        try:
+            return await _impl_me_scientific_read(assessment_id, request)
+        except ApiError as error:
+            return error_response_json(error)
+        except Exception as error:  # noqa: BLE001 - mapped to declared 500
+            return unexpected_failure_json(error)
 
     @app.get("/v1/me/assessments")
     async def assessments_list(request: Request) -> JSONResponse:

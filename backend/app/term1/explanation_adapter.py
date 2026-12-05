@@ -180,35 +180,46 @@ def evidence_provenance(
     snapshot: Any,
     result: Mapping[str, Any] | None,
 ) -> Any:
-    """The evidence descriptor this adapter may assert, from DURABLE evidence.
+    """The D4 evidence descriptor this adapter may assert, from DURABLE evidence.
 
-    D5-C measured that the D4 execution built a D3 receipt and discarded it, so
-    this function could only ever return ``None`` and IBEE withheld the
-    scientific payload. D5-D §2 makes the receipt durable: the executing process
-    now persists it in the same transaction as the result
-    (``backend.app.term1.execution_evidence``).
+    D5-C measured that the D4 execution built a D3 receipt and discarded it, so this
+    function could only ever return ``None`` and IBEE withheld the scientific
+    payload. D5-D §2 made the receipt durable; D5-D §3 added the execution identity
+    the D3 receipt never carried.
 
-    This function mints ``GENUINE_EDUCATIONAL_INFERENCE`` only when a PERSISTED
-    evidence row re-verifies against the PERSISTED rows it binds. It never
-    constructs a receipt, never reconstructs one for a historical result, and
-    never runs at execution time — it reads what the completion wrote.
+    **IBEE-R2 is now the issuer.** R2's ``trusted_d4_educational_provenance``
+    accepts a typed *D4* envelope — 20 exact keys, bound to the assessment, snapshot,
+    result and their digests — and issues a descriptor carrying a
+    ``binding_fingerprint``. The older ``trusted_educational_provenance`` took the
+    D3 receipt and issued a different descriptor that R2's Patient B renderer
+    REFUSES (``patient_b_requires_trusted_d4_provenance``). So the doctor path must
+    use the D4 issuer too, or the doctor and the patient would be reading the same
+    result under two different, inconsistent provenances.
 
-    When any link is absent or disagrees, it returns ``None``, IBEE classifies
-    ``UNVERIFIED_UPSTREAM_PROVENANCE`` and the scientific payload stays withheld.
-    Absence is not an error: a result persisted before this mechanism has no
-    evidence row and must keep being reported as unverified.
+    This function therefore:
 
-    It takes the persisted rows (not a receipt, not a class string), so no caller
-    can pass a fabricated receipt through this seam.
+    1. reads the PERSISTED evidence row for this result (never builds one);
+    2. re-verifies that row against the persisted result, assessment and activation;
+    3. projects it into R2's exact D4 descriptor
+       (:func:`execution_evidence.r2_provenance_descriptor`), which itself refuses a
+       row whose execution-identity fields are the builder's ``""``/``0`` defaults;
+    4. hands the descriptor to IBEE-R2, which applies its own pinned-shape,
+       D-047 identity and binding-fingerprint checks.
+
+    Every failure returns ``None``. That is the honest answer and it is what keeps
+    the scientific payload withheld: IBEE classifies ``None`` as
+    ``UNVERIFIED_UPSTREAM_PROVENANCE``. It could not be expressed as a fabricated
+    unverified descriptor, because ``classify_provenance`` accepts only descriptors
+    IBEE issued itself.
+
+    Note what this does NOT establish: a verified row proves an execution happened
+    and that the mechanism bound it correctly. It does not prove the real D-047
+    model produced the numbers. R2 still pins that identity, so a fabricated
+    artifact yields ``None`` here rather than a genuine classification.
     """
     if result is None:
         return None
-    # No session means no durable evidence is reachable. ``None`` is the honest
-    # answer — IBEE's own classifier turns it into UNVERIFIED_UPSTREAM_PROVENANCE
-    # and withholds the scientific payload. Note that IBEE refuses a
-    # hand-constructed UNVERIFIED descriptor (``classify_provenance`` accepts only
-    # descriptors it issued itself), so "no evidence" must be expressed as
-    # ``None``, not as a fabricated unverified descriptor.
+    # No session means no durable evidence is reachable.
     if session is None or assessment is None or snapshot is None:
         return None
     from backend.app.term1 import actual_integration, execution_evidence
@@ -230,40 +241,38 @@ def evidence_provenance(
         "reviewed_tree": activation.reviewed_tree,
         "deployment_id": activation.deployment_id,
     }
+    assessment_row = {
+        "assessment_id": assessment.assessment_id,
+        "snapshot_id": assessment.snapshot_id,
+        "status": assessment.status,
+        "current_result_id": assessment.current_result_id,
+    }
     try:
-        receipt = execution_evidence.verify_evidence_row(
+        # Re-verify the PERSISTED row against the PERSISTED rows it binds.
+        execution_evidence.verify_evidence_row(
             row,
             result=dict(result),
-            assessment={
-                "assessment_id": assessment.assessment_id,
-                "snapshot_id": assessment.snapshot_id,
-                "status": assessment.status,
-                "current_result_id": assessment.current_result_id,
-            },
+            assessment=assessment_row,
             activation=activation_row,
         )
+        # Project to R2's exact D4 envelope. This refuses an incomplete identity.
+        descriptor = execution_evidence.r2_provenance_descriptor(row)
     except execution_evidence.EvidenceRefused:
-        # A row that exists but does not verify is not evidence. Withhold.
+        # A row that exists but does not verify, or cannot describe an execution,
+        # is not evidence. Withhold.
         return None
 
-    # The persisted evidence verified; now let IBEE apply its own pinned-shape
-    # and D-047 identity checks to the same material. IBEE is the sole issuer of
-    # the genuine classification — this adapter does not mint it itself.
+    # IBEE-R2 is the sole issuer of the genuine classification.
     from term1_explanations.provenance import (
         ExplanationRefusal,
-        trusted_educational_provenance,
+        trusted_d4_educational_provenance,
     )
 
     try:
-        return trusted_educational_provenance(
-            receipt=receipt,
+        return trusted_d4_educational_provenance(
+            provenance=descriptor,
             snapshot=project_snapshot(assessment=assessment, snapshot=snapshot),
-            assessment={
-                "assessment_id": assessment.assessment_id,
-                "snapshot_id": assessment.snapshot_id,
-                "status": assessment.status,
-                "current_result_id": assessment.current_result_id,
-            },
+            assessment=assessment_row,
             result=dict(result),
         )
     except ExplanationRefusal:
