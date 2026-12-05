@@ -1,5 +1,19 @@
 # D5-C — final API handoff for Arena 3
 
+> **SUPERSEDED by `docs/term1/d5_d/FINAL_API_CONTRACT.md` (D5-D §8).**
+>
+> This document was measured against the running application and found to disagree
+> with it: it named `POST /v1/me/documents/{id}/confirm` for a route registered as
+> `.../{document_id}/confirm`, described `POST /v1/assessments/{assessment_id}` where
+> the creation route is `POST /v1/assessments` (the parameterised one is a `GET`),
+> and covered 10 of the 46 registered operations. It is kept unmodified below as the
+> record of what was previously handed over.
+>
+> The replacement is generated from the FastAPI route table and is enforced in both
+> directions by `tests/backend/c3/test_d5_d_api_inventory.py`. Do not extend this
+> file; extend the replacement.
+
+
 Authoritative inventory of what the served application actually implements, which
 routes depend on authorization that is not granted, and what a client may rely on
 today.
