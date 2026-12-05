@@ -774,12 +774,33 @@ def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes)
     # docs/term1/d5_a/IBEE_IDENTITY_PIN_FINDING.md). Here the identity is
     # substituted into IBEE's own fixture payload — an explicitly FIXTURE-class
     # render that exercises the bilingual contract, never a claimed real result.
+    # ...rendered through IBEE's OWN fixture-class entry point, not the
+    # production renderer.
+    #
+    # This is the whole point of the two APIs. ``render_explanation`` validates
+    # against the real D-047 identity, so it refuses IBEE's own fabricated fixture
+    # with ``result_identity_mismatch`` -- correctly, because the fixture is NOT
+    # that artifact. ``build_fabricated_doctor_presentation`` validates against the
+    # separate ``FABRICATED_TEST_IDENTITY`` and REQUIRES a fabricated-fixture
+    # descriptor, so it can never render a real-looking result. Using the
+    # production renderer on fixture input conflated the two evidence classes; the
+    # adapter above only ever passes the production path real persisted rows.
+    from term1_explanations import fabricated_fixture_provenance
+    from term1_explanations.testing import build_fabricated_doctor_presentation
+
     fixture = _ibee_fixture_payload()
-    both = explanation_adapter.render_doctor_explanation_pair(
+    _fixture_payload = explanation_adapter.build_doctor_presentation_input(
         assessment=_fixture_assessment(fixture["assessment"]),
         snapshot=_fixture_snapshot(fixture["snapshot"]),
         result=fixture["result"],
     )
+    _fixture_provenance = fabricated_fixture_provenance()
+    both = {
+        language: build_fabricated_doctor_presentation(
+            _fixture_payload, language=language, provenance=_fixture_provenance
+        )
+        for language in ("en", "ar-EG")
+    }
     assert set(both) == {"en", "ar-EG"}
     en, ar = both["en"], both["ar-EG"]
     assert en["language"] == "en" and ar["language"] == "ar-EG"
