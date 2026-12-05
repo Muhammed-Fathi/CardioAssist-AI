@@ -49,6 +49,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -677,6 +678,7 @@ def test_continuous_journey(journey):
             journey=journey,
             journey_app_log=journey["app_log"],
             journey_worker_log=journey["worker_log"],
+            journey_worker_process=journey["worker_process"],
         )
 
         # --- 8b. Patient Display B: default denial ------------------------ #
@@ -1121,7 +1123,8 @@ def test_zz_continuous_report(journey):
     print("\nD5A_OCR_FINDINGS " + json.dumps(
         {k: v for k, v in (journey.get("ocr") or {}).items()
          if k in {"dispatch_refusal", "worker_refusal", "worker_tail",
-                  "create_response", "terminal_status",
+                  "create_response", "worker_alive_after", "worker_exit_code",
+                  "terminal_status",
                   "terminal_reason_code",
                   "evidence_kind", "provenance_kinds", "scope_before",
                   "scientific_read_status", "evidence_class",
@@ -1375,6 +1378,7 @@ def _connected_ocr_journey(
     journey: dict,
     journey_app_log: Path,
     journey_worker_log: Path,
+    journey_worker_process: Any = None,
 ) -> dict:
     """The full OCR journey, end to end, against the real served surface.
 
@@ -1562,6 +1566,9 @@ def _connected_ocr_journey(
     terminal = _poll_until_terminal(client, dtoken, ocr_assessment_id)
     ocr["terminal_status"] = terminal["status"]
     ocr["terminal_reason_code"] = terminal.get("reason_code")
+    ocr["worker_alive_after"] = journey_worker_process.poll() is None
+    ocr["worker_exit_code"] = journey_worker_process.poll()
+
     if terminal["status"] != "PENDING_REVIEW":
         # Read the dispatch refusal the app itself recorded, so the report names the
         # real cause instead of a guess.
