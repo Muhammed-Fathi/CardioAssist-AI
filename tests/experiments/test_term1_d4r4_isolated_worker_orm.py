@@ -355,7 +355,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
             json={
                 "email": doctor_email,
                 "display_name": "D4R4 Synthetic Doctor",
-                "temp_password_policy": "STANDARD",
+                "temp_password_policy": "one_time_secret",
             },
         )
         if created.status_code != 201:
@@ -397,7 +397,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
                 "visit_ref": f"VISIT-{suffix.upper()}",
                 "subject_identifier": subject_identifier,
                 "asserted_visit_at": "2026-11-30T09:00:00Z",
-                "attestation_code": "VERIFIED_IN_PERSON",
+                "attestation_code": "PRIOR_IN_PERSON_VISIT_DEMO",
             },
         )
         if visit.status_code != 201:
