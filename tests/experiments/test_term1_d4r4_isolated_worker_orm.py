@@ -97,10 +97,11 @@ def _read_report(process: subprocess.Popen, *, timeout: float) -> dict:
             return json.loads(line[len(BANNER):])
         # ignore ordinary output
     stderr = ""
-    try:
-        stderr = process.stderr.read() if process.stderr else ""
-    except Exception:  # pragma: no cover - diagnostics only
-        pass
+    if process.stderr is not None:
+        try:
+            stderr = process.stderr.read()
+        except (OSError, ValueError):  # already closed by the teardown
+            stderr = ""
     raise AssertionError(
         f"child never reported (exit={process.poll()})\nstderr:\n{stderr[-4000:]}"
     )
@@ -109,6 +110,7 @@ def _read_report(process: subprocess.Popen, *, timeout: float) -> dict:
 def _run_once(source: str, env: dict[str, str], *, timeout: float = 300.0) -> dict:
     completed = subprocess.run(
         [sys.executable, "-c", source],
+        check=False,
         cwd=str(ROOT),
         env={**os.environ, "PYTHONPATH": str(ROOT), **env},
         capture_output=True,
@@ -136,9 +138,11 @@ def _stop(process: subprocess.Popen) -> str:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=20)
+    if process.stderr is None:
+        return ""
     try:
-        return process.stderr.read() if process.stderr else ""
-    except Exception:  # pragma: no cover
+        return process.stderr.read()
+    except (OSError, ValueError):  # already closed by the teardown
         return ""
 
 
@@ -167,7 +171,7 @@ def _wait_for_http(url: str, *, timeout: float = 90.0) -> None:
             response = httpx.get(url, timeout=3.0)
             if response.status_code < 500:
                 return
-        except Exception as error:  # pragma: no cover - startup polling
+        except (httpx.HTTPError, OSError) as error:  # startup polling
             last = error
         time.sleep(0.25)
     raise AssertionError(f"{url} never became reachable ({last})")
@@ -379,7 +383,6 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         if created.status_code != 201:
             _fail("POST /v1/admin/doctors", created)
         temp_password = created.json()["temp_secret"]
-        doctor_id = created.json()["doctor_id"]
 
         temp = client.post(
             "/v1/auth/login",
@@ -510,11 +513,11 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
             time.sleep(0.5)
         if terminal != "PENDING_REVIEW":
             worker_stderr = ""
+            _stop(context["worker_process"])
             try:
-                _stop(context["worker_process"])
                 worker_stderr = context["worker_log_path"].read_text(encoding="utf-8")
-            except Exception:
-                pass
+            except OSError:  # the child never opened it
+                worker_stderr = "<no worker log>"
             raise AssertionError(
                 f"assessment never reached PENDING_REVIEW (last={terminal})\n"
                 f"worker log tail:\n{worker_stderr[-6000:]}"
