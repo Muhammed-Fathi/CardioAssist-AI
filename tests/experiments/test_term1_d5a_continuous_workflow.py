@@ -212,6 +212,75 @@ def _start_app(database_url: str, secrets_env: dict[str, str], workspace: Path):
     return process, report, f"http://127.0.0.1:{port}"
 
 
+#: The EXACT environment allowlist the OCR worker accepts. Passing anything more
+#: makes the worker refuse to start, which is the isolation property under test.
+OCR_WORKER_ENV_KEYS = (
+    "PATH",
+    "TESSDATA_PREFIX",
+    "LANG",
+    "LC_ALL",
+    "CARDIOASSIST_OCR_IPC_TOKEN",
+    "CARDIOASSIST_PRIVATE_DOC_DIR",
+    "CARDIOASSIST_TESSERACT_CMD",
+    "CARDIOASSIST_OCR_FIXTURE_MANIFEST",
+)
+
+
+def _start_ocr_worker(private_doc_dir: Path, ipc_token: str, workspace: Path):
+    """Start the REAL isolated OCR worker as its own process.
+
+    The environment is reduced to the worker's exact allowlist, which is the
+    isolation guarantee the worker itself enforces. This executes the genuine
+    worker core; on a machine without Tesseract the *raster* path would fail, so
+    this harness uploads the PDF text-layer fixture whose validation needs no
+    engine invocation.
+    """
+    port = _free_port()
+    allowed = {
+        key: os.environ[key]
+        for key in OCR_WORKER_ENV_KEYS
+        if key in os.environ and key not in {
+            "CARDIOASSIST_OCR_IPC_TOKEN",
+            "CARDIOASSIST_PRIVATE_DOC_DIR",
+        }
+    }
+    allowed.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
+    allowed["CARDIOASSIST_OCR_IPC_TOKEN"] = ipc_token
+    allowed["CARDIOASSIST_PRIVATE_DOC_DIR"] = str(private_doc_dir)
+    allowed["PYTHONPATH"] = str(ROOT)
+
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "backend.app.term1_c2_documents.worker",
+            "--port",
+            str(port),
+        ],
+        cwd=str(ROOT),
+        env=allowed,
+        stdout=subprocess.PIPE,
+        stderr=open(workspace / "ocr-worker.log", "w", encoding="utf-8"),  # noqa: SIM115
+        text=True,
+    )
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            break
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                return process, f"http://127.0.0.1:{port}"
+        except OSError:
+            time.sleep(0.2)
+    log = ""
+    try:
+        log = (workspace / "ocr-worker.log").read_text(encoding="utf-8")[-2000:]
+    except OSError:
+        pass
+    _stop(process)
+    raise AssertionError(f"the OCR worker never became reachable\n{log}")
+
+
 def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
@@ -283,6 +352,14 @@ def journey(tmp_path_factory):
     prepare = _run_once(PREPARE, common)
     assert prepare["_exit"] == 0, f"prepare failed: {prepare}"
 
+    # ---- the isolated OCR worker (a real fourth process) ------------------ #
+    private_doc_dir = workspace / "private-docs"
+    private_doc_dir.mkdir(parents=True, exist_ok=True)
+    ocr_ipc_token = _secrets.token_hex(32)
+    ocr_process, ocr_url = _start_ocr_worker(
+        private_doc_dir, ocr_ipc_token, workspace
+    )
+
     worker_port = _free_port()
     app_port = _free_port()
 
@@ -297,10 +374,16 @@ def journey(tmp_path_factory):
     )
     worker_report = _read_report(worker_process, timeout=300)
 
+    doc_env = {
+        "CARDIOASSIST_PRIVATE_DOC_DIR": str(private_doc_dir),
+        "CARDIOASSIST_OCR_WORKER_URL": ocr_url,
+        "CARDIOASSIST_OCR_IPC_TOKEN": ocr_ipc_token,
+    }
     app_process = _spawn(
         APP,
         {
             **common,
+            **doc_env,
             "D4R4_APP_PORT": str(app_port),
             "CARDIOASSIST_EDUCATIONAL_WORKER_URL": f"http://127.0.0.1:{worker_port}",
             "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
@@ -327,6 +410,9 @@ def journey(tmp_path_factory):
         "worker_port": worker_port,
         "secrets_env": secrets_env,
         "common": common,
+        "doc_env": doc_env,
+        "ocr_process": ocr_process,
+        "ocr_url": ocr_url,
         "app_port": app_port,
         "results": {},
         "notification_id": None,
@@ -336,6 +422,7 @@ def journey(tmp_path_factory):
     finally:
         _stop(worker_process)
         _stop(app_process)
+        _stop(ocr_process)
 
 
 def test_continuous_journey(journey):
@@ -513,7 +600,7 @@ def test_continuous_journey(journey):
     app_port = _free_port()
     app_process = _spawn(
         APP,
-        {**journey["common"], "D4R4_APP_PORT": str(app_port)},
+        {**journey["common"], **journey["doc_env"], "D4R4_APP_PORT": str(app_port)},
         stderr_path=workspace / "app-restarted.log",
     )
     _read_report(app_process, timeout=240)
