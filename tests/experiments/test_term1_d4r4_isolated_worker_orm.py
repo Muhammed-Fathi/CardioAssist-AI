@@ -226,6 +226,7 @@ def processes(tmp_path_factory):
         "D4R4_BUNDLE_DIR": str(artifact.bundle_dir),
         "D4R4_TOKEN_PATH": str(token_path),
         "CARDIOASSIST_LOCAL_SIGNING_KEY_PATH": str(key_path),
+        "D4R4_FIXTURE_IDENTITY": json.dumps(artifact.identity),
     }
 
     prepare = _run_once(PREPARE, common)
