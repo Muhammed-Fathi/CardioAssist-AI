@@ -812,7 +812,6 @@ def test_continuous_journey(journey):
         _with_scope_session = None
         try:
             from backend.app.storage.database import Database
-
             from backend.app.term1.tx import write_transaction as _wt
 
             with _wt(Database(_DATABASE_URL)) as _scope_session:
@@ -1198,7 +1197,6 @@ def _grant_ocr_scope(database_url: str, *, journey: dict) -> str:
     assumption.
     """
     from backend.app.storage.database import Database
-
     from backend.app.term1 import ocr_scope_grant
     from backend.app.term1.timeutil import Clock
     from backend.app.term1.tx import write_transaction
@@ -1231,9 +1229,9 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
     a served procedure). Marking the row REVOKED is therefore the honest way to test
     that a revoked grant refuses, and it is done in-process on a disposable database.
     """
-    from backend.app.storage.database import Database
     from sqlalchemy import text
 
+    from backend.app.storage.database import Database
     from backend.app.term1.tx import write_transaction
 
     database = Database(database_url)
@@ -1246,6 +1244,34 @@ def _revoke_ocr_scope(database_url: str, *, journey: dict) -> str:
         )
     journey["ocr_scope_revoked"] = True
     return "REVOKED"
+
+
+#: The extraction provenance kinds this harness knows how to describe honestly. A
+#: new kind is UNCLASSIFIED rather than being quietly bucketed, so a change in how
+#: documents are read cannot pass as either raster OCR or text-layer parsing.
+_OCR_EVIDENCE_KINDS = {
+    "OCR_EXTRACTED_UNCONFIRMED": "PDF_TEXT_LAYER_PARSER",
+    "TESSERACT_RASTER_OCR": "TESSERACT_RASTER_OCR",
+    "RASTER_OCR": "TESSERACT_RASTER_OCR",
+    "FAX_OCR": "TESSERACT_RASTER_OCR",
+}
+
+
+def _classify_ocr_evidence(provenance_kinds: list[str]) -> str:
+    """Map the parser's own provenance kinds to a plain-language evidence label.
+
+    ``OCR_EXTRACTED_UNCONFIRMED`` is what the accepted manifest parser emits for a
+    text-layer PDF: the text came from the PDF's own text objects, not from raster
+    recognition. Calling that "Tesseract OCR" would be false, and calling raster
+    recognition "text layer" would be false in the other direction. So the mapping is
+    explicit and an unknown kind is UNCLASSIFIED.
+    """
+    if not provenance_kinds:
+        return "UNCLASSIFIED"
+    labels = {_OCR_EVIDENCE_KINDS.get(kind, "UNCLASSIFIED") for kind in provenance_kinds}
+    if len(labels) == 1:
+        return labels.pop()
+    return "MIXED"
 
 
 def _reactivate_ocr_scope(database_url: str, *, journey: dict) -> None:
@@ -1362,7 +1388,8 @@ def _connected_ocr_journey(
         f"/v1/me/documents/{document_id}/extract",
         headers=_both(ptoken, f"ocr-extract-{suffix}"),
     )
-    if extracted.status_code != 201:
+    # DOC5 answers 200 with the draft extraction (the accepted C2 contract).
+    if extracted.status_code != 200:
         _fail("ocr_extract", extracted)
     extraction = extracted.json()
     extraction_id = extraction["extraction_id"]
@@ -1370,9 +1397,10 @@ def _connected_ocr_journey(
     ocr["extraction_id"] = extraction_id
     ocr["extraction_version"] = extraction_version
 
-    # The evidence kind is recorded from what the service actually reported. The
-    # parser reports a per-field ``provenance_kind``; a raster-OCR path would name a
-    # different one. Neither is claimed to be the other.
+    # The evidence kind is recorded from what the service ACTUALLY reported, per
+    # field. This is the honest label Central asked for: a raster-OCR extraction and
+    # a text-layer parsing extraction name different provenance kinds, and the
+    # harness reports whichever one happened rather than assuming either.
     provenance_kinds = sorted(
         {
             str(field.get("provenance_kind"))
@@ -1381,14 +1409,11 @@ def _connected_ocr_journey(
         }
     )
     ocr["provenance_kinds"] = provenance_kinds
-    # ``TEXT_LAYER`` is the parser path; ``TESSERACT_RASTER``/``OCR`` would be raster.
-    ocr["evidence_kind"] = (
-        "PDF_TEXT_LAYER_PARSER"
-        if not any("TESSERACT" in kind.upper() for kind in provenance_kinds)
-        else "TESSERACT_RASTER_OCR"
-    )
+    ocr["evidence_kind"] = _classify_ocr_evidence(provenance_kinds)
     journey["ocr_evidence_kind"] = ocr["evidence_kind"]
     journey["ocr_provenance_kinds"] = provenance_kinds
+    if ocr["evidence_kind"] == "UNCLASSIFIED":
+        _fail("ocr_provenance_kind_unrecognised", extracted)
 
     # ---- step 6: explicit patient confirmation ------------------------------- #
     # The confirmation body is built from the extraction's OWN persisted fields —
