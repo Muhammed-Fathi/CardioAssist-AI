@@ -348,7 +348,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
             _fail("admin login", login)
         admin_token = login.json()["session_token"]
 
-        doctor_email = f"doctor-{suffix}@example.test"
+        doctor_email = f"doctor.{suffix}@cardioassist.local"
         created = client.post(
             "/v1/admin/doctors",
             headers={**_auth(admin_token), "Idempotency-Key": f"doctor-{suffix}"},
@@ -389,7 +389,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
         doctor_token = relogin.json()["session_token"]
 
         # ---- verified visit + invitation ------------------------------ #
-        subject_identifier = f"SUBJ-{suffix.upper()}"
+        subject_identifier = "DEMO-ID-" + str(100 + int(suffix[:4], 16) % 900)
         visit = client.post(
             "/v1/doctor/verified-visits",
             headers={**_auth(doctor_token), "Idempotency-Key": f"visit-{suffix}"},
@@ -413,7 +413,7 @@ def test_separate_processes_complete_one_assessment_end_to_end(processes):
             _fail("POST invitations", invitation)
         access_code = invitation.json()["access_code"]
 
-        patient_email = f"patient-{suffix}@example.test"
+        patient_email = f"patient.{suffix}@cardioassist.local"
         patient_password = "D4R4-patient-password-" + suffix
         registered = client.post(
             "/v1/patients/register",
