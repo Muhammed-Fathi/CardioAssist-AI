@@ -65,6 +65,7 @@ PANEL_UNITS = {"age": "years", "trestbps": "mmHg"}
 
 #: Stage ledger. ``None`` means not yet reached; ``"PENDING"`` is a real verdict.
 STAGES: dict[str, str | None] = {
+    "0_default_ocr_denial": None,
     "1_upload_and_binding": None,
     "2_assessment": None,
     "3_authorized_inference": None,
@@ -76,6 +77,9 @@ STAGES: dict[str, str | None] = {
     "9_notification_inbox": None,
     "10_read_acknowledgement": None,
     "11_restart_durability": None,
+    "12_ocr_intake_candidate": None,
+    "13_ocr_provenance": None,
+    "14_patient_b_denial": None,
 }
 
 
@@ -444,6 +448,36 @@ def test_continuous_journey(journey):
         )
         dtoken, ptoken = doctor_token, patient_token
 
+        # --- 0b. DEFAULT DENIAL: OCR refused before any scope exists ------ #
+        # Asserted while the deployment is still in its default state, so the
+        # refusal is proven against the real served HTTP surface rather than only
+        # in an isolated unit test.
+        denied = client.post(
+            "/v1/assessments",
+            headers=_both(ptoken, f"ocr-deny-{suffix}"),
+            json={
+                "contract_version": "v1",
+                "assignment_id": assignment_id,
+                "health_profile_id": _profile(client, ptoken, suffix),
+                "panel_id": "da_a2_resting_v1",
+                "panel_version": "1.0.0",
+                "input_mode": "ocr_confirmed",
+                "ocr_source": {
+                    "document_id": "00000000-0000-4000-8000-000000000001",
+                    "extraction_id": "00000000-0000-4000-8000-000000000002",
+                    "extraction_version": 1,
+                },
+                "attached_document_ids": [],
+            },
+        )
+        if (
+            denied.status_code != 403
+            or denied.json()["error"]["code"] != "ocr_inference_not_authorized"
+        ):
+            _fail("default_ocr_denial", denied)
+        journey["default_ocr_denial"] = denied.json()["error"]["code"]
+        STAGES["0_default_ocr_denial"] = "PASS"
+
         # --- 1. upload a fabricated report and bind it -------------------- #
         # multipart, per the accepted C2 document routes
         upload = client.post(
@@ -592,6 +626,48 @@ def test_continuous_journey(journey):
         if follow.status_code != 201:
             _fail("follow-up", follow)
         STAGES["8_follow_up"] = "PASS"
+
+        # --- 8a. OCR intake CANDIDATE ------------------------------------- #
+        # EVIDENCE CLASS: not asserted as PASS in the process harness.
+        #
+        # The full authorized OCR-to-inference journey is proven in
+        # tests/backend/c3/test_d5_c_ocr_intake_to_inference.py (11 tests) over a
+        # disposable database carrying the candidate scope row. That is the only
+        # place the scope can be bound, because the scope table is created by the
+        # unapplied candidate migration and this harness runs the real process,
+        # which must never carry it.
+        #
+        # Rather than fake a grant into a live process (which would defeat the
+        # isolation being tested), this harness records the honest class and
+        # leaves the stage PENDING. It is never marked PASS by a skip.
+        STAGES["12_ocr_intake_candidate"] = "PENDING_CANDIDATE_SCOPE_NOT_BOUND"
+        STAGES["13_ocr_provenance"] = "PENDING_CANDIDATE_SCOPE_NOT_BOUND"
+
+        # --- 8b. Patient Display B: default denial ------------------------ #
+        # B is not authorized, so a patient must not be able to obtain a
+        # scientific projection by any served means. Asserted over the real HTTP
+        # surface: the status-only projection carries no scientific content even
+        # though a result now exists.
+        patient_view = client.get(
+            f"/v1/assessments/{assessment_id}", headers=_auth(ptoken)
+        )
+        if patient_view.status_code != 200:
+            _fail("patient_b_denial", patient_view)
+        patient_body = patient_view.json()
+        if patient_body.get("research_output") is not None:
+            _fail("patient_b_denial_research_output", patient_view)
+        serialized_view = json.dumps(patient_body)
+        for leaked in (
+            "calibrated_research_score",
+            "raw_model_score",
+            "shap",
+            "lime",
+            "research_score",
+        ):
+            if leaked in serialized_view:
+                _fail(f"patient_b_denial_leak:{leaked}", patient_view)
+        journey["patient_b_denial"] = "status_only_no_scientific_content"
+        STAGES["14_patient_b_denial"] = "PASS"
 
         # --- 9. patient notification + inbox ------------------------------ #
         inbox = client.get("/v1/me/notifications", headers=_auth(ptoken))
@@ -826,6 +902,7 @@ def test_zz_continuous_report(journey):
 
     # Stages that must be PASS for the harness to be meaningful here.
     required = [
+        "0_default_ocr_denial",
         "1_upload_and_binding",
         "2_assessment",
         "3_authorized_inference",
@@ -835,6 +912,7 @@ def test_zz_continuous_report(journey):
         "9_notification_inbox",
         "10_read_acknowledgement",
         "11_restart_durability",
+        "14_patient_b_denial",
     ]
     failures = {name: report[name] for name in required if report[name] != "PASS"}
     assert not failures, f"continuous journey stages not PASS: {failures}"
@@ -843,6 +921,16 @@ def test_zz_continuous_report(journey):
     # returned, PASS_READ_ONLY when authorization and the scientific projection
     # succeeded but the pinned IBEE package declined to render this artifact.
     assert report["5_doctor_scientific_read"] in ("PASS", "PASS_READ_ONLY")
+
+    # Stages 12/13 are OCR-candidate stages. They CANNOT be PASS in this harness:
+    # the candidate scope table is created by an unapplied migration and must
+    # never exist in the real process this harness starts. They are reported as
+    # an explicit PENDING class, never silently skipped and never PASS-ed.
+    for name in ("12_ocr_intake_candidate", "13_ocr_provenance"):
+        assert report[name] == "PENDING_CANDIDATE_SCOPE_NOT_BOUND", (name, report[name])
+    # Stage 6 remains genuinely pending: the pinned IBEE package pins the real
+    # D-047 bundle identity, so no fixture can produce a rendered bilingual pair.
+    assert report["6_bilingual_explanation"] == "PENDING"
 
     # Stage 6 is explicitly PENDING until IBEE-R1 lands; it must never be silently
     # reported as PASS on the strength of a skip or a separate fixture render.

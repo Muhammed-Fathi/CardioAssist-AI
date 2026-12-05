@@ -15,17 +15,51 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "contract_version": {"const": "v1"},
-    "assessment_id": {"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
-    "assignment_id": {"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
-    "health_profile_id": {"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
-    "snapshot_id": {"type": "string", "format": "uuid", "minLength": 36, "maxLength": 36},
-    "snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-    "panel_id": {"const": "da_a2_resting_v1"},
-    "panel_version": {"const": "1.0.0"},
-    "source_contract_version": {"const": "term1.c2.intake/v1"},
+    "contract_version": {
+      "const": "v1"
+    },
+    "assessment_id": {
+      "type": "string",
+      "format": "uuid",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "assignment_id": {
+      "type": "string",
+      "format": "uuid",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "health_profile_id": {
+      "type": "string",
+      "format": "uuid",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "snapshot_id": {
+      "type": "string",
+      "format": "uuid",
+      "minLength": 36,
+      "maxLength": 36
+    },
+    "snapshot_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "panel_id": {
+      "const": "da_a2_resting_v1"
+    },
+    "panel_version": {
+      "const": "1.0.0"
+    },
+    "source_contract_version": {
+      "const": "term1.c2.intake/v1"
+    },
     "source_kind": {
-      "enum": ["synthetic_demo_patient_manual", "synthetic_demo_ocr_confirmed"]
+      "enum": [
+        "synthetic_demo_patient_manual",
+        "synthetic_demo_ocr_confirmed"
+      ]
     },
     "status": {
       "enum": [
@@ -33,11 +67,16 @@
         "INFERENCE_RUNNING",
         "INFERENCE_UNAVAILABLE",
         "INFERENCE_ABSTAINED",
-        "INFERENCE_ERROR"
-      ]
+        "INFERENCE_ERROR",
+        "PENDING_REVIEW"
+      ],
+      "description": "PENDING_REVIEW (D5-C \u00a79 amendment) is the completion lifecycle's terminal landing state, reached before any doctor review, with review_state = NOT_REVIEWED and review_version = 0. The other members are the inference lifecycle's own states."
     },
     "reason_code": {
-      "type": ["string", "null"],
+      "type": [
+        "string",
+        "null"
+      ],
       "enum": [
         "real_ai_not_authorized",
         "optional_panel_field_missing",
@@ -49,14 +88,40 @@
         null
       ]
     },
-    "inputs": {"type": "object"},
-    "units": {"type": "object"},
-    "missing_reasons": {"type": "object"},
-    "attached_documents": {"type": "array"},
-    "review_state": {"enum": ["NOT_REVIEWED", "IN_REVIEW", "CHANGED", "ACCEPTED"]},
-    "review_version": {"type": "integer", "minimum": 0},
-    "research_output": {"type": "null"},
-    "created_at": {"type": "string", "format": "date-time"},
-    "updated_at": {"type": "string", "format": "date-time"}
+    "inputs": {
+      "type": "object"
+    },
+    "units": {
+      "type": "object"
+    },
+    "missing_reasons": {
+      "type": "object"
+    },
+    "attached_documents": {
+      "type": "array"
+    },
+    "review_state": {
+      "enum": [
+        "NOT_REVIEWED",
+        "IN_REVIEW",
+        "CHANGED",
+        "ACCEPTED"
+      ]
+    },
+    "review_version": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "research_output": {
+      "type": "null"
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    }
   }
 }

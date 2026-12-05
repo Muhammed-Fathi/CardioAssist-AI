@@ -37,15 +37,19 @@ def _schema() -> dict:
     return json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 
 
-def test_status_enum_does_not_yet_describe_the_landing_state():
-    """The drift, stated exactly: the landing state is absent from the enum.
+def test_status_enum_now_describes_the_landing_state():
+    """D5-C §9: the amendment landed; the tripwire has flipped as intended.
 
-    When Central approves the amendment this test flips and must be updated with
-    the new contract revision — that is the intended tripwire.
+    D5-B pinned the drift (PENDING_REVIEW absent). Central accepted the minimal
+    documented correction, so this test now asserts the corrected contract and
+    fails if the member is ever removed again.
     """
     enum = _schema()["properties"]["status"]["enum"]
     assert constants.ASSESSMENT_PENDING_REVIEW == "PENDING_REVIEW"
-    assert "PENDING_REVIEW" not in enum
+    assert "PENDING_REVIEW" in enum
+    # the correction is strictly additive: nothing was removed
+    assert "INPUT_VALIDATED" in enum
+    assert "INFERENCE_UNAVAILABLE" in enum
 
 
 def test_the_rest_of_the_contract_does_not_drift():
