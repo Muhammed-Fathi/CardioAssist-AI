@@ -154,15 +154,15 @@ def build_doctor_presentation_input(
     ``None``; nothing is fabricated in its place.
     """
     _require(result is None or isinstance(result, Mapping), "result_projection_invalid")
-    payload: dict[str, Any] = {
+    return {
         "snapshot": project_snapshot(assessment=assessment, snapshot=snapshot),
         "assessment": project_assessment(assessment),
+        # IBEE's contract requires EXACTLY these three keys, so ``result`` is
+        # always present. ``None`` is a real state (status-only assessment) and
+        # selects IBEE's own status-only path; a dict is passed through
+        # unchanged. Nothing is fabricated in either case.
+        "result": None if result is None else dict(result),
     }
-    # IBEE's contract requires the ``result`` key to be absent when there is no
-    # scientific result; its own status-only path then applies.
-    if result is not None:
-        payload["result"] = dict(result)
-    return payload
 
 
 def render_doctor_explanation(
@@ -219,6 +219,10 @@ def render_patient_status(
     payload = {
         "snapshot": project_snapshot(assessment=assessment, snapshot=snapshot),
         "assessment": project_assessment(assessment),
+        # IBEE's contract requires the key to be PRESENT; ``None`` is what makes
+        # the patient projection status-only. It can never carry a result here:
+        # this function has no parameter that could supply one.
+        "result": None,
     }
     return render_explanation(payload, role="patient", language=language)
 
