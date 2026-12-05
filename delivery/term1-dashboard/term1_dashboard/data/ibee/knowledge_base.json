@@ -1,0 +1,313 @@
+{
+  "schema_version": "cardioassist.term1.explanation_knowledge_base/v1",
+  "title": "Term 1 DA-A2 resting panel bilingual knowledge base",
+  "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+  "scope_notice": "General educational medical knowledge is separate from model-conditioned explanations. No single value is a diagnosis, and this content is not approved for real-world clinical use.",
+  "source_access_date": "2026-12-02",
+  "features": [
+    {
+      "id": "age",
+      "label": {
+        "en": "Age",
+        "ar-EG": "السن"
+      },
+      "definition": {
+        "en": "Age at the recorded resting clinical assessment, represented in completed years.",
+        "ar-EG": "السن وقت تسجيل التقييم الإكلينيكي أثناء الراحة، وبيتكتب بعدد السنين الكاملة."
+      },
+      "measurement": {
+        "kind": "numeric",
+        "unit": "years",
+        "codebook": null,
+        "contract_rule": "Finite, strictly positive numeric value; this prototype does not apply a clinical age band."
+      },
+      "plain_language": {
+        "en": "This is the person's age when the panel values were recorded.",
+        "ar-EG": "ده سن الشخص وقت ما قيم الفحص اتسجلت."
+      },
+      "medical_relevance": {
+        "en": "Age is one of several factors clinicians may consider when thinking about cardiovascular health; age alone cannot establish a condition.",
+        "ar-EG": "السن عامل واحد من عوامل كتير ممكن الطبيب ياخدها في الاعتبار لصحة القلب والأوعية؛ السن لوحده ما يثبتش وجود حالة مرضية."
+      },
+      "heart_relationship": {
+        "en": "Cardiovascular conditions can have different patterns across ages, but this input does not describe the condition of an individual heart.",
+        "ar-EG": "حالات القلب والأوعية ممكن تختلف مع اختلاف السن، لكن القيمة دي مش وصف لحالة قلب شخص بعينه."
+      },
+      "limitations": {
+        "en": "The recorded age is a model input, not a diagnosis, a personal risk estimate, or a reason to change care.",
+        "ar-EG": "السن هنا مدخل للنموذج، مش تشخيص ولا تقدير شخصي للخطر ولا سبب لتغيير العلاج."
+      },
+      "references": [
+        {
+          "title": "Heart Disease Risk Factors",
+          "organization": "Centers for Disease Control and Prevention",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        }
+      ]
+    },
+    {
+      "id": "sex",
+      "label": {
+        "en": "Sex code",
+        "ar-EG": "كود النوع"
+      },
+      "definition": {
+        "en": "The source panel's registered sex code, using 0 for female and 1 for male.",
+        "ar-EG": "كود النوع المسجل في لوحة المصدر: 0 لأنثى و1 لذكر."
+      },
+      "measurement": {
+        "kind": "categorical",
+        "unit": null,
+        "codebook": [
+          {
+            "code": 0,
+            "label": {
+              "en": "Female (source code 0)",
+              "ar-EG": "أنثى (كود المصدر 0)"
+            }
+          },
+          {
+            "code": 1,
+            "label": {
+              "en": "Male (source code 1)",
+              "ar-EG": "ذكر (كود المصدر 1)"
+            }
+          }
+        ],
+        "contract_rule": "Only the registered integer codes 0 and 1 are accepted; the code is not a complete description of sex or gender."
+      },
+      "plain_language": {
+        "en": "This shows the registered code used by the source panel; it is not a complete description of a person's health.",
+        "ar-EG": "ده بيوضح الكود المسجل في لوحة المصدر؛ ومش وصف كامل لصحة الشخص."
+      },
+      "medical_relevance": {
+        "en": "Sex can be considered alongside many other factors in cardiovascular research and care; it should not be used alone to infer a diagnosis.",
+        "ar-EG": "النوع ممكن يتاخد مع عوامل كتير تانية في أبحاث ورعاية القلب والأوعية؛ وماينفعش نستخدمه لوحده لاستنتاج تشخيص."
+      },
+      "heart_relationship": {
+        "en": "Cardiovascular patterns and care can differ across populations, but this source code does not describe an individual's heart.",
+        "ar-EG": "أنماط القلب والرعاية ممكن تختلف بين مجموعات مختلفة، لكن كود المصدر ده مش وصف لقلب شخص بعينه."
+      },
+      "limitations": {
+        "en": "The code is source-specific and binary here; it must not be treated as a clinical conclusion or as a substitute for an individual's history.",
+        "ar-EG": "الكود خاص بالمصدر وثنائي في النموذج ده؛ وماينفعش يتعامل معاه كاستنتاج إكلينيكي أو بديل عن تاريخ الشخص الصحي."
+      },
+      "references": [
+        {
+          "title": "Heart Disease Risk Factors",
+          "organization": "Centers for Disease Control and Prevention",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        },
+        {
+          "title": "About Women and Heart Disease",
+          "organization": "Centers for Disease Control and Prevention",
+          "url": "https://www.cdc.gov/heart-disease/about/women-and-heart-disease.html",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        }
+      ]
+    },
+    {
+      "id": "cp",
+      "label": {
+        "en": "Chest-pain category code",
+        "ar-EG": "كود فئة ألم الصدر"
+      },
+      "definition": {
+        "en": "The source panel's nominal chest-pain category code, using the registered integers 1 through 4.",
+        "ar-EG": "كود الفئة الاسمية لألم الصدر في لوحة المصدر، باستخدام الأعداد المسجلة من 1 لحد 4."
+      },
+      "measurement": {
+        "kind": "categorical",
+        "unit": null,
+        "codebook": [
+          {
+            "code": 1,
+            "label": {
+              "en": "Source category code 1",
+              "ar-EG": "كود فئة المصدر 1"
+            }
+          },
+          {
+            "code": 2,
+            "label": {
+              "en": "Source category code 2",
+              "ar-EG": "كود فئة المصدر 2"
+            }
+          },
+          {
+            "code": 3,
+            "label": {
+              "en": "Source category code 3",
+              "ar-EG": "كود فئة المصدر 3"
+            }
+          },
+          {
+            "code": 4,
+            "label": {
+              "en": "Source category code 4",
+              "ar-EG": "كود فئة المصدر 4"
+            }
+          }
+        ],
+        "contract_rule": "The executable contract registers nominal codes 1..4. No additional category wording or ordinal meaning is inferred by this engine."
+      },
+      "plain_language": {
+        "en": "This is a coded category recorded for the chest-pain field in the source panel.",
+        "ar-EG": "ده كود لفئة متسجلة في خانة ألم الصدر في لوحة المصدر."
+      },
+      "medical_relevance": {
+        "en": "Chest-pain information can be part of a clinician's broader assessment, but a coded category alone cannot explain a person's symptoms or establish a diagnosis.",
+        "ar-EG": "معلومات ألم الصدر ممكن تكون جزء من تقييم الطبيب الأشمل، لكن الكود لوحده ما يشرحش أعراض الشخص وما يثبتش تشخيص."
+      },
+      "heart_relationship": {
+        "en": "Chest discomfort can have many possible causes; this source category is not a symptom assessment, emergency screen, or ECG interpretation.",
+        "ar-EG": "ألم أو ضيق الصدر ممكن يكون له أسباب كتير؛ الفئة دي مش تقييم للأعراض ولا فحص طوارئ ولا تفسير لتخطيط القلب."
+      },
+      "limitations": {
+        "en": "Keep the source code exactly as recorded. Do not convert free-text symptoms or another dataset's chest-pain flags into this code without a reviewed mapping.",
+        "ar-EG": "لازم يفضل كود المصدر زي ما اتسجل. ماينفعش نحوّل وصف أعراض حر أو أكواد ألم صدر من مصدر تاني للكود ده من غير تحويلة اتراجعت."
+      },
+      "references": [
+        {
+          "title": "Acute coronary syndrome",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "url": "https://medlineplus.gov/ency/article/007639.htm",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        },
+        {
+          "title": "About Heart Disease",
+          "organization": "Centers for Disease Control and Prevention",
+          "url": "https://www.cdc.gov/heart-disease/about/",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        }
+      ]
+    },
+    {
+      "id": "trestbps",
+      "label": {
+        "en": "Resting systolic blood pressure",
+        "ar-EG": "ضغط الدم الانقباضي أثناء الراحة"
+      },
+      "definition": {
+        "en": "The source panel's resting systolic blood-pressure value recorded on admission, represented in mmHg.",
+        "ar-EG": "قيمة ضغط الدم الانقباضي أثناء الراحة والمسجلة وقت الدخول، وبتتقاس بالـ mmHg."
+      },
+      "measurement": {
+        "kind": "numeric",
+        "unit": "mmHg",
+        "codebook": null,
+        "contract_rule": "Finite, strictly positive numeric value in millimetres of mercury; no clinical threshold is applied here."
+      },
+      "plain_language": {
+        "en": "This is the top number from the resting blood-pressure measurement recorded for the panel.",
+        "ar-EG": "ده الرقم العلوي من قياس ضغط الدم أثناء الراحة وقت تسجيل بيانات اللوحة."
+      },
+      "medical_relevance": {
+        "en": "Blood pressure is one measurement clinicians may consider when assessing cardiovascular health; a single reading needs context and does not diagnose a condition.",
+        "ar-EG": "ضغط الدم قياس ممكن الطبيب ياخده في الاعتبار عند تقييم صحة القلب والأوعية؛ قراءة واحدة محتاجة سياق ومابتشخّصش حالة."
+      },
+      "heart_relationship": {
+        "en": "Blood pressure describes pressure in the arteries and is related to how the heart and blood vessels work together, but this value alone does not describe heart function.",
+        "ar-EG": "ضغط الدم بيوصف الضغط جوه الشرايين ومرتبط بطريقة شغل القلب والأوعية مع بعض، لكن القيمة لوحدها مش وصف لوظيفة القلب."
+      },
+      "limitations": {
+        "en": "The panel value is a historical, source-specific resting measurement. It is not a diagnosis, treatment target, or personal risk category.",
+        "ar-EG": "قيمة اللوحة قياس تاريخي خاص بالمصدر أثناء الراحة. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي."
+      },
+      "references": [
+        {
+          "title": "Heart Disease Risk Factors",
+          "organization": "Centers for Disease Control and Prevention",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        },
+        {
+          "title": "Heart Health Tests",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "url": "https://medlineplus.gov/hearthealthtests.html",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        }
+      ]
+    },
+    {
+      "id": "restecg",
+      "label": {
+        "en": "Resting ECG category code",
+        "ar-EG": "كود فئة تخطيط القلب أثناء الراحة"
+      },
+      "definition": {
+        "en": "The source panel's nominal resting-electrocardiogram category code, using the registered integers 0 through 2.",
+        "ar-EG": "كود الفئة الاسمية لتخطيط القلب أثناء الراحة في لوحة المصدر، باستخدام الأعداد المسجلة من 0 لحد 2."
+      },
+      "measurement": {
+        "kind": "categorical",
+        "unit": null,
+        "codebook": [
+          {
+            "code": 0,
+            "label": {
+              "en": "Source ECG category code 0",
+              "ar-EG": "كود فئة تخطيط المصدر 0"
+            }
+          },
+          {
+            "code": 1,
+            "label": {
+              "en": "Source ECG category code 1",
+              "ar-EG": "كود فئة تخطيط المصدر 1"
+            }
+          },
+          {
+            "code": 2,
+            "label": {
+              "en": "Source ECG category code 2",
+              "ar-EG": "كود فئة تخطيط المصدر 2"
+            }
+          }
+        ],
+        "contract_rule": "The executable contract registers nominal codes 0..2. This engine does not infer an ECG interpretation from the code."
+      },
+      "plain_language": {
+        "en": "This is a coded category from a resting ECG record in the source panel.",
+        "ar-EG": "ده كود لفئة من تسجيل تخطيط القلب أثناء الراحة في لوحة المصدر."
+      },
+      "medical_relevance": {
+        "en": "An ECG records electrical activity of the heart and is interpreted with the clinical history and other tests by an appropriate professional.",
+        "ar-EG": "تخطيط القلب بيسجل النشاط الكهربائي للقلب، وبيتفسر مع التاريخ الإكلينيكي وفحوصات تانية بواسطة مختص مناسب."
+      },
+      "heart_relationship": {
+        "en": "The ECG relates to the heart's electrical activity, but a source category code is not an ECG image interpretation and cannot diagnose heart disease by itself.",
+        "ar-EG": "التخطيط مرتبط بالنشاط الكهربائي للقلب، لكن كود الفئة مش تفسير لصورة التخطيط وماينفعش يشخّص مرض قلب لوحده."
+      },
+      "limitations": {
+        "en": "This engine does not read ECG images, name an ECG abnormality, or infer symptoms from this code.",
+        "ar-EG": "المحرك ده مش بيقرأ صور تخطيط القلب، ومش بيسمي أي اضطراب في التخطيط، ومش بيستنتج أعراض من الكود."
+      },
+      "references": [
+        {
+          "title": "Electrocardiogram: MedlinePlus Medical Test",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "url": "https://medlineplus.gov/lab-tests/electrocardiogram/",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        },
+        {
+          "title": "Electrocardiogram: MedlinePlus Medical Encyclopedia",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "url": "https://medlineplus.gov/ency/article/003868.htm",
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW"
+        }
+      ]
+    }
+  ]
+}

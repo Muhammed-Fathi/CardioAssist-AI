@@ -1,0 +1,103 @@
+{
+  "source_revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+  "generator": "scripts/derive_fixtures.py",
+  "engine_call": "term1_explanations.render_explanation(input, role=..., language=...)",
+  "files": [
+    {
+      "file": "derived/doctor_abstained_ar_eg.json",
+      "role": "doctor",
+      "scenario": "abstained",
+      "language": "ar-EG",
+      "sha256": "2075a5fe274b76fb1662699f8bd60c526b2ce36d99549d474f60e68fe78d661e",
+      "bytes": 12353,
+      "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE"
+    },
+    {
+      "file": "derived/doctor_abstained_en.json",
+      "role": "doctor",
+      "scenario": "abstained",
+      "language": "en",
+      "sha256": "399bb1144695c852aad9eb7de5c9ff82296b294772e75062c1dff774b4c87106",
+      "bytes": 10798,
+      "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE"
+    },
+    {
+      "file": "derived/doctor_ocr_ar_eg.json",
+      "role": "doctor",
+      "scenario": "ocr",
+      "language": "ar-EG",
+      "sha256": "fade103bc9e8b8d20682b4b7ae9f41d139eb9b503ae22c6f3217ebcb9466cd8c",
+      "bytes": 25755,
+      "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
+    },
+    {
+      "file": "derived/doctor_ocr_en.json",
+      "role": "doctor",
+      "scenario": "ocr",
+      "language": "en",
+      "sha256": "a09b463ba66529dc42ed6fa5566bc18a2810ea35befa067666201e59ffd9d101",
+      "bytes": 23163,
+      "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
+    },
+    {
+      "file": "derived/doctor_withheld_ar_eg.json",
+      "role": "doctor",
+      "scenario": "withheld",
+      "language": "ar-EG",
+      "sha256": "fc856b8c265d015ca262634a7fb3bb8a6184518bda7333ee13c208896f928eda",
+      "bytes": 25257,
+      "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
+    },
+    {
+      "file": "derived/doctor_withheld_en.json",
+      "role": "doctor",
+      "scenario": "withheld",
+      "language": "en",
+      "sha256": "fccaad8b02d023360950e56fd076d0dd07ae8a1a00437d4d862cd396e7f07910",
+      "bytes": 22737,
+      "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW"
+    },
+    {
+      "file": "derived/patient_lifecycle_ar_eg.json",
+      "role": "patient",
+      "scenario": "lifecycle",
+      "language": "ar-EG",
+      "sha256": "07078a795e01139380ba1c1158598a3838115e9e69b395f57599a3d2a4b4b5b9",
+      "bytes": 28560,
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "cases": [
+        "abstained",
+        "draft",
+        "inference_error",
+        "inference_running",
+        "inference_unavailable",
+        "input_validated",
+        "pending_review",
+        "reassessment_requested",
+        "reviewed_accepted",
+        "reviewed_rejected"
+      ]
+    },
+    {
+      "file": "derived/patient_lifecycle_en.json",
+      "role": "patient",
+      "scenario": "lifecycle",
+      "language": "en",
+      "sha256": "7e7d42c689b739474bfc53fa7d19697a37b8282fe242372138abebdead53d5d8",
+      "bytes": 25233,
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "cases": [
+        "abstained",
+        "draft",
+        "inference_error",
+        "inference_running",
+        "inference_unavailable",
+        "input_validated",
+        "pending_review",
+        "reassessment_requested",
+        "reviewed_accepted",
+        "reviewed_rejected"
+      ]
+    }
+  ]
+}

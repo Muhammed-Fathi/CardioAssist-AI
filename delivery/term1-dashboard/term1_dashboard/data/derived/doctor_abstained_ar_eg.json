@@ -1,0 +1,208 @@
+{
+  "assessment": {
+    "reason_code": "optional_panel_field_missing",
+    "review": {
+      "state": "NOT_REVIEWED",
+      "text": "مراجعة الطبيب لسه مستنية. العرض ده مش معناه إن طبيب قبل النتيجة.",
+      "version": 0
+    },
+    "status": "INFERENCE_ABSTAINED"
+  },
+  "binding": {
+    "assessment_id": "11111111-1111-4111-8111-111111111111",
+    "snapshot_id": "22222222-2222-4222-8222-222222222222",
+    "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
+  "direction": "rtl",
+  "feature_explanations": [
+    {
+      "feature_id": "age",
+      "general_medical_relevance": "السن عامل واحد من عوامل كتير ممكن الطبيب ياخدها في الاعتبار لصحة القلب والأوعية؛ السن لوحده ما يثبتش وجود حالة مرضية.",
+      "heart_relationship": "حالات القلب والأوعية ممكن تختلف مع اختلاف السن، لكن القيمة دي مش وصف لحالة قلب شخص بعينه.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        }
+      ],
+      "label": "السن",
+      "limitations": "السن هنا مدخل للنموذج، مش تشخيص ولا تقدير شخصي للخطر ولا سبب لتغيير العلاج.",
+      "model_contribution": null,
+      "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
+      "submitted_value": {
+        "display": "52",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 52,
+        "state": "present",
+        "unit": "years"
+      },
+      "what_this_feature_means": "ده سن الشخص وقت ما قيم الفحص اتسجلت."
+    },
+    {
+      "feature_id": "sex",
+      "general_medical_relevance": "النوع ممكن يتاخد مع عوامل كتير تانية في أبحاث ورعاية القلب والأوعية؛ وماينفعش نستخدمه لوحده لاستنتاج تشخيص.",
+      "heart_relationship": "أنماط القلب والرعاية ممكن تختلف بين مجموعات مختلفة، لكن كود المصدر ده مش وصف لقلب شخص بعينه.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Women and Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/women-and-heart-disease.html"
+        }
+      ],
+      "label": "كود النوع",
+      "limitations": "الكود خاص بالمصدر وثنائي في النموذج ده؛ وماينفعش يتعامل معاه كاستنتاج إكلينيكي أو بديل عن تاريخ الشخص الصحي.",
+      "model_contribution": null,
+      "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
+      "submitted_value": {
+        "display": "ذكر (كود المصدر 1)",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده بيوضح الكود المسجل في لوحة المصدر؛ ومش وصف كامل لصحة الشخص."
+    },
+    {
+      "feature_id": "cp",
+      "general_medical_relevance": "معلومات ألم الصدر ممكن تكون جزء من تقييم الطبيب الأشمل، لكن الكود لوحده ما يشرحش أعراض الشخص وما يثبتش تشخيص.",
+      "heart_relationship": "ألم أو ضيق الصدر ممكن يكون له أسباب كتير؛ الفئة دي مش تقييم للأعراض ولا فحص طوارئ ولا تفسير لتخطيط القلب.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Acute coronary syndrome",
+          "url": "https://medlineplus.gov/ency/article/007639.htm"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/"
+        }
+      ],
+      "label": "كود فئة ألم الصدر",
+      "limitations": "لازم يفضل كود المصدر زي ما اتسجل. ماينفعش نحوّل وصف أعراض حر أو أكواد ألم صدر من مصدر تاني للكود ده من غير تحويلة اتراجعت.",
+      "model_contribution": null,
+      "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
+      "submitted_value": {
+        "display": "كود فئة المصدر 2",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 2,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده كود لفئة متسجلة في خانة ألم الصدر في لوحة المصدر."
+    },
+    {
+      "feature_id": "trestbps",
+      "general_medical_relevance": "ضغط الدم قياس ممكن الطبيب ياخده في الاعتبار عند تقييم صحة القلب والأوعية؛ قراءة واحدة محتاجة سياق ومابتشخّصش حالة.",
+      "heart_relationship": "ضغط الدم بيوصف الضغط جوه الشرايين ومرتبط بطريقة شغل القلب والأوعية مع بعض، لكن القيمة لوحدها مش وصف لوظيفة القلب.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Heart Health Tests",
+          "url": "https://medlineplus.gov/hearthealthtests.html"
+        }
+      ],
+      "label": "ضغط الدم الانقباضي أثناء الراحة",
+      "limitations": "قيمة اللوحة قياس تاريخي خاص بالمصدر أثناء الراحة. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
+      "model_contribution": null,
+      "model_contribution_text": "مش بنعرضش مساهمة مرتبطة بالنموذج لأن الخانة كانت ناقصة والمسار العلمي لازم يمتنع بدل ما يكمّلها بتخمين.",
+      "submitted_value": {
+        "display": "مافيش قيمة اتسجلت للخانة دي؛ وسبب الغياب المسجل هو not_measured.",
+        "missing_reason": "not_measured",
+        "provenance": null,
+        "raw": null,
+        "state": "missing",
+        "unit": "mmHg"
+      },
+      "what_this_feature_means": "ده الرقم العلوي من قياس ضغط الدم أثناء الراحة وقت تسجيل بيانات اللوحة."
+    },
+    {
+      "feature_id": "restecg",
+      "general_medical_relevance": "تخطيط القلب بيسجل النشاط الكهربائي للقلب، وبيتفسر مع التاريخ الإكلينيكي وفحوصات تانية بواسطة مختص مناسب.",
+      "heart_relationship": "التخطيط مرتبط بالنشاط الكهربائي للقلب، لكن كود الفئة مش تفسير لصورة التخطيط وماينفعش يشخّص مرض قلب لوحده.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Test",
+          "url": "https://medlineplus.gov/lab-tests/electrocardiogram/"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Encyclopedia",
+          "url": "https://medlineplus.gov/ency/article/003868.htm"
+        }
+      ],
+      "label": "كود فئة تخطيط القلب أثناء الراحة",
+      "limitations": "المحرك ده مش بيقرأ صور تخطيط القلب، ومش بيسمي أي اضطراب في التخطيط، ومش بيستنتج أعراض من الكود.",
+      "model_contribution": null,
+      "model_contribution_text": "مفيش نتيجة علمية متاحة. النموذج ماطلعش نتيجة للتقييم ده، وعشان كده مش بنعرض درجة ولا مساهمات.",
+      "submitted_value": {
+        "display": "كود فئة تخطيط المصدر 1",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده كود لفئة من تسجيل تخطيط القلب أثناء الراحة في لوحة المصدر."
+    }
+  ],
+  "fixture_notice": "للعرض التوضيحي الصناعي فقط: المعاينة دي فيها قيم علمية مصطنعة ومش نتيجة لمريض.",
+  "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+  "language": "ar-EG",
+  "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+  "notices": [
+    "المسار العلمي امتنع لأن قيمة اختيارية مطلوبة في اللوحة كانت ناقصة؛ وعشان كده مش بنعرض درجة ولا مساهمات.",
+    "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي."
+  ],
+  "overall_explanation": null,
+  "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+  "result_binding": null,
+  "role": "doctor",
+  "schema_version": "cardioassist.term1.explanation_presentation/v1",
+  "scientific": null,
+  "source": {
+    "kind": "synthetic_demo_patient_manual",
+    "mode": "manual",
+    "ocr_is_not_clinician_verified": false,
+    "synthetic_demo": true,
+    "text": "مصدر الإدخال: اتكتب يدويًا في النموذج التعليمي؛ ومش قياس اتراجع أو اتأكد منه طبيب."
+  },
+  "status": {
+    "code": "status_abstained",
+    "text": "المسار العلمي امتنع لأن قيمة اختيارية مطلوبة في اللوحة كانت ناقصة؛ وعشان كده مش بنعرض درجة ولا مساهمات."
+  }
+}

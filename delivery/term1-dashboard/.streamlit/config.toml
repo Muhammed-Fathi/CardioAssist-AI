@@ -1,0 +1,26 @@
+[server]
+# The preview environment proxies the app under its own host, so the server must
+# bind all interfaces and must not enforce an origin allowlist.
+address = "0.0.0.0"
+port = 8501
+headless = true
+enableCORS = false
+enableXsrfProtection = false
+fileWatcherType = "auto"
+
+[client]
+# The toolbar's "Deploy" and settings buttons are Streamlit chrome, not part of
+# the demo. "viewer" hides the developer options (deploy, rerun, clear cache) and
+# "minimal" hides the menu entirely; both keep the screenshots about the app.
+toolbarMode = "minimal"
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#0d2137"
+backgroundColor = "#f6f8fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#0f1b2d"
+font = "sans serif"

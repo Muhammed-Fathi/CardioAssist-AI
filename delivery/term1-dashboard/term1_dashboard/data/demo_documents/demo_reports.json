@@ -1,0 +1,141 @@
+{
+  "schema": "cardioassist.term1.dashboard.demo_documents/v1",
+  "notice": "Fabricated demonstration documents. They were generated for this prototype, contain invented values, and are not patient records. No OCR engine is present in this build: the 'extracted' values below are fixture data with an explicit page/line provenance so the confirmation workflow can be designed honestly.",
+  "ocr_availability": {
+    "state": "NOT_AVAILABLE",
+    "reason_code": "worker_unavailable",
+    "text": "The operator OCR worker is not part of this build, so a real upload cannot be extracted. The template below is fixture data and is labelled as such on every screen."
+  },
+  "documents": [
+    {
+      "document_id": "44444444-4444-4444-8444-444444444444",
+      "label": "Demo resting cardiac report",
+      "document_kind": "RESTING_CARDIAC_DEMO_REPORT",
+      "fixture_template_id": "CAI-DEMO-RESTING-CARDIAC-REPORT-V1",
+      "declared_media_type": "application/pdf",
+      "byte_size": 48213,
+      "page_count": 1,
+      "content_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "pixel_width": 1240,
+      "pixel_height": 1754,
+      "status": "STORED",
+      "fabricated": true,
+      "extraction": {
+        "state": "EXTRACTED",
+        "extraction_id": "55555555-5555-4555-8555-555555555555",
+        "extraction_version": 1,
+        "template_supported_for_intake": true,
+        "fields": [
+          {
+            "feature_id": "age",
+            "raw": 58,
+            "display": "58",
+            "unit": "years",
+            "state": "present",
+            "provenance": {
+              "kind": "demo_fixture_extraction",
+              "page": 1,
+              "line": 3,
+              "quote": "Age: 58 years"
+            }
+          },
+          {
+            "feature_id": "sex",
+            "raw": 1,
+            "display": "1",
+            "unit": null,
+            "state": "present",
+            "provenance": {
+              "kind": "demo_fixture_extraction",
+              "page": 1,
+              "line": 4,
+              "quote": "Sex code: 1"
+            }
+          },
+          {
+            "feature_id": "cp",
+            "raw": 3,
+            "display": "3",
+            "unit": null,
+            "state": "present",
+            "provenance": {
+              "kind": "demo_fixture_extraction",
+              "page": 1,
+              "line": 6,
+              "quote": "Chest-pain category code: 3"
+            }
+          },
+          {
+            "feature_id": "trestbps",
+            "raw": 142,
+            "display": "142",
+            "unit": "mmHg",
+            "state": "present",
+            "provenance": {
+              "kind": "demo_fixture_extraction",
+              "page": 1,
+              "line": 8,
+              "quote": "Resting systolic BP: 142 mmHg"
+            }
+          },
+          {
+            "feature_id": "restecg",
+            "raw": null,
+            "display": null,
+            "unit": null,
+            "state": "missing",
+            "missing_reason": "not_available_at_time",
+            "provenance": {
+              "kind": "demo_fixture_extraction",
+              "page": 1,
+              "line": 10,
+              "quote": "Resting ECG category code: not recorded on this report"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "document_id": "66666666-6666-4666-8666-666666666666",
+      "label": "Demo unrelated lab report (refusal example)",
+      "document_kind": "UNRELATED_LAB_DEMO_REPORT",
+      "fixture_template_id": "CAI-DEMO-UNRELATED-LABS-V1",
+      "declared_media_type": "image/png",
+      "byte_size": 221904,
+      "page_count": 1,
+      "content_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "pixel_width": 1600,
+      "pixel_height": 2200,
+      "status": "STORED",
+      "fabricated": true,
+      "extraction": {
+        "state": "REFUSED_UNSUPPORTED_TEMPLATE",
+        "reason_code": "unsupported_template_for_intake",
+        "template_supported_for_intake": false,
+        "text": "This demo template is not an intake template. The contract refuses it instead of extracting a partial draft.",
+        "fields": []
+      }
+    },
+    {
+      "document_id": "77777777-7777-4777-8777-777777777777",
+      "label": "Demo report awaiting the operator worker",
+      "document_kind": "RESTING_CARDIAC_DEMO_REPORT",
+      "fixture_template_id": "CAI-DEMO-RESTING-CARDIAC-REPORT-V1",
+      "declared_media_type": "application/pdf",
+      "byte_size": 51022,
+      "page_count": 2,
+      "content_sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "pixel_width": 1240,
+      "pixel_height": 1754,
+      "status": "PENDING_SCAN",
+      "fabricated": true,
+      "extraction": {
+        "state": "UNAVAILABLE",
+        "reason_code": "worker_unavailable",
+        "template_supported_for_intake": true,
+        "text": "Extraction has not happened. The operator OCR worker is not part of this build, so no values are available and none are guessed.",
+        "fields": []
+      }
+    }
+  ]
+}

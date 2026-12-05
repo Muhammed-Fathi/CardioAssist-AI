@@ -1,0 +1,88 @@
+{
+  "schema": "cardioassist.term1.dashboard.design_preview_example/v1",
+  "status": "DESIGN_ONLY_FABRICATED",
+  "statement": "Fabricated design-study content for layout reference only. Not a persisted result, not the doctor projection, not authorized for patient display, and not reachable from a patient-role screen.",
+  "example_id": "design-study-example-01",
+  "language_note": "Feature labels and knowledge text are read from the pinned IBEE knowledge base at render time; this file carries only fabricated numeric/content fields.",
+  "review": {
+    "state": "NOT_REVIEWED",
+    "text_key": "review_NOT_REVIEWED"
+  },
+  "research_score": {
+    "value": 0.410959565941335,
+    "scale": {
+      "name": "zero_to_one",
+      "minimum": 0,
+      "maximum": 1
+    },
+    "calibrated_log_odds": -0.36,
+    "interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK"
+  },
+  "overall": {
+    "text_key": "overall_top",
+    "contributor_ids": [
+      "restecg",
+      "age",
+      "cp"
+    ],
+    "selection_rule": "Up to three highest absolute non-zero contributions; ties preserve panel order."
+  },
+  "features": [
+    {
+      "feature_id": "age",
+      "raw": 61,
+      "display_key": "design.value_numeric",
+      "shap_value": 0.22,
+      "direction": "positive",
+      "relative_magnitude": 0.3384615384615385
+    },
+    {
+      "feature_id": "sex",
+      "raw": 0,
+      "display_key": "design.value_code",
+      "shap_value": -0.08,
+      "direction": "negative",
+      "relative_magnitude": 0.1230769230769231
+    },
+    {
+      "feature_id": "cp",
+      "raw": 3,
+      "display_key": "design.value_code",
+      "shap_value": 0.15,
+      "direction": "positive",
+      "relative_magnitude": 0.2307692307692308
+    },
+    {
+      "feature_id": "trestbps",
+      "raw": 148,
+      "display_key": "design.value_numeric",
+      "shap_value": 0.05,
+      "direction": "positive",
+      "relative_magnitude": 0.0769230769230769
+    },
+    {
+      "feature_id": "restecg",
+      "raw": 2,
+      "display_key": "design.value_code",
+      "shap_value": 0.15,
+      "direction": "positive",
+      "relative_magnitude": 0.2307692307692308
+    }
+  ],
+  "shap": {
+    "base_value": -0.85,
+    "target": -0.36,
+    "scale": "calibrated_log_odds",
+    "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+    "visualization": {
+      "measure": "absolute_shap_l1_share"
+    }
+  },
+  "limitation_keys": [
+    "design.limit_fabricated",
+    "design.limit_not_probability",
+    "design.limit_no_band",
+    "design.limit_no_advice",
+    "design.limit_pending_review"
+  ]
+}

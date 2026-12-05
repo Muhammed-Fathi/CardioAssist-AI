@@ -1,0 +1,190 @@
+{
+  "pin": {
+    "repository": "Muhammed-Fathi/CardioAssist-AI",
+    "branch": "arena/7f525839-cardioassist-ai",
+    "revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+    "tree": "9055e9f824ce7badfc9e58ea88a15cc15f40edeb",
+    "package": "cardioassist.term1.explanations/v1",
+    "presentation_contract": "cardioassist.term1.explanation_presentation/v1",
+    "extraction_command": "git show 694f42b1ab7ea02b44ecae9a29e90fba7b641c85:<source_path>",
+    "note": "Every file below is copied byte-for-byte from the pinned IBEE revision. Nothing in this directory is edited, normalised, reformatted or translated locally."
+  },
+  "files": [
+    {
+      "local_path": "presentation.schema.json",
+      "source_path": "term1_explanations/schema/presentation.schema.json",
+      "git_blob": "dbbe8ce859ed4c488401a5ef32387b7cc560f9c8",
+      "sha256": "443b08022a6177f3a86b9dc888ffbe8efaca6eb4d0864dccb584174ca732d698",
+      "bytes": 6679,
+      "role": "presentation contract v1 (JSON Schema draft 2020-12)"
+    },
+    {
+      "local_path": "knowledge_base.json",
+      "source_path": "term1_explanations/knowledge_base.json",
+      "git_blob": "e66e7692dbbe61a2ae43e2a43979974b2e760e37",
+      "sha256": "9e3ef1d9d755021d2eabaabe63db2c88e45af990b01eab5dfe8f11ccd3176cef",
+      "bytes": 16055,
+      "role": "bilingual feature knowledge (en / ar-EG)"
+    },
+    {
+      "local_path": "message_catalog.json",
+      "source_path": "term1_explanations/message_catalog.json",
+      "git_blob": "89d37cf4a3560c5ebce88698b7cc8ac56917a88c",
+      "sha256": "7462215e4f194edd771a10bd323dcdf338cc2e4727b4598150c44e09858ffefa",
+      "bytes": 11252,
+      "role": "IBEE bilingual scientific message catalog"
+    },
+    {
+      "local_path": "presentation_input.json",
+      "source_path": "term1_explanations/fixtures/presentation_input.json",
+      "git_blob": "62bb02c25f6c2504a44422dbbb99d525c41603cd",
+      "sha256": "7e03bb6854b1ef1f0ad51ab0b1a91121280c00b19fe47d67b5e3a673e06bf00b",
+      "bytes": 5892,
+      "role": "fabricated presentation input for the doctor projection"
+    },
+    {
+      "local_path": "patient_en.json",
+      "source_path": "term1_explanations/fixtures/patient_en.json",
+      "git_blob": "38efb7ba2efefed284833cbe34ae5c050254d1f0",
+      "sha256": "3a640abb93cd1d8b9d773aa153a50d502bb5f65cb972d1cbbc7cfaae1d92b4be",
+      "bytes": 2236,
+      "role": "patient projection, en (STATUS_ONLY)"
+    },
+    {
+      "local_path": "patient_ar_eg.json",
+      "source_path": "term1_explanations/fixtures/patient_ar_eg.json",
+      "git_blob": "5871a97bf9a3627e5c64fe293d90005c4dd86848",
+      "sha256": "159d5a6d746476299649a666766b711f883826cf10d0cfdac7a1139a00422e18",
+      "bytes": 2547,
+      "role": "patient projection, ar-EG (STATUS_ONLY)"
+    },
+    {
+      "local_path": "doctor_en.json",
+      "source_path": "term1_explanations/fixtures/doctor_en.json",
+      "git_blob": "fcf3f0ea29a39cf807db04127934da209520349e",
+      "sha256": "7e63b504147c872e205d2f86b177a32a167ac6f17b1a5d35394e5ee22da7d863",
+      "bytes": 23218,
+      "role": "doctor projection, en (LIME CERTIFIED)"
+    },
+    {
+      "local_path": "doctor_ar_eg.json",
+      "source_path": "term1_explanations/fixtures/doctor_ar_eg.json",
+      "git_blob": "7db2f09364dc659ec46d7154dbfe5b67abc7cfab",
+      "sha256": "c50c5666bdc4f58f4ba943dcf49f484d6bde4bc48047506a81d94c10bded1f6a",
+      "bytes": 25797,
+      "role": "doctor projection, ar-EG (LIME CERTIFIED)"
+    }
+  ],
+  "derived": {
+    "note": "The files in data/derived are NOT IBEE files: they are the pinned engine's exact output for fabricated inputs that exercise states the four shipped fixtures do not cover. They were produced in a throwaway checkout of the pinned revision. data/derived/MANIFEST.json records every SHA-256; tests/term1_dashboard/test_derived_fixtures.py re-derives each one from the pinned engine before any visual claim is made.",
+    "generator": "scripts/derive_fixtures.py",
+    "engine_call": "term1_explanations.render_explanation(input, role=..., language=...)",
+    "manifest": "derived/MANIFEST.json",
+    "files": [
+      {
+        "local_path": "doctor_abstained_ar_eg.json",
+        "sha256": "2075a5fe274b76fb1662699f8bd60c526b2ce36d99549d474f60e68fe78d661e",
+        "bytes": 12353,
+        "role": "doctor",
+        "scenario": "abstained",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+        "description": "doctor projection, abstained, ar-EG"
+      },
+      {
+        "local_path": "doctor_abstained_en.json",
+        "sha256": "399bb1144695c852aad9eb7de5c9ff82296b294772e75062c1dff774b4c87106",
+        "bytes": 10798,
+        "role": "doctor",
+        "scenario": "abstained",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+        "description": "doctor projection, scientific path abstained on a legitimately missing optional field"
+      },
+      {
+        "local_path": "doctor_ocr_ar_eg.json",
+        "sha256": "fade103bc9e8b8d20682b4b7ae9f41d139eb9b503ae22c6f3217ebcb9466cd8c",
+        "bytes": 25755,
+        "role": "doctor",
+        "scenario": "ocr",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "description": "doctor projection, OCR provenance, ar-EG"
+      },
+      {
+        "local_path": "doctor_ocr_en.json",
+        "sha256": "a09b463ba66529dc42ed6fa5566bc18a2810ea35befa067666201e59ffd9d101",
+        "bytes": 23163,
+        "role": "doctor",
+        "scenario": "ocr",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "description": "doctor projection, OCR-confirmed source provenance (not clinician verified)"
+      },
+      {
+        "local_path": "doctor_withheld_ar_eg.json",
+        "sha256": "fc856b8c265d015ca262634a7fb3bb8a6184518bda7333ee13c208896f928eda",
+        "bytes": 25257,
+        "role": "doctor",
+        "scenario": "withheld",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "description": "doctor projection, LIME withheld, ar-EG"
+      },
+      {
+        "local_path": "doctor_withheld_en.json",
+        "sha256": "fccaad8b02d023360950e56fd076d0dd07ae8a1a00437d4d862cd396e7f07910",
+        "bytes": 22737,
+        "role": "doctor",
+        "scenario": "withheld",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "description": "doctor projection, LIME withheld (quality not met) — shows the required withheld state"
+      },
+      {
+        "local_path": "patient_lifecycle_ar_eg.json",
+        "sha256": "07078a795e01139380ba1c1158598a3838115e9e69b395f57599a3d2a4b4b5b9",
+        "bytes": 28560,
+        "role": "patient",
+        "scenario": "lifecycle",
+        "language": "ar-EG",
+        "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+        "description": "ten patient status-only payloads, one per lifecycle case, ar-EG",
+        "cases": [
+          "abstained",
+          "draft",
+          "inference_error",
+          "inference_running",
+          "inference_unavailable",
+          "input_validated",
+          "pending_review",
+          "reassessment_requested",
+          "reviewed_accepted",
+          "reviewed_rejected"
+        ]
+      },
+      {
+        "local_path": "patient_lifecycle_en.json",
+        "sha256": "7e7d42c689b739474bfc53fa7d19697a37b8282fe242372138abebdead53d5d8",
+        "bytes": 25233,
+        "role": "patient",
+        "scenario": "lifecycle",
+        "language": "en",
+        "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+        "description": "ten patient status-only payloads, one per lifecycle case, en",
+        "cases": [
+          "abstained",
+          "draft",
+          "inference_error",
+          "inference_running",
+          "inference_unavailable",
+          "input_validated",
+          "pending_review",
+          "reassessment_requested",
+          "reviewed_accepted",
+          "reviewed_rejected"
+        ]
+      }
+    ]
+  }
+}

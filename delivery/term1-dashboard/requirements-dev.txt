@@ -1,0 +1,6 @@
+# Developer/verification dependencies. Pytest is used for the focused suite in
+# tests/term1_dashboard; playwright is optional and only needed if a reviewer
+# wants to capture browser screenshots on a machine that can download browsers.
+-r requirements.txt
+pytest>=8.0
+jsonschema>=4.20

@@ -1,0 +1,208 @@
+{
+  "assessment": {
+    "reason_code": "optional_panel_field_missing",
+    "review": {
+      "state": "NOT_REVIEWED",
+      "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+      "version": 0
+    },
+    "status": "INFERENCE_ABSTAINED"
+  },
+  "binding": {
+    "assessment_id": "11111111-1111-4111-8111-111111111111",
+    "snapshot_id": "22222222-2222-4222-8222-222222222222",
+    "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+  "direction": "ltr",
+  "feature_explanations": [
+    {
+      "feature_id": "age",
+      "general_medical_relevance": "Age is one of several factors clinicians may consider when thinking about cardiovascular health; age alone cannot establish a condition.",
+      "heart_relationship": "Cardiovascular conditions can have different patterns across ages, but this input does not describe the condition of an individual heart.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        }
+      ],
+      "label": "Age",
+      "limitations": "The recorded age is a model input, not a diagnosis, a personal risk estimate, or a reason to change care.",
+      "model_contribution": null,
+      "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
+      "submitted_value": {
+        "display": "52",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 52,
+        "state": "present",
+        "unit": "years"
+      },
+      "what_this_feature_means": "This is the person's age when the panel values were recorded."
+    },
+    {
+      "feature_id": "sex",
+      "general_medical_relevance": "Sex can be considered alongside many other factors in cardiovascular research and care; it should not be used alone to infer a diagnosis.",
+      "heart_relationship": "Cardiovascular patterns and care can differ across populations, but this source code does not describe an individual's heart.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Women and Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/women-and-heart-disease.html"
+        }
+      ],
+      "label": "Sex code",
+      "limitations": "The code is source-specific and binary here; it must not be treated as a clinical conclusion or as a substitute for an individual's history.",
+      "model_contribution": null,
+      "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
+      "submitted_value": {
+        "display": "Male (source code 1)",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "This shows the registered code used by the source panel; it is not a complete description of a person's health."
+    },
+    {
+      "feature_id": "cp",
+      "general_medical_relevance": "Chest-pain information can be part of a clinician's broader assessment, but a coded category alone cannot explain a person's symptoms or establish a diagnosis.",
+      "heart_relationship": "Chest discomfort can have many possible causes; this source category is not a symptom assessment, emergency screen, or ECG interpretation.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Acute coronary syndrome",
+          "url": "https://medlineplus.gov/ency/article/007639.htm"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/"
+        }
+      ],
+      "label": "Chest-pain category code",
+      "limitations": "Keep the source code exactly as recorded. Do not convert free-text symptoms or another dataset's chest-pain flags into this code without a reviewed mapping.",
+      "model_contribution": null,
+      "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
+      "submitted_value": {
+        "display": "Source category code 2",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 2,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "This is a coded category recorded for the chest-pain field in the source panel."
+    },
+    {
+      "feature_id": "trestbps",
+      "general_medical_relevance": "Blood pressure is one measurement clinicians may consider when assessing cardiovascular health; a single reading needs context and does not diagnose a condition.",
+      "heart_relationship": "Blood pressure describes pressure in the arteries and is related to how the heart and blood vessels work together, but this value alone does not describe heart function.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Heart Health Tests",
+          "url": "https://medlineplus.gov/hearthealthtests.html"
+        }
+      ],
+      "label": "Resting systolic blood pressure",
+      "limitations": "The panel value is a historical, source-specific resting measurement. It is not a diagnosis, treatment target, or personal risk category.",
+      "model_contribution": null,
+      "model_contribution_text": "No model-conditioned contribution is shown because this field was missing and the scientific path must abstain rather than impute it.",
+      "submitted_value": {
+        "display": "No value was submitted for this field; the recorded missingness reason is not_measured.",
+        "missing_reason": "not_measured",
+        "provenance": null,
+        "raw": null,
+        "state": "missing",
+        "unit": "mmHg"
+      },
+      "what_this_feature_means": "This is the top number from the resting blood-pressure measurement recorded for the panel."
+    },
+    {
+      "feature_id": "restecg",
+      "general_medical_relevance": "An ECG records electrical activity of the heart and is interpreted with the clinical history and other tests by an appropriate professional.",
+      "heart_relationship": "The ECG relates to the heart's electrical activity, but a source category code is not an ECG image interpretation and cannot diagnose heart disease by itself.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Test",
+          "url": "https://medlineplus.gov/lab-tests/electrocardiogram/"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Encyclopedia",
+          "url": "https://medlineplus.gov/ency/article/003868.htm"
+        }
+      ],
+      "label": "Resting ECG category code",
+      "limitations": "This engine does not read ECG images, name an ECG abnormality, or infer symptoms from this code.",
+      "model_contribution": null,
+      "model_contribution_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
+      "submitted_value": {
+        "display": "Source ECG category code 1",
+        "missing_reason": null,
+        "provenance": "patient_manual",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "This is a coded category from a resting ECG record in the source panel."
+    }
+  ],
+  "fixture_notice": "SYNTHETIC DEMONSTRATION ONLY: this preview uses fabricated scientific values and is not a patient result.",
+  "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+  "language": "en",
+  "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+  "notices": [
+    "The scientific path abstained because a required optional panel value was missing; no score or attribution is shown.",
+    "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+  ],
+  "overall_explanation": null,
+  "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+  "result_binding": null,
+  "role": "doctor",
+  "schema_version": "cardioassist.term1.explanation_presentation/v1",
+  "scientific": null,
+  "source": {
+    "kind": "synthetic_demo_patient_manual",
+    "mode": "manual",
+    "ocr_is_not_clinician_verified": false,
+    "synthetic_demo": true,
+    "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+  },
+  "status": {
+    "code": "status_abstained",
+    "text": "The scientific path abstained because a required optional panel value was missing; no score or attribution is shown."
+  }
+}
