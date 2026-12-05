@@ -388,14 +388,13 @@ def journey(tmp_path_factory):
     worker_port = _free_port()
     app_port = _free_port()
 
+    worker_env = {
+        **common,
+        "D4R4_WORKER_PORT": str(worker_port),
+        "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
+    }
     worker_process = _spawn(
-        WORKER,
-        {
-            **common,
-            "D4R4_WORKER_PORT": str(worker_port),
-            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
-        },
-        stderr_path=workspace / "worker.log",
+        WORKER, dict(worker_env), stderr_path=workspace / "worker.log"
     )
     worker_report = _read_report(worker_process, timeout=300)
 
@@ -444,6 +443,13 @@ def journey(tmp_path_factory):
         "common": common,
         # the app's full environment, so a restart reproduces the SAME deployment
         "app_env": app_env,
+        # The worker is ONE-SHOT by design: after serving one execution it calls
+        # ``server.shutdown`` on a 0.25 s timer. That is the isolation property, not
+        # a fault, so a second assessment needs a second worker process. The recipe
+        # is kept here so the harness can respawn rather than assume a long-lived
+        # server.
+        "worker_env": worker_env,
+        "worker_stderr": workspace / "worker.log",
         "doc_env": doc_env,
         "ocr_process": ocr_process,
         "ocr_url": ocr_url,
@@ -1292,6 +1298,28 @@ def _worker_refusal(worker_log: Path) -> str:
     return " | ".join(interesting[-4:])[-600:] if interesting else text[-400:]
 
 
+def _respawn_worker(journey: dict) -> subprocess.Popen:
+    """Start a fresh ONE-SHOT educational worker on the same port.
+
+    ``EducationalWorker`` serves exactly one execution: after a successful response it
+    schedules ``server.shutdown`` on a 0.25 s timer. That single-shot lifecycle is the
+    isolation property Central asked the runbook to account for, so the harness must
+    account for it too — the second assessment in a journey needs a second worker
+    process. Reusing the first worker port keeps the app's dispatch environment valid
+    without restarting the app.
+    """
+    process = _spawn(
+        WORKER,
+        dict(journey["worker_env"]),
+        stderr_path=journey["worker_stderr"],
+    )
+    report = _read_report(process, timeout=300)
+    if report.get("_exit") not in (None, 0):
+        _fail("worker_respawn", None)
+    journey["worker_process"] = process
+    return process
+
+
 def _worker_tail(worker_log: Path, lines: int = 12) -> str:
     """The last lines of the worker log: whether it was asked to execute at all."""
     try:
@@ -1536,6 +1564,10 @@ def _connected_ocr_journey(
     ocr["is_confirmed"] = confirmation.get("is_confirmed")
 
     # ---- step 8: OCR-confirmed assessment ------------------------------------ #
+    # A FRESH worker: the manual assessment already consumed the first one, because
+    # the worker is one-shot by design.
+    _respawn_worker(journey)
+    ocr["worker_respawned"] = True
     profile_id = _profile(client, ptoken, suffix)
     created = client.post(
         "/v1/assessments",
