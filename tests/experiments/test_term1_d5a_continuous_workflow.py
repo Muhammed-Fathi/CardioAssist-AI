@@ -1553,6 +1553,7 @@ def _connected_ocr_journey(
     )
     if created.status_code != 201:
         _fail("ocr_assessment", created)
+    ocr["create_response"] = created.json()
     ocr_assessment_id = created.json()["assessment_id"]
     ocr["assessment_id"] = ocr_assessment_id
     journey["ocr_assessment_id"] = ocr_assessment_id
