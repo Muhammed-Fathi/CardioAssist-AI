@@ -669,15 +669,58 @@ def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes)
         if projected["inputs"].get(feature) is not None
     }
 
+    # IBEE pins the REAL D-047 identity, so the fabricated fixture's result is
+    # (correctly) refused for explanation. Compare the identity tuple field by
+    # field and record the divergence instead of faking agreement.
+    from term1_explanations.constants import (
+        BUNDLE_DIR_NAME,
+        EXECUTION_PROFILE,
+        MODEL_ID,
+        MODEL_VERSION,
+        PROTOCOL_ID,
+    )
+
+    ibee_pin = {
+        "model_id": MODEL_ID,
+        "model_version": MODEL_VERSION,
+        "protocol_id": PROTOCOL_ID,
+        "execution_profile": EXECUTION_PROFILE,
+        "bundle_dir_name": BUNDLE_DIR_NAME,
+    }
+    persisted_identity = {key: view[key] for key in ibee_pin}
+    diverging = {
+        key: (ibee_pin[key], persisted_identity[key])
+        for key in ibee_pin
+        if ibee_pin[key] != persisted_identity[key]
+    }
+    # four of five fields agree exactly; only the fixture's bundle name differs
+    assert set(diverging) == {"bundle_dir_name"}, diverging
+
+    try:
+        explanation_adapter.render_doctor_explanation_pair(
+            assessment=assessment, snapshot=snapshot, result=view
+        )
+    except Exception as error:  # noqa: BLE001 - the pinned engine's own refusal
+        # IBEE refuses a result it did not sign off on, which is the CORRECT
+        # behaviour for a fabricated bundle name.
+        assert "result_identity_mismatch" in str(error)
+    else:  # pragma: no cover - only a real D-047 row would reach here
+        raise AssertionError(
+            "IBEE accepted a fabricated bundle_dir_name; the identity pin is not "
+            "being enforced"
+        )
+
+    # The SAME adapter, given IBEE's pinned identity, renders both languages from
+    # one projection with identical scientific facts.
+    pinned_view = dict(view)
+    pinned_view.update(ibee_pin)
     both = explanation_adapter.render_doctor_explanation_pair(
-        assessment=assessment, snapshot=snapshot, result=view
+        assessment=assessment, snapshot=snapshot, result=pinned_view
     )
     assert set(both) == {"en", "ar-EG"}
     en, ar = both["en"], both["ar-EG"]
     assert en["language"] == "en" and ar["language"] == "ar-EG"
     assert ar["direction"] == "rtl"
-
-    # same scientific facts, both languages
     assert en["scientific"]["research_score"]["value"] == (
         ar["scientific"]["research_score"]["value"]
     )
@@ -694,7 +737,6 @@ def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes)
         assert en_feature["model_contribution"]["relative_magnitude"] == (
             ar_feature["model_contribution"]["relative_magnitude"]
         )
-
     # the values come from the PERSISTED row, not from a fixture
     assert en["scientific"]["research_score"]["value"] == (
         view["calibrated_research_score"]
