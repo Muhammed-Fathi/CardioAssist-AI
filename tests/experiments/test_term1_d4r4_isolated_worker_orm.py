@@ -208,7 +208,12 @@ def processes(tmp_path_factory):
     secrets_env = _secrets_env()
     # The worker child must be able to READ the fixture producer key. The
     # fixture writes it inside its own trusted root; point the reader there.
-    key_path = artifact.trusted_root / "private_keys" / "synthetic_local_bundle_hmac_v1.key"
+    key_path = (
+        Path(artifact.trusted_root).parent
+        / "private_keys"
+        / "synthetic_local_bundle_hmac_v1.key"
+    )
+    assert key_path.is_file(), key_path
 
     common = {
         **secrets_env,
