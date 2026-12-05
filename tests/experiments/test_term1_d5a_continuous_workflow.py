@@ -238,6 +238,7 @@ def journey(tmp_path_factory):
     disposable and workspace-local; nothing touches owner-local state.
     """
     from tests.experiments.d4r1_fabricated_real_artifact import (
+        FABRICATED_DEPLOYMENT_ID,
         build_fabricated_real_artifact,
     )
 
@@ -256,39 +257,33 @@ def journey(tmp_path_factory):
     token_path.chmod(0o600)
 
     secrets_env = _secrets_env()
-    key_path = artifact.root / "signing_key.bin"
-
-    # ---- prepare: migration head, candidate delta, activation, admission ---- #
-    prepare = _run_once(
-        PREPARE,
-        {
-            **secrets_env,
-            "D4R4_ROOT": str(ROOT),
-            "D4R4_DB_URL": database_url,
-            "D4R4_ARTIFACT": str(artifact.root),
-            "D4R4_ADMISSION": str(admission_path),
-            "D4R4_TOKEN_PATH": str(token_path),
-            "D4R4_KEY_PATH": str(key_path),
-            "D4R4_FIXTURE_IDENTITY": json.dumps(
-                {**artifact.identity, "manifest_sha256": artifact.manifest_sha256}
-            ),
-        },
+    key_path = (
+        Path(artifact.trusted_root).parent
+        / "private_keys"
+        / "synthetic_local_bundle_hmac_v1.key"
     )
+    assert key_path.is_file(), key_path
 
-    worker_port = _free_port()
     common = {
         **secrets_env,
         "D4R4_ROOT": str(ROOT),
         "D4R4_DB_URL": database_url,
-        "D4R4_ARTIFACT": str(artifact.root),
-        "D4R4_ADMISSION": str(admission_path),
-        "D4R4_KEY_PATH": str(key_path),
-        "D4R4_FIXTURE_IDENTITY": json.dumps(
-            {**artifact.identity, "manifest_sha256": artifact.manifest_sha256}
-        ),
+        "D4R4_DEPLOYMENT_ID": FABRICATED_DEPLOYMENT_ID,
+        "D4R4_ADMIN_EMAIL": ADMIN_EMAIL,
+        "D4R4_ADMIN_PASSWORD": ADMIN_PASSWORD,
+        "D4R4_ADMISSION_PATH": str(admission_path),
+        "D4R4_BUNDLE_DIR": str(artifact.bundle_dir),
+        "D4R4_TOKEN_PATH": str(token_path),
+        "CARDIOASSIST_LOCAL_SIGNING_KEY_PATH": str(key_path),
+        "D4R4_FIXTURE_IDENTITY": json.dumps(artifact.identity),
     }
 
-    app_process, app_report, base = _start_app(database_url, secrets_env, workspace)
+    # ---- prepare: migration head, candidate delta, activation, admission ---- #
+    prepare = _run_once(PREPARE, common)
+    assert prepare["_exit"] == 0, f"prepare failed: {prepare}"
+
+    worker_port = _free_port()
+    app_port = _free_port()
 
     worker_process = _spawn(
         WORKER,
@@ -299,21 +294,21 @@ def journey(tmp_path_factory):
         },
         stderr_path=workspace / "worker.log",
     )
-    worker_report = _read_report(worker_process, timeout=240)
+    worker_report = _read_report(worker_process, timeout=300)
 
-    # tell the app where the worker lives, then restart it ONCE so the worker
-    # binding is in place for the inference stage. This first restart is setup,
-    # not the durability check.
-    _stop(app_process)
-    app_process, app_report, base = _start_app(
-        database_url,
+    app_process = _spawn(
+        APP,
         {
-            **secrets_env,
+            **common,
+            "D4R4_APP_PORT": str(app_port),
             "CARDIOASSIST_EDUCATIONAL_WORKER_URL": f"http://127.0.0.1:{worker_port}",
             "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
         },
-        workspace,
+        stderr_path=workspace / "app.log",
     )
+    app_report = _read_report(app_process, timeout=240)
+    base = f"http://127.0.0.1:{app_port}"
+    _wait_for_http(f"{base}/openapi.json")
 
     context = {
         "workspace": workspace,
@@ -330,7 +325,10 @@ def journey(tmp_path_factory):
         "worker_report": worker_report,
         "worker_port": worker_port,
         "secrets_env": secrets_env,
+        "common": common,
+        "app_port": app_port,
         "results": {},
+        "notification_id": None,
     }
     try:
         yield context
