@@ -56,6 +56,12 @@ from .constants import (
 from .errors import ExplanationRefusal
 from .knowledge_base import get_feature
 from .messages import message
+from .provenance import (
+    EvidenceDescriptor,
+    FABRICATED_FIXTURE,
+    UNVERIFIED_UPSTREAM_PROVENANCE,
+    classify_provenance,
+)
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -441,7 +447,23 @@ def _validate_fold(value: Any) -> dict[str, float]:
     return {key: normalized[key] for key in ("min", "max", "mean", "std")}
 
 
-def _validate_result(value: Any, snapshot: Mapping[str, Any], assessment: Mapping[str, Any]) -> dict[str, Any]:
+def _production_identity() -> dict[str, str]:
+    return {
+        "model_id": MODEL_ID,
+        "model_version": MODEL_VERSION,
+        "protocol_id": PROTOCOL_ID,
+        "execution_profile": EXECUTION_PROFILE,
+        "bundle_dir_name": BUNDLE_DIR_NAME,
+    }
+
+
+def _validate_result(
+    value: Any,
+    snapshot: Mapping[str, Any],
+    assessment: Mapping[str, Any],
+    *,
+    expected_identity: Mapping[str, str],
+) -> dict[str, Any]:
     result = _mapping(value, "malformed_scientific_result")
     if set(result) != _RESULT_KEYS:
         _fail("malformed_scientific_result")
@@ -476,13 +498,6 @@ def _validate_result(value: Any, snapshot: Mapping[str, Any], assessment: Mappin
     _sha(result["result_sha256"])
     if not isinstance(result["published_at"], str) or not result["published_at"]:
         _fail("invalid_result_timestamp")
-    expected_identity = {
-        "model_id": MODEL_ID,
-        "model_version": MODEL_VERSION,
-        "protocol_id": PROTOCOL_ID,
-        "execution_profile": EXECUTION_PROFILE,
-        "bundle_dir_name": BUNDLE_DIR_NAME,
-    }
     for key, expected in expected_identity.items():
         if result[key] != expected:
             _fail("result_identity_mismatch")
@@ -498,21 +513,24 @@ def _validate_result(value: Any, snapshot: Mapping[str, Any], assessment: Mappin
     return normalized
 
 
-def validate_presentation_input(value: Any) -> dict[str, Any]:
-    """Validate the bounded input contract and return a detached normalized copy.
-
-    The input is intentionally not the entire backend snapshot/result object;
-    an integration adapter must project only these allowlisted fields before
-    calling this function. A caller-supplied authorization flag is not part of
-    this contract and is rejected as an unknown key.
-    """
+def _validate_presentation_input_with_identity(
+    value: Any,
+    *,
+    expected_identity: Mapping[str, str],
+) -> dict[str, Any]:
+    """Validate the full doctor scientific input against one exact identity."""
     source = _mapping(value, "malformed_presentation_input")
     if set(source) != {"snapshot", "assessment", "result"}:
         _fail("malformed_presentation_input")
     snapshot = _validate_snapshot(source["snapshot"])
     assessment = _validate_assessment(source["assessment"], snapshot)
     result_value = source["result"]
-    result = None if result_value is None else _validate_result(result_value, snapshot, assessment)
+    result = None if result_value is None else _validate_result(
+        result_value,
+        snapshot,
+        assessment,
+        expected_identity=expected_identity,
+    )
     if result is not None and assessment["status"] not in RESULT_READY_STATUSES:
         _fail("result_status_mismatch")
     if result is not None and any(snapshot["inputs"][feature] is None for feature in OPTIONAL_FEATURES):
@@ -520,6 +538,37 @@ def validate_presentation_input(value: Any) -> dict[str, Any]:
     if result is None and assessment["status"] in RESULT_READY_STATUSES:
         _fail("result_missing_for_ready_assessment")
     return {"snapshot": snapshot, "assessment": assessment, "result": result}
+
+
+def validate_presentation_input(value: Any) -> dict[str, Any]:
+    """Validate a production presentation input against the exact D-047 identity.
+
+    The input is intentionally not the entire backend snapshot/result object;
+    an integration adapter must project only these allowlisted fields before
+    calling this function. A caller-supplied authorization flag is not part of
+    this contract and is rejected as an unknown key.
+    """
+    return _validate_presentation_input_with_identity(
+        value, expected_identity=_production_identity()
+    )
+
+
+def _validate_patient_input(value: Any) -> dict[str, Any]:
+    """Validate only the snapshot/assessment needed for status-only patient UI.
+
+    ``result`` is optional and deliberately opaque here. If an older caller
+    includes it for envelope compatibility, it is not read or validated. This
+    is what prevents patient rendering from requiring or accessing doctor-only
+    scientific payload content.
+    """
+    source = _mapping(value, "malformed_presentation_input")
+    if not {"snapshot", "assessment"}.issubset(source) or not set(source).issubset(
+        {"snapshot", "assessment", "result"}
+    ):
+        _fail("malformed_presentation_input")
+    snapshot = _validate_snapshot(source["snapshot"])
+    assessment = _validate_assessment(source["assessment"], snapshot)
+    return {"snapshot": snapshot, "assessment": assessment, "result": None}
 
 
 def _base(language: str, role: str) -> dict[str, Any]:
@@ -567,10 +616,18 @@ def _status_key(assessment: Mapping[str, Any]) -> str:
     status = assessment["status"]
     if status == "INFERENCE_ABSTAINED":
         return "status_abstained"
-    if status in ("INFERENCE_UNAVAILABLE",):
+    if status == "INFERENCE_UNAVAILABLE":
         return "status_unavailable"
     if status == "INFERENCE_ERROR":
         return "status_error"
+    if status == "INFERENCE_RUNNING":
+        return "status_inference_running"
+    if status == "DRAFT":
+        return "status_draft"
+    if status == "INPUT_VALIDATED":
+        return "status_input_validated"
+    if status in RESULT_READY_STATUSES:
+        return "status_pending_review"
     return "status_pending"
 
 
@@ -831,19 +888,41 @@ def _scientific_projection(result: Mapping[str, Any], cards: list[dict[str, Any]
     }
 
 
-def _binding_projection(source: Mapping[str, Any], result: Mapping[str, Any] | None, role: str) -> dict[str, Any]:
+def _binding_projection(
+    source: Mapping[str, Any], result: Mapping[str, Any] | None, role: str
+) -> dict[str, Any]:
+    # The shared envelope keeps the binding key for Arena 3 compatibility, but
+    # patient status-only output intentionally contains no assessment, result,
+    # snapshot, or digest identifiers. Doctor binding remains an opaque
+    # presentation reference after the upstream authorized read.
+    if role == "patient":
+        return {}
     snapshot = source["snapshot"]
     binding = {
         "assessment_id": snapshot["assessment_id"],
         "snapshot_id": snapshot["snapshot_id"],
         "snapshot_sha256": snapshot["snapshot_sha256"],
     }
-    if role == "doctor" and result is not None:
+    if result is not None:
         binding.update({"result_id": result["result_id"], "result_sha256": result["result_sha256"]})
     return binding
 
 
-def _common(source: Mapping[str, Any], language: str, role: str, result: Mapping[str, Any] | None) -> dict[str, Any]:
+def _evidence_notice(evidence: EvidenceDescriptor, language: str) -> str:
+    if evidence.classification == "FABRICATED_FIXTURE":
+        return message("evidence_fabricated", language)
+    if evidence.classification == "GENUINE_EDUCATIONAL_INFERENCE":
+        return message("evidence_genuine", language)
+    return message("evidence_unverified", language)
+
+
+def _common(
+    source: Mapping[str, Any],
+    language: str,
+    role: str,
+    result: Mapping[str, Any] | None,
+    evidence: EvidenceDescriptor,
+) -> dict[str, Any]:
     assessment = source["assessment"]
     document = _base(language, role)
     document.update(
@@ -855,34 +934,53 @@ def _common(source: Mapping[str, Any], language: str, role: str, result: Mapping
             },
             "binding": _binding_projection(source, result, role),
             "source": _source_projection(source["snapshot"], language),
-            "fixture_notice": message("fixture_notice", language),
+            # Kept as the existing envelope key for dashboard compatibility;
+            # its content is now evidence-class aware rather than unconditional.
+            "fixture_notice": _evidence_notice(evidence, language),
             "content_review_notice": message("content_review", language),
         }
     )
     return document
 
 
-def build_patient_presentation(value: Any, *, language: str = "en") -> dict[str, Any]:
+def _with_evidence(status: dict[str, Any], evidence: EvidenceDescriptor) -> dict[str, Any]:
+    result = dict(status)
+    result["evidence_classification"] = evidence.public()
+    return result
+
+
+def build_patient_presentation(
+    value: Any,
+    *,
+    language: str = "en",
+    provenance: EvidenceDescriptor | None = None,
+) -> dict[str, Any]:
     """Build the explicit status-only patient projection.
 
-    B is not authorized in this checkpoint. Even a caller that supplies a
-    scientific result receives no patient score, SHAP, LIME, raw value, model
-    identity, or internal provenance field.
+    B is not authorized in this checkpoint. The snapshot and assessment are
+    sufficient; any optional ``result`` member is deliberately not accessed or
+    validated. Even a caller that supplies scientific content receives no
+    patient score, SHAP, LIME, raw value, model identity, result identifier, or
+    internal provenance field.
     """
-    source = validate_presentation_input(value)
-    result = source["result"]
-    document = _common(source, language, "patient", None)
+    if language not in LANGUAGES:
+        _fail("unsupported_language")
+    evidence = classify_provenance(provenance)
+    source = _validate_patient_input(value)
+    document = _common(source, language, "patient", None, evidence)
     assessment = source["assessment"]
+    status = {
+        "code": "patient_display_unauthorized",
+        "text": message("patient_unauthorized", language),
+        "assessment_status": assessment["status"],
+    }
+    if assessment["status"] not in RESULT_READY_STATUSES:
+        status["inference_text"] = message(_status_key(assessment), language)
     document.update(
         {
             "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
             "patient_display_state": "STATUS_ONLY",
-            "status": {
-                "code": "patient_display_unauthorized",
-                "text": message("patient_unauthorized", language),
-                "assessment_status": assessment["status"],
-                "scientific_result_available_for_doctor_projection": result is not None,
-            },
+            "status": _with_evidence(status, evidence),
             "feature_explanations": [],
             "overall_explanation": None,
             "scientific": None,
@@ -890,31 +988,54 @@ def build_patient_presentation(value: Any, *, language: str = "en") -> dict[str,
             "notices": [message("patient_unauthorized", language), message("content_review", language)],
         }
     )
-    if result is None:
-        document["status"]["inference_text"] = message(_status_key(assessment), language)
     return document
 
 
-def build_doctor_presentation(value: Any, *, language: str = "en") -> dict[str, Any]:
-    """Build the proposed doctor projection over an already-authorized result.
-
-    Upstream database/authentication/activation checks are an integration
-    dependency. This function only verifies the available ID and schema binding;
-    it cannot turn a caller assertion into authorization.
-    """
-    source = validate_presentation_input(value)
+def _render_doctor_source(
+    source: Mapping[str, Any],
+    *,
+    language: str,
+    evidence: EvidenceDescriptor,
+) -> dict[str, Any]:
     result = source["result"]
-    document = _common(source, language, "doctor", result)
     assessment = source["assessment"]
+    if result is not None and evidence.classification == UNVERIFIED_UPSTREAM_PROVENANCE:
+        # A valid-looking result without an issued upstream descriptor is not
+        # silently treated as either a model execution or a fixture. Keep the
+        # doctor envelope compatible, but withhold every scientific payload and
+        # result binding until the trusted integration boundary supplies proof.
+        document = _common(source, language, "doctor", None, evidence)
+        document.update(
+            {
+                "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+                "status": _with_evidence(
+                    {
+                        "code": "provenance_unverified",
+                        "text": message("status_provenance_unverified", language),
+                    },
+                    evidence,
+                ),
+                "feature_explanations": _feature_cards(source["snapshot"], None, language),
+                "overall_explanation": None,
+                "scientific": None,
+                "result_binding": None,
+                "notices": [message("status_provenance_unverified", language), message("content_review", language)],
+            }
+        )
+        return document
+    document = _common(source, language, "doctor", result, evidence)
     if result is None:
         cards = _feature_cards(source["snapshot"], None, language)
         document.update(
             {
                 "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
-                "status": {
-                    "code": _status_key(assessment),
-                    "text": message(_status_key(assessment), language),
-                },
+                "status": _with_evidence(
+                    {
+                        "code": _status_key(assessment),
+                        "text": message(_status_key(assessment), language),
+                    },
+                    evidence,
+                ),
                 "feature_explanations": cards,
                 "overall_explanation": None,
                 "scientific": None,
@@ -927,10 +1048,10 @@ def build_doctor_presentation(value: Any, *, language: str = "en") -> dict[str, 
     document.update(
         {
             "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
-            "status": {
-                "code": "scientific_explanation_ready",
-                "text": message("doctor_ready", language),
-            },
+            "status": _with_evidence(
+                {"code": "scientific_explanation_ready", "text": message("doctor_ready", language)},
+                evidence,
+            ),
             "feature_explanations": cards,
             "overall_explanation": _overall(result["shap"], language),
             "scientific": _scientific_projection(result, cards, language),
@@ -946,12 +1067,42 @@ def build_doctor_presentation(value: Any, *, language: str = "en") -> dict[str, 
     return document
 
 
-def render_explanation(value: Any, *, role: str, language: str = "en") -> dict[str, Any]:
+def build_doctor_presentation(
+    value: Any,
+    *,
+    language: str = "en",
+    provenance: EvidenceDescriptor | None = None,
+) -> dict[str, Any]:
+    """Build the production-identity doctor projection.
+
+    Upstream database/authentication/activation checks are an integration
+    dependency. This function preserves the exact original D-047 identity and
+    cannot turn a caller assertion into authorization. Use the isolated
+    ``term1_explanations.testing`` helper for synthetic presentation fixtures.
+    """
+    if language not in LANGUAGES:
+        _fail("unsupported_language")
+    evidence = classify_provenance(provenance)
+    source = validate_presentation_input(value)
+    if evidence.classification == FABRICATED_FIXTURE:
+        # Fabricated values use the isolated testing identity and cannot be
+        # relabelled as a production D-047 educational execution.
+        _fail("provenance_identity_mismatch")
+    return _render_doctor_source(source, language=language, evidence=evidence)
+
+
+def render_explanation(
+    value: Any,
+    *,
+    role: str,
+    language: str = "en",
+    provenance: EvidenceDescriptor | None = None,
+) -> dict[str, Any]:
     """Dispatch to the explicit patient or doctor projection."""
     if role == "patient":
-        return build_patient_presentation(value, language=language)
+        return build_patient_presentation(value, language=language, provenance=provenance)
     if role == "doctor":
-        return build_doctor_presentation(value, language=language)
+        return build_doctor_presentation(value, language=language, provenance=provenance)
     _fail("unsupported_presentation_role")
 
 

@@ -9,8 +9,9 @@ validated presentation input into either:
   review state, and limitations; or
 - an explicit **patient status-only** presentation. Patient-display B is not
 authorized in this checkpoint, so the patient projection never contains a
-score, raw model value, SHAP value, LIME weight, model identity, or internal
-artifact provenance.
+score, raw model value, SHAP value, LIME weight, model identity, receipt,
+bundle, or result provenance. It may carry only the safe evidence class used
+for status wording.
 
 It does not train or call an NLP model, call the Cleveland model, read a
 backend database, authorize inference, grant patient access, or serve an API.
@@ -25,12 +26,19 @@ python -m pytest tests/term1_explanations -q
 python - <<'PY'
 import json
 from pathlib import Path
-from term1_explanations import render_explanation
+from term1_explanations import build_patient_presentation
+from term1_explanations.provenance import fabricated_fixture_provenance
+from term1_explanations.testing import build_fabricated_doctor_presentation
 
 source = json.loads(Path("term1_explanations/fixtures/presentation_input.json").read_text())
-doc = render_explanation(source, role="doctor", language="en")
+doc = build_fabricated_doctor_presentation(
+    source,
+    language="en",
+    provenance=fabricated_fixture_provenance(),
+)
+patient = build_patient_presentation(source, language="en")
 print(doc["presentation_status"])
-print(doc["overall_explanation"]["text"])
+print(patient["presentation_status"], patient["binding"])
 PY
 ```
 
@@ -41,23 +49,55 @@ are reference documents, not application responses. Every one is marked
 ## Public interface
 
 ```python
-from term1_explanations import (
-    build_doctor_presentation,
-    build_patient_presentation,
-    render_explanation,
-    validate_presentation_input,
-)
+from term1_explanations import build_patient_presentation
+from term1_explanations.provenance import fabricated_fixture_provenance
+from term1_explanations.testing import build_fabricated_doctor_presentation
 
-validated = validate_presentation_input(presentation_input)
-doctor_en = build_doctor_presentation(validated, language="en")
-doctor_ar = build_doctor_presentation(validated, language="ar-EG")
-patient_en = build_patient_presentation(validated, language="en")
+# The committed input is a fabricated fixture, so it stays inside the isolated
+# non-operational test boundary.
+doctor_en = build_fabricated_doctor_presentation(
+    presentation_input,
+    language="en",
+    provenance=fabricated_fixture_provenance(),
+)
+doctor_ar = build_fabricated_doctor_presentation(
+    presentation_input,
+    language="ar-EG",
+    provenance=fabricated_fixture_provenance(),
+)
+patient_en = build_patient_presentation(presentation_input, language="en")
+
+# A future production adapter must first validate the exact D-047 result and
+# issue trusted provenance after the D3 receipt boundary before calling
+# build_doctor_presentation(..., provenance=trusted_provenance).
 ```
 
 `language` changes only the deterministic presentation text and direction
 metadata. It never reruns inference. `ExplanationRefusal.code` is a stable
 closed refusal code for malformed, non-finite, mismatched, or scientifically
 invalid input.
+
+Evidence classification is deliberately separate from the scientific payload:
+plain booleans, strings, or arbitrary labels are rejected. The committed
+fixture uses the fixed `fabricated_fixture_provenance()` token and the isolated
+`term1_explanations.testing` boundary with a separate synthetic artifact
+identity. A production `build_doctor_presentation()` call without a typed
+upstream descriptor withholds the scientific payload as unverified; a fabricated
+descriptor cannot pass the production D-047 identity gate. A future genuine
+educational result must be classified only after the trusted D3
+execution-receipt/result boundary creates the typed descriptor. Real clinical
+use is unsupported and cannot be classified as authorized by this package.
+
+`build_patient_presentation()` validates only the snapshot and assessment. It
+accepts a missing or opaque doctor-only `result` member for envelope
+compatibility, never reads it, and returns an empty binding object so patient
+status output contains no identifiers, score, attribution, or doctor payload.
+
+The separate `schema/patient_b_proposed.schema.json` and
+`fixtures/proposed_patient_b/` files are design/test artifacts only. They show
+what a future bilingual Patient B contract would need, but the current renderer
+never loads them and `activation_status` remains
+`PATIENT_DISPLAY_B_NOT_AUTHORIZED`.
 
 ## Contract files
 
