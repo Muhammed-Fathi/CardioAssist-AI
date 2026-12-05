@@ -751,3 +751,71 @@ def test_admission_consumes_the_captured_bytes_and_never_reopens_by_path():
     assert "descriptor.verified_files.get(name)" in source
     assert "captured=captured" in source
     assert "manifest_sha256=expected_manifest" in source
+
+
+# --------------------------------------------------------------------------- #
+# D4-R2 F04 — the owner run can NEVER create or replace the producer key
+# --------------------------------------------------------------------------- #
+
+
+def test_the_read_only_key_loader_refuses_a_missing_key_and_creates_nothing(tmp_path):
+    from ai.packaging import read_existing_local_signing_key
+
+    missing = tmp_path / "private" / "local_bundle_hmac_v1.key"
+    with pytest.raises(BundleIntegrityError) as excinfo:
+        read_existing_local_signing_key(missing)
+    assert excinfo.value.code == "signing_key_missing"
+    assert not missing.parent.exists(), "the read-only loader must not create the directory"
+    assert not missing.exists(), "the read-only loader must not create the key"
+
+
+def test_the_read_only_key_loader_reads_an_existing_key_unchanged(tmp_path):
+    from ai.packaging import (
+        get_or_create_local_signing_key,
+        read_existing_local_signing_key,
+    )
+
+    path = tmp_path / "private" / "local_bundle_hmac_v1.key"
+    created = get_or_create_local_signing_key(path)
+    before = path.read_bytes()
+    read_back = read_existing_local_signing_key(path)
+    assert read_back == created
+    assert path.read_bytes() == before, "reading must not rewrite the key"
+
+
+def test_the_read_only_key_loader_is_not_the_creating_api():
+    """F04: a runbook block must never be able to mint a replacement key."""
+    import inspect
+
+    from ai.packaging import read_existing_local_signing_key
+
+    source = inspect.getsource(read_existing_local_signing_key)
+    assert "get_or_create_local_signing_key(" not in source
+    assert "token_bytes" not in source
+    assert "write_new_private_file" not in source
+
+
+def test_the_runbook_never_creates_key_material():
+    """The owner runbook must use the read-only loader everywhere."""
+    import re
+
+    runbook = (
+        Path(__file__).resolve().parents[2]
+        / "delivery" / "term1-shell" / "D4_G_POWERSHELL_RUNBOOK.md"
+    ).read_text(encoding="utf-8")
+    # only the executable blocks matter; prose legitimately mentions what NOT to do
+    blocks = re.findall(r"```powershell\n(.*?)```", runbook, re.DOTALL)
+    assert blocks, "the runbook must contain executable blocks"
+    executable = "\n".join(blocks)
+    assert "get_or_create_local_signing_key" not in executable
+    assert "read_existing_local_signing_key" in executable
+    for forbidden in (
+        "git switch",
+        "git checkout arena/",
+        "--reset",
+        "Get-Random",
+    ):
+        assert forbidden not in executable, f"a block must not contain {forbidden!r}"
+    # the only checkout operation is a clone + detached worktree: never a switch
+    assert "git clone" in executable
+    assert "--detach" in executable
