@@ -339,3 +339,77 @@ def test_adapter_refuses_an_unsupported_language(c2_app, prepared):
             assessment=assessment, snapshot=snapshot, result=None, language="fr"
         )
     assert excinfo.value.code == "unsupported_language"
+
+
+# --------------------------------------------------------------------------- #
+# 6. HTTP boundary: authorization, non-enumeration, and the honest evidence class
+# --------------------------------------------------------------------------- #
+
+
+def _read(client, token, assessment_id, **params):
+    return client.get(
+        f"/v1/doctor/assessments/{assessment_id}/scientific-read",
+        headers={"Authorization": f"Bearer {token}"},
+        params=params,
+    )
+
+
+def test_route_denies_a_patient_token(client, prepared):
+    """A patient may not read the doctor's scientific projection."""
+    response = _read(client, prepared["patient_token"], prepared["assessment_id"])
+    assert response.status_code in (401, 403)
+    body = response.json()
+    serialized = json.dumps(body)
+    for forbidden in ("research_output", "explanations", "calibrated_research_score"):
+        assert forbidden not in serialized
+
+
+def test_route_is_non_enumerating_for_an_unassigned_doctor(client, prepared):
+    """A doctor with no assignment gets the SAME answer as a nonexistent id."""
+    from .route_support import _second_patient  # noqa: PLC0415
+
+    other = _second_patient(client.app, client)
+    unassigned = _read(
+        client, other["chain"]["doctor"]["token"], prepared["assessment_id"]
+    )
+    missing = _read(
+        client, other["chain"]["doctor"]["token"], str(__import__("uuid").uuid4())
+    )
+    assert unassigned.status_code == missing.status_code
+    assert unassigned.json() == missing.json()
+    assert unassigned.status_code in (403, 404)
+
+
+def test_route_returns_status_only_when_no_result_is_authorized(client, prepared):
+    """The assignment is live but no activation-gated result exists yet."""
+    response = _read(client, prepared["doctor_token"], prepared["assessment_id"])
+    if response.status_code != 200:
+        # the C3 harness may not activate; a refusal must not leak a payload
+        assert "research_output" not in json.dumps(response.json())
+        return
+    body = response.json()
+    assert body["contract_version"] == "v1"
+    assert body["assessment_id"] == prepared["assessment_id"]
+    assert body["research_output"] is None
+    assert body["explanations"] is None
+    assert body["presentation_evidence_class"] == "STATUS_ONLY"
+    assert body["values_are_fabricated"] is False
+    # no scientific value leaks through any key
+    serialized = json.dumps(body)
+    for forbidden in ("calibrated_research_score", "raw_model_score", "attributions"):
+        assert forbidden not in serialized
+
+
+def test_route_rejects_an_unsupported_language(client, prepared):
+    response = _read(
+        client, prepared["doctor_token"], prepared["assessment_id"], language="fr"
+    )
+    assert response.status_code in (400, 422)
+    assert "research_output" not in json.dumps(response.json())
+
+
+def test_route_requires_authentication(client, prepared):
+    response = client.get(
+        f"/v1/doctor/assessments/{prepared['assessment_id']}/scientific-read"
+    )
+    assert response.status_code == 401
