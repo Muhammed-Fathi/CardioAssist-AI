@@ -23,10 +23,11 @@ import streamlit as st
 
 from .. import client, state
 from ..i18n import catalog
-from ..transport import CAPABILITIES, D5C_DEPENDENCIES, TransportError, UnsupportedCapability
+from ..transport import (CAPABILITIES, D5C_DEPENDENCIES, ReturnedBodyError, TransportError,
+                         UnsupportedCapability)
 from ..transport import contract as c
 from ..ui import components as ui
-from . import patient_response
+from . import patient_response, patient_science
 
 PANEL_ORDER: Final[tuple[str, ...]] = ("age", "sex", "cp", "trestbps", "restecg")
 MANDATORY: Final[frozenset[str]] = frozenset(("age", "sex", "cp"))
@@ -38,6 +39,7 @@ PATIENT_SCREENS: Final[tuple[str, ...]] = (
     "profile",
     "assessment",
     "assessments",
+    "patient_science",
     "documents",
     "messages",
     "notifications",
@@ -60,6 +62,7 @@ SCREEN_KEYS: Final[dict[str, str]] = {
     "profile": "connected.nav_profile",
     "assessment": "connected.nav_assessment",
     "assessments": "connected.nav_assessments",
+    "patient_science": "connected.nav_patient_science",
     "documents": "connected.nav_documents",
     "messages": "connected.nav_messages",
     "notifications": "connected.nav_notifications",
@@ -509,6 +512,159 @@ def assessments_screen() -> None:
             )
 
 
+def _ocr_confirmed_panel(document_id: str, extraction: dict[str, Any]) -> None:
+    """Submit the confirmed extraction for an OCR-confirmed assessment.
+
+    The body carries ``ocr_source`` = {document_id, extraction_id,
+    extraction_version} and **no** ``panel_input``: the backend re-reads the five
+    values from the confirmed extraction, so a caller cannot substitute manual
+    values and the provenance cannot be relabelled manual.
+    """
+
+    capability = CAPABILITIES["assessments.create_ocr"]
+    st.markdown(f"#### {state.t('connected.ocr_assessment.title')}")
+    st.write(state.t("connected.ocr_assessment.lead"))
+    ui.banner(state.t("connected.ocr_assessment.identity_only"), tone="info", glyph="ⓘ")
+    st.markdown(
+        ui.kv(
+            [
+                ("document_id", document_id),
+                ("extraction_id", str(extraction.get("extraction_id"))),
+                ("extraction_version", str(extraction.get("extraction_version"))),
+                ("capability state", capability.state),
+            ]
+        ),
+        unsafe_allow_html=True,
+    )
+    st.caption(state.t("connected.ocr_assessment.refusal_note"))
+
+    assignment_id = _assignment_id()
+    if not assignment_id:
+        ui.banner(state.t("connected.assessment.no_assignment"), tone="warn", glyph="!")
+        return
+    profile = guarded(client.health_profile)
+    if profile is None:
+        return
+    if st.button(state.t("connected.ocr_assessment.submit"), key="submit_ocr_assessment",
+                 type="primary"):
+        payload = guarded(lambda: client.create_ocr_assessment(
+            assignment_id=assignment_id,
+            health_profile_id=str(profile["health_profile_id"]),
+            document_id=document_id,
+            extraction_id=str(extraction["extraction_id"]),
+            extraction_version=int(extraction["extraction_version"]),
+        ))
+        if payload is not None:
+            st.success(state.t("connected.ocr_assessment.submitted"))
+            st.caption(f"assessment_id = {payload.get('assessment_id')} · "
+                       f"input_mode = ocr_confirmed · status = {payload.get('status')}")
+            st.session_state["connected_assessment_id"] = payload.get("assessment_id")
+
+
+# ------------------------------------------------- patient: scientific read
+def patient_science_screen() -> None:
+    """The patient scientific read: strict two-shape consumer, fail closed.
+
+    The backend's answer decides everything. There is no switch on this screen
+    that can produce science: if the backend serves the pending route it will
+    answer either a status-only document or a validated IBEE-R2 patient
+    document; anything else is rendered as a refusal with no content.
+    """
+
+    st.subheader(state.t("patient.science.title"))
+    st.write(state.t("patient.science.lead"))
+
+    capability = CAPABILITIES["patient.scientific_read"]
+    probe = state.patient_science_endpoint_probe()
+    if not capability.available and not (
+        capability.state == "PENDING_D5_D" and probe
+    ):
+        ui.banner(state.t("patient.science.pending_banner"), tone="warn", glyph="⊘")
+        ui.card(
+            state.t("patient.science.pending_title"),
+            ui.kv(
+                [
+                    ("capability", "patient.scientific_read"),
+                    ("state", capability.state),
+                    ("method", str(capability.method or "—")),
+                    ("path", str(capability.path or "—")),
+                    ("dependency", str(capability.d5c_dependency or "—")),
+                ]
+            ),
+        )
+        st.caption(state.t("patient.science.pending_lead"))
+        patient_science.render_status_only(None)
+        return
+
+    if capability.state == "PENDING_D5_D" and not probe:
+        # Default build: the pinned inventory has no route, so nothing is sent.
+        ui.banner(state.t("patient.science.pending_banner"), tone="warn", glyph="⊘")
+        return
+
+    data = guarded(client.assessments)
+    items = (data or {}).get("items") or []
+    if not items:
+        ui.banner(state.t("connected.assessment.none"), tone="info", glyph="ⓘ")
+        return
+    labels = [
+        f"{item.get('created_at')} · {item.get('status')} · {str(item.get('assessment_id'))[:8]}"
+        for item in items
+    ]
+    known = st.session_state.get("connected_assessment_id")
+    index = next(
+        (position for position, item in enumerate(items)
+         if str(item.get("assessment_id")) == str(known)),
+        0,
+    )
+    choice = st.selectbox(state.t("patient.assessment.assessment_id"),
+                          options=labels, index=index, key="patient_science_pick")
+    assessment_id = str(items[labels.index(choice)]["assessment_id"])
+
+    language = state.language()
+    st.caption(state.t("patient.science.language_note"))
+
+    def read() -> Any:
+        return client.patient_scientific_read(assessment_id, language,
+                                               route_available=probe)
+
+    try:
+        document = read()
+    except UnsupportedCapability as error:
+        ui.banner(state.t("patient.science.pending_banner"), tone="warn", glyph="⊘")
+        st.caption(str(error))
+        patient_science.render_status_only(None)
+        return
+    except ReturnedBodyError as error:
+        result = patient_science.PatientScience(
+            patient_science.KIND_REFUSED, language, refusal="malformed_json", detail=str(error)
+        )
+        patient_science.render_refusal(result)
+        return
+    except TransportError as error:
+        if error.code == "not_served":
+            refusal = "not_served"
+        else:
+            refusal = {
+                401: "unauthenticated",
+                403: "forbidden",
+                404: "not_found",
+            }.get(int(error.status or 0), "upstream_unavailable")
+        result = patient_science.PatientScience(
+            patient_science.KIND_REFUSED, language, refusal=refusal,
+            detail=f"{error.code}: {error}",
+        )
+        patient_science.render_refusal(result)
+        return
+
+    result = patient_science.classify(document, language=language)
+    if result.renders_science:
+        patient_science.render(result.document or {}, language=language)
+    elif result.renders_status:
+        patient_science.render_status_only(result.document)
+    else:
+        patient_science.render_refusal(result)
+
+
 # ---------------------------------------------------------- patient: documents
 def documents_screen() -> None:
     st.subheader(state.t("connected.documents.title"))
@@ -695,6 +851,11 @@ def documents_screen() -> None:
                 st.success(state.t("connected.documents.confirmed"))
                 st.caption(f"confirmed_values_sha256 = {payload.get('confirmed_values_sha256')}")
                 st.rerun()
+
+    # The confirmed extraction is the only way OCR values may reach inference,
+    # and it is submitted as *identities*, never as caller-supplied values.
+    if extraction_payload.get("is_confirmed"):
+        _ocr_confirmed_panel(document_id, extraction_payload)
 
 
 # --------------------------------------------------- messages / notifications
@@ -1246,6 +1407,7 @@ SCREENS: Final[dict[str, Callable[[], None]]] = {
     "profile": profile_screen,
     "assessment": assessment_screen,
     "assessments": assessments_screen,
+    "patient_science": patient_science_screen,
     "documents": documents_screen,
     "messages": messages_screen,
     "notifications": notifications_screen,

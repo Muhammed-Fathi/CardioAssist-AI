@@ -38,6 +38,7 @@ from .transport import (
     HttpTransport,
     PollIncomplete,
     Refused,
+    ReturnedBodyError,
     SessionExpired,
     Transport,
     TransportError,
@@ -486,6 +487,83 @@ def scientific_read(assessment_id: str) -> dict[str, Any]:
         return client.scientific_read(assessment_id, None)  # type: ignore[call-arg]
 
     return _cached(f"scientific:{assessment_id}", fetch)
+
+
+def patient_scientific_read(assessment_id: str, language: str,
+                            route_available: bool = False) -> Any:
+    """Fetch the patient scientific read — **no** cache, **no** fallback.
+
+    Central's route is pending, so today this raises ``UnsupportedCapability``
+    before any request leaves the process. When the route lands it returns the
+    served document *unchanged* (including a non-object body) for
+    ``views.patient_science.classify`` to judge. Nothing here decides whether a
+    patient may see science, and nothing is cached: a refusal must be re-asked,
+    never remembered as an answer.
+    """
+
+    client = transport()
+    if isinstance(client, DemoTransport):
+        raise UnsupportedCapability(
+            "patient.scientific_read",
+            "the standalone demonstration has no served patient read",
+        )
+    try:
+        return client.patient_scientific_read(  # type: ignore[attr-defined]
+            assessment_id, language, route_available=route_available,
+        )
+    except ReturnedBodyError:
+        raise
+
+
+def ocr_source(document_id: str, extraction_id: str, extraction_version: int) -> dict[str, Any]:
+    """The identity-only ``ocr_source`` member of the OCR-confirmed create body.
+
+    The served schema carries identities and **no feature values**, so no caller
+    can substitute panel inputs: the backend re-reads and re-verifies every
+    value from durable rows. Keeping the shape here (rather than inline in the
+    view) is what makes "we never send values instead of identities" testable.
+    """
+
+    return {
+        "document_id": c.require_uuid(document_id, "document_id"),
+        "extraction_id": c.require_uuid(extraction_id, "extraction_id"),
+        "extraction_version": int(extraction_version),
+    }
+
+
+def create_ocr_assessment(*, assignment_id: str, health_profile_id: str,
+                          document_id: str, extraction_id: str,
+                          extraction_version: int) -> dict[str, Any]:
+    """Submit the confirmed extraction as ``input_mode="ocr_confirmed"``.
+
+    ``panel_input`` is deliberately **not** sent: the served schema says it is
+    accepted-but-ignored for this mode, and sending caller values would be the
+    exact substitution the contract forbids. The OCR provenance is never
+    relabelled manual — the mode is part of the body.
+    """
+
+    source = ocr_source(document_id, extraction_id, extraction_version)
+    body = c.assessment_body(
+        assignment_id,
+        health_profile_id,
+        inputs={},
+        units={},
+        missing_reasons={},
+        input_mode="ocr_confirmed",
+        ocr_source=source,
+    )
+    client = transport()
+    self_cap = CAPABILITIES["assessments.create_ocr"]
+    if not self_cap.available and self_cap.state != "BLOCKED_BY_SCOPE":
+        raise UnsupportedCapability("assessments.create_ocr", self_cap.note)
+    payload = client.create_assessment_with_body(  # type: ignore[attr-defined]
+        key="assessments.create_ocr", body=body,
+        idempotency=idempotency_key("assessment", assignment_id,
+                                    json.dumps(body, sort_keys=True)),
+    )
+    invalidate("assessments", "history")
+    st.session_state["connected_assessment_id"] = payload.get("assessment_id")
+    return payload
 
 
 # ------------------------------------------------------------------ writes

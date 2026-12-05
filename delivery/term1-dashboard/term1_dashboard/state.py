@@ -237,3 +237,27 @@ def reset_demo() -> None:
         st.session_state[key] = value
     st.session_state["role"] = preserve_role
     st.session_state["language"] = preserve_language
+
+
+#: Session key a deployment (or the isolated mock harness) sets to indicate that
+#: the backend it talks to *does* serve the patient scientific-read route.
+#: It is not a permission: the served document still decides everything, and the
+#: consumer renders a refusal for anything it does not recognize. It only lets
+#: the pending screen reach the wire on a backend that has the route.
+PATIENT_SCIENCE_PROBE_KEY = "patient_science_endpoint_available"
+
+
+def patient_science_endpoint_probe() -> bool:
+    """Whether this session may *ask* for the pending patient route.
+
+    Set explicitly by the isolated mock harness (``tests/…/mock_d5c.py``) or by a
+    deployment whose backend has landed the route. It is never set by a role, a
+    query parameter or a language switch, and it grants no display: every answer
+    still passes through ``views.patient_science.classify``.
+    """
+
+    if st.session_state.get(PATIENT_SCIENCE_PROBE_KEY):
+        return True
+    import os
+
+    return os.environ.get("CARDIOASSIST_PATIENT_SCIENCE_ROUTE", "").strip() == "1"

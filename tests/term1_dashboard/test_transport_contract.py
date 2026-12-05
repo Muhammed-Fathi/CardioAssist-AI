@@ -283,7 +283,16 @@ def test_ocr_confirmed_assessment_is_reported_as_blocked(mock_backend):
 def test_capability_inventory_matches_the_served_surface():
     from term1_dashboard.transport import CAPABILITIES, CAPABILITY_ORDER, D5C_DEPENDENCIES
 
+    # The declared order must cover every capability exactly.
     assert set(CAPABILITY_ORDER) == set(CAPABILITIES)
+    # The patient scientific read is Central-authorized for implementation but is
+    # NOT served by the pinned inventory: it must stay explicitly pending, and it
+    # must be listed as a declared dependency rather than a silent extra.
+    pending = CAPABILITIES["patient.scientific_read"]
+    assert pending.state == "PENDING_D5_D"
+    assert pending.path == "/v1/me/assessments/{assessment_id}/scientific-read"
+    assert any("patient.scientific_read" in dependency
+               for dependency, _why in D5C_DEPENDENCIES)
     for key in ("doctor.scientific_read", "assessments.poll", "notifications.read",
                 "documents.content", "history.doctor", "patients.register"):
         assert CAPABILITIES[key].state == "SERVED", key

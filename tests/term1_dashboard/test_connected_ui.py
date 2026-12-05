@@ -153,7 +153,8 @@ def test_unauthorised_role_switching_is_impossible():
         assert [radio.key for radio in app.radio if radio.key.startswith("role_radio")] == []
         assert set(_nav(app).options) == {
             "Overview", "Health profile", "New assessment", "My assessments",
-            "Reports & OCR", "Messages", "Notifications", "History", "Account & sessions",
+            "My research explanation", "Reports & OCR", "Messages", "Notifications",
+            "History", "Account & sessions",
         }
 
     # And the client refuses a screen outside the session's role even if a caller
@@ -588,11 +589,21 @@ def test_ocr_confirmed_inference_is_refused_by_the_backend():
 
         http = HttpTransport(server.base_url, enabled=True, timeout=5)
         http.login(*PATIENT)
+        from term1_dashboard.transport import contract as c
+
+        # A well-formed OCR-confirmed body carries the confirmed extraction's
+        # identity only, so the refusal it gets is about *authorization*, not
+        # about the body.
+        body = c.assessment_body(
+            ASSIGNMENT_ID, "90000000-0000-4000-8000-0000000000aa", {}, {}, {},
+            input_mode="ocr_confirmed",
+            ocr_source={"document_id": "60000000-0000-4000-8000-000000000001",
+                        "extraction_id": "70000000-0000-4000-8000-000000000001",
+                        "extraction_version": 1},
+        )
+        assert "panel_input" not in body
         with pytest.raises(Refused) as caught:
-            http.create_assessment(
-                assignment_id=ASSIGNMENT_ID, health_profile_id="90000000-0000-4000-8000-0000000000aa",
-                inputs={}, units={}, missing_reasons={}, input_mode="ocr_confirmed",
-            )
+            http.create_assessment_with_body(key="assessments.create_ocr", body=body)
         assert caught.value.code == "ocr_inference_not_authorized"
         assert caught.value.status == 403
 

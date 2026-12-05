@@ -96,6 +96,13 @@ class Conflict(TransportError):
         super().__init__(message, code="conflict", status=409, details=details)
 
 
+class ReturnedBodyError(TransportError):
+    """A 2xx body the client could not parse. The caller decides what it means."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="malformed_json")
+
+
 class PollIncomplete(TransportError):
     """The bounded poll ran out while the backend still reported a live status.
 
@@ -273,6 +280,9 @@ class Transport:
     def create_assessment(self, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
+    def create_assessment_with_body(self, **kwargs: Any) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
     def list_assessments(self, limit: int = c.PAGE_LIMIT_DEFAULT, cursor: str | None = None) -> dict[str, Any]:  # pragma: no cover
         raise NotImplementedError
 
@@ -294,6 +304,10 @@ class Transport:
         raise NotImplementedError
 
     def scientific_read(self, assessment_id: str, language: str) -> dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def patient_scientific_read(self, assessment_id: str, language: str,
+                                route_available: bool = False) -> Any:  # pragma: no cover
         raise NotImplementedError
 
     # -- doctor workflow ----------------------------------------------------
@@ -375,11 +389,13 @@ class HttpTransport(Transport):
             return CapabilityState(key, "PREPARED", "the HTTP transport is not enabled in this build", cap.method, cap.path)
         return CapabilityState(key, cap.state, cap.note, cap.method, cap.path)
 
-    def _require(self, key: str) -> caps.Capability:
+    def _require(self, key: str, *, skip_pending: bool = False) -> caps.Capability:
         cap = caps.CAPABILITIES[key]
         if not self.enabled:
             raise PreparedOnly(key, "the HTTP transport is not enabled in this build")
-        if cap.state == caps.PENDING_D5C:
+        if cap.state in (caps.PENDING_D5C, caps.PENDING_D5_D) and not skip_pending:
+            # Both mean "send nothing yet". They differ only in owner: D5-C is
+            # the older pin's gap, D5-D is Central-authorized-but-not-yet-served.
             raise UnsupportedCapability(key, cap.d5c_dependency or cap.note)
         if cap.method is None or cap.path is None:  # pragma: no cover - inventory guard
             raise UnsupportedCapability(key, "no route is served for this capability")
@@ -405,8 +421,20 @@ class HttpTransport(Transport):
         idempotency: str | None = None,
         binary: bool = False,
         expected: tuple[int, ...] = (200, 201),
+        body_tolerant: bool = False,
+        skip_pending: bool = False,
     ) -> Any:
-        cap = self._require(key)
+        """One HTTP call, mapped onto typed failures.
+
+        ``body_tolerant=True`` returns the decoded body whatever its JSON type
+        (a list, a string, ``null``) and reports an unparseable body as a
+        ``ReturnedBodyError`` instead of an outage. The patient scientific read
+        needs this: "the document is not an object" is a *refusal the screen
+        must explain*, not a transport failure, so the consumer — not the
+        transport — decides.
+        """
+
+        cap = self._require(key, skip_pending=skip_pending)
         headers = {"Accept": "application/json", "X-Contract-Version": c.CONTRACT_VERSION}
         data: bytes | None = None
         if body is not None:
@@ -439,10 +467,12 @@ class HttpTransport(Transport):
         if binary:
             return raw, content_type
         if not raw:
-            return {}
+            return {} if not body_tolerant else None
         try:
             return json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if body_tolerant:
+                raise ReturnedBodyError(f"{key} returned a body that is not JSON") from exc
             raise UpstreamUnavailable(f"{key} returned a non-JSON body") from exc
 
     @staticmethod
@@ -674,6 +704,17 @@ class HttpTransport(Transport):
         return self._call(key, "post", "/v1/assessments", body=body,
                           idempotency=idempotency_key("assessment", assignment_id, json.dumps(body, sort_keys=True)))
 
+    def create_assessment_with_body(self, *, key: str, body: dict[str, Any],
+                                    idempotency: str | None = None) -> dict[str, Any]:
+        """POST /v1/assessments with a body the caller already shaped.
+
+        Used by the OCR-confirmed path, whose body is a strict XOR the generic
+        ``create_assessment`` signature cannot express (it must carry
+        ``ocr_source`` and no ``panel_input``).
+        """
+
+        return self._call(key, "post", "/v1/assessments", body=body, idempotency=idempotency)
+
     def review_queue(self, assignment_id: str, limit: int = c.PAGE_LIMIT_DEFAULT,
                      cursor: str | None = None) -> dict[str, Any]:
         """D2 — the assigned doctor's reviewable assessments for one assignment."""
@@ -715,6 +756,32 @@ class HttpTransport(Transport):
     def scientific_read(self, assessment_id: str, language: str) -> dict[str, Any]:
         path = f"/v1/doctor/assessments/{c.require_uuid(assessment_id, 'assessment_id')}/scientific-read"
         return self._call("doctor.scientific_read", "get", path, query=c.science_read_query(language))
+
+    def patient_scientific_read(self, assessment_id: str, language: str,
+                                route_available: bool = False) -> Any:
+        """``GET /v1/me/assessments/{id}/scientific-read`` — PENDING, not served.
+
+        Central authorized this route for implementation preparation; the pinned
+        D5-D inventory does not yet contain it, so the capability is
+        ``PENDING_D5_D`` and ``_require`` raises ``PreparedOnly`` before any
+        request is made. When the route lands, remove the capability's pending
+        state and this method answers with the served document unchanged —
+        including a non-dict body, which the consumer then refuses explicitly
+        rather than the transport coercing it.
+        """
+
+        path = f"/v1/me/assessments/{c.require_uuid(assessment_id, 'assessment_id')}/scientific-read"
+        if route_available:
+            # An isolated harness (or a deployment whose backend has landed the
+            # route) declares the endpoint present. This is not an authorization:
+            # the served document still decides, and everything unrecognized is
+            # rendered as a refusal.
+            return self._call("patient.scientific_read", "get", path,
+                              query=c.science_read_query(language), body_tolerant=True,
+                              skip_pending=True)
+        # The default build: no route in the pinned inventory, so nothing is sent.
+        return self._call("patient.scientific_read", "get", path,
+                          query=c.science_read_query(language), body_tolerant=True)
 
     # -- doctor workflow ----------------------------------------------------
     def record_review(self, assessment_id: str, *, decision: str, reason_code: str, rationale: str,

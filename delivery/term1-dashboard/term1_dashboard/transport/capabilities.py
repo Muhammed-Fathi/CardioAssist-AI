@@ -56,6 +56,9 @@ class Capability:
 
 SERVED: Final[str] = "SERVED"
 PENDING_D5C: Final[str] = "PENDING_D5C"
+#: Central authorized the shape for implementation preparation; the pinned D5-D
+#: inventory does not yet serve the route. The client sends nothing and says so.
+PENDING_D5_D: Final[str] = "PENDING_D5_D"
 BLOCKED_BY_SCOPE: Final[str] = "BLOCKED_BY_SCOPE"
 #: A route is served but the deployment refuses it *now*; the client must send
 #: the request and render the refusal. Distinct from ``BLOCKED_BY_SCOPE`` (the
@@ -95,6 +98,7 @@ CAPABILITY_ORDER: Final[tuple[str, ...]] = (
     "doctor.scientific_read",
     "doctor.review",
     "doctor.follow_up",
+    "patient.scientific_read",
     "notifications.list",
     "notifications.read",
     "messages.list",
@@ -247,12 +251,25 @@ CAPABILITIES: Final[dict[str, Capability]] = {
             "Patient Display B authorization (Central decision, not a client switch)",
         ),
         Capability(
+            "patient.scientific_read",
+            "Patient scientific read (IBEE-R2 Patient B)",
+            PENDING_D5_D,
+            "GET",
+            "/v1/me/assessments/{assessment_id}/scientific-read",
+            "Central authorized the route and its two permitted response shapes for "
+            "implementation preparation. It is NOT in the pinned D5-D inventory, so the "
+            "client sends no request and renders the pending state; the ordinary patient "
+            "workspace stays STATUS_ONLY.",
+            "D5-D serves the patient scientific-read route (Arena 2 final assembly)",
+        ),
+        Capability(
             "patient.scientific_disclosure",
             "Patient scientific disclosure",
             PENDING_D5C,
             None,
             None,
-            "The patient projection stays STATUS_ONLY; no route discloses a score to a patient.",
+            "The patient projection stays STATUS_ONLY until a valid authorized IBEE-R2 "
+            "document arrives on patient.scientific_read.",
             "Central authorization of patient-facing science",
         ),
         Capability(
@@ -290,6 +307,12 @@ D5C_DEPENDENCIES: Final[tuple[tuple[str, str], ...]] = (
     (
         "patient.scientific_disclosure",
         "A Central decision enabling any patient-facing scientific text; the patient projection stays STATUS_ONLY (Central).",
+    ),
+    (
+        "patient.scientific_read",
+        "D5-D must serve GET /v1/me/assessments/{assessment_id}/scientific-read and answer with a validated "
+        "IBEE-R2 patient document; Central authorized the shape, the pinned inventory has no route, so the "
+        "client sends nothing (Arena 2 final assembly, D5-D).",
     ),
     (
         "notifications.delivery",

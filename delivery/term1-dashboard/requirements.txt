@@ -6,3 +6,8 @@ streamlit>=1.40,<2
 # pinned environment is reproducible for the reviewer.
 pandas>=2.0
 altair>=5.0
+# The patient scientific read validates the served IBEE-R2 document against the
+# pinned schema (data/ibee/patient_b_v2/patient_b.schema.json). Without this
+# package the consumer refuses every scientific document rather than rendering an
+# unvalidated one, so the screen stays safe but shows nothing.
+jsonschema>=4.20,<5

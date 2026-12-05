@@ -18,16 +18,16 @@ delivery/term1-dashboard/
 ├─ term1_dashboard/
 │  ├─ app.py                  shell: language, role, navigation, masthead
 │  ├─ state.py                session state, role router, allow-listed deep links
-│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 602 keys
+│  ├─ i18n/catalog.py         UI message catalog (en + ar-EG), 657 keys
 │  ├─ ibee/                   pinned fixtures, hashes, contract gates, patient_b design contract
 │  ├─ client.py               connection / mode / session layer, one function per page action
 │  ├─ transport/              demo (pinned) vs http (served) split + request shapes
 │  ├─ ui/                     theme (direction-aware CSS) + components
-│  ├─ views/                  patient, doctor, patient_b_study, evidence, connected, patient_response
-│  └─ data/                   ibee/ (pinned, incl. proposed_patient_b/) · derived/ · demo_*
+│  ├─ views/                  patient, doctor, patient_b_study, evidence, connected, patient_science, patient_response
+│  └─ data/                   ibee/ (pinned, incl. proposed_patient_b/) · ibee/patient_b_v2/ (IBEE-R2 vendored schema) · derived/ · demo_*
 ├─ scripts/                   derive_fixtures.py · capture_screenshots.py
 ├─ screenshots/               31 captures + CAPTURE_REPORT.json
-└─ requirements.txt           streamlit, pandas, altair — nothing else
+└─ requirements.txt           streamlit, pandas, altair, jsonschema — nothing else
 ```
 
 ## Run
@@ -57,6 +57,38 @@ CARDIOASSIST_API_BASE_URL=http://127.0.0.1:8000 \
 
 Without a reachable backend the connected mode shows the failure and nothing
 else: it never falls back to the pinned fixtures.
+
+### The patient scientific read
+
+The patient workspace has one scientific screen, **My research explanation**. It
+calls `GET /v1/me/assessments/{assessment_id}/scientific-read?language=…` and
+renders **only** two answers: the ordinary status-only projection, or a
+validated IBEE-R2 `cardioassist.term1.explanation_patient_b/v2` document. Every
+other answer is refused with no content and no substitute.
+
+That route is **not served** by the pinned deployment, so the capability is
+`PENDING_D5_D` and the shipped build sends nothing. To exercise the science path
+against the isolated mock, start it with `--patient-science r2` and set
+`CARDIOASSIST_PATIENT_SCIENCE_ROUTE=1` — a route-presence probe, not a
+permission: every answer still goes through the validator.
+
+```bash
+# terminal 1 — isolated mock, R2 patient science
+cd /home/user/CardioAssist-AI
+python -m tests.term1_dashboard.mock_d5c --port 8000 --patient-science r2
+
+# terminal 2 — the dashboard, pointed at it
+cd delivery/term1-dashboard
+CARDIOASSIST_API_BASE_URL=http://127.0.0.1:8000 \
+CARDIOASSIST_PATIENT_SCIENCE_ROUTE=1 \
+  streamlit run app.py --server.address 0.0.0.0 --server.port 8501 --server.headless true
+```
+
+Everything captured that way is **mock/test verification**. The fixture labels
+itself `MOCK/TEST ARTIFACT` and the screen repeats the provenance.
+
+Full contract, refusals, authorization boundary, OCR-confirmed flow and the
+React/Flutter handoff: `docs/term1/dashboard/PATIENT_B_SCIENTIFIC_CONSUMER.md`.
 
 Review deep links (allow-listed, demo only):
 

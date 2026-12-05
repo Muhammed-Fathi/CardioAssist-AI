@@ -1008,6 +1008,179 @@ MESSAGES: Final[dict[str, dict[str, str]]] = {
     "connected.nav_assessment": {"en": "New assessment", "ar-EG": "تقييم جديد"},
     "connected.nav_assessments": {"en": "My assessments", "ar-EG": "التقييمات"},
     "connected.nav_documents": {"en": "Reports & OCR", "ar-EG": "التقارير و OCR"},
+    "connected.ocr_assessment.title": {
+        "en": "Create an OCR-confirmed assessment",
+        "ar-EG": "إنشاء تقييم مؤكد بـ OCR",
+    },
+    "connected.ocr_assessment.lead": {
+        "en": "This submits the confirmed extraction you just reviewed. The backend reads the five values from that extraction itself.",
+        "ar-EG": "ده بيبعت الاستخراج المؤكد اللي راجعته للتو. والباك إند هو اللي بيقرأ الخمس قيم من الاستخراج نفسه.",
+    },
+    "connected.ocr_assessment.identity_only": {
+        "en": "The request carries identities only — document, extraction and version. It carries no feature values, so no value here can be substituted for the extraction.",
+        "ar-EG": "الطلب بيحمل هويات بس — المستند والاستخراج والإصدار. ومش بيحمل أي قيم عناصر، فمفيش قيمة هنا تقدر تحل محل الاستخراج.",
+    },
+    "connected.ocr_assessment.refusal_note": {
+        "en": "The deployment does not grant OCR-to-inference scope yet, so the backend may answer 403 ocr_inference_not_authorized. That refusal is shown as it arrives; the manual assessment stays available.",
+        "ar-EG": "النشر لسه مش مانح صلاحية OCR للاستدلال، فالباك إند ممكن يرد بـ 403 ocr_inference_not_authorized. الرفض ده بيتعرض زي ما وصل؛ والتقييم اليدوي بيفضل متاح.",
+    },
+    "connected.ocr_assessment.submit": {
+        "en": "Submit as OCR-confirmed",
+        "ar-EG": "ابعت كمؤكد بـ OCR",
+    },
+    "connected.ocr_assessment.submitted": {
+        "en": "The OCR-confirmed assessment was accepted by the backend.",
+        "ar-EG": "التقييم المؤكد بـ OCR اتحفظ على الباك إند.",
+    },
+    "connected.nav_patient_science": {
+        "en": "My research explanation",
+        "ar-EG": "شرحي البحثي",
+    },
+    "patient.science.title": {
+        "en": "Your scientific read",
+        "ar-EG": "قراءتك العلمية",
+    },
+    "patient.science.lead": {
+        "en": "This screen shows only what the backend sends for this assessment. The backend decides whether a scientific explanation may be shown at all.",
+        "ar-EG": "الشاشة دي بتعرض بس اللي الباك إند بيبعته للتقييم ده. الباك إند هو اللي بيحدد إذا كان ممكن يتعرض شرح علمي أصلًا ولا لأ.",
+    },
+    "patient.science.language_note": {
+        "en": "The presentation is fetched in the current language. Switching language re-renders the same assessment; it never submits another assessment or triggers inference.",
+        "ar-EG": "العرض بيتجاب باللغة الحالية. تغيير اللغة بيعيد عرض نفس التقييم؛ وعمره ما بيبعت تقييم تاني ولا بيشغّل استدلال.",
+    },
+    "patient.science.pending_banner": {
+        "en": "The patient scientific-read route is not served yet. This build contains the strict consumer, but it sends nothing and shows no science.",
+        "ar-EG": "مسار القراءة العلمية للمريض لسه مش متاح على السيرفر. النسخة دي فيها المستقبِل الصارم، بس مش بتبعت حاجة ومش بتعرض أي محتوى علمي.",
+    },
+    "patient.science.pending_title": {
+        "en": "Pending backend capability",
+        "ar-EG": "قدرة مستنية من الباك إند",
+    },
+    "patient.science.pending_lead": {
+        "en": "Until the route is verified, the ordinary patient workspace stays status-only. The capability table records the dependency; no switch here can change it.",
+        "ar-EG": "لحد ما المسار يتحقق، مساحة المريض العادية بتفضل حالة فقط. جدول القدرات بيسجّل الاعتمادية؛ ومفيش أي مفتاح هنا يقدر يغيّرها.",
+    },
+    "patient.science.status_only_banner": {
+        "en": "Status only. The backend did not authorize a scientific presentation for this assessment, so no score, contribution or explanation is shown.",
+        "ar-EG": "حالة فقط. الباك إند ما صرّحش بعرض علمي للتقييم ده، فمفيش درجة ولا إسهام ولا شرح معروض.",
+    },
+    "patient.science.status_only_lead": {
+        "en": "A status-only answer is the safe default, not an error. It stays status-only until a valid authorized scientific document arrives from the backend.",
+        "ar-EG": "الإجابة بحالة فقط هي الوضع الآمن الافتراضي، مش خطأ. وبتفضل حالة فقط لحد ما يوصل مستند علمي صحيح ومصرّح بيه من الباك إند.",
+    },
+    "patient.science.authorized_banner": {
+        "en": "Scientific research presentation, authorized by the backend for this assessment.",
+        "ar-EG": "عرض علمي بحثي، مصرّح بيه من الباك إند للتقييم ده.",
+    },
+    "patient.science.score_title": {
+        "en": "Calibrated research score",
+        "ar-EG": "الدرجة البحثية المعايَرة",
+    },
+    "patient.science.not_a_probability": {
+        "en": "A zero-to-one research value. It is not a probability, a risk band, a diagnosis or a personal risk percentage.",
+        "ar-EG": "قيمة بحثية من صفر لواحد. مش احتمال ولا فئة خطورة ولا تشخيص ولا نسبة خطورة شخصية.",
+    },
+    "patient.science.overall_title": {
+        "en": "Overall explanation",
+        "ar-EG": "الشرح العام",
+    },
+    "patient.science.contributor": {"en": "Feature", "ar-EG": "العنصر"},
+    "patient.science.direction": {"en": "Direction", "ar-EG": "الاتجاه"},
+    "patient.science.rank": {"en": "Rank", "ar-EG": "الترتيب"},
+    "patient.science.attribution_boundary": {
+        "en": "Direction is relative to the model reference background. It is a model direction, not a medical direction.",
+        "ar-EG": "الاتجاه نسبةً لمرجع الموديل. ده اتجاه الموديل، مش اتجاه طبي.",
+    },
+    "patient.science.limitations_title": {
+        "en": "Scientific limitations",
+        "ar-EG": "الحدود العلمية",
+    },
+    "patient.science.cards_title": {
+        "en": "The five features",
+        "ar-EG": "العناصر الخمسة",
+    },
+    "patient.science.cards_lead": {
+        "en": "All five cards come from the backend document: your value, what the feature means, the medical relevance, and the model's relative contribution.",
+        "ar-EG": "كل الخمس كروت جاية من مستند الباك إند: قيمتك، ومعنى العنصر، والأهمية الطبية، وإسهام الموديل النسبي.",
+    },
+    "patient.science.submitted_title": {"en": "Submitted value", "ar-EG": "القيمة المقدَّمة"},
+    "patient.science.state": {"en": "State", "ar-EG": "الحالة"},
+    "patient.science.display": {"en": "Display", "ar-EG": "المعروض"},
+    "patient.science.value": {"en": "Value", "ar-EG": "القيمة"},
+    "patient.science.unit": {"en": "Unit", "ar-EG": "الوحدة"},
+    "patient.science.verified_category": {"en": "Verified category", "ar-EG": "الفئة المتحققة"},
+    "patient.science.missing_reason": {"en": "Missing reason", "ar-EG": "سبب الغياب"},
+    "patient.science.provenance": {"en": "Provenance", "ar-EG": "المصدر"},
+    "patient.science.medical_relevance": {"en": "Medical meaning", "ar-EG": "المعنى الطبي"},
+    "patient.science.body_relevance": {
+        "en": "Cardiovascular relevance",
+        "ar-EG": "الأهمية للقلب والأوعية",
+    },
+    "patient.science.contribution": {
+        "en": "Model contribution",
+        "ar-EG": "إسهام الموديل",
+    },
+    "patient.science.card_limitations": {"en": "Limitations", "ar-EG": "حدود"},
+    "patient.science.references": {"en": "Knowledge references", "ar-EG": "مراجع المعرفة"},
+    "patient.science.lime_title": {"en": "LIME availability", "ar-EG": "توافر LIME"},
+    "patient.science.provenance_title": {
+        "en": "Source and provenance",
+        "ar-EG": "المصدر والإثبات",
+    },
+    "patient.science.review_title": {"en": "Doctor review", "ar-EG": "مراجعة الطبيب"},
+    "patient.science.refused_banner": {
+        "en": "No scientific presentation is shown for this assessment.",
+        "ar-EG": "مفيش عرض علمي معروض للتقييم ده.",
+    },
+    "patient.science.no_fallback": {
+        "en": "Nothing is substituted in its place: no fixture, no cached value and no last-known score is displayed.",
+        "ar-EG": "ومفيش أي حاجة بتتعرض بدالها: لا فيكستشر ولا قيمة مخزّنة ولا آخر درجة معروفة.",
+    },
+    "patient.science.refusal.not_served": {
+        "en": "The backend does not serve this route yet.",
+        "ar-EG": "الباك إند لسه مش بيقدّم المسار ده.",
+    },
+    "patient.science.refusal.unauthenticated": {
+        "en": "The session is not valid. Sign in again; nothing was retried automatically.",
+        "ar-EG": "الجلسة غير صالحة. سجّل الدخول تاني؛ ومفيش حاجة اتعادت تلقائيًا.",
+    },
+    "patient.science.refusal.forbidden": {
+        "en": "The backend refused this presentation for this session.",
+        "ar-EG": "الباك إند رفض العرض ده للجلسة الحالية.",
+    },
+    "patient.science.refusal.not_found": {
+        "en": "The backend reported no such assessment for this session, and the client does not guess what it was.",
+        "ar-EG": "الباك إند قال إن مفيش تقييم بالرقم ده للجلسة الحالية، والعميل مش بيخمّن إيه هو.",
+    },
+    "patient.science.refusal.upstream_unavailable": {
+        "en": "The backend could not be reached or returned a server error. No scientific content is shown.",
+        "ar-EG": "تعذّر الوصول للباك إند أو رجّع خطأ سيرفر. ومفيش أي محتوى علمي معروض.",
+    },
+    "patient.science.refusal.malformed_json": {
+        "en": "The backend answered with something that is not a JSON document. The client refuses it rather than interpreting a fragment.",
+        "ar-EG": "الباك إند رد بحاجة مش مستند JSON. والعميل بيرفضها بدل ما يفسّر جزء ناقص.",
+    },
+    "patient.science.refusal.unknown_schema_version": {
+        "en": "The document declares a patient-science version this client does not implement. It is refused, not guessed.",
+        "ar-EG": "المستند بيدّعي إصدار علوم مريض العميل ده مش بينفّذه. فبيترفض، مش بيتخمّن.",
+    },
+    "patient.science.refusal.schema_invalid": {
+        "en": "The document did not satisfy the pinned IBEE-R2 patient schema, so none of it is displayed.",
+        "ar-EG": "المستند ما طابقش سكيما IBEE-R2 المثبّتة للمريض، فمفيش أي جزء منه بيتعرض.",
+    },
+    "patient.science.refusal.not_an_object": {
+        "en": "The backend returned a value that is not a presentation document.",
+        "ar-EG": "الباك إند رجّع قيمة مش مستند عرض.",
+    },
+    "patient.science.refusal.unexpected_presentation": {
+        "en": "The document is not one of the two permitted patient shapes.",
+        "ar-EG": "المستند مش واحد من الشكلين المسموحين للمريض.",
+    },
+    "patient.science.refusal.generic": {
+        "en": "The response was refused.",
+        "ar-EG": "الاستجابة اترفضت.",
+    },
+
     "connected.nav_messages": {"en": "Messages", "ar-EG": "الرسائل"},
     "connected.nav_notifications": {"en": "Notifications", "ar-EG": "الإشعارات"},
     "connected.nav_history": {"en": "History", "ar-EG": "السجل"},

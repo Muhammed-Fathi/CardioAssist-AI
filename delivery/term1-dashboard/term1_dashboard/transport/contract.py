@@ -229,12 +229,17 @@ def assessment_body(
     *,
     input_mode: str = "manual",
     attached_document_ids: list[str] | None = None,
+    ocr_source: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The assessment-create body.
 
-    ``input_mode="ocr_confirmed"`` is included so the client can *send* it and
-    surface the server's 403, but the dashboard never offers it: the capability
-    is ``BLOCKED_BY_SCOPE`` and ``ocr.to_inference`` is ``PENDING_D5C``.
+    The served schema is a strict XOR: ``manual`` carries ``panel_input`` and a
+    null ``ocr_source``; ``ocr_confirmed`` carries an identity-only
+    ``ocr_source`` and reads the five values server-side from the confirmed
+    extraction. For ``ocr_confirmed`` this function therefore emits **no**
+    ``panel_input`` at all — sending caller values is the substitution the
+    contract forbids, and the endpoint refuses with
+    ``403 ocr_inference_not_authorized`` until the narrow OCR scope is granted.
     """
     if input_mode not in ("manual", "ocr_confirmed"):
         raise RequestShapeError("input_mode must be manual or ocr_confirmed")
@@ -248,13 +253,31 @@ def assessment_body(
         "panel_id": PANEL_ID,
         "panel_version": PANEL_VERSION,
         "input_mode": input_mode,
-        "panel_input": {"inputs": inputs, "units": units, "missing_reasons": missing_reasons},
     }
     if attached_document_ids:
+        if len(attached_document_ids) > 5 or len(set(attached_document_ids)) != len(attached_document_ids):
+            raise RequestShapeError("attached_document_ids accepts at most five unique ids")
         body["attached_document_ids"] = list(attached_document_ids)
-    if input_mode == "ocr_confirmed":
-        # Any non-null ocr_source fails closed with 403 until EXC+A3 are ratified.
-        body["ocr_source"] = None
+    if input_mode == "manual":
+        if ocr_source is not None:
+            raise RequestShapeError("manual input must not carry ocr_source")
+        body["panel_input"] = {"inputs": inputs, "units": units, "missing_reasons": missing_reasons}
+    else:
+        if ocr_source is None:
+            raise RequestShapeError("ocr_confirmed needs the confirmed extraction identity")
+        for member in ("document_id", "extraction_id", "extraction_version"):
+            if member not in ocr_source:
+                raise RequestShapeError(f"ocr_source.{member} is required")
+        version = ocr_source["extraction_version"]
+        if not isinstance(version, int) or isinstance(version, bool) or version < 1:
+            raise RequestShapeError("ocr_source.extraction_version must be an integer >= 1")
+        if set(ocr_source) - {"document_id", "extraction_id", "extraction_version"}:
+            raise RequestShapeError("ocr_source carries identities only, never feature values")
+        body["ocr_source"] = {
+            "document_id": require_uuid(str(ocr_source["document_id"]), "document_id"),
+            "extraction_id": require_uuid(str(ocr_source["extraction_id"]), "extraction_id"),
+            "extraction_version": version,
+        }
     return body
 
 

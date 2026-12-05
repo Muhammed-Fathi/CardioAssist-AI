@@ -215,6 +215,418 @@ def _presentation(language: str) -> dict[str, Any]:
     }
 
 
+
+# ---------------------------------------------------- patient scientific read
+#: These builders produce **explicitly labelled mock/test artifacts**. They are
+#: not, and must never be presented as, authorized original-model output: the
+#: provenance block says so, and every surface that shows them says so too.
+PATIENT_B_SCHEMA_VERSION = "cardioassist.term1.explanation_patient_b/v2"
+
+#: The served research score of the *patient B* mock document. Distinct from the
+#: doctor fixture's ``FIXTURE_SCORE`` above; the client only formats it.
+PATIENT_B_FIXTURE_SCORE = 0.7314
+
+#: The five cards, in the schema's fixed order. Numbers are the pinned fixture's
+#: SHAP attributions, converted to shares exactly as IBEE-R2 does it, and are
+#: served — never recomputed by the client.
+_CARD_INPUTS: dict[str, dict[str, Any]] = {
+    "age": {"value": 52, "unit": "years", "display": "52",
+            "verified": None, "signed": 0.2},
+    "sex": {"value": 1, "unit": None, "display": "Male (source code 1)",
+            "verified": "Male (source code 1)", "signed": -0.05},
+    "cp": {"value": 2, "unit": None, "display": "Atypical angina (source code 2)",
+           "verified": "Atypical angina (source code 2)", "signed": 0.1},
+    "trestbps": {"value": 130, "unit": "mmHg", "display": "130",
+                 "verified": None, "signed": 0.0},
+    "restecg": {"value": 1, "unit": None, "display": "Source code 1",
+                "verified": "Normal (source code 1)", "signed": 0.49},
+}
+
+_CARD_LABELS: dict[str, tuple[str, str]] = {
+    "age": ("Age", "السن"),
+    "sex": ("Sex code", "كود الجنس"),
+    "cp": ("Chest-pain category code", "كود نوع ألم الصدر"),
+    "trestbps": ("Resting blood pressure on admission", "ضغط الدم وقت الراحة عند الدخول"),
+    "restecg": ("Resting ECG category code", "كود نتيجة رسم القلب وقت الراحة"),
+}
+
+_CARD_MEANING: dict[str, tuple[str, str]] = {
+    "age": ("The age recorded for this synthetic input, in years.",
+            "السن المسجّل للمدخل الاصطناعي ده، بالسنين."),
+    "sex": ("The sex code recorded by the source panel.",
+            "كود الجنس المسجّل في لوحة المصدر."),
+    "cp": ("The chest-pain category code recorded by the source panel.",
+           "كود نوع ألم الصدر المسجّل في لوحة المصدر."),
+    "trestbps": ("The resting blood-pressure value recorded at admission.",
+                 "قيمة ضغط الدم وقت الراحة المسجّلة عند الدخول."),
+    "restecg": ("The resting ECG category code recorded by the source panel.",
+                "كود نتيجة رسم القلب وقت الراحة المسجّل في لوحة المصدر."),
+}
+
+_CARD_RELEVANCE: dict[str, tuple[str, str]] = {
+    "age": ("Age is one of several factors clinicians may consider when thinking about "
+            "cardiovascular health; age alone cannot establish a condition.",
+            "السن عامل من عوامل كتير ممكن الطبيب ياخدها في الاعتبار وهو بيفكر في صحة القلب؛ والسن لوحده مش بيثبت وجود مرض."),
+    "sex": ("Sex can be considered alongside many other factors in cardiovascular "
+            "research and care; it should not be used alone to infer a diagnosis.",
+            "الجنس ممكن يتاخد في الاعتبار مع عوامل تانية كتير في أبحاث ورعاية القلب؛ ومينفعش يتستخدم لوحده لاستنتاج تشخيص."),
+    "cp": ("Chest-pain information can be part of a clinician's broader assessment, "
+           "but a category code is not a diagnosis.",
+           "معلومات ألم الصدر ممكن تكون جزء من تقييم الطبيب الأوسع، بس الكود مش تشخيص."),
+    "trestbps": ("Blood pressure is one measurement clinicians may consider with other "
+                 "findings; one reading does not define a condition.",
+                 "ضغط الدم قياس واحد ممكن الطبيب ياخده مع نتايج تانية؛ وقراية واحدة مش بتحدد حالة."),
+    "restecg": ("A resting ECG category can be part of a broader assessment, and a "
+                "source code is not a clinical conclusion.",
+                "نتيجة رسم القلب وقت الراحة ممكن تكون جزء من تقييم أوسع، والكود مش استنتاج إكلينيكي."),
+}
+
+_CARD_BODY: dict[str, tuple[str, str]] = {
+    "age": ("Cardiovascular conditions show different patterns across ages, but this "
+            "input does not describe an individual heart.",
+            "أمراض القلب والأوعية بتظهر بأنماط مختلفة مع اختلاف السن، بس المدخل ده مش بيوصف قلب شخص معين."),
+    "sex": ("Heart and vessel conditions can differ between groups, but this code says "
+            "nothing about one person's heart.",
+            "أمراض القلب والأوعية ممكن تختلف بين المجموعات، بس الكود ده مش بيقول حاجة عن قلب شخص واحد."),
+    "cp": ("Chest pain can have many causes, cardiac and non-cardiac; this code records "
+           "a category only.",
+           "ألم الصدر ليه أسباب كتير قلبية وغير قلبية؛ والكود ده بيسجّل فئة بس."),
+    "trestbps": ("Blood pressure relates to how hard the heart and vessels work, but a "
+                 "single recorded value is not a diagnosis.",
+                 "ضغط الدم متعلق بمجهود القلب والأوعية، بس قيمة واحدة مسجّلة مش تشخيص."),
+    "restecg": ("Resting electrical activity reflects how the heart conducts signals, "
+                "and a category code is not an interpretation of one heart.",
+                "النشاط الكهربي وقت الراحة بيعكس طريقة توصيل القلب للإشارات، والكود مش تفسير لقلب معين."),
+}
+
+_CARD_LIMITS: dict[str, tuple[str, str]] = {
+    "age": ("The recorded age is a model input, not a diagnosis or a personal risk estimate.",
+            "السن المسجّل مدخل للموديل، مش تشخيص ولا تقدير خطورة شخصية."),
+    "sex": ("The code is source-specific and must not be read as a clinical conclusion.",
+            "الكود خاص بالمصدر ومينفعش يتقري كاستنتاج إكلينيكي."),
+    "cp": ("Keep the source code exactly as recorded; do not convert it into a diagnosis.",
+           "سيب كود المصدر زي ما اتسجل بالظبط؛ ومتحوّلهوش لتشخيص."),
+    "trestbps": ("One historical reading is not a blood-pressure diagnosis or a trend.",
+                 "قراية تاريخية واحدة مش تشخيص لضغط الدم ولا اتجاه."),
+    "restecg": ("The code is source-specific and not an ECG interpretation.",
+                "الكود خاص بالمصدر ومش تفسير لرسم القلب."),
+}
+
+_FEATURE_SHARE_TEXT: dict[str, tuple[str, str]] = {
+    "positive": ("This feature's model attribution points toward higher model output, "
+                 "relative to the model reference background.",
+                 "إسهام العنصر ده في الموديل بيتجه ناحية مخرجات أعلى، نسبةً لمرجع الموديل."),
+    "negative": ("This feature's model attribution points toward lower model output, "
+                 "relative to the model reference background.",
+                 "إسهام العنصر ده في الموديل بيتجه ناحية مخرجات أقل، نسبةً لمرجع الموديل."),
+    "neutral": ("This feature has exactly zero model attribution for this assessment.",
+                "إسهام العنصر ده في الموديل صفر بالظبط للتقييم ده."),
+}
+
+
+def _direction_of(signed: float) -> str:
+    if signed > 0:
+        return "positive"
+    if signed < 0:
+        return "negative"
+    return "neutral"
+
+
+def _patient_b_document(language: str) -> dict[str, Any]:
+    """One schema-valid IBEE-R2 patient document, labelled as a test artifact."""
+
+    arabic = language == "ar-EG"
+    total = sum(abs(item["signed"]) for item in _CARD_INPUTS.values())
+    ranked = sorted(
+        ((feature, abs(item["signed"])) for feature, item in _CARD_INPUTS.items()),
+        key=lambda pair: (-pair[1], pair[0]),
+    )
+    ranks = {feature: position for position, (feature, magnitude) in enumerate(ranked, start=1)
+             if magnitude > 0}
+    cards = []
+    for feature in ("age", "sex", "cp", "trestbps", "restecg"):
+        values = _CARD_INPUTS[feature]
+        direction = _direction_of(values["signed"])
+        share = round(abs(values["signed"]) / total, 16) if total else 0.0
+        label_en, label_ar = _CARD_LABELS[feature]
+        cards.append(
+            {
+                "feature_id": feature,
+                "label": label_ar if arabic else label_en,
+                "what_this_feature_means": _CARD_MEANING[feature][1 if arabic else 0],
+                "submitted_value": {
+                    "state": "present",
+                    "display": values["display"],
+                    "value": values["value"],
+                    "unit": values["unit"],
+                    "verified_category_description": values["verified"],
+                    "missing_reason": None,
+                    "provenance": "synthetic_demo_patient_manual",
+                },
+                "general_medical_relevance": {
+                    "text": _CARD_RELEVANCE[feature][1 if arabic else 0],
+                    "is_model_attribution": False,
+                },
+                "cardiovascular_body_relevance": {
+                    "text": _CARD_BODY[feature][1 if arabic else 0],
+                    "is_model_attribution": False,
+                },
+                "model_contribution": {
+                    "attribution_method": "SHAP",
+                    "direction": direction,
+                    "direction_text": _FEATURE_SHARE_TEXT[direction][1 if arabic else 0],
+                    "relative_magnitude": share,
+                    "relative_absolute_attribution_share": share,
+                    "relative_magnitude_definition": (
+                        "absolute model-attribution magnitude / sum of absolute "
+                        "model-attribution magnitudes for all five panel features"
+                    ),
+                    "rank_among_nonzero_contributions": ranks.get(feature),
+                    "tie_group": None,
+                    "strength": "zero" if direction == "neutral" else "nonzero",
+                    "reference_background": "MODEL_REFERENCE_BACKGROUND",
+                    "relative_share_text": (
+                        f"{feature}: relative absolute attribution share "
+                        f"{share:.6f}, rank "
+                        f"{ranks.get(feature) if ranks.get(feature) is not None else '—'}"
+                    ),
+                },
+                "limitations": [_CARD_LIMITS[feature][1 if arabic else 0]],
+                "knowledge_references": [
+                    {
+                        "organization": "Centers for Disease Control and Prevention",
+                        "title": "Heart Disease Risk Factors",
+                        "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html",
+                        "accessed": "2026-12-02",
+                        "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+                    }
+                ],
+            }
+        )
+    top = [feature for feature, magnitude in ranked[:3] if magnitude > 0]
+    names = ", ".join(
+        (_CARD_LABELS[feature][1] if arabic else _CARD_LABELS[feature][0]) for feature in top
+    )
+    return {
+        "schema_version": PATIENT_B_SCHEMA_VERSION,
+        "language": language,
+        "direction": "rtl" if arabic else "ltr",
+        "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+        "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+        "role": "patient",
+        "presentation_status": "PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION",
+        "patient_display_state": "SCIENTIFIC_RESEARCH_ONLY",
+        "semantic_parity": {
+            "catalog_version": "cardioassist.term1.explanation_messages/v1",
+            "feature_order": ["age", "sex", "cp", "trestbps", "restecg"],
+            "numeric_values_are_locale_invariant": True,
+            "attribution_directions_are_locale_invariant": True,
+            "direction_vocabulary": ["positive", "negative", "neutral"],
+            "parity_status": "ENGLISH_EGYPTIAN_ARABIC_SEMANTIC_PARITY_REQUIRED",
+        },
+        "attribution_semantics": {
+            "reference_background": "MODEL_REFERENCE_BACKGROUND",
+            "direction_boundary": "MODEL_RELATIVE_DIRECTION_NOT_MEDICAL_DIRECTION",
+            "share_definition": (
+                "absolute model-attribution magnitude / sum of absolute model-attribution "
+                "magnitudes for all five panel features"
+            ),
+            "text": (
+                "الإسهام بيتقاس نسبةً لمرجع الموديل، والاتجاه اتجاه الموديل مش اتجاه طبي."
+                if arabic else
+                "Contributions are measured relative to the model reference background; "
+                "the direction is a model direction, not a medical one."
+            ),
+        },
+        "research_score": {
+            "value": PATIENT_B_FIXTURE_SCORE,
+            "scale": {"name": "zero_to_one_research_score", "minimum": 0, "maximum": 1},
+            "interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK",
+            "accessible_explanation": (
+                "مخرجات موديل بحثي تعليمي: القيمة على مقياس من صفر لواحد، ومش احتمال ولا نسبة خطورة شخصية."
+                if arabic else
+                "Educational research-model output on a zero-to-one scale. It is not a "
+                "probability and not a personal risk percentage."
+            ),
+        },
+        "overall_explanation": {
+            "text": (
+                f"أكبر المساهمات المطلقة في نتيجة الموديل دي هي: {names}. الاتجاهات دي نسبةً لمرجع الموديل، ومش معناها اتجاه طبي."
+                if arabic else
+                f"The largest absolute contributors in this model result are: {names}. "
+                "Directions are relative to the model reference background, not a medical direction."
+            ),
+            "contributor_summary": [
+                {"feature_id": feature, "direction": _direction_of(_CARD_INPUTS[feature]["signed"]),
+                 "rank": ranks[feature]}
+                for feature in top
+            ],
+            "attribution_boundary": "MODEL_RELATIVE_DIRECTION_NOT_MEDICAL_DIRECTION",
+        },
+        "feature_cards": cards,
+        "limitations": [
+            ("مخرجات تعليمية بحثية فقط: غير معتمدة للتشخيص أو الفرز أو العلاج أو التقييم الذاتي للمريض."
+             if arabic else
+             "Research-only educational output: not approved for diagnosis, triage, "
+             "treatment, or patient self-assessment."),
+            ("القيمة من صفر لواحد مش احتمال شخصي ولا فئة خطورة ولا تشخيص."
+             if arabic else
+             "The zero-to-one value is not a personal probability, a risk band or a diagnosis."),
+            ("إسهامات العناصر على مقياس لوغ-أودز معايَر ومش قابلة للجمع كاحتمالات."
+             if arabic else
+             "Feature contributions use a calibrated log-odds scale and are not additive "
+             "as probabilities."),
+            ("حالة LIME مجرد بديل محلي؛ جودة محجوبة مش بتتحول لأوزان مخترعة."
+             if arabic else
+             "LIME is a local-surrogate status only; withheld quality must not become "
+             "invented weights."),
+            ("MOCK/TEST ARTIFACT: this document was produced by the dashboard's isolated "
+             "mock deployment for contract verification, not by an authorized model."
+             if not arabic else
+             "قطعة اختبار: المستند ده انتجته بيئة محاكاة معزولة للتحقق من العقد، ومش من موديل مصرّح بيه."),
+        ],
+        "lime": {
+            "availability": "CERTIFIED",
+            "status_text": (
+                "LIME متاح لأن العقد الحالي حدّد إن التقرير المحلي اجتاز شرط الجودة. الأوزان مش معروضة."
+                if arabic else
+                "LIME is available because the existing contract marked this local "
+                "explanation as quality-met. Weights are not exposed."
+            ),
+            "weights_exposed": False,
+        },
+        "provenance": {
+            "evidence_class": "GENUINE_EDUCATIONAL_INFERENCE",
+            "upstream_verified": True,
+            "synthetic_inputs": True,
+            "input_source": "synthetic_demo_patient_manual",
+            "ocr_is_not_clinician_verified": False,
+            "clinical_use_status": "UNSUPPORTED_AND_UNAUTHORIZED",
+            "text": (
+                "مدخلات اصطناعية، واستدلال تعليمي بحثي فقط. الاستخدام الإكلينيكي غير مدعوم وغير مصرّح بيه."
+                if arabic else
+                "Synthetic inputs, educational research inference only. Clinical use is "
+                "unsupported and unauthorized."
+            ),
+        },
+        "source": {
+            "kind": "synthetic_demo_patient_manual",
+            "mode": "manual",
+            "synthetic_demo": True,
+            "text": (
+                "القيم دخلت يدويًا كمدخلات اصطناعية للعرض التجريبي."
+                if arabic else
+                "The values were entered manually as synthetic demonstration inputs."
+            ),
+            "ocr_is_not_clinician_verified": False,
+        },
+        "doctor_review": {
+            "state": "NOT_REVIEWED",
+            "version": 0,
+            "text": (
+                "مراجعة الطبيب لسه معلّقة. العرض ده مش معناه إن طبيب قبل النتيجة."
+                if arabic else
+                "Doctor review is pending. This presentation does not mean a doctor has "
+                "accepted the result."
+            ),
+        },
+        "notices": [
+            ("MOCK/TEST ARTIFACT — عقد المريض العلمي للتحقق فقط." if arabic
+             else "MOCK/TEST ARTIFACT — patient scientific contract verification only."),
+            ("نص المعرفة الطبية محتاج مراجعة محتوى إكلينيكي قبل الاستخدام الواقعي."
+             if arabic else
+             "Medical knowledge text requires clinical-content review before real-world use."),
+        ],
+    }
+
+
+def _status_only_document(assessment_id: str, language: str) -> dict[str, Any]:
+    """Shape A: IBEE-R2's status-only patient presentation, schema-valid.
+
+    This is ``cardioassist.term1.explanation_presentation/v1`` with
+    ``role: patient`` — the exact document IBEE-R2's own schema forces for a
+    patient whose Display B is unauthorized: an empty binding, zero feature
+    cards, and a null ``scientific``/``overall_explanation``/``result_binding``.
+    It carries no score, no attribution and no identifier.
+    """
+
+    arabic = language == "ar-EG"
+    row = STATE.assessments.get(assessment_id) if STATE is not None else None
+    status_code = (row or {}).get("status", "PENDING_REVIEW")
+    review_state = (row or {}).get("review_state", "NOT_REVIEWED")
+    review_version = (row or {}).get("review_version", 0)
+    return {
+        "schema_version": "cardioassist.term1.explanation_presentation/v1",
+        "language": language,
+        "direction": "rtl" if arabic else "ltr",
+        "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+        "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+        "role": "patient",
+        "assessment": {
+            "status": status_code,
+            "reason_code": None,
+            "review": {
+                "state": review_state,
+                "version": review_version,
+                "text": (
+                    "مراجعة الطبيب لسه معلّقة." if arabic else "Doctor review is pending."
+                ),
+            },
+        },
+        "binding": {},
+        "source": {
+            "kind": "synthetic_demo_patient_manual",
+            "mode": "manual",
+            "synthetic_demo": True,
+            "text": (
+                "القيم دخلت يدويًا كمدخلات اصطناعية للعرض التجريبي."
+                if arabic else
+                "The values were entered manually as synthetic demonstration inputs."
+            ),
+            "ocr_is_not_clinician_verified": False,
+        },
+        "fixture_notice": (
+            "MOCK/TEST ARTIFACT — قطعة اختبار من بيئة محاكاة معزولة."
+            if arabic else
+            "MOCK/TEST ARTIFACT — produced by the isolated mock deployment."
+        ),
+        "content_review_notice": (
+            "النص محتاج مراجعة محتوى إكلينيكي." if arabic else
+            "Copy requires clinical-content review."
+        ),
+        "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+        "patient_display_state": "STATUS_ONLY",
+        "status": {
+            "code": status_code,
+            "text": (
+                "الحالة من الباك إند؛ مفيش درجة ولا إسهام معروض."
+                if arabic else
+                "Status from the backend; no score and no attribution is displayed."
+            ),
+            "assessment_status": status_code,
+            "evidence_classification": {
+                "class": "FABRICATED_FIXTURE",
+                "trusted_upstream": True,
+                "basis": "repository_pinned_fabricated_presentation_fixture",
+            },
+        },
+        "feature_explanations": [],
+        "overall_explanation": None,
+        "scientific": None,
+        "result_binding": None,
+        "notices": [
+            ("المريض بيشوف الحالة بس. مفيش درجة ولا إسهام معروض."
+             if arabic else
+             "The patient sees status only. No score and no attribution is displayed.")
+        ],
+    }
+
+
+#: Set by the handler factory so the status-only document can report the seeded
+#: assessment without the builders needing a server reference.
+STATE: MockState | None = None
+
+
 class MockState:
     """All mutable state, so a test can inspect and perturb it."""
 
@@ -249,6 +661,15 @@ class MockState:
         self.scientific_fabricated: bool | None = True
         self.scientific_tristate = False
         self.ocr_template_supported = True
+        # -- the patient scientific-read route (Central-authorized, pending) -----
+        #: ``pending``    -> 404 not_served (the pinned inventory has no route)
+        #: ``status_only``-> the ordinary patient projection
+        #: ``r2``        -> a validated IBEE-R2 patient document
+        #: ``malformed`` / ``unknown_version`` / ``schema_invalid`` / ``not_object``
+        #: ``forbidden`` / ``error``
+        self.patient_science_mode = "pending"  # see the modes listed above
+        self.patient_science_language: str | None = None
+        self.patient_science_requests = 0
         self.lock = threading.Lock()
 
     # -- helpers -----------------------------------------------------------
@@ -286,6 +707,9 @@ def _error_payload(code: str, message: str, details: Any = None) -> dict[str, An
 
 
 def _handler_factory(state: MockState):
+    global STATE
+    STATE = state
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -371,6 +795,47 @@ def _handler_factory(state: MockState):
             return actor
 
         # -- verbs ---------------------------------------------------------
+
+        # -- the patient scientific read (pending route) --------------------
+        def _patient_science(self, path: str):
+            actor = self._require("patient")
+            if actor is None:
+                return
+            if state.patient_science_mode == "pending":
+                # The pinned D5-D inventory does not contain this route; a real
+                # deployment answers 404, and the client must show the pending
+                # state rather than a fixture.
+                return self._error(404, "not_served", "this route is not served by the pinned deployment")
+            assessment_id = path.split("/")[4]
+            if state.patient_science_mode == "forbidden":
+                return self._error(403, "patient_display_b_not_authorized",
+                                   "patient display B is not authorized")
+            if state.patient_science_mode == "error":
+                return self._error(500, "internal_error", "injected failure")
+            language = self._query().get("language") or "en"
+            with state.lock:
+                state.patient_science_requests += 1
+                state.patient_science_language = language
+            if state.patient_science_mode == "status_only":
+                return self._send(200, _status_only_document(assessment_id, language))
+            if state.patient_science_mode == "malformed":
+                raw = b'{"schema_version": "cardioassist.term1.explanation_patient_b/v2",'
+                return self._send_bytes(200, raw, "application/json")
+            if state.patient_science_mode == "not_object":
+                return self._send_bytes(200, b'["not", "a", "document"]', "application/json")
+            if state.patient_science_mode in ("unknown_version", "unknown_schema_version"):
+                document = _patient_b_document(language)
+                document["schema_version"] = "cardioassist.term1.explanation_patient_b/v3"
+                return self._send(200, document)
+            if state.patient_science_mode == "schema_invalid":
+                document = _patient_b_document(language)
+                # A realistic near-miss: four cards instead of five.
+                document["feature_cards"] = document["feature_cards"][:4]
+                return self._send(200, document)
+            if state.patient_science_mode == "r2":
+                return self._send(200, _patient_b_document(language))
+            return self._error(500, "internal_error", f"unknown mode {state.patient_science_mode}")
+
         def do_GET(self):  # noqa: N802
             self._record("GET")
             if state.fail_next:
@@ -378,6 +843,8 @@ def _handler_factory(state: MockState):
                 return self._error(503 if code != "401" else 401, code,
                                    "injected fault for the transport test")
             path = self._path()
+            if path.startswith("/v1/me/assessments/") and path.endswith("/scientific-read"):
+                return self._patient_science(path)
             if path == "/health":
                 return self._send(200, {"status": "ok", "contract_version": CONTRACT_VERSION})
             if path == "/v1/auth/me":
@@ -1028,9 +1495,18 @@ def main() -> None:  # pragma: no cover - operator entry point
                         help="serve WITHHELD_NO_RESULT so the withholding screen can be seen")
     parser.add_argument("--unverified", action="store_true",
                         help="serve values_are_fabricated=null / WITHHELD_UNVERIFIED")
+    parser.add_argument(
+        "--patient-science",
+        default="pending",
+        choices=("pending", "status_only", "r2", "malformed", "not_object",
+                 "unknown_schema_version", "schema_invalid", "forbidden", "error"),
+        help="answer for GET /v1/me/assessments/{id}/scientific-read "
+             "(default: pending — the pinned inventory serves no such route)",
+    )
     args = parser.parse_args()
     state = MockState()
     state.seed_ready_assessment()
+    state.patient_science_mode = args.patient_science
     state.scientific_withheld = bool(args.withheld)
     if args.unverified:
         state.scientific_tristate = True
@@ -1038,6 +1514,7 @@ def main() -> None:  # pragma: no cover - operator entry point
     server = ThreadingHTTPServer((args.host, args.port), _handler_factory(state))
     print(f"mock D5-C listening on http://{args.host}:{args.port}")
     print("accounts: " + ", ".join(f"{email}" for email in ACCOUNTS))
+    print(f"patient scientific read: {state.patient_science_mode}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:  # pragma: no cover

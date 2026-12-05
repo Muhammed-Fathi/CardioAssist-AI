@@ -1,0 +1,26 @@
+{
+  "role": "pinned-ibee-r2-patient-b-contract",
+  "pin_commit": "7cc7e50782b8ea90198fa4d765d3bdf761ac51f8",
+  "pin_tree": "c527c910ef64824adecd03dcccf5bb180bb80cff",
+  "upstream_path": "term1_explanations/schema/patient_b.schema.json",
+  "local_path": "patient_b.schema.json",
+  "schema_id": "https://cardioassist.example/schemas/term1/patient-b-v2.json",
+  "schema_version": "cardioassist.term1.explanation_patient_b/v2",
+  "sha256": "4b2e7e31e1f64b52ecd8649b2018daa647483e6b7025546ac76f8f0048612c0a",
+  "git_blob": "9447080f62bf78027be709119fb86fdf72cf7b68",
+  "verbatim": true,
+  "do_not_edit": "Byte-identical copy of the accepted IBEE-R2 schema. The dashboard validates served documents against it and never rewrites it; a divergence fails tests/term1_dashboard/test_patient_b_consumer.py.",
+  "additional_schemas": [
+    {
+      "upstream_path": "term1_explanations/schema/presentation.schema.json",
+      "local_path": "presentation.schema.json",
+      "schema_id": "https://cardioassist.example/schemas/term1/explanation-presentation-v1.json",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "sha256": "d3360eb1bec46b2ca6ff26a41f11198f081b0ae3edc4954c82c69aecac0dae82",
+      "git_blob": "92e5957b12b41a258a7ee69796ec86dae0439798",
+      "why": "The status-only patient presentation. Central permits exactly two answers on the patient route; this is the second one, and it is validated with the same strictness as the R2 document."
+    }
+  ],
+  "retrieved": "2026-12-02",
+  "byte_identical_required": true
+}

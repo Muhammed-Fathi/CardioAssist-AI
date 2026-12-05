@@ -71,6 +71,60 @@ contract's request/response shapes, enforces roles, and injects faults, but it
 computes nothing. It exists so the wiring can be exercised end to end without
 claiming a live model integration — there is none.
 
+## 2b. The final patient scientific read and the OCR-confirmed flow
+
+`PATIENT_B_SCIENTIFIC_CONSUMER.md` (same directory) owns the detail. The short
+version, for a reviewer picking this up cold:
+
+* **Patient nav gains one screen**, `My research explanation`. It calls
+  `GET /v1/me/assessments/{assessment_id}/scientific-read?language=…`, which the
+  pinned D5-D inventory does **not** serve, so the capability is `PENDING_D5_D`
+  and the shipped build sends nothing and says so.
+* The screen is a **strict consumer of two shapes**: the existing status-only
+  patient projection, or a validated
+  `cardioassist.term1.explanation_patient_b/v2`. Every other body — malformed,
+  non-object, unknown version, schema-invalid, 401/403/404/5xx — renders a
+  refusal with **no** scientific content and no substitute.
+* Nothing is computed client-side: score, directions, shares, ranks, text and
+  LIME status are printed as served.
+* The route-presence probe (`CARDIOASSIST_PATIENT_SCIENCE_ROUTE=1`, or the
+  session key of the same name) lets the screen reach the wire on a backend that
+  has the route. It is **not** a permission: every answer still goes through the
+  validator, and a 404 still renders `not_served`.
+* **OCR-confirmed submission** is wired: a confirmed extraction shows its
+  identities and submits `input_mode=ocr_confirmed` with
+  `ocr_source{document_id, extraction_id, extraction_version}` and **no**
+  `panel_input`. The deployment has not granted OCR scope, so the backend answers
+  `403 ocr_inference_not_authorized` and the screen shows that refusal. Manual
+  intake is unchanged and independent.
+
+To exercise the science path against the mock:
+
+```bash
+cd /home/user/CardioAssist-AI
+python -m tests.term1_dashboard.mock_d5c --port 8000 --patient-science r2
+cd delivery/term1-dashboard
+CARDIOASSIST_API_BASE_URL=http://127.0.0.1:8000 CARDIOASSIST_PATIENT_SCIENCE_ROUTE=1 \
+  streamlit run app.py --server.port 8501 --server.headless true
+```
+
+Windows (PowerShell):
+
+```powershell
+cd C:\path\to\CardioAssist-AI
+py -m tests.term1_dashboard.mock_d5c --port 8000 --patient-science r2
+cd delivery\term1-dashboard
+$env:CARDIOASSIST_API_BASE_URL = "http://127.0.0.1:8000"
+$env:CARDIOASSIST_PATIENT_SCIENCE_ROUTE = "1"
+streamlit run app.py --server.port 8501 --server.headless true
+```
+
+`--patient-science` accepts `pending` (default), `status_only`, `r2`,
+`malformed`, `not_object`, `unknown_schema_version`, `schema_invalid`,
+`forbidden`, `error`. **Everything captured from these modes is mock/test
+verification**, never a live model or OCR result — the fixture and the screen
+both say so.
+
 ## 3. Mode split
 
 `app.py` renders a mode radio (`A · standalone fabricated demonstration` /
@@ -280,3 +334,38 @@ Wiring against the pin found real defects in the prepared layer, all fixed here:
   confirms — the screen now asks for the five values (pre-filled from the typed
   draft value) and a reason for each missing one, and refuses an incomplete or
   non-numeric entry instead of sending it.
+
+## 11. Final assembly (this pass): what it added
+
+| Area | Change | Where |
+| --- | --- | --- |
+| Patient route | `patient.scientific_read` declared `PENDING_D5_D` (GET, `/v1/me/assessments/{assessment_id}/scientific-read`), added to `CAPABILITY_ORDER` and `D5C_DEPENDENCIES` | `transport/capabilities.py` |
+| Transport | `patient_scientific_read(..., route_available=)` with a body-tolerant read; `ReturnedBodyError` distinguishes "not a document" from "backend down"; `create_assessment_with_body` for the OCR XOR | `transport/base.py` |
+| Contract | `assessment_body(..., ocr_source=)` — `manual` ⇒ `panel_input` and no `ocr_source`; `ocr_confirmed` ⇒ identity-only `ocr_source` and **no** `panel_input`; feature values beside the identities are refused | `transport/contract.py` |
+| Consumer | `views/patient_science.py`: classification of the two permitted shapes, R2 renderer (score, overall, five cards, LIME, provenance, review, parity), refusal renderer, status-only renderer | new module |
+| Vendored contract | byte-identical IBEE-R2 `patient_b.schema.json` **and** `presentation.schema.json` + `SOURCES.json` provenance | `term1_dashboard/data/ibee/patient_b_v2/` |
+| UI | patient nav `My research explanation` + `patient_science_screen`; confirmed-extraction panel submitting an OCR-confirmed assessment | `views/connected.py` |
+| i18n | 55 new keys, EN + Egyptian Arabic (657 total) | `i18n/catalog.py` |
+| Dependencies | `jsonschema>=4.20,<5` (absent ⇒ the consumer refuses every scientific document rather than rendering an unvalidated one) | `requirements.txt` |
+| Mock | `/v1/me/assessments/{id}/scientific-read` in nine modes + `--patient-science` flag; bilingual R2 fixture labelled `MOCK/TEST ARTIFACT` | `tests/…/mock_d5c.py` |
+| Tests | 35 consumer + 16 screen + 14 OCR-flow = 65 new; **397 passed** in `tests/term1_dashboard` | `tests/term1_dashboard/` |
+| Evidence | 7 captures, EN + ar-EG five-card science, status-only, refusal, doctor read | `evidence/patient_b_v2/` |
+
+Two defects found and fixed while wiring this, both worth naming because they
+would have shipped silently:
+
+* the status-only shape initially fell through a loose check — any document with a
+  `patient_display_state` was trusted. It now validates against IBEE-R2's own
+  `presentation.schema.json`, so a smuggled score, feature card or binding id is
+  refused, and a *doctor* projection of the same schema is refused outright;
+* the patient navigation label initially reused the doctor's **"Scientific
+  read"**, so `_goto(app, "Scientific read")` in the doctor tests landed on the
+  patient screen; the patient entry is now **"My research explanation"**
+  (`شرحي البحثي`);
+* the patient-B mock score was defined as `FIXTURE_SCORE`, shadowing the doctor
+  fixture's constant and silently changing the doctor payload — renamed
+  `PATIENT_B_FIXTURE_SCORE`.
+
+Also fixed: the refusal explanation was being emitted inside an unclosed
+`ui.kv` HTML wrapper, so the sentence the patient needs was nested out of the
+visible page. It is now a plain Markdown block before the key/value list.
