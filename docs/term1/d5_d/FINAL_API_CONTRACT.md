@@ -8,8 +8,8 @@ fails if this document and the application disagree in EITHER direction: a route
 missing from here, or a route promised here that is not registered.
 
 `contract_version`: `cai.term1.d5d_api_inventory/v1`  
-`operations`: **46**  
-`openapi paths`: **44**
+`operations`: **47**  
+`openapi paths`: **45**
 
 ## Standing dispositions
 

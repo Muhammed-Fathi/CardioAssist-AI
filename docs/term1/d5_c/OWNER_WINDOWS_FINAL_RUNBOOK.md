@@ -480,36 +480,140 @@ the binary was missing.
 
 ---
 
-## 6. Patient Display B — stays closed
+## 6. Patient Display B — the route exists now, and stays CLOSED until you grant it
 
-`PATIENT_DISPLAY_B=NOT_AUTHORIZED`. There is **no served patient explanation route**
-in this candidate, and the accepted `patient_b_proposed` contract can express only
-the denied state. This procedure therefore does not and cannot produce an
-authorized B response.
+**Changed in D5-D §5.** There IS now a served patient scientific read:
 
-What you can verify, and should record:
-
-```powershell
-# the patient status-only projection must carry no scientific content even
-# though a durable result now exists
-$PatientAssert = @'
-import os, json, urllib.request
-base = os.environ.get("CAI_BASE", "http://127.0.0.1:8000")
-# use the normal authenticated client in your environment; this block only shows
-# what to assert about the body
-# assert body.get("research_output") is None
-# for leaked in ("calibrated_research_score", "raw_model_score", "shap", "lime"):
-#     assert leaked not in json.dumps(body)
-print("assert research_output is None and no scientific keys appear")
-'@
-Set-Content -Path "$WorkRoot\assert_patient_b.py" -Value $PatientAssert -Encoding utf8
+```
+GET /v1/me/assessments/{assessment_id}/scientific-read?language=en|ar-EG
 ```
 
-Report it as `PATIENT_DISPLAY_B=STILL_DENIED`, never as a success.
+It answers with one of exactly two documents (the documented two-arm union):
+
+| arm | when | `scientific_read_arm` | `schema_version` |
+| --- | --- | --- | --- |
+| **A** | default, and after ANY authorization or evidence failure | `A_STATUS_ONLY` | `...explanation_patient/v1` |
+| **B** | every gate passes | `B_PATIENT_B_SCIENTIFIC_RESEARCH_PRESENTATION` | `...explanation_patient_b/v2` |
+
+`PATIENT_DISPLAY_B` remains **NOT_AUTHORIZED** in every disposition this procedure
+carries. The route existing is not the grant. Arm A is what you get, and it is a
+correct, complete answer: `presentation_status = PATIENT_DISPLAY_UNAUTHORIZED`,
+`patient_display_state = STATUS_ONLY`.
+
+### 6a. Verify arm A is what an ordinary deployment serves
+
+```powershell
+$PatientAssert = @'
+import json, os, urllib.request
+base = os.environ["CAI_BASE"]
+token = os.environ["PATIENT_TOKEN"]
+assessment = os.environ["ASSESSMENT_ID"]
+request = urllib.request.Request(
+    base + "/v1/me/assessments/" + assessment + "/scientific-read?language=en",
+    headers={"Authorization": "Bearer " + token},
+)
+with urllib.request.urlopen(request, timeout=60) as response:
+    body = json.loads(response.read().decode("utf-8"))
+print("arm:", body.get("scientific_read_arm"))
+print("presentation_status:", body.get("presentation_status"))
+print("patient_display_state:", body.get("patient_display_state"))
+assert body["scientific_read_arm"] == "A_STATUS_ONLY", body["scientific_read_arm"]
+assert body["presentation_status"] == "PATIENT_DISPLAY_UNAUTHORIZED"
+assert body["patient_display_state"] == "STATUS_ONLY"
+serialized = json.dumps(body)
+for leaked in ("research_output", "shap_json", "lime_json", "model_id",
+               "result_id", "attempt_id", "calibrated_log_odds"):
+    assert leaked not in serialized, leaked
+print("ARM A VERIFIED: status-only, no doctor payload, no internal identifiers")
+'@
+Set-Content -Path "$WorkRoot\assert_patient_a.py" -Value $PatientAssert -Encoding utf8
+& "$BackendVenv\Scripts\python.exe" "$WorkRoot\assert_patient_a.py"
+```
+
+Record `PATIENT_DISPLAY_B=STILL_DENIED` with that output. Also confirm the
+**non-enumeration** property, which is what stops the route being an oracle:
+
+```powershell
+# the same request against an assessment that is not yours, and against an id that
+# does not exist, must be BYTE-IDENTICAL
+# (use a second registered patient's token for the first)
+```
+
+### 6b. IF — and only if — you are separately authorized to grant B
+
+This procedure does **not** grant it, and nothing in it should be read as granting
+it. If a separate authorization exists, the operator procedure is a Python call
+inside a write transaction, exactly like the OCR grant:
+
+```powershell
+$GrantB = @'
+import os
+from backend.app.storage.database import Database
+from backend.app.term1 import patient_b_scope
+from backend.app.term1.timeutil import Clock
+from backend.app.term1.tx import write_transaction
+
+database = Database(os.environ["CARDIOASSIST_DATABASE_URL"])
+with write_transaction(database) as session:
+    print("readiness:", patient_b_scope.grant_readiness(session))
+with write_transaction(database) as session:
+    record = patient_b_scope.apply_grant(
+        session, clock=Clock(),
+        audit_path=None,   # or a real path, to append the audit line
+    )
+print("granted:", record)
+with write_transaction(database) as session:
+    print("readiness now:", patient_b_scope.grant_readiness(session))
+'@
+Set-Content -Path "$WorkRoot\grant_patient_b.py" -Value $GrantB -Encoding utf8
+$env:CARDIOASSIST_DATABASE_URL = "sqlite:///$NewDb"
+& "$BackendVenv\Scripts\python.exe" "$WorkRoot\grant_patient_b.py"
+```
+
+It refuses (`PatientBGrantRefused`) unless the table exists, the activation is fully
+pinned, and the running checkout IS the revision the grant names. Then re-run 6a and
+expect **arm B**:
+
+```powershell
+# after a successful grant, arm B additionally requires verified durable D4 evidence
+# for THAT result. If evidence is absent the route still answers arm A — the grant is
+# necessary, not sufficient, and it must never alone produce a scientific narrative.
+```
+
+Report `PATIENT_DISPLAY_B=GRANTED_AND_VERIFIED` **only** if arm B came back with
+`patient_display_state = SCIENTIFIC_RESEARCH_ONLY`. Anything else is
+`PATIENT_DISPLAY_B=STILL_DENIED`.
+
+> **Do not grant B for a fabricated fixture and report it as a working patient
+> display.** IBEE pins GENUINE to the real D-047 identity, so a fabricated artifact
+> yields arm A by design. Arm B on a fabricated artifact would mean the evidence
+> checks were bypassed.
 
 ---
 
-## 7. What to report back
+## 7. The one-shot worker — read this before the second assessment
+
+`EducationalWorker` serves **exactly one execution**. After a successful response it
+schedules `server.shutdown` on a 0.25 s timer, and it refuses a second concurrent
+claim with `single_execution_claimed`. That is the isolation property: one execution
+per process, so an execution cannot observe another's state.
+
+Consequences for this procedure:
+
+* a worker you started is **consumed** by the first assessment that reaches it;
+* the **second** assessment needs a **fresh** worker on the **same port**, because the
+  backend's dispatch environment names that port;
+* if you submit a second assessment without restarting the worker, it terminates
+  `INFERENCE_UNAVAILABLE / real_ai_not_authorized` — that is correct behaviour, not a
+  bug, and the runbook's job is to avoid it.
+
+Use the same worker launcher for every assessment, exactly as §4 does for the first
+one. Do not "fix" a consumed worker by restarting the backend instead: the app does
+not need restarting, only the worker does.
+
+---
+
+## 8. What to report back
 
 One document, with every item either answered or marked `NOT_ESTABLISHED`:
 
@@ -522,9 +626,12 @@ One document, with every item either answered or marked `NOT_ESTABLISHED`:
    evidence row's `process_id` and `projected_at_monotonic_ns`;
 6. the OCR probe output verbatim, plus one of the three `EXTRACTION=` statements;
 7. the OCR scope state at intake and at read, and whether any revocation occurred;
-8. `PATIENT_DISPLAY_B=STILL_DENIED` with the patient body's assertions;
-9. an explicit list of everything that did not match, and everything you refused to
-   repair.
+8. `PATIENT_DISPLAY_B=STILL_DENIED` (or the §6b outcome) with the patient read's
+   assertions, including the non-enumeration pair;
+9. the patient scientific read's **arm** for both languages, and the
+   `schema_version` you actually received;
+10. an explicit list of everything that did not match, and everything you refused to
+    repair.
 
 **Never claim genuine model execution, genuine OCR, clinical validity, or an
 authorized Patient Display B.** State exactly what ran, in which process, from
@@ -532,7 +639,7 @@ which revision.
 
 ---
 
-## 8. Doors this procedure does not open
+## 9. Doors this procedure does not open
 
 ```
 MERGE=HOLD
