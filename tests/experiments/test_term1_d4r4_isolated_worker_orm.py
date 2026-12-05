@@ -1,0 +1,539 @@
+"""D4-R4 — the causal isolated-process regression.
+
+Why this file exists
+--------------------
+The D4-R3-R1 continuous regression ran the worker as a *thread inside the pytest
+process*. ``backend.app.main`` (and any test module that imports the C3 models)
+had already populated ``Base.metadata`` in that process, so the worker silently
+inherited the application's ORM registration and the missing-registration defect
+could not appear. The owner hit it on native Windows in a genuinely separate
+process, where the worker registers 25 tables instead of 35.
+
+This regression therefore never shares a process:
+
+* ``prepare`` — a throwaway interpreter applies the head, the bounded candidate
+  delta, the identity-key binding, the administrator and the revision-bound
+  activation, then signs the admission. Same reviewed functions as the runbook.
+* ``app`` — a real uvicorn server (loopback) built by ``create_app`` with the
+  explicit prepared-stage selection. It provisions the doctor and the invitation
+  through the real administrative routes.
+* ``worker`` — its own interpreter, its own ``Database``, its own
+  ``admitted_context``, its own loopback IPC listener.
+
+The test asserts the two PIDs differ, that the worker never imported
+``backend.app.main`` (or ``term1.api``), that it registered the C3 tables itself,
+and that a genuine submission lands exactly one durable ``PENDING_REVIEW`` result
+with ``NOT_REVIEWED`` review state and a blocked patient surface.
+
+It is one test on purpose: the point is the CONTINUOUS path, not a pile of unit
+assertions that can each pass while the whole is broken.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tests.experiments.d4r4_process_bootstrap import APP, BANNER, PREPARE, WORKER
+
+ROOT = Path(__file__).resolve().parents[2]
+
+ADMIN_EMAIL = "demo.admin@cardioassist.local"
+ADMIN_PASSWORD = "demo admin password 001"
+PANEL_INPUTS = {"age": 58, "sex": 1, "cp": 4, "trestbps": 140, "restecg": 1}
+PANEL_UNITS = {"age": "years", "trestbps": "mmHg"}
+
+
+# --------------------------------------------------------------------------- #
+# process plumbing
+# --------------------------------------------------------------------------- #
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _spawn(source: str, env: dict[str, str]) -> subprocess.Popen:
+    environment = dict(os.environ)
+    environment.setdefault("PYTHONPATH", str(ROOT))
+    environment.update(env)
+    return subprocess.Popen(
+        [sys.executable, "-c", source],
+        cwd=str(ROOT),
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+
+def _read_report(process: subprocess.Popen, *, timeout: float) -> dict:
+    """Read the single ``D4R4_REPORT`` line from a long-running child."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        line = process.stdout.readline()
+        if not line:
+            if process.poll() is not None:
+                break
+            continue
+        if line.startswith(BANNER):
+            return json.loads(line[len(BANNER):])
+        # ignore ordinary output
+    stderr = ""
+    try:
+        stderr = process.stderr.read() if process.stderr else ""
+    except Exception:  # pragma: no cover - diagnostics only
+        pass
+    raise AssertionError(
+        f"child never reported (exit={process.poll()})\nstderr:\n{stderr[-4000:]}"
+    )
+
+
+def _run_once(source: str, env: dict[str, str], *, timeout: float = 300.0) -> dict:
+    completed = subprocess.run(
+        [sys.executable, "-c", source],
+        cwd=str(ROOT),
+        env={**os.environ, "PYTHONPATH": str(ROOT), **env},
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    for line in completed.stdout.splitlines():
+        if line.startswith(BANNER):
+            report = json.loads(line[len(BANNER):])
+            report["_exit"] = completed.returncode
+            return report
+    raise AssertionError(
+        "prepare interpreter produced no report\n"
+        f"exit={completed.returncode}\nstdout:\n{completed.stdout[-4000:]}\n"
+        f"stderr:\n{completed.stderr[-4000:]}"
+    )
+
+
+def _stop(process: subprocess.Popen) -> str:
+    """Terminate a child and return its stderr tail (for assertions)."""
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=20)
+    try:
+        return process.stderr.read() if process.stderr else ""
+    except Exception:  # pragma: no cover
+        return ""
+
+
+def _secrets_env() -> dict[str, str]:
+    import base64
+    import secrets as _secrets
+
+    def b64() -> str:
+        return base64.b64encode(_secrets.token_bytes(32)).decode("ascii")
+
+    return {
+        "CARDIOASSIST_IDENTITY_MATCH_KEY": b64(),
+        "CARDIOASSIST_SUBJECT_KEY": b64(),
+        "CARDIOASSIST_PEPPER": b64(),
+        "CARDIOASSIST_ADMIN_BOOTSTRAP_SECRET": (
+            "demo-admin-bootstrap-" + _secrets.token_hex(8)
+        ).encode("ascii").hex(),
+    }
+
+
+def _wait_for_http(url: str, *, timeout: float = 90.0) -> None:
+    deadline = time.monotonic() + timeout
+    last: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            response = httpx.get(url, timeout=3.0)
+            if response.status_code < 500:
+                return
+        except Exception as error:  # pragma: no cover - startup polling
+            last = error
+        time.sleep(0.25)
+    raise AssertionError(f"{url} never became reachable ({last})")
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _fail(step: str, response: httpx.Response) -> None:
+    raise AssertionError(
+        f"{step} failed: HTTP {response.status_code} {response.text[:600]}"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# THE regression
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture(scope="module")
+def processes(tmp_path_factory):
+    """prepare -> app -> worker, each in its own interpreter. Torn down after."""
+    from ai import packaging
+    from tests.experiments.d4r1_fabricated_real_artifact import (
+        FABRICATED_DEPLOYMENT_ID,
+        build_fabricated_real_artifact,
+    )
+
+    workspace = tmp_path_factory.mktemp("d4r4")
+    artifact = build_fabricated_real_artifact(workspace / "artifact")
+    database_path = workspace / "d4r4.sqlite3"
+    database_url = f"sqlite:///{database_path.as_posix()}"
+    admission_path = workspace / "docs-private" / "educational_admission.json"
+    admission_path.parent.mkdir(parents=True, exist_ok=True)
+    token_path = workspace / "docs-private" / "worker-token.txt"
+
+    import secrets as _secrets
+
+    token = _secrets.token_hex(32)
+    token_path.write_text(token, encoding="utf-8")
+    token_path.chmod(0o600)
+
+    secrets_env = _secrets_env()
+    # The worker child must be able to READ the fixture producer key. The
+    # fixture writes it inside its own trusted root; point the reader there.
+    key_path = artifact.trusted_root / "private_keys" / "synthetic_local_bundle_hmac_v1.key"
+
+    common = {
+        **secrets_env,
+        "D4R4_ROOT": str(ROOT),
+        "D4R4_DB_URL": database_url,
+        "D4R4_DEPLOYMENT_ID": FABRICATED_DEPLOYMENT_ID,
+        "D4R4_ADMIN_EMAIL": ADMIN_EMAIL,
+        "D4R4_ADMIN_PASSWORD": ADMIN_PASSWORD,
+        "D4R4_ADMISSION_PATH": str(admission_path),
+        "D4R4_BUNDLE_DIR": str(artifact.bundle_dir),
+        "D4R4_TOKEN_PATH": str(token_path),
+        "CARDIOASSIST_LOCAL_SIGNING_KEY_PATH": str(key_path),
+    }
+
+    prepare = _run_once(PREPARE, common)
+    assert prepare["_exit"] == 0, prepare
+
+    app_port = _free_port()
+    worker_port = _free_port()
+    app_process = _spawn(APP, {**common, "D4R4_APP_PORT": str(app_port)})
+    worker_report = None
+    app_report = None
+    try:
+        app_report = _read_report(app_process, timeout=120)
+        _wait_for_http(f"http://127.0.0.1:{app_port}/openapi.json")
+
+        worker_process = _spawn(
+            WORKER,
+            {**common, "D4R4_WORKER_PORT": str(worker_port),
+             "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token},
+        )
+        worker_report = _read_report(worker_process, timeout=180)
+
+        yield {
+            "workspace": workspace,
+            "artifact": artifact,
+            "artifact_module": packaging,
+            "database_url": database_url,
+            "database_path": database_path,
+            "admission_path": admission_path,
+            "token": token,
+            "prepare": prepare,
+            "app_report": app_report,
+            "worker_report": worker_report,
+            "app_process": app_process,
+            "worker_process": worker_process,
+            "app_port": app_port,
+            "worker_port": worker_port,
+            "secrets_env": secrets_env,
+        }
+    finally:
+        if worker_report is not None:
+            _stop(worker_process)
+        _stop(app_process)
+
+
+def test_isolated_worker_registers_its_own_orm_metadata():
+    """The correction: the worker process registers the C3 mappings itself.
+
+    Run in a FRESH interpreter with only the worker's production import closure,
+    which is exactly the shape that produced the owner's 25-table / 2-unresolved
+    -foreign-key report.
+    """
+    probe = """
+import json, os, sys
+sys.path.insert(0, os.environ["D4R4_ROOT"])
+from backend.app.storage.database import Database
+from backend.app.term1.timeutil import Clock
+from term1_ai_worker import d4r1_educational_worker as worker_module
+from term1_ai_worker import d4r1_educational_completion as bridge
+from term1_ai_worker import d4r1_educational_executor as executor
+from term1_ai_worker import d4r1_dispatch_binding as binding_module
+from backend.app.term1 import actual_integration
+from backend.app.storage.models import Base
+
+report = {
+    "pid": os.getpid(),
+    "tables": sorted(Base.metadata.tables),
+    "app_main_imported": "backend.app.main" in sys.modules,
+    "c3_models_imported":
+        "backend.app.term1_c3_doctor_workflow.sqlalchemy_models" in sys.modules,
+}
+try:
+    report["sorted_tables"] = len(Base.metadata.sorted_tables)
+except Exception as error:
+    report["sorted_tables_error"] = type(error).__name__ + ": " + str(error)
+print("D4R4_REPORT " + json.dumps(report))
+"""
+    report = _run_once(probe, {"D4R4_ROOT": str(ROOT)})
+
+    # the worker reached the required mappings WITHOUT the application
+    assert report["app_main_imported"] is False
+    assert "assessment" in report["tables"]
+    assert "assessment_review" in report["tables"]
+    # the C3 table set is complete; 35 tables is the owner-diagnosed expectation
+    assert len(report["tables"]) == 35
+    assert "sorted_tables_error" not in report
+
+
+def test_separate_processes_complete_one_assessment_end_to_end(processes):
+    context = processes
+    app_port = context["app_port"]
+    worker_port = context["worker_port"]
+    base = f"http://127.0.0.1:{app_port}"
+
+    # ---- process isolation is PROVEN, not assumed ----------------------- #
+    assert context["app_report"]["pid"] != context["worker_report"]["pid"]
+    assert context["app_report"]["worker_module_imported"] is False
+    assert context["worker_report"]["context_ok"] is True, context["worker_report"]
+    assert context["worker_report"]["app_main_imported"] is False
+    assert context["worker_report"]["term1_api_imported"] is False
+    # the worker registered the C3 mappings on its own
+    assert context["worker_report"]["assessment_review_registered"] is True
+    assert context["worker_report"]["table_count"] == 35
+    assert context["worker_report"]["sorted_tables_ok"] is True
+    assert context["worker_report"]["worker_port"] == worker_port
+    # the application never loaded the ML stack
+    assert context["app_report"]["ml_imported"] is False
+
+    suffix = uuid.uuid4().hex[:8]
+    client = httpx.Client(base_url=base, timeout=60.0)
+    try:
+        # ---- real HTTP enrollment ------------------------------------- #
+        login = client.post(
+            "/v1/auth/login",
+            json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD},
+        )
+        if login.status_code != 200:
+            _fail("admin login", login)
+        admin_token = login.json()["access_token"]
+
+        created = client.post(
+            "/v1/admin/doctors",
+            headers=_auth(admin_token),
+            json={"email": f"doctor-{suffix}@example.test"},
+        )
+        if created.status_code != 201:
+            _fail("POST /v1/admin/doctors", created)
+        doctor_email = f"doctor-{suffix}@example.test"
+        temp_password = created.json().get("temporary_password")
+        assert temp_password
+
+        temp = client.post(
+            "/v1/auth/login",
+            json={"email": doctor_email, "password": temp_password},
+        )
+        if temp.status_code != 200:
+            _fail("doctor temporary login", temp)
+        doctor_token = temp.json()["access_token"]
+        doctor_password = "D4R4-doctor-password-" + suffix
+
+        changed = client.post(
+            "/v1/me/password",
+            headers=_auth(doctor_token),
+            json={"current_password": temp_password, "new_password": doctor_password},
+        )
+        if changed.status_code != 200:
+            _fail("POST /v1/me/password", changed)
+
+        relogin = client.post(
+            "/v1/auth/login",
+            json={"email": doctor_email, "password": doctor_password},
+        )
+        if relogin.status_code != 200:
+            _fail("doctor login after password change", relogin)
+        doctor_token = relogin.json()["access_token"]
+
+        # ---- verified visit + invitation ------------------------------ #
+        visit = client.post(
+            "/v1/doctor/verified-visits",
+            headers=_auth(doctor_token),
+            json={
+                "patient_first_name": "Synthetic",
+                "patient_last_name": "Patient",
+                "patient_date_of_birth": "1970-01-01",
+                "patient_reference": f"ref-{suffix}",
+            },
+        )
+        if visit.status_code != 201:
+            _fail("POST /v1/doctor/verified-visits", visit)
+        visit_id = visit.json()["visit_id"]
+
+        invitation = client.post(
+            f"/v1/doctor/verified-visits/{visit_id}/invitations",
+            headers={**_auth(doctor_token), "Idempotency-Key": f"inv-{suffix}"},
+            json={"channel": "PRINTED"},
+        )
+        if invitation.status_code != 201:
+            _fail("POST invitations", invitation)
+        invite_code = (
+            invitation.json().get("invitation_code")
+            or invitation.json().get("code")
+            or invitation.json().get("token")
+        )
+
+        patient_email = f"patient-{suffix}@example.test"
+        patient_password = "D4R4-patient-password-" + suffix
+        registered = client.post(
+            "/v1/patients/register",
+            json={
+                "invitation_code": invite_code,
+                "email": patient_email,
+                "password": patient_password,
+                "invitation_id": invitation.json().get("invitation_id"),
+            },
+        )
+        if registered.status_code not in (200, 201):
+            _fail("POST /v1/patients/register", registered)
+
+        patient_login = client.post(
+            "/v1/auth/login",
+            json={"email": patient_email, "password": patient_password},
+        )
+        if patient_login.status_code != 200:
+            _fail("patient login", patient_login)
+        patient_token = patient_login.json()["access_token"]
+
+        assignments = client.get("/v1/me/assignments", headers=_auth(patient_token))
+        if assignments.status_code != 200:
+            _fail("GET /v1/me/assignments", assignments)
+        items = (
+            assignments.json().get("items")
+            or assignments.json().get("assignments")
+            or []
+        )
+        assert items, "no assignment after registration"
+        assignment_id = items[0]["assignment_id"]
+
+        profile = client.patch(
+            "/v1/me/health-profile",
+            headers={**_auth(patient_token), "Idempotency-Key": f"profile-{suffix}"},
+            json={
+                "contract_version": "v1",
+                "panel_id": "da_a2_resting_v1",
+                "panel_version": "1.0.0",
+                "inputs": PANEL_INPUTS,
+                "units": PANEL_UNITS,
+                "missing_reasons": {},
+            },
+        )
+        if profile.status_code != 200:
+            _fail("PATCH /v1/me/health-profile", profile)
+        health_profile_id = profile.json()["health_profile_id"]
+
+        # ---- the actual assessment ---------------------------------- #
+        submitted = client.post(
+            "/v1/assessments",
+            headers={**_auth(patient_token), "Idempotency-Key": f"assess-{suffix}"},
+            json={
+                "contract_version": "v1",
+                "assignment_id": assignment_id,
+                "health_profile_id": health_profile_id,
+                "panel_id": "da_a2_resting_v1",
+                "panel_version": "1.0.0",
+                "input_mode": "manual",
+                "panel_input": {
+                    "inputs": PANEL_INPUTS,
+                    "units": PANEL_UNITS,
+                    "missing_reasons": {},
+                },
+            },
+        )
+        if submitted.status_code != 201:
+            _fail("POST /v1/assessments", submitted)
+        body = submitted.json()
+        assessment_id = body["assessment_id"]
+
+        # the completion happened in the WORKER process
+        assert body["status"] == "PENDING_REVIEW", body
+        assert body.get("reason_code") in (None, ""), body
+
+        # ---- the doctor projection ---------------------------------- #
+        detail = client.get(
+            f"/v1/assessments/{assessment_id}", headers=_auth(doctor_token)
+        )
+        if detail.status_code != 200:
+            _fail("doctor assessment detail", detail)
+        projection = detail.json()
+
+        # ---- the patient surface stays blocked ----------------------- #
+        patient_detail = client.get(
+            f"/v1/assessments/{assessment_id}", headers=_auth(patient_token)
+        )
+        assert patient_detail.status_code in (403, 404, 409), patient_detail.text
+    finally:
+        client.close()
+
+    # ---- durable assertions, re-read in the PARENT process ---------- #
+    sys.path.insert(0, str(ROOT))
+    from sqlalchemy import text
+
+    from backend.app.storage.database import Database
+    from backend.app.term1.tx import read_transaction
+
+    database = Database(context["database_url"])
+    try:
+        with read_transaction(database) as session:
+            row = session.execute(
+                text(
+                    "SELECT a.status, a.review_state, a.review_version, "
+                    "a.current_review_id, a.current_result_id, "
+                    "i.state AS attempt_state, r.serving_eligibility, "
+                    "r.clinical_use_authorized, r.calibrated_research_score "
+                    "FROM assessment a "
+                    "JOIN inference_attempt i ON i.assessment_id = a.assessment_id "
+                    "LEFT JOIN inference_result r ON r.result_id = a.current_result_id "
+                    "WHERE a.assessment_id = :a"
+                ),
+                {"a": assessment_id},
+            ).mappings().one()
+            result_count = session.execute(
+                text("SELECT COUNT(*) FROM inference_result")
+            ).scalar_one()
+    finally:
+        database.dispose()
+
+    assert row["status"] == "PENDING_REVIEW"
+    assert row["review_state"] == "NOT_REVIEWED"
+    assert row["review_version"] == 0
+    assert row["current_review_id"] is None
+    assert row["attempt_state"] == "INFERENCE_SUCCEEDED"
+    assert row["current_result_id"] is not None
+    assert result_count == 1
+    assert row["serving_eligibility"] == "RESEARCH_ONLY"
+    assert row["clinical_use_authorized"] in (False, 0)
+
+    # the doctor projection is research-only and clinically unauthorized
+    assert projection.get("serving_eligibility") in (None, "RESEARCH_ONLY")
