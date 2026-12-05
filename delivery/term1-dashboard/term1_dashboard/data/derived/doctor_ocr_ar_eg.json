@@ -1,0 +1,468 @@
+{
+  "assessment": {
+    "reason_code": null,
+    "review": {
+      "state": "NOT_REVIEWED",
+      "text": "مراجعة الطبيب لسه مستنية. العرض ده مش معناه إن طبيب قبل النتيجة.",
+      "version": 0
+    },
+    "status": "PENDING_REVIEW"
+  },
+  "binding": {
+    "assessment_id": "11111111-1111-4111-8111-111111111111",
+    "result_id": "33333333-3333-4333-8333-333333333333",
+    "result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "snapshot_id": "22222222-2222-4222-8222-222222222222",
+    "snapshot_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
+  "direction": "rtl",
+  "feature_explanations": [
+    {
+      "feature_id": "age",
+      "general_medical_relevance": "السن عامل واحد من عوامل كتير ممكن الطبيب ياخدها في الاعتبار لصحة القلب والأوعية؛ السن لوحده ما يثبتش وجود حالة مرضية.",
+      "heart_relationship": "حالات القلب والأوعية ممكن تختلف مع اختلاف السن، لكن القيمة دي مش وصف لحالة قلب شخص بعينه.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        }
+      ],
+      "label": "السن",
+      "limitations": "السن هنا مدخل للنموذج، مش تشخيص ولا تقدير شخصي للخطر ولا سبب لتغيير العلاج.",
+      "model_contribution": {
+        "absolute_shap_value": 0.2,
+        "direction": "positive",
+        "direction_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+        "rank_among_nonzero_contributions": 2,
+        "reference": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+        "relative_magnitude": 0.2380952380952381,
+        "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "shap_value": 0.2,
+        "strength": "nonzero",
+        "strength_text": "الحجم النسبي هو |SHAP| مقسوم على مجموع |SHAP| لكل عوامل اللوحة الخمسة: 0.238095238095. الترتيب بين المساهمات غير الصفرية: 2.",
+        "tie_group": 2
+      },
+      "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+      "submitted_value": {
+        "display": "52",
+        "missing_reason": null,
+        "provenance": "ocr_confirmed",
+        "raw": 52,
+        "state": "present",
+        "unit": "years"
+      },
+      "what_this_feature_means": "دي قيمة السن بالسنين في الإدخال الصناعي؛ ومابتحددش إمتى القيمة اتسجلت في سير عمل حقيقي."
+    },
+    {
+      "feature_id": "sex",
+      "general_medical_relevance": "النوع ممكن يتاخد مع عوامل كتير تانية في أبحاث ورعاية القلب والأوعية؛ وماينفعش نستخدمه لوحده لاستنتاج تشخيص.",
+      "heart_relationship": "أنماط القلب والرعاية ممكن تختلف بين مجموعات مختلفة، لكن كود المصدر ده مش وصف لقلب شخص بعينه.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Women and Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/women-and-heart-disease.html"
+        }
+      ],
+      "label": "كود النوع",
+      "limitations": "الكود خاص بالمصدر وثنائي في النموذج ده؛ وماينفعش يتعامل معاه كاستنتاج إكلينيكي أو بديل عن تاريخ الشخص الصحي.",
+      "model_contribution": {
+        "absolute_shap_value": 0.05,
+        "direction": "negative",
+        "direction_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أقل مقارنة بخلفية النموذج المرجعية.",
+        "rank_among_nonzero_contributions": 4,
+        "reference": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+        "relative_magnitude": 0.05952380952380953,
+        "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "shap_value": -0.05,
+        "strength": "nonzero",
+        "strength_text": "الحجم النسبي هو |SHAP| مقسوم على مجموع |SHAP| لكل عوامل اللوحة الخمسة: 0.0595238095238. الترتيب بين المساهمات غير الصفرية: 4.",
+        "tie_group": 4
+      },
+      "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أقل مقارنة بخلفية النموذج المرجعية.",
+      "submitted_value": {
+        "display": "ذكر (كود المصدر 1)",
+        "missing_reason": null,
+        "provenance": "ocr_confirmed",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده بيوضح الكود المسجل في لوحة المصدر؛ ومش وصف كامل لصحة الشخص."
+    },
+    {
+      "feature_id": "cp",
+      "general_medical_relevance": "معلومات ألم الصدر ممكن تكون جزء من تقييم الطبيب الأشمل، لكن الكود لوحده ما يشرحش أعراض الشخص وما يثبتش تشخيص.",
+      "heart_relationship": "ألم أو ضيق الصدر ممكن يكون له أسباب كتير؛ الفئة دي مش تقييم للأعراض ولا فحص طوارئ ولا تفسير لتخطيط القلب.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Acute coronary syndrome",
+          "url": "https://medlineplus.gov/ency/article/007639.htm"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/"
+        }
+      ],
+      "label": "كود فئة ألم الصدر",
+      "limitations": "لازم يفضل كود المصدر زي ما اتسجل. ماينفعش نحوّل وصف أعراض حر أو أكواد ألم صدر من مصدر تاني للكود ده من غير تحويلة اتراجعت.",
+      "model_contribution": {
+        "absolute_shap_value": 0.1,
+        "direction": "positive",
+        "direction_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+        "rank_among_nonzero_contributions": 3,
+        "reference": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+        "relative_magnitude": 0.11904761904761905,
+        "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "shap_value": 0.1,
+        "strength": "nonzero",
+        "strength_text": "الحجم النسبي هو |SHAP| مقسوم على مجموع |SHAP| لكل عوامل اللوحة الخمسة: 0.119047619048. الترتيب بين المساهمات غير الصفرية: 3.",
+        "tie_group": 3
+      },
+      "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+      "submitted_value": {
+        "display": "ذبحة صدرية غير نمطية (كود المصدر 2)",
+        "missing_reason": null,
+        "provenance": "ocr_confirmed",
+        "raw": 2,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده كود لفئة متسجلة في خانة ألم الصدر في لوحة المصدر."
+    },
+    {
+      "feature_id": "trestbps",
+      "general_medical_relevance": "ضغط الدم قياس ممكن الطبيب ياخده في الاعتبار عند تقييم صحة القلب والأوعية؛ قراءة واحدة محتاجة سياق ومابتشخّصش حالة.",
+      "heart_relationship": "ضغط الدم بيوصف الضغط جوه الشرايين ومرتبط بطريقة شغل القلب والأوعية مع بعض، لكن القيمة لوحدها مش وصف لوظيفة القلب.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Heart Health Tests",
+          "url": "https://medlineplus.gov/hearthealthtests.html"
+        }
+      ],
+      "label": "ضغط الدم أثناء الراحة وقت الدخول",
+      "limitations": "المصدر بيسجل قيمة تاريخية لضغط الدم أثناء الراحة وقت الدخول؛ توقيتها وسياقها الإكلينيكي في أي سير عمل مستقبلي مش محسومين. مش تشخيص ولا هدف علاج ولا تصنيف خطر شخصي.",
+      "model_contribution": {
+        "absolute_shap_value": 0.0,
+        "direction": "neutral",
+        "direction_text": "العامل ده مساهمته في SHAP تساوي صفر بالضبط في النتيجة دي مقارنة بخلفية النموذج المرجعية.",
+        "rank_among_nonzero_contributions": null,
+        "reference": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+        "relative_magnitude": 0.0,
+        "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "shap_value": 0.0,
+        "strength": "zero",
+        "strength_text": "كل نسب المساهمة تساوي صفر لأن كل قيم SHAP تساوي صفر؛ ومفيش عامل متصنف كمساهم.",
+        "tie_group": null
+      },
+      "model_contribution_text": "العامل ده مساهمته في SHAP تساوي صفر بالضبط في النتيجة دي مقارنة بخلفية النموذج المرجعية.",
+      "submitted_value": {
+        "display": "130",
+        "missing_reason": null,
+        "provenance": "ocr_confirmed",
+        "raw": 130,
+        "state": "present",
+        "unit": "mmHg"
+      },
+      "what_this_feature_means": "دي قيمة ضغط الدم أثناء الراحة المسجلة في لوحة المصدر، بالوحدة المسجلة للمصدر."
+    },
+    {
+      "feature_id": "restecg",
+      "general_medical_relevance": "تخطيط القلب بيسجل النشاط الكهربائي للقلب، وبيتفسر مع التاريخ الإكلينيكي وفحوصات تانية بواسطة مختص مناسب.",
+      "heart_relationship": "التخطيط مرتبط بالنشاط الكهربائي للقلب، لكن كود الفئة مش تفسير لصورة التخطيط وماينفعش يشخّص مرض قلب لوحده.",
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Test",
+          "url": "https://medlineplus.gov/lab-tests/electrocardiogram/"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Encyclopedia",
+          "url": "https://medlineplus.gov/ency/article/003868.htm"
+        }
+      ],
+      "label": "كود فئة تخطيط القلب أثناء الراحة",
+      "limitations": "المحرك ده مش بيقرأ صور تخطيط القلب، ومش بيسمي أي اضطراب في التخطيط، ومش بيستنتج أعراض من الكود.",
+      "model_contribution": {
+        "absolute_shap_value": 0.49,
+        "direction": "positive",
+        "direction_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+        "rank_among_nonzero_contributions": 1,
+        "reference": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+        "relative_magnitude": 0.5833333333333334,
+        "relative_magnitude_definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "shap_value": 0.49,
+        "strength": "nonzero",
+        "strength_text": "الحجم النسبي هو |SHAP| مقسوم على مجموع |SHAP| لكل عوامل اللوحة الخمسة: 0.583333333333. الترتيب بين المساهمات غير الصفرية: 1.",
+        "tie_group": 1
+      },
+      "model_contribution_text": "العامل ده بيزق ناتج النموذج ناحية log-odds مُعايرة أعلى مقارنة بخلفية النموذج المرجعية.",
+      "submitted_value": {
+        "display": "تغير غير طبيعي في موجة ST-T: انقلاب موجة T و/أو ارتفاع أو انخفاض ST أكبر من 0.05 mV (كود تخطيط المصدر 1)",
+        "missing_reason": null,
+        "provenance": "ocr_confirmed",
+        "raw": 1,
+        "state": "present",
+        "unit": null
+      },
+      "what_this_feature_means": "ده كود لفئة من تسجيل تخطيط القلب أثناء الراحة في لوحة المصدر."
+    }
+  ],
+  "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
+  "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+  "language": "ar-EG",
+  "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+  "notices": [
+    "التفاصيل العلمية ظاهرة في عرض الطبيب المقترح وبتفضل للبحث فقط حسب حالة المراجعة المسجلة.",
+    "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي."
+  ],
+  "overall_explanation": {
+    "contributors": [
+      {
+        "direction": "positive",
+        "feature_id": "restecg",
+        "rank": 1,
+        "shap_value": 0.49
+      },
+      {
+        "direction": "positive",
+        "feature_id": "age",
+        "rank": 2,
+        "shap_value": 0.2
+      },
+      {
+        "direction": "positive",
+        "feature_id": "cp",
+        "rank": 3,
+        "shap_value": 0.1
+      }
+    ],
+    "selection_rule": "Up to three highest absolute non-zero SHAP contributions; ties preserve authoritative panel order.",
+    "text": "أكبر العوامل من حيث القيمة المطلقة في نتيجة النموذج دي هي: كود فئة تخطيط القلب أثناء الراحة (+0.49), السن (+0.2), كود فئة ألم الصدر (+0.1). اتجاهاتها بالنسبة للنموذج، ومش استنتاجات طبية."
+  },
+  "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+  "result_binding": {
+    "contract_version": "term1.actual_integration.result/v1",
+    "result_id": "33333333-3333-4333-8333-333333333333",
+    "result_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "snapshot_id": "22222222-2222-4222-8222-222222222222"
+  },
+  "role": "doctor",
+  "schema_version": "cardioassist.term1.explanation_presentation/v1",
+  "scientific": {
+    "calibrated_log_odds": 0.64,
+    "calibration": {
+      "identity": "calibrated_log_odds = intercept + slope * raw_model_log_odds",
+      "metadata": {
+        "development_prevalence": 0.45,
+        "fit_scope": "FULL_DEVELOPMENT_OOF_FINAL",
+        "input_link": "exact_raw_log_odds",
+        "intercept": 0.2,
+        "slope": 1.1
+      }
+    },
+    "fold_dispersion": {
+      "max": 0.6,
+      "mean": 0.5,
+      "min": 0.4,
+      "std": 0.07,
+      "text": "تشتت الطيات بيوصف اختلاف النتيجة بين تقسيمات التحقق بس؛ ومش فترة ثقة مُثبتة للمريض."
+    },
+    "lime": {
+      "availability": "CERTIFIED",
+      "quality": {
+        "evidence": {
+          "design_condition_number": 42.0,
+          "holdout_rows": 40,
+          "holdout_weighted_r2": 0.71,
+          "local_fidelity_abs_error": 0.01,
+          "local_fidelity_error_in_neighborhood_sigma": 0.1,
+          "local_fidelity_relative_error": 0.01,
+          "model_rows_scored": 129.0,
+          "n_effective_samples": 120.0,
+          "neighborhood_output_weighted_sd": 0.1,
+          "num_perturbations": 128,
+          "pairwise_spearman": 0.82,
+          "policy_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "policy_version": "cardioassist.ai.lime_quality_policy/v1",
+          "schema_version": "cardioassist.ai.lime_quality/v1",
+          "sign_agreement_fraction": 1.0,
+          "stability_seeds": [
+            11,
+            12,
+            13
+          ],
+          "top_k": 3,
+          "top_k_overlap_fraction": 1.0,
+          "warnings": [],
+          "weighted_r2": 0.78
+        },
+        "quality_status": "ACCEPTABLE_LOCAL_APPROXIMATION"
+      },
+      "scale": "calibrated_log_odds",
+      "text": "LIME متاح لأن العقد الموجود علّم التقريب المحلي ده CERTIFIED. هو بيوصف نموذجًا تقريبيًا محليًا حوالين الإدخال ده، مش دقة تشخيصية ولا سببية ولا SHAP.",
+      "weights": [
+        {
+          "feature_id": "age",
+          "weight": 0.18
+        },
+        {
+          "feature_id": "sex",
+          "weight": -0.04
+        },
+        {
+          "feature_id": "cp",
+          "weight": 0.09
+        },
+        {
+          "feature_id": "trestbps",
+          "weight": 0.0
+        },
+        {
+          "feature_id": "restecg",
+          "weight": 0.45
+        }
+      ]
+    },
+    "limitations": [
+      "RESEARCH_ONLY output: not approved for clinical diagnosis, triage, treatment, or patient self-assessment.",
+      "Do NOT interpret calibrated_research_score as a clinically reliable individual CAD risk; formal Gate PT (P-1/P-3), external transportability validation, and clinician sign-off (P-4) remain required.",
+      "SHAP attributions are NEVER additive in calibrated probability units: for l2_logistic_regression they sum to calibrated_log_odds = logit(calibrated_research_score); for constrained_random_forest they sum to uncalibrated raw_model_score.",
+      "Outer-fold dispersion reports descriptive CV split sensitivity only—NOT validated patient-specific epistemic uncertainty or a coverage interval.",
+      "Target construct is cross-sectional angiographic CAD presence in a referral cohort—NEVER a 30-day or future cardiovascular event horizon.",
+      "Track B wearable/monitoring observations are not valid predictors for this model and are rejected.",
+      "LIME weights are local weighted-linear surrogate approximations of the declared model output, NOT exact Shapley values: they satisfy no efficiency/local-accuracy guarantee, may differ from SHAP in magnitude and sign, and are never causal or clinical claims. Every LIME payload carries an explicit quality status; when it is not ACCEPTABLE_LOCAL_APPROXIMATION the weights must not be relied upon at all."
+    ],
+    "model_identity": {
+      "bundle_dir_name": "term1_explanations_fabricated_fixture",
+      "execution_profile": "IBEE_FABRICATED_PRESENTATION_TEST_ONLY",
+      "model_id": "cardioassist_ibee_fabricated_presentation_fixture",
+      "model_version": "test-v1",
+      "protocol_id": "CAI-IBEE-FABRICATED-PRESENTATION-TEST-V1"
+    },
+    "raw_model_log_odds": 0.4,
+    "raw_model_score": 0.598687660112452,
+    "research_score": {
+      "doctor_note": "الدرجة المعروضة هي درجة البحث المُعايرة الموجودة أصلًا. ماينفعش تتحول لاحتمال إكلينيكي أو فئة مبنية على حد فاصل.",
+      "interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK",
+      "scale": {
+        "maximum": 1,
+        "minimum": 0,
+        "name": "zero_to_one"
+      },
+      "text": "ناتج تعليمي من نموذج بحثي: 0.6547534606063192 على مقياس من صفر لواحد. ده مش احتمال شخصي إن عندك مرض في شرايين القلب، ومش توقع لجلطة قلب مستقبلية، ومش تشخيص ولا توصية علاج ولا قرار إكلينيكي.",
+      "value": 0.6547534606063192
+    },
+    "shap": {
+      "attributions": [
+        {
+          "absolute_value": 0.2,
+          "direction": "positive",
+          "feature_id": "age",
+          "rank": 2,
+          "relative_magnitude": 0.2380952380952381,
+          "value": 0.2
+        },
+        {
+          "absolute_value": 0.05,
+          "direction": "negative",
+          "feature_id": "sex",
+          "rank": 4,
+          "relative_magnitude": 0.05952380952380953,
+          "value": -0.05
+        },
+        {
+          "absolute_value": 0.1,
+          "direction": "positive",
+          "feature_id": "cp",
+          "rank": 3,
+          "relative_magnitude": 0.11904761904761905,
+          "value": 0.1
+        },
+        {
+          "absolute_value": 0.0,
+          "direction": "neutral",
+          "feature_id": "trestbps",
+          "rank": null,
+          "relative_magnitude": 0.0,
+          "value": 0.0
+        },
+        {
+          "absolute_value": 0.49,
+          "direction": "positive",
+          "feature_id": "restecg",
+          "rank": 1,
+          "relative_magnitude": 0.5833333333333334,
+          "value": 0.49
+        }
+      ],
+      "base_value": -0.1,
+      "explained_quantity": "calibrated_log_odds",
+      "max_abs_discrepancy": 0.0,
+      "reference_text": "قيم SHAP هنا على مقياس calibrated_log_odds. كل قيمة بإشارتها بتوصف الحركة من خلفية النموذج المرجعية ناحية الإدخال ده؛ ومش تأثير سببي ولا نسبة خطر شخصية.",
+      "scale": "calibrated_log_odds",
+      "sum_check_passed": true,
+      "target": 0.64,
+      "visualization": {
+        "definition": "abs(shap_value) / sum(abs(shap_value) for all five panel features)",
+        "measure": "absolute_shap_l1_share",
+        "zero_total_behavior": "all relative magnitudes are zero and no feature is ranked"
+      }
+    }
+  },
+  "source": {
+    "kind": "synthetic_demo_ocr_confirmed",
+    "mode": "ocr_confirmed",
+    "ocr_is_not_clinician_verified": true,
+    "synthetic_demo": true,
+    "text": "مصدر الإدخال: اتأكد منه الشخص بعد قراءة OCR في النموذج؛ ومش قياس اتراجع أو اتأكد منه طبيب."
+  },
+  "status": {
+    "code": "scientific_explanation_ready",
+    "evidence_classification": {
+      "basis": "repository_pinned_fabricated_presentation_fixture",
+      "class": "FABRICATED_FIXTURE",
+      "trusted_upstream": false
+    },
+    "text": "التفاصيل العلمية ظاهرة في عرض الطبيب المقترح وبتفضل للبحث فقط حسب حالة المراجعة المسجلة."
+  }
+}

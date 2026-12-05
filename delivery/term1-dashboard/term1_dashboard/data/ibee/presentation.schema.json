@@ -1,0 +1,219 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cardioassist.example/schemas/term1/explanation-presentation-v1.json",
+  "title": "CardioAssist Term 1 IBEE presentation contract",
+  "description": "Standalone bilingual presentation output. The envelope keeps Arena 3's shared keys, but this schema is not an authorization contract and does not authorize patient display or inference.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "language",
+    "direction",
+    "knowledge_base_version",
+    "message_catalog_version",
+    "role",
+    "assessment",
+    "binding",
+    "source",
+    "fixture_notice",
+    "content_review_notice",
+    "presentation_status",
+    "status",
+    "feature_explanations",
+    "overall_explanation",
+    "scientific",
+    "result_binding",
+    "notices"
+  ],
+  "properties": {
+    "schema_version": {"const": "cardioassist.term1.explanation_presentation/v1"},
+    "language": {"enum": ["en", "ar-EG"]},
+    "direction": {"enum": ["ltr", "rtl"]},
+    "knowledge_base_version": {"const": "cardioassist.term1.explanation_knowledge_base/v1"},
+    "message_catalog_version": {"const": "cardioassist.term1.explanation_messages/v1"},
+    "role": {"enum": ["patient", "doctor"]},
+    "assessment": {"$ref": "#/$defs/assessment"},
+    "binding": {"type": "object"},
+    "source": {"$ref": "#/$defs/source"},
+    "fixture_notice": {"type": "string"},
+    "content_review_notice": {"type": "string"},
+    "presentation_status": {"type": "string"},
+    "patient_display_state": {"const": "STATUS_ONLY"},
+    "status": {"$ref": "#/$defs/status"},
+    "feature_explanations": {"type": "array", "items": {"$ref": "#/$defs/featureCard"}},
+    "overall_explanation": {"type": ["object", "null"]},
+    "scientific": {"type": ["object", "null"]},
+    "result_binding": {"type": ["object", "null"]},
+    "notices": {"type": "array", "items": {"type": "string"}},
+    "fixture_status": {"const": "SYNTHETIC_DEMONSTRATION_ONLY"}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"role": {"const": "patient"}}},
+      "then": {
+        "required": ["patient_display_state"],
+        "properties": {
+          "presentation_status": {"const": "PATIENT_DISPLAY_UNAUTHORIZED"},
+          "binding": {"$ref": "#/$defs/patientBinding"},
+          "feature_explanations": {"maxItems": 0},
+          "scientific": {"type": "null"},
+          "overall_explanation": {"type": "null"},
+          "result_binding": {"type": "null"}
+        }
+      }
+    },
+    {
+      "if": {"properties": {"role": {"const": "doctor"}}},
+      "then": {
+        "properties": {
+          "binding": {"$ref": "#/$defs/doctorBinding"},
+          "patient_display_state": {"not": {}}
+        }
+      }
+    }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "status": {
+      "type": "object",
+      "required": ["code", "text", "evidence_classification"],
+      "properties": {
+        "code": {"type": "string"},
+        "text": {"type": "string"},
+        "assessment_status": {
+          "enum": [
+            "DRAFT",
+            "INPUT_VALIDATED",
+            "INFERENCE_RUNNING",
+            "INFERENCE_SUCCEEDED",
+            "PENDING_REVIEW",
+            "INFERENCE_ABSTAINED",
+            "INFERENCE_UNAVAILABLE",
+            "INFERENCE_ERROR"
+          ]
+        },
+        "inference_text": {"type": "string"},
+        "evidence_classification": {"$ref": "#/$defs/evidenceClassification"}
+      },
+      "additionalProperties": false
+    },
+    "evidenceClassification": {
+      "type": "object",
+      "required": ["class", "trusted_upstream", "basis"],
+      "properties": {
+        "class": {"enum": ["FABRICATED_FIXTURE", "GENUINE_EDUCATIONAL_INFERENCE", "UNVERIFIED_UPSTREAM_PROVENANCE"]},
+        "trusted_upstream": {"type": "boolean"},
+        "basis": {"enum": ["repository_pinned_fabricated_presentation_fixture", "trusted_D3_execution_receipt_and_persisted_result_boundary", "no_trusted_upstream_provenance_supplied"]}
+      },
+      "additionalProperties": false
+    },
+    "assessment": {
+      "type": "object",
+      "required": ["status", "reason_code", "review"],
+      "properties": {
+        "status": {"type": "string"},
+        "reason_code": {"type": ["string", "null"]},
+        "review": {"$ref": "#/$defs/review"}
+      },
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "required": ["state", "version", "text"],
+      "properties": {
+        "state": {"enum": ["NOT_REVIEWED", "ACCEPTED", "REJECTED", "REASSESSMENT_REQUESTED"]},
+        "version": {"type": "integer", "minimum": 0},
+        "text": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "patientBinding": {
+      "type": "object",
+      "description": "Intentional redaction: keep the envelope key for compatibility but do not expose identifiers or digests to the patient projection.",
+      "maxProperties": 0,
+      "additionalProperties": false
+    },
+    "doctorBinding": {
+      "type": "object",
+      "required": ["assessment_id", "snapshot_id", "snapshot_sha256"],
+      "properties": {
+        "assessment_id": {"type": "string", "pattern": "^[0-9a-f-]{36}$"},
+        "snapshot_id": {"type": "string", "pattern": "^[0-9a-f-]{36}$"},
+        "snapshot_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "result_id": {"type": "string", "pattern": "^[0-9a-f-]{36}$"},
+        "result_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "required": ["kind", "mode", "synthetic_demo", "text", "ocr_is_not_clinician_verified"],
+      "properties": {
+        "kind": {"enum": ["synthetic_demo_patient_manual", "synthetic_demo_ocr_confirmed"]},
+        "mode": {"enum": ["manual", "ocr_confirmed"]},
+        "synthetic_demo": {"const": true},
+        "text": {"type": "string"},
+        "ocr_is_not_clinician_verified": {"type": "boolean"}
+      },
+      "additionalProperties": false
+    },
+    "submittedValue": {
+      "type": "object",
+      "required": ["state", "raw", "display", "unit", "missing_reason", "provenance"],
+      "properties": {
+        "state": {"enum": ["present", "missing"]},
+        "raw": {},
+        "display": {"type": "string"},
+        "unit": {"type": ["string", "null"]},
+        "missing_reason": {"type": ["string", "null"]},
+        "provenance": {"type": ["string", "null"]}
+      },
+      "additionalProperties": false
+    },
+    "modelContribution": {
+      "type": ["object", "null"],
+      "properties": {
+        "shap_value": {"type": "number"},
+        "absolute_shap_value": {"type": "number", "minimum": 0},
+        "scale": {"const": "calibrated_log_odds"},
+        "direction": {"enum": ["positive", "negative", "neutral"]},
+        "direction_text": {"type": "string"},
+        "relative_magnitude": {"type": "number", "minimum": 0, "maximum": 1},
+        "relative_magnitude_definition": {"type": "string"},
+        "strength": {"enum": ["zero", "very_small", "nonzero"]},
+        "rank_among_nonzero_contributions": {"type": ["integer", "null"], "minimum": 1},
+        "tie_group": {"type": ["integer", "null"], "minimum": 1},
+        "strength_text": {"type": "string"},
+        "reference": {"type": "string"}
+      },
+      "additionalProperties": false
+    },
+    "featureCard": {
+      "type": "object",
+      "required": [
+        "feature_id",
+        "label",
+        "what_this_feature_means",
+        "submitted_value",
+        "general_medical_relevance",
+        "heart_relationship",
+        "model_contribution",
+        "model_contribution_text",
+        "limitations",
+        "knowledge_references"
+      ],
+      "properties": {
+        "feature_id": {"enum": ["age", "sex", "cp", "trestbps", "restecg"]},
+        "label": {"type": "string"},
+        "what_this_feature_means": {"type": "string"},
+        "submitted_value": {"$ref": "#/$defs/submittedValue"},
+        "general_medical_relevance": {"type": "string"},
+        "heart_relationship": {"type": "string"},
+        "model_contribution": {"$ref": "#/$defs/modelContribution"},
+        "model_contribution_text": {"type": "string"},
+        "limitations": {"type": "string"},
+        "knowledge_references": {"type": "array", "items": {"type": "object"}}
+      },
+      "additionalProperties": false
+    }
+  }
+}

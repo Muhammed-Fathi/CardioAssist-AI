@@ -1,0 +1,224 @@
+{
+  "pin": {
+    "repository": "Muhammed-Fathi/CardioAssist-AI",
+    "revision": "6ca8f60e15049e4ee7b8e7069814940ec0eac166",
+    "tree": "ca6f33bf52a1b504e1ad1bd93ac48ca58b4ae62c",
+    "package": "cardioassist.term1.explanations/v1",
+    "presentation_contract": "cardioassist.term1.explanation_presentation/v1",
+    "proposed_patient_b_contract": "cardioassist.term1.explanation_patient_b_proposed/v1",
+    "extraction_command": "git show 6ca8f60e15049e4ee7b8e7069814940ec0eac166:term1_explanations/<source_path>",
+    "note": "Every file below is copied byte-for-byte from the IBEE-R1 revision. Nothing in this directory is edited, normalised, reformatted or translated locally. The pinned revision is a commit, not a branch: the R1 work landed on top of the earlier arena/7f525839-cardioassist-ai snapshot (694f42b1) that UI01-UI04 was built against.",
+    "superseded_pin": {
+      "revision": "694f42b1ab7ea02b44ecae9a29e90fba7b641c85",
+      "tree": "9055e9f824ce7badfc9e58ea88a15cc15f40edeb",
+      "branch": "arena/7f525839-cardioassist-ai",
+      "note": "UI01-UI04 pin; retained as design evidence only."
+    },
+    "contract_changes": [
+      "status.evidence_classification added (class, trusted_upstream, basis) and required by $defs/status",
+      "patient binding redacted to {} (patientBinding maxProperties 0); doctorBinding unchanged",
+      "fixture_notice is now evidence-class aware (fabricated / genuine / unverified)",
+      "knowledge_base adds meaning_status + meaning_source per feature and names the recorded categories",
+      "message_catalog adds evidence_fabricated|genuine|unverified and status_draft|input_validated|inference_running|pending_review|provenance_unverified",
+      "US Letter: proposed Patient B schema and fabricated design fixtures are new, design/test only"
+    ]
+  },
+  "files": [
+    {
+      "local_path": "presentation.schema.json",
+      "source_path": "term1_explanations/schema/presentation.schema.json",
+      "git_blob": "92e5957b12b41a258a7ee69796ec86dae0439798",
+      "sha256": "d3360eb1bec46b2ca6ff26a41f11198f081b0ae3edc4954c82c69aecac0dae82",
+      "bytes": 8355,
+      "role": "presentation contract v1 (JSON Schema draft 2020-12) with evidence_classification and redacted patientBinding"
+    },
+    {
+      "local_path": "knowledge_base.json",
+      "source_path": "term1_explanations/knowledge_base.json",
+      "git_blob": "1959f8bbf8ef2eb14cb8d27932639097b4b4598f",
+      "sha256": "837603df1dd54639ffdf1d25a13892bb0fe80a83f1235ea086e66014040e911b",
+      "bytes": 19338,
+      "role": "bilingual feature knowledge (en / ar-EG) with per-feature meaning_status and meaning_source"
+    },
+    {
+      "local_path": "message_catalog.json",
+      "source_path": "term1_explanations/message_catalog.json",
+      "git_blob": "6c5de395c5c1e48c9085245a50c082fc822cf997",
+      "sha256": "215480c1cb807319b84a325443d8e49876c41c356a2eb388c4164efa8645de81",
+      "bytes": 14010,
+      "role": "IBEE bilingual scientific message catalog incl. evidence and lifecycle status messages"
+    },
+    {
+      "local_path": "presentation_input.json",
+      "source_path": "term1_explanations/fixtures/presentation_input.json",
+      "git_blob": "8afc0001bb20ed97d20441c146b62d16e1c7333e",
+      "sha256": "7c1ecdfe4c7d16e1b669683ec1f8b51ef4a6fa3b8e1bdd18578cf91e54ad1a15",
+      "bytes": 5921,
+      "role": "fabricated presentation input for the doctor projection"
+    },
+    {
+      "local_path": "patient_en.json",
+      "source_path": "term1_explanations/fixtures/patient_en.json",
+      "git_blob": "2fa30cc7386ac3604a55b34bc6f3c64b179723cb",
+      "sha256": "c0222e9ee48f5c7e88c1a127eeff098c1ce765df9d51deabae77a24d52ce682d",
+      "bytes": 2139,
+      "role": "fabricated STATUS_ONLY patient projection (en)"
+    },
+    {
+      "local_path": "patient_ar_eg.json",
+      "source_path": "term1_explanations/fixtures/patient_ar_eg.json",
+      "git_blob": "268a8eeeab025e7614d0ebb949ca4bdc388b66c5",
+      "sha256": "07b3de795e7d27f03846938237576471c675922061fc0d3e742c0549db5e775b",
+      "bytes": 2463,
+      "role": "fabricated STATUS_ONLY patient projection (ar-EG)"
+    },
+    {
+      "local_path": "doctor_en.json",
+      "source_path": "term1_explanations/fixtures/doctor_en.json",
+      "git_blob": "627271015546cd1c02e2d381699dcf8c70024a30",
+      "sha256": "2722699a49d770b75be9a8aff5b58d840bf04e79af657c5854089ac274dc1b53",
+      "bytes": 23678,
+      "role": "fabricated doctor projection with scientific section (en)"
+    },
+    {
+      "local_path": "doctor_ar_eg.json",
+      "source_path": "term1_explanations/fixtures/doctor_ar_eg.json",
+      "git_blob": "659b00d9061c64117a934c82ca125fe49eae016e",
+      "sha256": "22a697b1c908ef4611c5c5aeb4c4a74f948a0e71b53a225388820610f1e5edce",
+      "bytes": 26423,
+      "role": "fabricated doctor projection with scientific section (ar-EG)"
+    },
+    {
+      "local_path": "patient_b_proposed.schema.json",
+      "source_path": "term1_explanations/schema/patient_b_proposed.schema.json",
+      "git_blob": "e53605d08f03f53a2a260b10473225a1576b7037",
+      "sha256": "541bf4e01cdf686504684d12e31d14bd5fb0f568feedf4c6a0d25fbc5cc214e7",
+      "bytes": 9343,
+      "role": "PROPOSED Patient B contract - design/test only, activation status PATIENT_DISPLAY_B_NOT_AUTHORIZED"
+    },
+    {
+      "local_path": "proposed_patient_b/README.md",
+      "source_path": "term1_explanations/fixtures/proposed_patient_b/README.md",
+      "git_blob": "1c4865bf9a50a4cdb40d2f4a74a897423fef3e09",
+      "sha256": "ca2748cedcbbcbad65bbbad3d1454c2b1b76875aa1eeef407e0f6aaf2a1d69d9",
+      "bytes": 823,
+      "role": "provenance notes for the proposed Patient B fixtures"
+    },
+    {
+      "local_path": "proposed_patient_b/patient_b_proposed_en.json",
+      "source_path": "term1_explanations/fixtures/proposed_patient_b/patient_b_proposed_en.json",
+      "git_blob": "1590aeecc722e724ba5b55d6728e53c84b5682ce",
+      "sha256": "ff759c6914dd161eef30afd1fedc0d522144525759de7a74f31933ca08def6b4",
+      "bytes": 14462,
+      "role": "fabricated Patient B design example (en) - never loaded by the patient renderer"
+    },
+    {
+      "local_path": "proposed_patient_b/patient_b_proposed_ar_eg.json",
+      "source_path": "term1_explanations/fixtures/proposed_patient_b/patient_b_proposed_ar_eg.json",
+      "git_blob": "0a4e20cbdc567fc64e9e392a4e7bec947aa13672",
+      "sha256": "a6043de723df3757073b36a2d5e948e936a9c4265cde67759771ffea902ab3e6",
+      "bytes": 16277,
+      "role": "fabricated Patient B design example (ar-EG) - never loaded by the patient renderer"
+    }
+  ],
+  "derived": {
+    "note": "The files in data/derived are NOT IBEE files: they are the pinned engine's exact output for fabricated inputs that exercise states the four shipped fixtures do not cover. They were produced in a throwaway checkout of the pinned revision. data/derived/MANIFEST.json records every SHA-256; tests/term1_dashboard/test_derived_fixtures.py re-derives each one from the pinned engine before any visual claim is made.",
+    "source_revision": "6ca8f60e15049e4ee7b8e7069814940ec0eac166",
+    "generator": "scripts/derive_fixtures.py",
+    "engine_call": "doctor: term1_explanations.testing.build_fabricated_doctor_presentation(input, language=..., provenance=fabricated_fixture_provenance()); patient: term1_explanations.render_explanation(input, role=\"patient\", language=..., provenance=fabricated_fixture_provenance())",
+    "provenance_argument": "term1_explanations.fabricated_fixture_provenance()",
+    "doctor_renderer": "term1_explanations.testing.build_fabricated_doctor_presentation",
+    "patient_renderer": "term1_explanations.render_explanation(role=\"patient\")",
+    "regenerate": "python3 scripts/derive_fixtures.py --ibee <checkout of the pinned revision> --out term1_dashboard/data",
+    "files": [
+      {
+        "local_path": "doctor_abstained_ar_eg.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "f0685cd5358d778a66119d717cf390b2b91fc58046de707be9049c18b184f2cd",
+        "bytes": 12950,
+        "role": "doctor",
+        "scenario": "abstained",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+        "file": "derived/doctor_abstained_ar_eg.json"
+      },
+      {
+        "local_path": "doctor_abstained_en.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "f63a6ca55724f42f2dc22660197069b4ac8aa158e4e15429f6549287acf75026",
+        "bytes": 11229,
+        "role": "doctor",
+        "scenario": "abstained",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_RESULT_UNAVAILABLE",
+        "file": "derived/doctor_abstained_en.json"
+      },
+      {
+        "local_path": "doctor_ocr_ar_eg.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "5fb9c2fc7d7ccfeecf9126b89109094f093dbd57310cfb0fa296d11ff0ca4b74",
+        "bytes": 26381,
+        "role": "doctor",
+        "scenario": "ocr",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "file": "derived/doctor_ocr_ar_eg.json"
+      },
+      {
+        "local_path": "doctor_ocr_en.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "01cf4a53bbcafb25f4f6aa79c298592722c84767d3dd48d250f6f19bb89a6704",
+        "bytes": 23623,
+        "role": "doctor",
+        "scenario": "ocr",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "file": "derived/doctor_ocr_en.json"
+      },
+      {
+        "local_path": "doctor_withheld_ar_eg.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "b64ad7297b9f9ea006e3384878b6a9e64f4db5f59441dfcbbf55731c74927324",
+        "bytes": 25883,
+        "role": "doctor",
+        "scenario": "withheld",
+        "language": "ar-EG",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "file": "derived/doctor_withheld_ar_eg.json"
+      },
+      {
+        "local_path": "doctor_withheld_en.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "9b96c40c90a902e97c90451d803f86d910a54ee5e46ec595b6723e913a84ae62",
+        "bytes": 23197,
+        "role": "doctor",
+        "scenario": "withheld",
+        "language": "en",
+        "presentation_status": "SCIENTIFIC_EXPLANATION_READY_FOR_DOCTOR_REVIEW",
+        "file": "derived/doctor_withheld_en.json"
+      },
+      {
+        "local_path": "patient_lifecycle_ar_eg.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "1e220f519dd1344b1ac26f1de228361206b7c8bd1fc2e62f9b52637c86336773",
+        "bytes": 27853,
+        "role": "patient",
+        "scenario": "lifecycle",
+        "language": "ar-EG",
+        "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+        "file": "derived/patient_lifecycle_ar_eg.json"
+      },
+      {
+        "local_path": "patient_lifecycle_en.json",
+        "source_path": "data/derived (pinned engine output)",
+        "sha256": "94adcd28d09e8aa44689ede76bf19f418f04387325cead390824d87b26469329",
+        "bytes": 24316,
+        "role": "patient",
+        "scenario": "lifecycle",
+        "language": "en",
+        "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+        "file": "derived/patient_lifecycle_en.json"
+      }
+    ]
+  }
+}

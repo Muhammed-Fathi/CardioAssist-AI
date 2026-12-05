@@ -1,0 +1,318 @@
+{
+  "activation_status": "PATIENT_DISPLAY_B_NOT_AUTHORIZED",
+  "direction": "ltr",
+  "doctor_review": {
+    "state": "NOT_REVIEWED",
+    "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+    "version": 0
+  },
+  "feature_cards": [
+    {
+      "feature_id": "age",
+      "general_medical_relevance": {
+        "is_model_attribution": false,
+        "text": "Age is one of several factors clinicians may consider when thinking about cardiovascular health; age alone cannot establish a condition."
+      },
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        }
+      ],
+      "label": "Age",
+      "limitations": [
+        "The recorded age is a model input, not a diagnosis, a personal risk estimate, or a reason to change care."
+      ],
+      "model_contribution": {
+        "attribution_method": "SHAP",
+        "direction": "positive",
+        "direction_text": "This feature pushes the model output toward higher calibrated log-odds relative to the model reference background.",
+        "rank_among_nonzero_contributions": 2,
+        "relative_magnitude": 0.2380952380952381,
+        "relative_magnitude_definition": "abs(signed_value) / sum(abs(signed_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "signed_value": 0.2
+      },
+      "semantic_id": "feature.age.v1",
+      "submitted_value": {
+        "display": "52",
+        "missing_reason": null,
+        "state": "present",
+        "unit": "years",
+        "value": 52,
+        "verified_category_description": null
+      },
+      "what_this_feature_means": "This is the source age value in years for this synthetic input; it does not establish when the value was recorded in a real workflow."
+    },
+    {
+      "feature_id": "sex",
+      "general_medical_relevance": {
+        "is_model_attribution": false,
+        "text": "Sex can be considered alongside many other factors in cardiovascular research and care; it should not be used alone to infer a diagnosis."
+      },
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Women and Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/women-and-heart-disease.html"
+        }
+      ],
+      "label": "Sex code",
+      "limitations": [
+        "The code is source-specific and binary here; it must not be treated as a clinical conclusion or as a substitute for an individual's history."
+      ],
+      "model_contribution": {
+        "attribution_method": "SHAP",
+        "direction": "negative",
+        "direction_text": "This feature pushes the model output toward lower calibrated log-odds relative to the model reference background.",
+        "rank_among_nonzero_contributions": 4,
+        "relative_magnitude": 0.05952380952380953,
+        "relative_magnitude_definition": "abs(signed_value) / sum(abs(signed_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "signed_value": -0.05
+      },
+      "semantic_id": "feature.sex.v1",
+      "submitted_value": {
+        "display": "Male (source code 1)",
+        "missing_reason": null,
+        "state": "present",
+        "unit": null,
+        "value": 1,
+        "verified_category_description": "Male (source code 1)"
+      },
+      "what_this_feature_means": "This shows the registered code used by the source panel; it is not a complete description of a person's health."
+    },
+    {
+      "feature_id": "cp",
+      "general_medical_relevance": {
+        "is_model_attribution": false,
+        "text": "Chest-pain information can be part of a clinician's broader assessment, but a coded category alone cannot explain a person's symptoms or establish a diagnosis."
+      },
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Acute coronary syndrome",
+          "url": "https://medlineplus.gov/ency/article/007639.htm"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "About Heart Disease",
+          "url": "https://www.cdc.gov/heart-disease/about/"
+        }
+      ],
+      "label": "Chest-pain category code",
+      "limitations": [
+        "Keep the source code exactly as recorded. Do not convert free-text symptoms or another dataset's chest-pain flags into this code without a reviewed mapping."
+      ],
+      "model_contribution": {
+        "attribution_method": "SHAP",
+        "direction": "positive",
+        "direction_text": "This feature pushes the model output toward higher calibrated log-odds relative to the model reference background.",
+        "rank_among_nonzero_contributions": 3,
+        "relative_magnitude": 0.11904761904761905,
+        "relative_magnitude_definition": "abs(signed_value) / sum(abs(signed_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "signed_value": 0.1
+      },
+      "semantic_id": "feature.cp.v1",
+      "submitted_value": {
+        "display": "Atypical angina (source code 2)",
+        "missing_reason": null,
+        "state": "present",
+        "unit": null,
+        "value": 2,
+        "verified_category_description": "Atypical angina (source code 2)"
+      },
+      "what_this_feature_means": "This is a coded category recorded for the chest-pain field in the source panel."
+    },
+    {
+      "feature_id": "trestbps",
+      "general_medical_relevance": {
+        "is_model_attribution": false,
+        "text": "Blood pressure is one measurement clinicians may consider when assessing cardiovascular health; a single reading needs context and does not diagnose a condition."
+      },
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "Centers for Disease Control and Prevention",
+          "title": "Heart Disease Risk Factors",
+          "url": "https://www.cdc.gov/heart-disease/risk-factors/index.html"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Heart Health Tests",
+          "url": "https://medlineplus.gov/hearthealthtests.html"
+        }
+      ],
+      "label": "Resting blood pressure on admission",
+      "limitations": [
+        "The source records a historical resting blood-pressure value on admission; its timing and clinical context for a future workflow are unresolved. It is not a diagnosis, treatment target, or personal risk category."
+      ],
+      "model_contribution": {
+        "attribution_method": "SHAP",
+        "direction": "neutral",
+        "direction_text": "This feature has exactly zero SHAP contribution for this result relative to the model reference background.",
+        "rank_among_nonzero_contributions": null,
+        "relative_magnitude": 0.0,
+        "relative_magnitude_definition": "abs(signed_value) / sum(abs(signed_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "signed_value": 0.0
+      },
+      "semantic_id": "feature.trestbps.v1",
+      "submitted_value": {
+        "display": "130",
+        "missing_reason": null,
+        "state": "present",
+        "unit": "mmHg",
+        "value": 130,
+        "verified_category_description": null
+      },
+      "what_this_feature_means": "This is the source resting blood-pressure value recorded for the panel, with its source unit."
+    },
+    {
+      "feature_id": "restecg",
+      "general_medical_relevance": {
+        "is_model_attribution": false,
+        "text": "An ECG records electrical activity of the heart and is interpreted with the clinical history and other tests by an appropriate professional."
+      },
+      "knowledge_references": [
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Test",
+          "url": "https://medlineplus.gov/lab-tests/electrocardiogram/"
+        },
+        {
+          "accessed": "2026-12-02",
+          "content_review_status": "PENDING_CLINICAL_CONTENT_REVIEW",
+          "organization": "MedlinePlus, U.S. National Library of Medicine",
+          "title": "Electrocardiogram: MedlinePlus Medical Encyclopedia",
+          "url": "https://medlineplus.gov/ency/article/003868.htm"
+        }
+      ],
+      "label": "Resting ECG category code",
+      "limitations": [
+        "This engine does not read ECG images, name an ECG abnormality, or infer symptoms from this code."
+      ],
+      "model_contribution": {
+        "attribution_method": "SHAP",
+        "direction": "positive",
+        "direction_text": "This feature pushes the model output toward higher calibrated log-odds relative to the model reference background.",
+        "rank_among_nonzero_contributions": 1,
+        "relative_magnitude": 0.5833333333333334,
+        "relative_magnitude_definition": "abs(signed_value) / sum(abs(signed_value) for all five panel features)",
+        "scale": "calibrated_log_odds",
+        "signed_value": 0.49
+      },
+      "semantic_id": "feature.restecg.v1",
+      "submitted_value": {
+        "display": "ST-T wave abnormality: T-wave inversions and/or ST elevation or depression greater than 0.05 mV (source ECG code 1)",
+        "missing_reason": null,
+        "state": "present",
+        "unit": null,
+        "value": 1,
+        "verified_category_description": "ST-T wave abnormality: T-wave inversions and/or ST elevation or depression greater than 0.05 mV (source ECG code 1)"
+      },
+      "what_this_feature_means": "This is a coded category from a resting ECG record in the source panel."
+    }
+  ],
+  "fixture_status": "SYNTHETIC_DESIGN_TEST_ARTIFACT",
+  "language": "en",
+  "lime": {
+    "availability": "CERTIFIED",
+    "status_text": "LIME is available because the existing contract marked this local approximation CERTIFIED. It describes a local surrogate around this input, not diagnostic accuracy, causation, or SHAP.",
+    "weights_exposed": false
+  },
+  "limitations": [
+    "Research-only educational output: not approved for diagnosis, triage, treatment, or patient self-assessment.",
+    "The zero-to-one value is not a personal probability, risk band, diagnostic threshold, or future cardiovascular-event prediction.",
+    "Signed feature contributions use a calibrated log-odds scale and are model-relative; they are not probability changes, personal-risk percentages, causal effects, or medical directions.",
+    "Fold dispersion describes sensitivity across validation splits only; it is not a patient-specific confidence interval.",
+    "The target is a historical cross-sectional angiographic construct in a referral cohort, not a future event horizon.",
+    "LIME is a local surrogate status only; withheld quality must not be replaced by another explanation method."
+  ],
+  "notices": [
+    "PROPOSED PATIENT B ONLY: not activated and not reachable from the current renderer.",
+    "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+  ],
+  "overall_explanation": {
+    "attribution_boundary": "MODEL_RELATIVE_DIRECTION_NOT_MEDICAL_DIRECTION",
+    "contributor_summary": [
+      {
+        "direction": "positive",
+        "feature_id": "restecg",
+        "rank": 1
+      },
+      {
+        "direction": "positive",
+        "feature_id": "age",
+        "rank": 2
+      },
+      {
+        "direction": "positive",
+        "feature_id": "cp",
+        "rank": 3
+      }
+    ],
+    "text": "The largest absolute contributors in this model result are: Resting ECG category code (+0.49), Age (+0.2), Chest-pain category code (+0.1). Their directions are model-relative, not medical conclusions."
+  },
+  "provenance": {
+    "clinical_use_status": "UNSUPPORTED_AND_UNAUTHORIZED",
+    "evidence_class": "FABRICATED_FIXTURE",
+    "input_source": "synthetic_demo_patient_manual",
+    "ocr_is_not_clinician_verified": false,
+    "synthetic_inputs": true,
+    "text": "FABRICATED DESIGN/TEST ARTIFACT ONLY: this proposed Patient B example is not an inference result and is not a patient display.",
+    "upstream_verified": false
+  },
+  "research_score": {
+    "accessible_explanation": "Educational research-model output: 0.6547534606063192 on a zero-to-one scale. It is not your personal probability of having coronary artery disease, not a future heart-attack prediction, and not a diagnosis, treatment recommendation, or clinical decision.",
+    "interpretation": "RESEARCH_ONLY_NOT_INDIVIDUAL_CLINICAL_RISK",
+    "scale": {
+      "maximum": 1,
+      "minimum": 0,
+      "name": "zero_to_one_research_score"
+    },
+    "value": 0.6547534606063192
+  },
+  "role": "patient",
+  "schema_version": "cardioassist.term1.explanation_patient_b_proposed/v1",
+  "semantic_parity": {
+    "catalog_version": "cardioassist.term1.explanation_messages/v1",
+    "direction_vocabulary": [
+      "positive",
+      "negative",
+      "neutral"
+    ],
+    "feature_order": [
+      "age",
+      "sex",
+      "cp",
+      "trestbps",
+      "restecg"
+    ],
+    "numeric_values_are_locale_invariant": true,
+    "parity_status": "ENGLISH_EGYPTIAN_ARABIC_SEMANTIC_PARITY_REQUIRED",
+    "signed_contributions_are_locale_invariant": true
+  }
+}

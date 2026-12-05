@@ -1,0 +1,48 @@
+{
+  "assessment": {
+    "reason_code": null,
+    "review": {
+      "state": "NOT_REVIEWED",
+      "text": "مراجعة الطبيب لسه مستنية. العرض ده مش معناه إن طبيب قبل النتيجة.",
+      "version": 0
+    },
+    "status": "PENDING_REVIEW"
+  },
+  "binding": {},
+  "content_review_notice": "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي.",
+  "direction": "rtl",
+  "feature_explanations": [],
+  "fixture_notice": "دي قيم علمية مصطنعة للاختبار: القيم دي مادة اختبار ومش بنقول إنها ناتجة عن تشغيل نموذج.",
+  "fixture_status": "SYNTHETIC_DEMONSTRATION_ONLY",
+  "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+  "language": "ar-EG",
+  "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+  "notices": [
+    "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات.",
+    "النص الطبي محتاج مراجعة مناسبة من متخصصين في المحتوى الإكلينيكي قبل أي استخدام إكلينيكي حقيقي."
+  ],
+  "overall_explanation": null,
+  "patient_display_state": "STATUS_ONLY",
+  "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+  "result_binding": null,
+  "role": "patient",
+  "schema_version": "cardioassist.term1.explanation_presentation/v1",
+  "scientific": null,
+  "source": {
+    "kind": "synthetic_demo_patient_manual",
+    "mode": "manual",
+    "ocr_is_not_clinician_verified": false,
+    "synthetic_demo": true,
+    "text": "مصدر الإدخال: اتكتب يدويًا في النموذج التعليمي؛ ومش قياس اتراجع أو اتأكد منه طبيب."
+  },
+  "status": {
+    "assessment_status": "PENDING_REVIEW",
+    "code": "patient_display_unauthorized",
+    "evidence_classification": {
+      "basis": "repository_pinned_fabricated_presentation_fixture",
+      "class": "FABRICATED_FIXTURE",
+      "trusted_upstream": false
+    },
+    "text": "العرض للمريض مش مصرح به في المرحلة دي. ده عرض حالة فقط؛ ومش بنعرض درجة علمية ولا قيمة خام للنموذج ولا مساهمات."
+  }
+}

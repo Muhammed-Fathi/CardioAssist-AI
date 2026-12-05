@@ -1,0 +1,485 @@
+{
+  "cases": {
+    "abstained": {
+      "assessment": {
+        "reason_code": "optional_panel_field_missing",
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "INFERENCE_ABSTAINED"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "INFERENCE_ABSTAINED",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "The scientific path abstained because a required optional panel value was missing; no score or attribution is shown.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "draft": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "DRAFT"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "DRAFT",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "This assessment is still a draft; no scientific result is available.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "inference_error": {
+      "assessment": {
+        "reason_code": "worker_error",
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "INFERENCE_ERROR"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "INFERENCE_ERROR",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "The scientific result could not be safely validated; no score or attribution is shown.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "inference_running": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "INFERENCE_RUNNING"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "INFERENCE_RUNNING",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "Inference is still running; no scientific result is displayed until the upstream workflow completes safely.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "inference_unavailable": {
+      "assessment": {
+        "reason_code": "real_ai_not_authorized",
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "INFERENCE_UNAVAILABLE"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "INFERENCE_UNAVAILABLE",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "No scientific result is available. The model did not provide a result for this assessment, so no score or attribution is shown.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "input_validated": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "INPUT_VALIDATED"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "INPUT_VALIDATED",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "inference_text": "The input was validated, but no scientific result is available yet.",
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "pending_review": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "NOT_REVIEWED",
+          "text": "Doctor review is pending. This presentation does not mean a doctor has accepted the result.",
+          "version": 0
+        },
+        "status": "PENDING_REVIEW"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "PENDING_REVIEW",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "reassessment_requested": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "REASSESSMENT_REQUESTED",
+          "text": "A doctor requested a new assessment. This result should not be treated as the current clinical conclusion.",
+          "version": 1
+        },
+        "status": "PENDING_REVIEW"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "PENDING_REVIEW",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "reviewed_accepted": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "ACCEPTED",
+          "text": "A doctor marked this research output as accepted for the recorded educational workflow; that does not make it a clinical diagnosis or authorization.",
+          "version": 1
+        },
+        "status": "PENDING_REVIEW"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "PENDING_REVIEW",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    },
+    "reviewed_rejected": {
+      "assessment": {
+        "reason_code": null,
+        "review": {
+          "state": "REJECTED",
+          "text": "A doctor marked this research output as rejected. Do not use it as a clinical conclusion.",
+          "version": 1
+        },
+        "status": "PENDING_REVIEW"
+      },
+      "binding": {},
+      "content_review_notice": "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use.",
+      "direction": "ltr",
+      "feature_explanations": [],
+      "fixture_notice": "FABRICATED SCIENTIFIC FIXTURE: values are test material and are not claimed to come from a model execution.",
+      "knowledge_base_version": "cardioassist.term1.explanation_knowledge_base/v1",
+      "language": "en",
+      "message_catalog_version": "cardioassist.term1.explanation_messages/v1",
+      "notices": [
+        "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed.",
+        "Medical knowledge text requires appropriate clinical-content review before any real-world clinical use."
+      ],
+      "overall_explanation": null,
+      "patient_display_state": "STATUS_ONLY",
+      "presentation_status": "PATIENT_DISPLAY_UNAUTHORIZED",
+      "result_binding": null,
+      "role": "patient",
+      "schema_version": "cardioassist.term1.explanation_presentation/v1",
+      "scientific": null,
+      "source": {
+        "kind": "synthetic_demo_patient_manual",
+        "mode": "manual",
+        "ocr_is_not_clinician_verified": false,
+        "synthetic_demo": true,
+        "text": "Input provenance: manually entered for this educational prototype; it is not a clinician-verified measurement."
+      },
+      "status": {
+        "assessment_status": "PENDING_REVIEW",
+        "code": "patient_display_unauthorized",
+        "evidence_classification": {
+          "basis": "repository_pinned_fabricated_presentation_fixture",
+          "class": "FABRICATED_FIXTURE",
+          "trusted_upstream": false
+        },
+        "text": "Patient-facing display is not authorized in this checkpoint. This is a status-only presentation; no scientific score, raw model value, or attribution is displayed."
+      }
+    }
+  },
+  "generator": "scripts/derive_fixtures.py (pinned term1_explanations.render_explanation)",
+  "language": "en",
+  "note": "Every payload is the pinned engine's exact patient projection for a fabricated input in the named lifecycle state. Patient projections are always PATIENT_DISPLAY_UNAUTHORIZED / STATUS_ONLY.",
+  "schema": "cardioassist.term1.dashboard.patient_lifecycle_set/v1",
+  "source_revision": "6ca8f60e15049e4ee7b8e7069814940ec0eac166"
+}
