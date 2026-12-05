@@ -115,11 +115,21 @@ def stage_problems(connection, *, head_trigger_problems: list[str]) -> list[str]
     } | {
         f"unexpected triggers: {name}" for name in PREPARED_STAGE_TRIGGERS
     }
-    combined = set(head_trigger_problems) - expected_delta
-    # the verifier reports the two classes as comma-joined lists; split them so a
-    # legitimate delta cannot smuggle a real problem through a shared line.
+    # The verifier reports the two classes as COMMA-JOINED lists, and the stage
+    # legitimately accounts for some but not all members of a list. So a raw
+    # joined line can never be compared against expected_delta directly: it must
+    # be split first, and each fragment judged on its own. Dropping the fragments
+    # of a line that is partly legitimate would be the opposite error, so any
+    # unexpected fragment keeps the line.
+    combined: set[str] = set()
     for problem in head_trigger_problems:
-        for fragment in _split_trigger_problem(problem):
+        fragments = _split_trigger_problem(problem)
+        if not fragments:
+            # Not a list-shaped line: judged whole, as before.
+            if problem not in expected_delta:
+                combined.add(problem)
+            continue
+        for fragment in fragments:
             if fragment and fragment not in expected_delta:
                 combined.add(fragment)
     for problem in sorted(combined):
