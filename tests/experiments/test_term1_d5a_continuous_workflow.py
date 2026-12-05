@@ -229,11 +229,14 @@ OCR_WORKER_ENV_KEYS = (
 def _start_ocr_worker(private_doc_dir: Path, ipc_token: str, workspace: Path):
     """Start the REAL isolated OCR worker as its own process.
 
-    The environment is reduced to the worker's exact allowlist, which is the
-    isolation guarantee the worker itself enforces. This executes the genuine
-    worker core; on a machine without Tesseract the *raster* path would fail, so
-    this harness uploads the PDF text-layer fixture whose validation needs no
-    engine invocation.
+    This executes the genuine, unmodified worker core in its own interpreter with
+    its exact environment allowlist enforced by the worker itself. It proves the
+    isolation boundary and the real upload-validation path.
+
+    Evidence class: the uploaded fixture is the PDF *text-layer* report, whose
+    validation reads the text layer rather than invoking Tesseract. Arena has no
+    Tesseract binary, so NO genuine raster OCR occurs here and none is claimed.
+    The genuine-engine evidence remains the owner-local runbook (D5-B03).
     """
     port = _free_port()
     # Built from scratch: copying os.environ would drag in the harness's own
