@@ -242,7 +242,17 @@ def processes(tmp_path_factory):
 
     app_port = _free_port()
     worker_port = _free_port()
-    app_process = _spawn(APP, {**common, "D4R4_APP_PORT": str(app_port)})
+    # The application must know WHERE the worker is. It reaches it only over the
+    # authenticated loopback IPC, exactly as the owner's runbook configures it.
+    app_process = _spawn(
+        APP,
+        {
+            **common,
+            "D4R4_APP_PORT": str(app_port),
+            "CARDIOASSIST_EDUCATIONAL_WORKER_URL": f"http://127.0.0.1:{worker_port}",
+            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN": token,
+        },
+    )
     worker_report = None
     app_report = None
     try:
