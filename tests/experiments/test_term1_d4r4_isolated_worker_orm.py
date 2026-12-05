@@ -611,11 +611,38 @@ def _ibee_fixture_payload() -> dict:
     )
 
 
-def _fixture_view(payload: dict):
-    """Wrap a fixture sub-document as the record the adapter consumes."""
+def _fixture_assessment(payload: dict):
     from types import SimpleNamespace
 
-    return SimpleNamespace(**payload)
+    return SimpleNamespace(payload)
+
+
+def _fixture_snapshot(payload: dict):
+    """Wrap IBEE's flat fixture snapshot as the persisted snapshot record shape."""
+    from types import SimpleNamespace
+
+    from backend.app.term1_c3_doctor_workflow.types import SnapshotRecord
+
+    return SnapshotRecord(
+        assessment_id=payload["assessment_id"],
+        snapshot_id=payload["snapshot_id"],
+        snapshot_sha256="0" * 64,
+        snapshot_json={
+            "snapshot_id": payload["snapshot_id"],
+            "schema_version": "term1.assessment.snapshot/v1",
+            "source_kind": payload["source_kind"],
+            "provenance": {
+                "source_kind": payload["source_kind"],
+                "source_contract_version": payload["source_contract_version"],
+                "provenance_fields": dict(payload["provenance"]),
+            },
+            "inputs": dict(payload["inputs"]),
+            "units": dict(payload["units"]),
+            "missing_reasons": dict(payload["missing_reasons"]),
+            "panel": dict(payload["panel"]),
+        },
+        verified=True,
+    )
 
 
 def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes):
@@ -738,8 +765,8 @@ def test_d5_a1_real_persisted_result_drives_the_bilingual_doctor_read(processes)
     # render that exercises the bilingual contract, never a claimed real result.
     fixture = _ibee_fixture_payload()
     both = explanation_adapter.render_doctor_explanation_pair(
-        assessment=_fixture_view(fixture["assessment"]),
-        snapshot=_fixture_view(fixture["snapshot"]),
+        assessment=_fixture_assessment(fixture["assessment"]),
+        snapshot=_fixture_snapshot(fixture["snapshot"]),
         result=fixture["result"],
     )
     assert set(both) == {"en", "ar-EG"}
