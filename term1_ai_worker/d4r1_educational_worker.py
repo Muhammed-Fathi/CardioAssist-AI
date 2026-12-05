@@ -37,24 +37,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-# D4-R4 — the worker's OWN required ORM metadata.
-#
-# This process never imports ``backend.app.main`` or ``backend.app.term1.api``,
-# so it never inherits the application's registered metadata. The shared C1/C2
-# mappings it does import carry the C3 reciprocal pointer
-# (``assessment.current_review_id`` -> ``assessment_review``), and SQLAlchemy
-# resolves that target eagerly when the unit of work sorts tables for a flush.
-# Without ``assessment_review`` registered, the completion transaction dies with
-# ``NoReferencedTableError`` BEFORE any refusal gate runs; the worker's IPC error
-# boundary then correctly projects it as a generic unavailability, which is all
-# the owner ever saw. Registering the reviewed C3 models here is the same import
-# ``backend.app.term1.api`` documents for every other composition of these
-# mappings, and it becomes part of THIS process's import closure — not the
-# application's.
-from backend.app.term1_c3_doctor_workflow import (  # noqa: F401
-    sqlalchemy_models as _worker_c3_models,
-)
-
 MAX_BODY = 64 * 1024
 RESPONSE_CAP = 768 * 1024
 DEADLINE_SECONDS = 60
