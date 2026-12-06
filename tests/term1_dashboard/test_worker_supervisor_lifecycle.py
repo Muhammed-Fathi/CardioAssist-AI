@@ -137,52 +137,56 @@ def test_a_missing_launcher_refuses_before_starting_anything(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group semantics")
 def test_interrupting_the_supervisor_leaves_no_ORPHANED_worker(tmp_path):
-    """Ctrl-C must not leave a worker holding the port and the token."""
+    """Ctrl-C must not leave a worker holding the port and the token.
+
+    The child does not inherit the supervisor's stdout here (it is redirected to a
+    file), because a pipe would block the supervisor on a child that never exits and
+    the test would deadlock instead of measuring anything.
+    """
     path = tmp_path / "slow.py"
     path.write_text(SERVING.format(sleep="300"), encoding="utf-8")
+    log = tmp_path / "supervisor.log"
 
     environment = dict(os.environ)
     environment["CAI_WORKER_PORT"] = str(_free_port())
-    supervisor = subprocess.Popen(
-        [
-            sys.executable,
-            str(SUPERVISOR),
-            "--worker-python",
-            sys.executable,
-            "--worker-script",
-            str(path),
-        ],
-        cwd=str(ROOT),
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        start_new_session=True,
-    )
+    with open(log, "w", encoding="utf-8") as sink:
+        supervisor = subprocess.Popen(
+            [
+                sys.executable,
+                str(SUPERVISOR),
+                "--worker-python",
+                sys.executable,
+                "--worker-script",
+                str(path),
+            ],
+            cwd=str(ROOT),
+            env=environment,
+            stdout=sink,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
     try:
-        # Wait until the child has announced itself, then interrupt the supervisor.
+        # Wait for a child to exist. Watching the process tree, not the log, keeps
+        # this independent of buffering.
+        children: list[int] = []
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
-            if supervisor.stdout is not None:
-                line = supervisor.stdout.readline()
-                if "worker pid" in line and " up" in line:
-                    break
+            children = _children_of(supervisor.pid)
+            if children:
+                break
             time.sleep(0.1)
-        else:
-            pytest.fail("the supervisor never reported starting a worker")
-
-        children = _children_of(supervisor.pid)
         assert children, "expected a running worker child"
 
         supervisor.send_signal(signal.SIGINT)
         supervisor.wait(timeout=60)
 
-        # Every child is gone shortly after.
-        for _ in range(60):
+        for _ in range(120):
             if not any(_alive(pid) for pid in children):
                 break
             time.sleep(0.1)
         assert not [pid for pid in children if _alive(pid)], "orphaned worker survived"
+        assert "no worker left running" in log.read_text(encoding="utf-8")
     finally:
         if supervisor.poll() is None:
             supervisor.kill()
