@@ -61,7 +61,12 @@ param(
     # would verify a file against its own claim.
     [switch]$RestrictedWorker,
     [string]$DeploymentKeyId = "",
-    [string]$ProducerKeyId = ""
+    [string]$ProducerKeyId = "",
+
+    # R4-R1 F06: the dashboard account is optional, and accepting the owner's own
+    # identity for this read-only client is an explicit, recorded decision rather than a
+    # silent fallback.
+    [switch]$AllowOwnerDashboard
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,28 +104,187 @@ function Assert-RevisionStillApproved {
     Write-Host "REVIEWED_TREE=$tree"
 }
 
-function Assert-ProcessOwner {
+function Resolve-AccountSid {
     <#
-        A different interpreter is not a different Windows security identity.
-        subprocess.Popen and Start-Process inherit the launching account, so the ONLY
-        way to know is to ask the child's own process token.
+        R4-R1 F01: identity is a SID, never a name.
+
+        The previous check compared the child's account to the expected account with
+        ``-notlike "*$expectedLeaf"``. That is not an identity test: ``cai-worker-2``,
+        ``not-cai-worker`` and any account whose name merely ENDS the same way all match.
+        A SID is the identity the kernel uses, so the expected SID is resolved once here
+        and compared for equality by the launcher.
     #>
-    param([int]$ProcessId, [string]$ExpectedAccount, [string]$RoleName)
-    Start-Sleep -Milliseconds 750
-    $owner = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" |
-        Invoke-CimMethod -MethodName GetOwner
-    if ($owner.ReturnValue -ne 0) { Fail "${RoleName}_owner_unreadable" }
-    $actual = "$($owner.Domain)\$($owner.User)"
-    Write-Host "PROCESS_OWNER=$actual"
-    if ($actual -ieq "$env:USERDOMAIN\$env:USERNAME") {
-        Fail "${RoleName}_is_running_as_the_owner: isolation is not in place"
+    param([string]$Account, [string]$RoleName)
+    if ([string]::IsNullOrWhiteSpace($Account)) { Fail "${RoleName}_account_not_supplied" }
+    try {
+        $sid = (New-Object System.Security.Principal.NTAccount($Account)).Translate(
+            [System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        Fail "${RoleName}_account_not_found: $Account"
     }
-    if ($ExpectedAccount) {
-        $expectedLeaf = ($ExpectedAccount -split '\\')[-1]
-        if ($actual -notlike "*$expectedLeaf") {
-            Fail "${RoleName}_owner_is_not_the_intended_account"
+    if ($sid -notmatch '^S-1-[0-9-]+$') { Fail "${RoleName}_account_sid_unreadable" }
+    Write-Host ("{0,-34} {1} ({2})" -f ("ACCOUNT_" + $RoleName.ToUpper()), $Account, $sid)
+    return $sid
+}
+
+function Write-RoleEnvironmentFile {
+    <#
+        R4-R1 F01: the role's environment is a FILE, and it is complete.
+
+        The launcher passes this mapping to CreateProcessWithLogonW with
+        CREATE_UNICODE_ENVIRONMENT, so anything absent from it is absent from the child --
+        "no dependency on stale parent-session variables" becomes a property of the launch
+        rather than a hope about the calling shell. Secrets are IN this file (which is
+        protected) and never on a command line, where every process could read them.
+    #>
+    param([string]$RoleName, [hashtable]$Variables)
+    $path = Join-Path $OpsRoot "secrets\$RoleName-env.json"
+    $Variables | ConvertTo-Json -Depth 3 | Set-Content -Path $path -Encoding utf8
+    & icacls $path /inheritance:r /grant:r "${OwnerSid}:(F)" "S-1-5-18:(F)" "S-1-5-32-544:(F)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "${RoleName}_env_file_acl_failed" }
+    Write-Host ("{0,-34} {1}" -f ("ENV_FILE_" + $RoleName.ToUpper()), $path)
+    return $path
+}
+
+function Start-RoleProcess {
+    <#
+        R4-R1 F01: the ACTUAL role-specific launch.
+
+        A role started with plain Start-Process inherits the launching account, so it IS
+        the owner and a later assertion can only discover that. This runs the reviewed
+        launcher file, which calls CreateProcessWithLogonW with CREATE_SUSPENDED, verifies
+        the CHILD TOKEN'S SID while the child is still suspended, assigns a
+        KILL_ON_JOB_CLOSE Job Object, and only then resumes the thread.
+
+        The launcher is also the supervisor: it holds the job handle for the role's whole
+        life, so the role cannot outlive the launch that verified it, and stopping it
+        stops the tree.
+    #>
+    param(
+        [string]$RoleName,
+        [string]$Account,
+        [string]$AccountSid,
+        [string]$Python,
+        [string]$Executable,
+        [string]$WorkingDirectory,
+        [string[]]$Arguments,
+        [hashtable]$Variables
+    )
+    $envPath = Write-RoleEnvironmentFile -RoleName $RoleName -Variables $Variables
+    $launcherFile = Join-Path $PSScriptRoot "launch_role.py"
+    if (-not (Test-Path -LiteralPath $launcherFile)) { Fail "launch_role_missing" }
+
+    $stopFile = Join-Path $OpsRoot "run\$RoleName.stop"
+    $launchArgs = @(
+        $launcherFile,
+        "--role", $RoleName,
+        "--account", $Account,
+        "--expected-sid", $AccountSid,
+        "--executable", $Executable,
+        "--working-directory", $WorkingDirectory,
+        "--env-json", $envPath,
+        "--stop-file", $stopFile
+    )
+    foreach ($argument in $Arguments) { $launchArgs += @("--argument", $argument) }
+
+    $outLog = Join-Path $Logs "$RoleName.supervisor.out.log"
+    $errLog = Join-Path $Logs "$RoleName.supervisor.err.log"
+    # NOT -Wait: the launcher is a long-lived supervisor, and waiting would block the
+    # phase before it could check readiness. NOT -Credential: the credentials are entered
+    # by the owner into the launcher's own prompt and never appear in this script.
+    $supervisor = Start-Process -FilePath $Python -ArgumentList $launchArgs `
+        -WorkingDirectory $RepoRoot -PassThru -WindowStyle Hidden `
+        -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    Write-Host ("{0,-34} {1}" -f ("SUPERVISOR_PID_" + $RoleName.ToUpper()), $supervisor.Id)
+
+    # Read the launcher's own identity facts. Each is a separate fact, so a launch that
+    # got the identity wrong is distinguishable from one that never started.
+    $facts = @{}
+    $deadline = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $outLog) {
+            foreach ($line in (Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)) {
+                if ($line -match '^([A-Z_]+)=(.*)$') { $facts[$Matches[1]] = $Matches[2] }
+            }
         }
+        if ($facts.ContainsKey("ROLE_LAUNCH") -or $facts.ContainsKey("REFUSED")) { break }
+        if ($supervisor.HasExited) { break }
+        Start-Sleep -Milliseconds 250
     }
+    if ($facts.ContainsKey("REFUSED")) { Fail "${RoleName}_launch_refused: $($facts['REFUSED'])" }
+    if (-not $facts.ContainsKey("ROLE_LAUNCH")) {
+        Get-Content -LiteralPath $errLog -Tail 25 -ErrorAction SilentlyContinue | Out-Host
+        Fail "${RoleName}_launch_never_reporting: read the supervisor log above"
+    }
+    if ($facts["ROLE_IDENTITY_VERIFIED_BY_SID"] -ne "True") {
+        Stop-RoleProcess -RoleName $RoleName
+        Fail "${RoleName}_identity_not_verified: the launch did not prove its identity"
+    }
+    if ($facts["ROLE_ACCOUNT_SID"] -ne $AccountSid) {
+        Stop-RoleProcess -RoleName $RoleName
+        Fail "${RoleName}_identity_is_not_the_expected_sid"
+    }
+    Write-Host ("{0,-34} {1}" -f ("ROLE_PID_" + $RoleName.ToUpper()), $facts["ROLE_PID"])
+    Write-Host ("{0,-34} {1}" -f ("ROLE_SID_" + $RoleName.ToUpper()), $facts["ROLE_ACCOUNT_SID"])
+    return [pscustomobject]@{
+        Role       = $RoleName
+        Pid        = [int]$facts["ROLE_PID"]
+        Sid        = $facts["ROLE_ACCOUNT_SID"]
+        Supervisor = $supervisor.Id
+        StopFile   = $stopFile
+    }
+}
+
+function Stop-RoleProcess {
+    <#
+        Stop by ASKING the supervisor to stop, then verifying, then -- only if that fails
+        -- by terminating the supervisor. A "kill every process whose command line matches
+        this string" step is a guess: it matches a process from a previous session, and it
+        matches any process with the same words in an unrelated argument.
+    #>
+    param([string]$RoleName)
+    $stopFile = Join-Path $OpsRoot "run\$RoleName.stop"
+    New-Item -ItemType File -Path $stopFile -Force | Out-Null
+    $deadline = (Get-Date).AddSeconds(20)
+    $outLog = Join-Path $Logs "$RoleName.supervisor.out.log"
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $outLog) {
+            $content = Get-Content -LiteralPath $outLog -Raw -ErrorAction SilentlyContinue
+            if ($content -match 'ROLE_CLEANUP_COMPLETE=True') { return $true }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Wait-ForOwnedListener {
+    <#
+        R4-R1 F01: readiness is bound to the LAUNCHED process.
+
+        A port that is already open belongs to somebody, and it is usually a leftover from
+        a previous session. The previous version returned the first listener on the port
+        and reported READY, which is how a dead role gets a green light. Here the owning
+        PID must be the child this launcher verified.
+    #>
+    param([int]$Port, [int]$ExpectedPid, [string]$RoleName, [int]$TimeoutSeconds = 120)
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        $conn = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalPort -eq $Port -and $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::1") } |
+            Select-Object -First 1
+        if ($conn) {
+            if ($conn.OwningProcess -ne $ExpectedPid) {
+                Write-Host ("LISTENER_OWNER_MISMATCH port={0} expected_pid={1} listener_pid={2}" -f `
+                    $Port, $ExpectedPid, $conn.OwningProcess)
+                Fail "${RoleName}_listener_belongs_to_another_process: a port that is already open is not this role"
+            }
+            Write-Host ("{0,-34} {1}" -f ("LISTENER_" + $RoleName.ToUpper()), "READY 127.0.0.1:$Port (pid $ExpectedPid)")
+            return
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Stop-RoleProcess -RoleName $RoleName | Out-Null
+    Fail "${RoleName}_never_listened: the launched process never opened the port; cleanup requested"
 }
 
 function Get-ListeningPorts {
@@ -197,43 +361,38 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         if (-not (Test-Path -LiteralPath $WorkerTokenPath)) {
             Fail "worker_token_missing: the backend needs the educational worker token before it can start"
         }
-        $env:CAI_ROOT = $RepoRoot
-        $env:CAI_PORT = "$BackendPort"
-        $env:CARDIOASSIST_DATABASE_URL      = $DatabaseUrl
-        $env:CARDIOASSIST_PRIVATE_DOC_DIR   = $backendConfig.CARDIOASSIST_PRIVATE_DOC_DIR
-        $env:CARDIOASSIST_OCR_WORKER_URL    = "http://127.0.0.1:$OcrWorkerPort"
-        $env:CARDIOASSIST_OCR_IPC_TOKEN     = (Get-Content (Join-Path $OpsRoot "secrets\ocr-ipc.token") -Raw).Trim()
-        $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:$EducationalWorkerPort"
-        $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content $WorkerTokenPath -Raw).Trim()
-
-        # No stale-session variables: anything the previous run set that this run does
-        # not set is removed, so a backend started now cannot inherit an old endpoint.
-        $BackendEnvNames = @(
-            "CAI_ROOT", "CAI_PORT", "CARDIOASSIST_DATABASE_URL",
-            "CARDIOASSIST_PRIVATE_DOC_DIR", "CARDIOASSIST_OCR_WORKER_URL",
-            "CARDIOASSIST_OCR_IPC_TOKEN", "CARDIOASSIST_EDUCATIONAL_WORKER_URL",
-            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN"
-        )
-        Write-Host ("BACKEND_ENV_NAMES=" + ($BackendEnvNames -join ","))
-        # The prepared stage is selected by the launcher's explicit create_app
-        # argument. No code reads an environment variable for it, so a stale value from
-        # an earlier session is cleared rather than left to look meaningful.
-        if (Test-Path "Env:CARDIOASSIST_ALLOW_PREPARED_STAGE") {
-            Remove-Item "Env:CARDIOASSIST_ALLOW_PREPARED_STAGE"
+        # R4-R1 F01: the environment is DECLARED COMPLETELY HERE and handed to the
+        # launcher as a protected file. Nothing is inherited from this shell, so a stale
+        # CARDIOASSIST_* variable from an earlier session cannot reach the backend. The
+        # two tokens are read from their files into this mapping and never appear on a
+        # command line.
+        $backendVariables = @{
+            SystemRoot                         = $env:SystemRoot
+            SystemDrive                        = $env:SystemDrive
+            PATH                               = "$env:SystemRoot\system32;$env:SystemRoot"
+            TEMP                               = (Join-Path $OpsRoot "run\backend-temp")
+            TMP                                = (Join-Path $OpsRoot "run\backend-temp")
+            PYTHONPATH                         = $RepoRoot
+            PYTHONDONTWRITEBYTECODE            = "1"
+            CAI_ROOT                           = $RepoRoot
+            CAI_PORT                           = "$BackendPort"
+            CARDIOASSIST_DATABASE_URL          = $DatabaseUrl
+            CARDIOASSIST_PRIVATE_DOC_DIR       = $backendConfig.CARDIOASSIST_PRIVATE_DOC_DIR
+            CARDIOASSIST_OCR_WORKER_URL        = "http://127.0.0.1:$OcrWorkerPort"
+            CARDIOASSIST_OCR_IPC_TOKEN         = (Get-Content (Join-Path $OpsRoot "secrets\ocr-ipc.token") -Raw).Trim()
+            CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:$EducationalWorkerPort"
+            CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content $WorkerTokenPath -Raw).Trim()
         }
+        New-Item -ItemType Directory -Path $backendVariables.TEMP -Force | Out-Null
+        Write-Host ("BACKEND_ENV_NAMES=" + (($backendVariables.Keys | Sort-Object) -join ","))
 
-        $proc = Start-Process -FilePath $BackendPython `
-            -ArgumentList $Launcher `
-            -WorkingDirectory $RepoRoot `
-            -RedirectStandardOutput (Join-Path $Logs "backend.out.log") `
-            -RedirectStandardError  (Join-Path $Logs "backend.err.log") `
-            -PassThru
-        Write-Host "BACKEND_PID=$($proc.Id)"
-        Assert-ProcessOwner -ProcessId $proc.Id -ExpectedAccount $BackendAccount -RoleName "backend"
+        $backendSid = Resolve-AccountSid -Account $BackendAccount -RoleName "backend"
+        $backendRole = Start-RoleProcess -RoleName "backend" -Account $BackendAccount `
+            -AccountSid $backendSid -Python $BackendPython -Executable $BackendPython `
+            -WorkingDirectory $RepoRoot -Arguments @($Launcher) -Variables $backendVariables
 
-        $listener = Wait-ForListener -Port $BackendPort
-        if (-not $listener) { Fail "backend_never_listened" }
-        Write-Host "BACKEND_LISTENER=READY 127.0.0.1:$BackendPort"
+        Wait-ForOwnedListener -Port $BackendPort -ExpectedPid $backendRole.Pid -RoleName "backend"
+
 
         # A listener is not a working API: read the real surface.
         try {
@@ -279,28 +438,33 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             Fail "ocr_config_not_private: the file carrying the IPC token is readable beyond its owner"
         }
 
-        $env:CAI_ROOT = $RepoRoot
-        $launcherArgs = @(
-            "-m", "backend.app.term1_c2_documents.windows_launch_worker",
-            "--config", $ConfigPath,
-            "--port", "$OcrWorkerPort"
-        )
-        $proc = Start-Process -FilePath $OcrPython -ArgumentList $launcherArgs `
-            -WorkingDirectory $RepoRoot `
-            -RedirectStandardOutput (Join-Path $Logs "ocr.out.log") `
-            -RedirectStandardError  (Join-Path $Logs "ocr.err.log") `
-            -PassThru
-        Write-Host "OCR_PID=$($proc.Id)"
-        Assert-ProcessOwner -ProcessId $proc.Id -ExpectedAccount $OcrAccount -RoleName "ocr"
-
-        $listener = Wait-ForListener -Port $OcrWorkerPort
-        if (-not $listener) {
-            Write-Host "--- last OCR log lines ---"
-            Get-Content (Join-Path $Logs "ocr.err.log") -Tail 20 -ErrorAction SilentlyContinue |
-                Out-Host
-            Fail "ocr_never_listened: read the log above; a non-allowlisted variable is the usual cause"
+        # R4-R1 F01: declared completely, nothing inherited. The daemon refuses any
+        # non-allowlisted variable, so this mapping is also the allowlist in practice --
+        # which is exactly why it must be written out rather than assembled from the
+        # owner's shell.
+        $ocrVariables = @{
+            SystemRoot             = $env:SystemRoot
+            SystemDrive            = $env:SystemDrive
+            PATH                   = "$env:SystemRoot\system32;$env:SystemRoot"
+            TEMP                   = (Join-Path $OpsRoot "run\ocr-temp")
+            TMP                    = (Join-Path $OpsRoot "run\ocr-temp")
+            PYTHONPATH             = $RepoRoot
+            PYTHONDONTWRITEBYTECODE = "1"
+            CAI_ROOT               = $RepoRoot
+            CAI_OCR_CONFIG         = $ConfigPath
+            CAI_OCR_PORT           = "$OcrWorkerPort"
         }
-        Write-Host "OCR_LISTENER=READY 127.0.0.1:$OcrWorkerPort"
+        New-Item -ItemType Directory -Path $ocrVariables.TEMP -Force | Out-Null
+
+        $ocrSid = Resolve-AccountSid -Account $OcrAccount -RoleName "ocr"
+        $ocrRole = Start-RoleProcess -RoleName "ocr" -Account $OcrAccount `
+            -AccountSid $ocrSid -Python $OcrPython -Executable $OcrPython `
+            -WorkingDirectory $RepoRoot `
+            -Arguments @("-m", "backend.app.term1_c2_documents.windows_launch_worker",
+                         "--config", $ConfigPath, "--port", "$OcrWorkerPort") `
+            -Variables $ocrVariables
+
+        Wait-ForOwnedListener -Port $OcrWorkerPort -ExpectedPid $ocrRole.Pid -RoleName "ocr"
         Write-Host "OCR=READY (listener only; no OCR has been exercised)"
     }
 
@@ -321,88 +485,95 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             }
         }
 
-        # R4-F02(D): the worker branch previously omitted CAI_BUNDLE_DIR and
-        # CAI_TOKEN_PATH, which the generated launcher reads unconditionally, so the
-        # worker could not start from these variables at all. Both are set here.
-        #
-        # The token is read from a FILE into the environment. It is never passed on a
-        # command line (visible in the process table) and never printed.
-        $env:CAI_ROOT                = $RepoRoot
-        $env:CAI_WORKER_PORT         = "$EducationalWorkerPort"
-        $env:CAI_DEPLOYMENT_ID       = $DeploymentId
-        $env:CARDIOASSIST_DATABASE_URL = $DatabaseUrl
-        $env:CAI_TOKEN_PATH          = (Join-Path $OpsRoot "secrets\worker.token")
-
-        # The backend dials the worker with THESE two names, and the token must be the
-        # same 64 lowercase hex value the launcher reads from CAI_TOKEN_PATH.
-        $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:$EducationalWorkerPort"
-        $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content $env:CAI_TOKEN_PATH -Raw).Trim()
+        # R4-R1 F01: the same declared isolation the backend and OCR now use. The
+        # environment is a COMPLETE mapping handed to the launcher, not a set of $env:
+        # mutations the supervisor might or might not inherit. The token is read from a
+        # file into this mapping; it is never on a command line and never printed.
+        $workerVariables = @{
+            SystemRoot                              = $env:SystemRoot
+            SystemDrive                             = $env:SystemDrive
+            PATH                                    = "$env:SystemRoot\system32;$env:SystemRoot"
+            TEMP                                    = (Join-Path $OpsRoot "run\worker-temp")
+            TMP                                     = (Join-Path $OpsRoot "run\worker-temp")
+            PYTHONPATH                              = $RepoRoot
+            PYTHONDONTWRITEBYTECODE                 = "1"
+            CAI_ROOT                                = $RepoRoot
+            CAI_WORKER_PORT                         = "$EducationalWorkerPort"
+            CAI_DEPLOYMENT_ID                       = $DeploymentId
+            CARDIOASSIST_DATABASE_URL               = $DatabaseUrl
+            CAI_TOKEN_PATH                          = (Join-Path $OpsRoot "secrets\worker.token")
+            CARDIOASSIST_EDUCATIONAL_WORKER_URL     = "http://127.0.0.1:$EducationalWorkerPort"
+            CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN   = (Get-Content (Join-Path $OpsRoot "secrets\worker.token") -Raw).Trim()
+        }
+        New-Item -ItemType Directory -Path $workerVariables.TEMP -Force | Out-Null
 
         if ($RestrictedWorker) {
-            # R4: the restricted launcher. It takes NO signing key, so the key path and
-            # the admission path are not set at all here -- a variable that is present
-            # but unused is a variable a later edit can start using.
-            foreach ($name in @("CAI_ADMISSION_PATH", "CARDIOASSIST_LOCAL_HMAC_KEY_PATH")) {
-                if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
-            }
+            # R4: the restricted launcher takes NO signing key, so the key path and the
+            # admission path are ABSENT from the mapping. A variable that is present but
+            # unused is a variable a later edit can start using; omission is the safer
+            # statement, and the environment here is explicit so omission is meaningful.
             $WorkerScript = Join-Path $OpsRoot "launchers\run_worker_restricted.py"
             if (-not (Test-Path $WorkerScript)) {
                 Fail "restricted_worker_launcher_missing: phase-a generates it; re-run phase A"
             }
-            $env:CAI_ATTESTATION_PATH   = (Join-Path $OpsRoot "attestation.json")
-            $env:CAI_TRUST_ANCHOR_PATH  = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
-            $env:CAI_STAGING_ROOT       = (Join-Path $OpsRoot "staging\worker")
-            $env:CAI_DEPLOYMENT_KEY_ID  = $DeploymentKeyId
-            $env:CAI_PRODUCER_KEY_ID    = $ProducerKeyId
-            foreach ($pair in @(
-                @("CAI_ATTESTATION_PATH", $env:CAI_ATTESTATION_PATH),
-                @("CAI_TRUST_ANCHOR_PATH", $env:CAI_TRUST_ANCHOR_PATH),
-                @("CAI_STAGING_ROOT", $env:CAI_STAGING_ROOT))) {
-                if (-not (Test-Path -LiteralPath $pair[1])) { Fail "$($pair[0])_missing: $($pair[1])" }
+            foreach ($name in @("CAI_ADMISSION_PATH", "CARDIOASSIST_LOCAL_HMAC_KEY_PATH", "CAI_BUNDLE_DIR")) {
+                if ($workerVariables.ContainsKey($name)) { Fail "${name}_must_not_be_set_for_the_restricted_worker" }
+            }
+            $workerVariables.CAI_ATTESTATION_PATH  = (Join-Path $OpsRoot "attestation.json")
+            $workerVariables.CAI_TRUST_ANCHOR_PATH = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
+            $workerVariables.CAI_STAGING_ROOT      = (Join-Path $OpsRoot "staging\worker")
+            $workerVariables.CAI_DEPLOYMENT_KEY_ID = $DeploymentKeyId
+            $workerVariables.CAI_PRODUCER_KEY_ID   = $ProducerKeyId
+            # The owner account's SID: the staged tree's custodian. The worker reads the
+            # staging boundary under a policy that names the custodian, so it must be told
+            # which account that is -- a fact about an account, not a claim about bytes.
+            $workerVariables.CAI_CUSTODIAN_SID     = $OwnerSid
+            foreach ($name in @("CAI_ATTESTATION_PATH", "CAI_TRUST_ANCHOR_PATH", "CAI_STAGING_ROOT")) {
+                if (-not (Test-Path -LiteralPath $workerVariables[$name])) {
+                    Fail "${name}_missing: $($workerVariables[$name])"
+                }
             }
             if (-not $DeploymentKeyId -or -not $ProducerKeyId) {
                 Fail "restricted_worker_pins_missing: supply -DeploymentKeyId and -ProducerKeyId from the owner's records, not from a file this script reads"
             }
         } else {
-            $env:CAI_ADMISSION_PATH = $Admission
-            $env:CAI_BUNDLE_DIR     = $BundleRoot
+            $workerVariables.CAI_ADMISSION_PATH = $Admission
+            $workerVariables.CAI_BUNDLE_DIR     = $BundleRoot
             if (-not (Test-Path -LiteralPath $BundleRoot)) { Fail "bundle_dir_missing: $BundleRoot" }
         }
 
         $supervisor = Join-Path $RepoRoot "delivery\term1-dashboard\scripts\worker_supervisor.py"
         if (-not (Test-Path $supervisor)) { Fail "supervisor_missing" }
 
-        # The supervisor must run UNDER THE WORKER ACCOUNT; otherwise every worker it
-        # starts inherits the owner's identity and the isolation is gone.
-        $credential = Get-Credential -UserName $WorkerAccount -Message "worker account for the educational supervisor"
-        $proc = Start-Process -FilePath $WorkerPython `
-            -ArgumentList @($supervisor, "--worker-python", $WorkerPython,
-                            "--worker-script", $WorkerScript, "--max-workers", "50") `
+        $workerSid = Resolve-AccountSid -Account $WorkerAccount -RoleName "worker"
+        $workerRole = Start-RoleProcess -RoleName "worker" -Account $WorkerAccount `
+            -AccountSid $workerSid -Python $WorkerPython -Executable $WorkerPython `
             -WorkingDirectory (Join-Path $RepoRoot "delivery\term1-dashboard") `
-            -Credential $credential -PassThru `
-            -RedirectStandardOutput (Join-Path $Logs "worker-supervisor.out.log") `
-            -RedirectStandardError  (Join-Path $Logs "worker-supervisor.err.log")
-        Write-Host "SUPERVISOR_PID=$($proc.Id)"
-        Assert-ProcessOwner -ProcessId $proc.Id -ExpectedAccount $WorkerAccount -RoleName "supervisor"
+            -Arguments @($supervisor, "--worker-python", $WorkerPython,
+                         "--worker-script", $WorkerScript, "--max-workers", "50") `
+            -Variables $workerVariables
 
-        $listener = Wait-ForListener -Port $EducationalWorkerPort
-        if (-not $listener) {
-            Get-Content (Join-Path $Logs "worker-supervisor.err.log") -Tail 25 -ErrorAction SilentlyContinue |
-                Out-Host
-            Fail "worker_never_listened"
-        }
-        Write-Host "WORKER_LISTENER=READY 127.0.0.1:$EducationalWorkerPort"
+        Wait-ForOwnedListener -Port $EducationalWorkerPort -ExpectedPid $workerRole.Pid -RoleName "worker"
         Write-Host "WORKER_STAGE=listener_ready"
         Write-Host "WORKER_NOTE=LISTENED is not proof of execution; execution admitted/completed and a durable result are recorded separately."
 
-        # The supervisor prints each child pid. Verify the CHILD's owner too: the
-        # supervisor's identity and the worker's are not the same claim.
+        # The supervisor's identity and its children's are NOT the same claim. Each child
+        # is checked against the same expected SID, for equality.
         Start-Sleep -Seconds 2
-        $children = Get-CimInstance Win32_Process |
-            Where-Object { $_.CommandLine -like "*run_worker.py*" }
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($workerRole.Pid)"
         foreach ($child in $children) {
             $childOwner = $child | Invoke-CimMethod -MethodName GetOwner
-            Write-Host "WORKER_CHILD_PID=$($child.ProcessId) OWNER=$($childOwner.Domain)\$($childOwner.User)"
+            $childSid = $null
+            try {
+                $childSid = (New-Object System.Security.Principal.NTAccount(
+                    "$($childOwner.Domain)\$($childOwner.User)")).Translate(
+                        [System.Security.Principal.SecurityIdentifier]).Value
+            } catch { $childSid = "UNRESOLVED" }
+            Write-Host "WORKER_CHILD_PID=$($child.ProcessId) SID=$childSid"
+            if ($childSid -ne $workerSid) {
+                Stop-RoleProcess -RoleName "worker" | Out-Null
+                Fail "worker_child_is_not_the_worker_identity: pid $($child.ProcessId)"
+            }
         }
         Write-Host "WORKER=READY"
     }
@@ -413,18 +584,65 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         $app = Join-Path $RepoRoot "delivery\term1-dashboard\app.py"
         if (-not (Test-Path $app)) { Fail "dashboard_app_missing" }
 
-        $env:CARDIOASSIST_API_BASE_URL = "http://127.0.0.1:$BackendPort"
-        Start-Process -FilePath $DashboardPython `
-            -ArgumentList @("-m", "streamlit", "run", $app,
-                            "--server.port", "$DashboardPort",
-                            "--server.address", "127.0.0.1",
-                            "--browser.gatherUsageStats", "false") `
-            -WorkingDirectory (Join-Path $RepoRoot "delivery\term1-dashboard") `
-            -RedirectStandardOutput (Join-Path $Logs "dashboard.out.log") `
-            -RedirectStandardError  (Join-Path $Logs "dashboard.err.log") | Out-Null
-        $listener = Wait-ForListener -Port ([int]$DashboardPort)
-        if (-not $listener) { Fail "dashboard_never_listened" }
-        Write-Host "DASHBOARD_LISTENER=READY 127.0.0.1:$DashboardPort"
+        # R4-R1 F06: the dashboard identity is OPTIONAL and is NOT assumed.
+        #
+        # The owner's machine has three restricted accounts (cai-backend, cai-ocr,
+        # cai-a1-stage-worker). 'cai-dashboard' does not exist there, and the previous
+        # version of this script required it for Phase A to pass at all -- which made a
+        # role that had never been provisioned a prerequisite of every other role.
+        #
+        # The dashboard is a READ-ONLY HTTP client: it holds no database, no document, no
+        # model and no key, so its isolation is a much weaker requirement than the other
+        # three. Two forms are therefore legitimate, and this script names which one it is
+        # using rather than leaving it to be inferred:
+        #
+        #   separated  a fourth local account, provisioned deliberately by the owner with
+        #              provision-dashboard-account.ps1 (a separate, reviewed act);
+        #   owner      the owner's own account, explicitly accepted, reported as such.
+        #
+        # 'owner' is NOT a silent fallback. It prints DASHBOARD_IDENTITY=OWNER_ACCEPTED
+        # and the phase report records it, so a reviewer sees the choice.
+        if ($DashboardAccount) {
+            $dashboardSid = Resolve-AccountSid -Account $DashboardAccount -RoleName "dashboard"
+            $dashboardIdentity = "SEPARATED"
+            $dashboardVariables = @{
+                SystemRoot                    = $env:SystemRoot
+                SystemDrive                   = $env:SystemDrive
+                PATH                          = "$env:SystemRoot\system32;$env:SystemRoot"
+                TEMP                          = (Join-Path $OpsRoot "run\dashboard-temp")
+                TMP                           = (Join-Path $OpsRoot "run\dashboard-temp")
+                PYTHONDONTWRITEBYTECODE       = "1"
+                CARDIOASSIST_API_BASE_URL     = "http://127.0.0.1:$BackendPort"
+            }
+            New-Item -ItemType Directory -Path $dashboardVariables.TEMP -Force | Out-Null
+            $dashboardRole = Start-RoleProcess -RoleName "dashboard" -Account $DashboardAccount `
+                -AccountSid $dashboardSid -Python $DashboardPython -Executable $DashboardPython `
+                -WorkingDirectory (Join-Path $RepoRoot "delivery\term1-dashboard") `
+                -Arguments @("-m", "streamlit", "run", $app,
+                             "--server.port", "$DashboardPort",
+                             "--server.address", "127.0.0.1",
+                             "--browser.gatherUsageStats", "false") `
+                -Variables $dashboardVariables
+            Wait-ForOwnedListener -Port ([int]$DashboardPort) -ExpectedPid $dashboardRole.Pid -RoleName "dashboard"
+        } else {
+            if (-not $AllowOwnerDashboard) {
+                Fail "dashboard_identity_not_supplied: pass -DashboardAccount with a provisioned account, or -AllowOwnerDashboard to accept the owner's own identity for this read-only client"
+            }
+            $dashboardIdentity = "OWNER_ACCEPTED"
+            Write-Host "DASHBOARD_IDENTITY=OWNER_ACCEPTED"
+            Write-Host "DASHBOARD_PRIVILEGE_NOTE=the dashboard holds no database, document, model or key; it is an HTTP client and this is recorded, not assumed"
+            $env:CARDIOASSIST_API_BASE_URL = "http://127.0.0.1:$BackendPort"
+            $dashboardProc = Start-Process -FilePath $DashboardPython `
+                -ArgumentList @("-m", "streamlit", "run", $app,
+                                "--server.port", "$DashboardPort",
+                                "--server.address", "127.0.0.1",
+                                "--browser.gatherUsageStats", "false") `
+                -WorkingDirectory (Join-Path $RepoRoot "delivery\term1-dashboard") -PassThru `
+                -RedirectStandardOutput (Join-Path $Logs "dashboard.out.log") `
+                -RedirectStandardError  (Join-Path $Logs "dashboard.err.log")
+            Wait-ForOwnedListener -Port ([int]$DashboardPort) -ExpectedPid $dashboardProc.Id -RoleName "dashboard"
+        }
+        Write-Host "DASHBOARD_IDENTITY=$dashboardIdentity"
         Write-Host "DASHBOARD_NOTE=not proof that a screen renders; that is an owner visual acceptance item."
     }
 
@@ -451,27 +669,53 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
 
     # ----------------------------------------------------------------------- #
     "stop" {
-        # Deterministic shutdown, children before the thing that supervises them,
-        # and no claim of success until the ports are actually free.
-        Write-Host "--- stopping in order: worker supervisor, workers, dashboard, OCR, backend ---"
-        foreach ($pattern in @("worker_supervisor.py", "run_worker.py", "streamlit", "term1_c2_documents", "run_backend.py")) {
-            Get-CimInstance Win32_Process |
-                Where-Object { $_.CommandLine -like "*$pattern*" } |
-                ForEach-Object {
-                    Write-Host "stopping pid $($_.ProcessId) ($pattern)"
-                    Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+        # R4-R1 F01: stop by ASKING each supervisor, then verify, then verify the ports.
+        #
+        # The previous version killed every process whose command line matched a string.
+        # That is a guess twice over: it matches a process from an unrelated session, and
+        # it misses a descendant whose command line does not contain the pattern. Here
+        # each role is stopped through the launcher that owns its Job Object, so the whole
+        # tree goes with it, and success is only claimed once the reports agree.
+        Write-Host "--- stopping: dashboard, worker, ocr, backend ---"
+        $roles = @("dashboard", "worker", "ocr", "backend")
+        $failures = @()
+        foreach ($name in $roles) {
+            $stopped = Stop-RoleProcess -RoleName $name
+            if ($stopped) {
+                Write-Host ("{0,-34} {1}" -f ("STOPPED_" + $name.ToUpper()), "cleanup reported complete")
+            } else {
+                # The supervisor did not report a clean drain. Terminate it -- closing the
+                # job handle is the kill-on-close path -- and record that it was needed.
+                $stale = Get-CimInstance Win32_Process |
+                    Where-Object { $_.CommandLine -like "*launch_role.py*--role $name*" }
+                foreach ($proc in $stale) {
+                    Write-Host ("{0,-34} {1}" -f ("FORCING_" + $name.ToUpper()), "pid $($proc.ProcessId)")
+                    Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
                 }
+                if ($stale) {
+                    Write-Host ("{0,-34} {1}" -f ("FORCED_" + $name.ToUpper()), "supervisor terminated; job closed")
+                } else {
+                    Write-Host ("{0,-34} {1}" -f ("NOT_RUNNING_" + $name.ToUpper()), "no supervisor found")
+                }
+            }
         }
-        Start-Sleep -Seconds 2
+        Start-Sleep -Seconds 3
         $left = Get-ListeningPorts -Ports @($BackendPort, $OcrWorkerPort, $EducationalWorkerPort, [int]$DashboardPort)
         if ($left) {
             $left | Out-Host
             Fail "ports_still_listening: cleanup did not complete"
         }
+        # No role process may survive by ANY match on the launcher -- not a guessed one.
         $orphans = Get-CimInstance Win32_Process |
-            Where-Object { $_.CommandLine -like "*run_worker.py*" }
-        if ($orphans) { Fail "WORKER_CLEANUP=INCOMPLETE" }
-        Write-Host "WORKER_CLEANUP=COMPLETE"
+            Where-Object { $_.CommandLine -like "*launch_role.py*" }
+        if ($orphans) {
+            $orphans | Select-Object -Property @('ProcessId', 'CommandLine') | Out-Host
+            Fail "ROLE_CLEANUP=INCOMPLETE"
+        }
+        foreach ($name in $roles) {
+            Remove-Item (Join-Path $OpsRoot "run\$name.stop") -ErrorAction SilentlyContinue
+        }
+        Write-Host "ROLE_CLEANUP=COMPLETE"
         Write-Host "CLEANUP=DONE"
     }
 }

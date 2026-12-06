@@ -202,29 +202,104 @@ def test_phase_b_requires_the_layout_verdict_not_merely_a_report():
 
 
 def test_the_layout_verifier_checks_each_role_separately():
+    """R4-R1 F03: the matrix is explicit, and every cell names the MODE it requires."""
     text = _read("probes/verify_role_layout.py")
     for role in ("worker", "backend", "ocr", "dashboard"):
-        assert f'"{role}"' in text or f"{role}," in text or f"({role}" in text, role
-    # The distinctions the mandate calls out.
-    # Some labels are literal; the per-role ones are built from the role name inside a
-    # loop, so the assertion looks for the construction rather than every expansion.
+        assert f'"{role}"' in text, role
+    # No bare expectation strings survive: the vocabulary is the four modes and nothing
+    # else, because "read" was the word that silently meant "read and not write". Asserted
+    # on CODE ONLY -- the module docstring names the old string while explaining it.
+    from tests.backend.c3._code_only import code_only
+
+    # ``code_only`` strips docstrings and string literals, so the module's own explanation
+    # of the old vocabulary does not count as still using it.
+    assert "expectation=" not in code_only(PACKAGE / "probes" / "verify_role_layout.py")
+    for mode in (
+        "acl.NO_ACCESS",
+        "acl.READ_ONLY",
+        "acl.READ_WRITE",
+        "acl.PROTECTED_EXECUTABLE",
+    ):
+        assert mode in text, mode
+    # The objects the mandate calls out are all still reachable by name.
     for literal in (
-        "worker_reads_model",
-        "ocr_denied_model",
-        "ocr_denied_sqlite_dir",
-        "worker_denied_documents",
-        "backend_denied_model",
+        "original_bundle_root",
+        "hmac_key_dir",
+        "hmac_key_file",
+        "deployment_key_dir",
+        "staged_root",
+        "anchor_path",
+        "sqlite_dir",
+        "document_root",
+        "runtime_dirs",
     ):
         assert literal in text, literal
-    assert "_denied_hmac_key_dir" in text
-    assert '"worker_reads_staging"' in text
+
+
+def test_the_layout_verifier_does_not_claim_to_be_the_kernel():
+    """A classifier is supplemental. Saying so is part of the claim being honest."""
+    text = _read("probes/verify_role_layout.py")
+    assert "KERNEL_EQUIVALENT=NO" in text
+    assert "probe_role_matrix.py" in text
+
+
+def test_a_writable_runtime_directory_passes_read_write_and_fails_read_only():
+    """The exact F03 defect, as a test.
+
+    ``READ_ONLY`` must reject a directory the role can write, and ``READ_WRITE`` must
+    accept it. Under the old vocabulary both were spelled "read" and the writable case was
+    unrepresentable, so this pair could not have been asserted at all.
+    """
+    import sys
+
+    sys.path.insert(0, str(PACKAGE))
+    import ntfs_effective_access as acl
+
+    worker = "S-1-5-21-1-2-3-1005"
+    token = acl.TokenView(user_sid=worker)
+    modify = 0x001201BF  # SDDL "M": read, write, create, delete-child
+    read_execute = 0x001200A9  # SDDL "FRFX"
+
+    writable = acl.evaluate_access([acl.Ace(0, 0, modify, worker)], token)
+    assert acl.evaluate_access_mode(writable, acl.READ_WRITE).ok is True
+    assert acl.evaluate_access_mode(writable, acl.READ_ONLY).ok is False
+
+    readonly = acl.evaluate_access([acl.Ace(0, 0, read_execute, worker)], token)
+    assert acl.evaluate_access_mode(readonly, acl.READ_ONLY).ok is True
+    assert acl.evaluate_access_mode(readonly, acl.READ_WRITE).ok is False
+
+
+def test_read_write_refuses_the_right_to_re_acl_itself():
+    """A role that can WRITE_DAC on its own runtime root can grant itself anything."""
+    import sys
+
+    sys.path.insert(0, str(PACKAGE))
+    import ntfs_effective_access as acl
+
+    worker = "S-1-5-21-1-2-3-1005"
+    owner_only_control = 0x001201BF | 0x00040000  # MODIFY plus WRITE_DAC
+    verdict = acl.evaluate_access([acl.Ace(0, 0, owner_only_control, worker)], acl.TokenView(worker))
+    outcome = acl.evaluate_access_mode(verdict, acl.READ_WRITE)
+    assert outcome.ok is False
+    assert "acl_or_delete_granted" in " ".join(outcome.failures)
+
+
+def test_an_unknown_access_mode_refuses_rather_than_defaulting():
+    import sys
+
+    sys.path.insert(0, str(PACKAGE))
+    import ntfs_effective_access as acl
+
+    verdict = acl.evaluate_access([], acl.TokenView("S-1-5-21-1-2-3-1005"))
+    with pytest.raises(acl.AclPolicyRefused):
+        acl.evaluate_access_mode(verdict, "read")
 
 
 def test_the_layout_verifier_acknowledges_the_trusted_completion_writer():
     """The worker writes the shared database. Saying otherwise would be false."""
     text = _read("probes/verify_role_layout.py")
-    assert "EXISTING TRUSTED COMPLETION WRITER" in text
-    assert "worker_reads_sqlite_dir" in text
+    assert "EXISTING, ACCEPTED" in text or "EXISTING TRUSTED COMPLETION WRITER" in text
+    assert '"database_path", "worker"' in text
 
 
 def test_the_layout_verifier_checks_sqlite_sidecars_via_the_directory():
@@ -268,23 +343,62 @@ def test_no_script_performs_a_drive_wide_acl_change():
 
 
 def test_the_worker_branch_supplies_every_variable_the_launcher_reads():
-    """R4-F02(D): CAI_BUNDLE_DIR and CAI_TOKEN_PATH were missing entirely."""
-    launcher = _read("phase-a-prepare.ps1")
-    # Every name the generated launcher reads.
-    generated = launcher[launcher.index("$LauncherPath = Join-Path") :]
-    generated = generated[: generated.index("Set-Content -Path $LauncherPath")]
+    """R4-F02(D) and R4-R1 F01: every name the generated launcher reads is DECLARED.
+
+    The mapping is now an explicit hashtable handed to the launcher as a protected file,
+    rather than a series of ``$env:`` mutations the supervisor may or may not inherit. The
+    requirement is unchanged -- every name the launcher reads must be supplied -- but the
+    place to look is the mapping, and a missing name is a launch defect rather than an
+    ambient-environment coincidence.
+    """
+    generated = _generated_launcher_block("phase-a-prepare.ps1", "$LauncherPath")
     read_names = set(re.findall(r'os\.environ\["([A-Z_]+)"\]', generated))
     assert read_names, "the generated launcher reads no environment; assertion vacuous"
 
-    # CARDIOASSIST_DATABASE_URL is not CAI_-prefixed but is read the same way; every
-    # name the launcher reads must be set by the launch script, whatever its prefix.
-    missing = sorted(
-        name for name in read_names if f"$env:{name}" not in _read("phase-c-launch.ps1")
+    launch = _read("phase-c-launch.ps1")
+    worker_body = launch[launch.index('"worker" {') :]
+    base_mapping = worker_body[worker_body.index("$workerVariables = @{") :]
+    base_mapping = base_mapping[: base_mapping.index("}")]
+
+    # The two branches supply different launchers, so they are checked separately: the
+    # owner launcher reads CAI_ADMISSION_PATH and CAI_BUNDLE_DIR, and the restricted
+    # launcher must NOT receive them at all (a variable that is present but unused is one
+    # a later edit can start using).
+    owner_branch = worker_body[worker_body.index("} else {") :]
+    owner_branch = owner_branch[: owner_branch.index('"dashboard" {')]
+    owner_mapping = base_mapping + owner_branch
+    restricted_mapping = base_mapping + worker_body[
+        worker_body.index("if ($RestrictedWorker) {") : worker_body.index("} else {")
+    ]
+
+    restricted_reads = {
+        name
+        for name in read_names
+        if name not in ("CAI_ADMISSION_PATH", "CAI_BUNDLE_DIR")
+    }
+    missing_owner = sorted(name for name in read_names if name not in owner_mapping)
+    assert not missing_owner, (
+        "the owner worker mapping omits names the generated launcher reads "
+        f"unconditionally: {missing_owner}"
     )
-    assert not missing, (
-        "the worker branch never sets these, which the generated launcher reads "
-        f"unconditionally: {missing}"
+    missing_restricted = sorted(
+        name for name in restricted_reads if name not in restricted_mapping
     )
+    assert not missing_restricted, (
+        "the restricted worker mapping omits names the restricted launcher reads: "
+        f"{missing_restricted}"
+    )
+    # And the restricted branch must not ASSIGN the key-bearing names. The guard above
+    # is allowed to NAME them -- that is how they are refused -- so the assertion is on
+    # assignment rather than on mention.
+    for forbidden in ("CAI_ADMISSION_PATH", "CAI_BUNDLE_DIR", "CAI_HMAC_KEY_PATH"):
+        assert f"{forbidden} =" not in restricted_mapping, forbidden
+
+
+def _generated_launcher_block(script: str, marker: str) -> str:
+    text = _read(script)
+    block = text[text.index(f"{marker} = Join-Path") :]
+    return block[: block.index(f"Set-Content -Path {marker}")]
 
 
 def test_the_restricted_launcher_reads_no_key_and_no_bundle_dir():
@@ -310,24 +424,43 @@ def test_the_restricted_launcher_reads_no_key_and_no_bundle_dir():
 
 
 def test_the_restricted_pins_are_supplied_by_the_caller_not_read_from_the_anchor():
-    """Reading the key id out of the anchor would verify a file against its own claim."""
-    text = _code_only(_read("phase-c-launch.ps1"))
-    assert "$env:CAI_DEPLOYMENT_KEY_ID  = $DeploymentKeyId" in text
-    assert "$env:CAI_PRODUCER_KEY_ID    = $ProducerKeyId" in text
-    assert "restricted_worker_pins_missing" in text
+    """The two key ids come from the owner's records, not from the anchor file.
+
+    Reading them out of the trust anchor would verify a file against its own claim. The
+    script must take them as parameters and put them in the mapping, and it must refuse
+    when they are absent.
+    """
+    launch = _read("phase-c-launch.ps1")
+    assert "$DeploymentKeyId" in launch and "$ProducerKeyId" in launch
+    assert "CAI_DEPLOYMENT_KEY_ID = $DeploymentKeyId" in launch
+    assert "CAI_PRODUCER_KEY_ID   = $ProducerKeyId" in launch
+    assert "restricted_worker_pins_missing" in launch
+    # Not read from the anchor: the anchor is a path in the mapping, never a source of
+    # the pins.
+    assert "public_key_id" not in launch
+    assert "ConvertFrom-Json" not in launch.split("$workerVariables")[1].split("}")[0]
 
 
 def test_the_backend_receives_the_worker_url_and_token_before_starting():
-    """R4-F02(D): a backend launched without them cannot dispatch later."""
-    text = _code_only(_read("phase-c-launch.ps1"))
-    backend_start = text.index("$proc = Start-Process -FilePath $BackendPython")
+    """R4-F02(D): a backend launched without them cannot dispatch later.
+
+    The values are now in the declared environment mapping, which is written to a file
+    BEFORE the launcher is invoked -- so "before it starts" is structural rather than a
+    matter of line order. The assertion is on that ordering.
+    """
+    text = _read("phase-c-launch.ps1")
+    mapping = text[text.index("$backendVariables = @{") :]
+    mapping_end = mapping.index("}")
+    declared = mapping[:mapping_end]
+    launch_call = text.index(
+        "Start-RoleProcess -RoleName \"backend\""
+    )
+    assert text.index("$backendVariables = @{") < launch_call
     for name in (
         "CARDIOASSIST_EDUCATIONAL_WORKER_URL",
         "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN",
     ):
-        assert text.index(f"$env:{name}") < backend_start, (
-            f"{name} is set after the backend starts, so it would not reach it"
-        )
+        assert name in declared, f"{name} is not in the backend's declared environment"
 
 
 def test_no_token_is_passed_on_a_command_line_or_printed():
@@ -405,15 +538,67 @@ def test_the_runtime_probe_forbids_the_ml_stack_where_it_must_be_absent():
 
 
 def test_the_launch_documents_why_a_post_hoc_owner_assertion_is_not_isolation():
+    """The reasoning must survive the removal of the thing it criticised."""
     text = _read("phase-c-launch.ps1")
-    assert "different Windows security identity" in text
-    assert "A different interpreter is not" in text
+    assert "inherits the launching account" in text
+    assert "launch_role.py" in text
 
 
-def test_an_owner_owned_process_is_still_refused():
-    """The existing guard must remain: a role running as the owner is not isolated."""
+def test_no_role_launch_asserts_ownership_after_the_fact():
+    """``Assert-ProcessOwner`` could never pass, so it is gone, not left in place.
+
+    A post-hoc owner assertion is not isolation: by the time it runs, the child is already
+    the launching account. Its replacement verifies the CHILD TOKEN'S SID while the child
+    is still suspended, which is a different claim made at a different time.
+    """
     text = _read("phase-c-launch.ps1")
-    assert "is_running_as_the_owner" in text
+    assert "function Assert-ProcessOwner" not in text
+    assert "is_running_as_the_owner" not in text
+    # The replacement is by SID, and it happens before the process runs.
+    assert "--expected-sid" in text
+    assert "ROLE_IDENTITY_VERIFIED_BY_SID" in text
+
+
+def test_identity_is_never_compared_by_account_name():
+    """A name is not an identity: ``-like "*cai-worker"`` matches ``cai-worker-2``."""
+    text = _read("phase-c-launch.ps1")
+    # The old suffix comparison, which matched any account ending the same way. Asserted
+    # on CODE ONLY: the docstring explains the removed comparison and must name it.
+    assert "expectedLeaf" not in _code_only(text)
+    assert "Resolve-AccountSid" in text
+    assert "SecurityIdentifier" in text
+
+
+def test_every_role_has_its_environment_declared_rather_than_inherited():
+    """R4-R1 F01: the environment is a complete mapping, not a set of session mutations."""
+    text = _read("phase-c-launch.ps1")
+    for mapping in ("$backendVariables = @{", "$ocrVariables = @{", "$workerVariables = @{"):
+        assert mapping in text, mapping
+    # The launcher receives it as a protected FILE, so it can be reviewed after the fact.
+    assert "--env-json" in text
+    assert "Write-RoleEnvironmentFile" in text
+
+
+def test_readiness_is_bound_to_the_launched_process():
+    """A port that is already open belongs to somebody, usually a leftover."""
+    text = _read("phase-c-launch.ps1")
+    assert "function Wait-ForOwnedListener" in text
+    assert "listener_belongs_to_another_process" in text
+    # The unbound probe must not still be used by a role body.
+    for role, following in (("backend", '"ocr" {'), ("ocr", '"worker" {')):
+        block = text.split(f'"{role}" {{', 1)[1].split(following, 1)[0]
+        assert "Wait-ForOwnedListener" in block, role
+        assert "Wait-ForListener -Port" not in block, role
+
+
+def test_stop_is_an_act_not_a_command_line_pattern_match():
+    """The old stop killed everything whose command line matched a string."""
+    text = _read("phase-c-launch.ps1")
+    stop = text[text.index('"stop" {') :]
+    assert "Stop-RoleProcess" in stop
+    assert "ROLE_CLEANUP=INCOMPLETE" in stop
+    # No per-pattern kill loop survives.
+    assert "foreach ($pattern in" not in stop
 
 
 # --------------------------------------------------------------------------- #
