@@ -282,7 +282,7 @@ def test_ocr_scope_requires_the_activation_and_then_writes_one_row(disposable):
         == 0
     )
 
-    granted = _run(["ocr-scope"], url=url)
+    granted = _run(["ocr-scope", "--confirm", OCR_PHRASE], url=url)
     assert granted.returncode == 0, granted.stderr
     fields = _fields(granted)
     assert fields["SCOPE_STATE"] == "GRANTED"
@@ -331,7 +331,14 @@ def test_patient_b_refuses_when_no_assessment_is_named(disposable):
 
 def test_patient_b_refuses_an_assessment_that_does_not_exist(disposable):
     completed = _run(
-        ["patient-b", "--assessment-id", str(uuid.uuid4())], url=disposable["url"]
+        [
+            "patient-b",
+            "--assessment-id",
+            str(uuid.uuid4()),
+            "--confirm",
+            PATIENT_B_PHRASE,
+        ],
+        url=disposable["url"],
     )
     assert completed.returncode != 0
     assert "assessment_not_found" in completed.stderr
@@ -356,7 +363,10 @@ def test_patient_b_derives_the_binding_from_the_database_not_the_caller(disposab
     assert before.returncode == 0, before.stderr
     assert _fields(before)["CAPABILITY_LIVE"] == "False"
 
-    applied = _run(["patient-b", "--assessment-id", assessment_id], url=url)
+    applied = _run(
+        ["patient-b", "--assessment-id", assessment_id, "--confirm", PATIENT_B_PHRASE],
+        url=url,
+    )
     assert applied.returncode == 0, applied.stderr
     fields = _fields(applied)
     assert fields["GRANT_STATE"] == "GRANTED"
@@ -394,10 +404,22 @@ def test_patient_b_grant_is_revocable_and_the_status_reflects_it(disposable):
     )
     assessment_id = _eligible_assessment(url)
     assert (
-        _run(["patient-b", "--assessment-id", assessment_id], url=url).returncode == 0
+        _run(
+            [
+                "patient-b",
+                "--assessment-id",
+                assessment_id,
+                "--confirm",
+                PATIENT_B_PHRASE,
+            ],
+            url=url,
+        ).returncode
+        == 0
     )
 
-    revoked = _run(["revoke", "--kind", "patient-b"], url=url)
+    revoked = _run(
+        ["revoke", "--kind", "patient-b", "--confirm", REVOKE_PATIENT_B], url=url
+    )
     assert revoked.returncode == 0, revoked.stderr
     status = _run(["patient-b-status", "--assessment-id", assessment_id], url=url)
     assert _fields(status)["CAPABILITY_LIVE"] == "False"
@@ -419,7 +441,12 @@ def test_grants_append_an_audit_line(disposable, tmp_path):
         ).returncode
         == 0
     )
-    assert _run(["ocr-scope", "--audit", str(audit)], url=url).returncode == 0
+    assert (
+        _run(
+            ["ocr-scope", "--confirm", OCR_PHRASE, "--audit", str(audit)], url=url
+        ).returncode
+        == 0
+    )
 
     # The activation writer emits its own schema-tagged record (``event``); the scope
     # writer emits ``action``. Read whichever the record carries rather than
@@ -439,7 +466,7 @@ def test_no_command_prints_a_secret(disposable):
         ["discovery"],
         ["activation-plan"],
         ["activate", "--confirm", ACTIVATION_PHRASE],
-        ["ocr-scope"],
+        ["ocr-scope", "--confirm", OCR_PHRASE],
     ):
         completed = _run(args, url=url, deployment=DEPLOYMENT)
         outputs.append(completed.stdout + completed.stderr)
@@ -524,7 +551,9 @@ def _script_constant(name: str) -> str:
     """Read a confirmation phrase out of the CLI, without importing it as a module."""
     import ast
 
-    tree = ast.parse((ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8"))
+    tree = ast.parse(
+        (ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8")
+    )
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(
             getattr(t, "id", None) == name for t in node.targets
@@ -575,7 +604,9 @@ def test_every_documented_write_command_carries_its_EXACT_confirmation_phrase():
             f"the runbook documents `{command}` without --confirm; it would exit 2"
         )
         if command == "revoke":
-            kind = rest.split("--kind")[1].split()[0] if "--kind" in rest else "patient-b"
+            kind = (
+                rest.split("--kind")[1].split()[0] if "--kind" in rest else "patient-b"
+            )
             phrase = expected["revoke"][kind]
         else:
             phrase = expected[command]
@@ -653,4 +684,6 @@ def test_the_runbook_names_the_RESTRICTED_execution_identities():
     assert "WORKER_IDENTITY" in text
     # It must not invent account names.
     for invented in ("CAIWorker", "cai_worker", "svc_cai"):
-        assert invented not in text, f"the runbook must not invent an account: {invented}"
+        assert invented not in text, (
+            f"the runbook must not invent an account: {invented}"
+        )
