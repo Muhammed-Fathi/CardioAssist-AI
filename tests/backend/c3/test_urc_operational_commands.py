@@ -158,9 +158,19 @@ def test_discovery_reports_the_real_prepared_stage_state(disposable):
     completed = _run(["discovery"], url=disposable["url"])
     assert completed.returncode == 0, completed.stderr
     fields = _fields(completed)
+    # The prepared delta creates ALL FOUR stage tables -- including the ones whose
+    # grants are NOT yet written. ``HAS_TABLE`` is therefore about schema, not about
+    # authorization, and the report must not be read as "granted".
     assert fields["DATABASE_HAS_ACTIVATION_TABLE"] == "True"
-    assert fields["DATABASE_HAS_OCR_SCOPE_TABLE"] == "False"
+    assert fields["DATABASE_HAS_PUBLICATION_TABLE"] == "True"
+    assert fields["DATABASE_HAS_OCR_SCOPE_TABLE"] == "True"
+    assert fields["DATABASE_HAS_PATIENT_B_TABLE"] == "True"
     assert fields["ALEMBIC_HEAD"] == "20261202_10"
+
+    # The authorization state is the useful answer, and it is "nothing granted".
+    status = _run(["activation-plan"], url=disposable["url"], deployment=DEPLOYMENT)
+    assert status.returncode == 0, status.stderr
+    assert _activation_row(disposable["url"])[0] == "DISABLED"
 
 
 def test_read_only_commands_do_not_write(disposable):
@@ -393,7 +403,13 @@ def test_grants_append_an_audit_line(disposable, tmp_path):
     ).returncode == 0
     assert _run(["ocr-scope", "--audit", str(audit)], url=url).returncode == 0
 
-    events = [json.loads(line)["action"] for line in audit.read_text().splitlines()]
+    # The activation writer emits its own schema-tagged record (``event``); the scope
+    # writer emits ``action``. Read whichever the record carries rather than
+    # assuming one key, so the assertion tests the audit trail and not a field name.
+    events = []
+    for line in audit.read_text().splitlines():
+        record = json.loads(line)
+        events.append(record.get("action") or record.get("event"))
     assert events == ["EDUCATIONAL_ACTIVATION_GRANTED", "ocr_scope_granted"]
 
 
