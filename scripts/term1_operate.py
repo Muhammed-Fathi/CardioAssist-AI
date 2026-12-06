@@ -84,6 +84,41 @@ def _fail(code: str) -> int:
 # --------------------------------------------------------------------------- #
 
 
+#: The activation row's ``deployment_id`` must be a CANONICAL UUID.
+#:
+#: ``actual_integration._activation_pinned_row`` accepts the row only when
+#: ``deployment_id`` parses as a canonical UUID (``len == 36`` and
+#: ``str(uuid.UUID(v)) == v``). The reviewed resolver's *default* derives a
+#: descriptive string instead (``owner-local-educational-<hex16>``), so an
+#: activation written from that default lands ``state='ACTIVE'`` and is then
+#: rejected by every read gate as unpinned -- the completion refuses with
+#: ``actual_integration_disabled`` and the grants report "no activation".
+#:
+#: That is a real inconsistency between two accepted mechanisms: the D5-C runbook
+#: §3c already requires "a canonical UUID grant_id and deployment_id", while the
+#: function's default does not produce one. This CLI therefore requires the
+#: operator to supply a canonical UUID explicitly, which is what §3c says, rather
+#: than silently writing a row that cannot work. Fixing the default belongs with
+#: the worker module's owners, not in this thin operational layer.
+DEPLOYMENT_ID_ENV = "CAI_DEPLOYMENT_ID"
+
+
+def _canonical_deployment_id() -> str:
+    """The operator-supplied deployment identity, validated as a canonical UUID."""
+    import uuid
+
+    value = (os.environ.get(DEPLOYMENT_ID_ENV) or "").strip()
+    if not value:
+        raise SystemExit(_fail("deployment_id_unset"))
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        raise SystemExit(_fail("deployment_id_not_a_uuid")) from None
+    if str(parsed) != value:
+        raise SystemExit(_fail("deployment_id_not_canonical"))
+    return value
+
+
 def _database():
     """The database the OWNER's deployment uses, from the environment."""
     from backend.app.storage.database import Database
@@ -172,7 +207,10 @@ def cmd_activation_plan(_arguments) -> int:
     from term1_ai_worker.d4r1_educational_activation import plan_activation
 
     try:
-        decision = plan_activation(repo_root=_require_source_root())
+        deployment = os.environ.get(DEPLOYMENT_ID_ENV) or None
+        decision = plan_activation(
+            repo_root=_require_source_root(), deployment_id=deployment
+        )
     except Exception as error:  # noqa: BLE001
         return _fail(getattr(error, "code", type(error).__name__))
     _out("REVIEWED_COMMIT", decision.reviewed_commit_sha)
@@ -202,8 +240,9 @@ def cmd_activate(arguments) -> int:
     )
 
     root = _require_source_root()
+    deployment = _canonical_deployment_id()
     try:
-        decision = plan_activation(repo_root=root)
+        decision = plan_activation(repo_root=root, deployment_id=deployment)
         assert_decision_applies_to_this_checkout(decision, repo_root=root)
     except Exception as error:  # noqa: BLE001
         return _fail(getattr(error, "code", type(error).__name__))
