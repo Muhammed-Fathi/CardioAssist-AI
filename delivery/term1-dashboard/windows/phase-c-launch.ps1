@@ -66,7 +66,11 @@ param(
     # R4-R1 F06: the dashboard account is optional, and accepting the owner's own
     # identity for this read-only client is an explicit, recorded decision rather than a
     # silent fallback.
-    [switch]$AllowOwnerDashboard
+    [switch]$AllowOwnerDashboard,
+
+    # Required by the readiness check: the revision this launch believes it is running.
+    [string]$ApprovedCommit = "",
+    [string]$ApprovedTree = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,12 +89,47 @@ function Fail {
     exit 2
 }
 
+function Assert-ExecutionReadiness {
+    <#
+        R4-R1 F02: B and C may not bypass the mandatory prerequisites.
+
+        Phase A issues a PREPARATION verdict -- "the machine can perform the remaining
+        phases" -- and must not require the authorization artifacts, because they do not
+        exist yet; requiring them was the cycle. Phase B issues EXECUTION_READINESS --
+        "every gate an execution needs exists" -- and only after the owner has made each
+        authorization decision.
+
+        Phase C requires the SECOND. Accepting the preparation verdict here would let a
+        launch happen with no key, no anchor, no attestation and no staged tree, and the
+        role would fail later in a way that looks like a runtime error.
+    #>
+    $readinessPath = Join-Path $OpsRoot "phase-b-execution-readiness.json"
+    if (-not (Test-Path -LiteralPath $readinessPath)) {
+        Fail "execution_readiness_missing: run phase-b-authorize.ps1 -Decision readiness after the six R4 steps"
+    }
+    $readiness = Get-Content -LiteralPath $readinessPath -Raw | ConvertFrom-Json
+    if ($readiness.record_kind -ne "execution_readiness") {
+        Fail "readiness_record_is_not_a_readiness_record"
+    }
+    if (-not $readiness.asserts_authorization) {
+        Fail "readiness_record_asserts_no_authorization"
+    }
+    if ($readiness.deployment_id -ne $DeploymentId) {
+        Fail "readiness_record_is_for_another_deployment"
+    }
+    if ($readiness.reviewed_commit_sha -ne $ApprovedCommit -or
+        $readiness.reviewed_tree_sha -ne $ApprovedTree) {
+        Fail "readiness_record_is_for_another_revision"
+    }
+    Write-Host "EXECUTION_READINESS=PASS ($readinessPath)"
+}
+
 function Assert-RevisionStillApproved {
     <#
         Starting a process against a checkout that has drifted from the approved
         revision is exactly how an unreviewed change gets executed. Check it here.
     #>
-    $report = Get-Content (Join-Path $OpsRoot "phase-a-report.json") -Raw | ConvertFrom-Json
+    $report = Get-Content (Join-Path $OpsRoot "phase-a-preparation-verdict.json") -Raw | ConvertFrom-Json
     Push-Location $RepoRoot
     try {
         $head = (& git rev-parse HEAD).Trim()
@@ -311,6 +350,7 @@ function Wait-ForListener {
 }
 
 Assert-RevisionStillApproved
+Assert-ExecutionReadiness
 
 switch ($Role) {
 

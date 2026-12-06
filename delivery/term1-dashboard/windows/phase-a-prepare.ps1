@@ -270,27 +270,63 @@ function Get-AccountSid {
     } catch { return $null }
 }
 
-$RoleAccounts = [ordered]@{
-    backend   = $BackendAccount
-    ocr       = $OcrAccount
-    worker    = $WorkerAccount
+# R4-R1 F02/F06: THREE roles are mandatory and one is OPTIONAL.
+#
+# The previous version required all four, which made ``cai-dashboard`` -- an account that
+# has never been provisioned on the owner's machine -- a prerequisite of Phase A. That is
+# the sequencing defect in its purest form: a role that does not exist yet blocks the
+# roles that do. The dashboard is a read-only HTTP client holding no database, document,
+# model or key, so three isolated identities plus an explicit decision about the fourth is
+# a complete posture; requiring a fourth silently is not.
+#
+# A missing MANDATORY account is still a blocker. A missing OPTIONAL account is recorded
+# and does not stop the phase, and the record says so -- so a later phase can refuse to
+# launch a dashboard it has no identity for rather than discovering it then.
+$MandatoryRoles = [ordered]@{
+    backend = $BackendAccount
+    ocr     = $OcrAccount
+    worker  = $WorkerAccount
+}
+$OptionalRoles = [ordered]@{
     dashboard = $DashboardAccount
 }
+$RoleAccounts = [ordered]@{}
+foreach ($role in $MandatoryRoles.Keys) { $RoleAccounts[$role] = $MandatoryRoles[$role] }
+foreach ($role in $OptionalRoles.Keys)   { $RoleAccounts[$role] = $OptionalRoles[$role] }
+
 $RoleSids = @{}
-foreach ($role in $RoleAccounts.Keys) {
-    $name = $RoleAccounts[$role]
+$UnprovisionedRoles = @()
+foreach ($role in $MandatoryRoles.Keys) {
+    $name = $MandatoryRoles[$role]
     if ([string]::IsNullOrWhiteSpace($name)) {
-        Add-Blocker "account_not_supplied" "the $role account name was not supplied"
+        Add-Blocker "account_not_supplied" "the mandatory $role account name was not supplied"
         continue
     }
     $sid = Get-AccountSid $name
     if ($null -eq $sid) {
-        Add-Blocker "account_not_found" "$role account '$name' does not exist on this machine"
+        Add-Blocker "account_not_found" "mandatory $role account '$name' does not exist on this machine"
         continue
     }
     $RoleSids[$role] = $sid
     Write-Fact ("ACCOUNT_" + $role.ToUpper()) "$name ($sid)"
 }
+foreach ($role in $OptionalRoles.Keys) {
+    $name = $OptionalRoles[$role]
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        $UnprovisionedRoles += $role
+        Write-Fact ("ACCOUNT_" + $role.ToUpper()) "NOT_PROVISIONED (optional; see provision-dashboard-account.ps1)"
+        continue
+    }
+    $sid = Get-AccountSid $name
+    if ($null -eq $sid) {
+        $UnprovisionedRoles += $role
+        Write-Fact ("ACCOUNT_" + $role.ToUpper()) "NOT_FOUND ($name; optional, recorded not invented)"
+        continue
+    }
+    $RoleSids[$role] = $sid
+    Write-Fact ("ACCOUNT_" + $role.ToUpper()) "$name ($sid)"
+}
+Write-Fact "OPTIONAL_ROLES_UNPROVISIONED" (($UnprovisionedRoles -join ","))
 
 # Distinctness is the isolation property. Two roles on one identity is not isolation,
 # and a different interpreter is not a different identity. Every supplied role must be
@@ -661,12 +697,36 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
 $RoleStagingRoot = Join-Path $OpsRoot "staging"
 New-Item -ItemType Directory -Path $RoleStagingRoot -Force | Out-Null
 
+# R4-R1 F02: EVERY directory exists BEFORE any ACE is applied to it.
+#
+# The previous version granted read on ``staging\<role>`` without creating it, so the
+# grant either failed or -- worse -- created the directory with inherited permissions that
+# the grant then supplemented. ACL application is only meaningful on an object that
+# already exists, so creation comes first here, for every role and every object the
+# manifest will name.
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    New-Item -ItemType Directory -Path (Join-Path $RoleStagingRoot $role) -Force | Out-Null
+}
+$DocumentRoot = Join-Path $OpsRoot "documents"
+New-Item -ItemType Directory -Path $DocumentRoot -Force | Out-Null
+$LauncherRoot = Join-Path $OpsRoot "launchers"
+New-Item -ItemType Directory -Path $LauncherRoot -Force | Out-Null
+$StagedRoot = Join-Path $RoleStagingRoot "worker\staged"
+# The staged tree is created EMPTY here and populated by the stage command in Phase B.
+# Creating it now is what lets Phase A state its policy; leaving it empty is what keeps
+# Phase A free of any dependency on a later phase's artifact.
+New-Item -ItemType Directory -Path $StagedRoot -Force | Out-Null
+
 # Each restricted role needs READ on its own runtime root and its own staging sub-tree,
-# and NOTHING on any other role's. The grants are additive to the owner-only root above,
-# are scoped to exactly these directories, and touch no historical ACL.
+# and NOTHING on any other role's. The grants are additive to the owner-only root, are
+# scoped to exactly these directories, and touch no historical ACL.
 function Grant-RoleRead {
     param([string]$Path, [string]$Account)
     if ([string]::IsNullOrWhiteSpace($Account)) { return }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Add-Blocker "grant_target_missing" "refusing to apply an ACE to a path that does not exist: $Path"
+        return
+    }
     & icacls $Path /grant:r "${Account}:(OI)(CI)RX" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         Add-Blocker "role_grant_failed" "could not grant read on $Path to $Account"
@@ -674,12 +734,18 @@ function Grant-RoleRead {
     }
     Write-Fact ("ACL_" + (Split-Path $Path -Leaf).ToUpper()) "READ granted to $Account (this directory only)"
 }
-foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
-    if ($role -ne "backend" -and $role -ne "dashboard") {
-        Grant-RoleRead -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role]
-    }
+foreach ($role in @("ocr", "worker")) {
+    Grant-RoleRead -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role]
 }
+# The worker READS the staged artifact tree and never writes it: the read permission is
+# the whole grant, and Phase B's stage command establishes the sealed DACL on the tree it
+# populates. Recorded as a fact so a reviewer sees the intent before the artifact exists.
+Write-Fact "STAGED_ROOT" "$StagedRoot (empty; populated in Phase B, never by this phase)"
 
+# A4 verdict: everything Phase A can establish about the layout that EXISTS NOW. The
+# manifest names the later-phase objects too, but marks them deferred -- so the verifier
+# reports them as deferred rather than requiring them, and no dummy file stands in for an
+# authority artifact that has not been created.
 $LayoutManifest = [ordered]@{
     accounts = [ordered]@{
         owner     = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -688,21 +754,32 @@ $LayoutManifest = [ordered]@{
         worker    = $RoleAccounts["worker"]
         dashboard = $RoleAccounts["dashboard"]
     }
-    staging_root  = $RoleStagingRoot
-    code_root     = $RepoRoot
-    database_path = $PreparedDatabase
-    sqlite_dir    = (Split-Path $PreparedDatabase -Parent)
-    document_root = (Join-Path $OpsRoot "documents")
-    model_root    = $BundleRoot
-    anchor_path   = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
-    launcher_root = (Join-Path $OpsRoot "launchers")
-    runtime_dirs  = $RuntimeDirs
-    hmac_key_dir  = $HmacKeyDir
-    hmac_key_file = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
+    ops_root            = $OpsRoot
+    staging_root        = $RoleStagingRoot
+    code_root           = $RepoRoot
+    database_path       = $PreparedDatabase
+    sqlite_dir          = (Split-Path $PreparedDatabase -Parent)
+    document_root       = $DocumentRoot
+    launcher_root       = $LauncherRoot
+    runtime_dirs        = $RuntimeDirs
+    hmac_key_dir        = $HmacKeyDir
+    hmac_key_file       = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
+    original_bundle_root = $BundleRoot
+    backend_python      = $BackendPython
+    ocr_python          = $OcrPython
+    worker_python       = $WorkerPython
+    dashboard_python    = $DashboardPython
+    # Phase B objects. Present as PATHS so the verifier can report them, absent as
+    # requirements: the verifier defers anything that does not exist yet.
+    staged_root         = $StagedRoot
+    anchor_path         = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
+    deployment_key_dir  = (Join-Path $OpsRoot "deployment-key")
+    optional_unprovisioned_roles = @($UnprovisionedRoles)
+    manifest_phase      = "A"
 }
-New-Item -ItemType Directory -Path $LayoutManifest.document_root -Force | Out-Null
 $ManifestPath = Join-Path $OpsRoot "role-layout.json"
 $LayoutManifest | ConvertTo-Json -Depth 6 | Set-Content -Path $ManifestPath -Encoding utf8
+Write-Fact "ROLE_LAYOUT_MANIFEST" $ManifestPath
 
 $LayoutProbe = Join-Path $PSScriptRoot "probes\verify_role_layout.py"
 if (-not (Test-Path -LiteralPath $LayoutProbe)) {
@@ -712,7 +789,11 @@ if (-not (Test-Path -LiteralPath $LayoutProbe)) {
 Write-Host ""
 Write-Host "--- per-role layout verification (prompts once per role account) ---"
 Write-Host "Each role's own SIDs are used; the owner's token is never the subject."
-& $BackendPython -I $LayoutProbe --manifest $ManifestPath
+# --repo-root is REQUIRED under -I: -I ignores PYTHONPATH and the current directory, so
+# the probe cannot import ai.filesystem_security unless it is told where the checkout is.
+# It also refuses if that directory does not hold ai/ and term1_ai_worker/, so a wrong
+# value is an error rather than a silently weaker check.
+& $BackendPython -I $LayoutProbe --manifest $ManifestPath --repo-root $RepoRoot --json-out (Join-Path $OpsRoot "role-layout-verdict.json")
 if ($LASTEXITCODE -ne 0) {
     Add-Blocker "role_layout_failed" "see LAYOUT_FAILURE lines above; no later phase may grant authority on this layout"
     Stop-Phase "role_layout_failed"
@@ -722,7 +803,23 @@ Write-Fact "ROLE_LAYOUT" "PASS (role-layout.json)"
 # --------------------------------------------------------------------------- #
 # A7. Report
 # --------------------------------------------------------------------------- #
+# R4-R1 F02: TWO DIFFERENT VERDICTS, and this phase may only issue the first.
+#
+#   PREPARATION_VERDICT   "the machine and the checkout are in a state from which the
+#                          remaining phases CAN be performed". It says nothing about
+#                          authorization, and it is TRUE while every authorization
+#                          artifact is still absent -- because those artifacts belong to
+#                          Phase B, and requiring them here was the cycle.
+#
+#   EXECUTION_READINESS   "every gate an execution needs has passed". Only Phase B can
+#                          issue it, because only Phase B creates the key, the anchor,
+#                          the attestation and the staged tree, and only the owner can
+#                          authorize them.
+#
+# They are written to separate files with different names, so a script that consumes one
+# cannot accidentally accept the other.
 $Report = [ordered]@{
+    record_kind                = "preparation_verdict"
     phase                      = "A"
     head                       = $Head
     tree                       = $Tree
@@ -740,7 +837,12 @@ $Report = [ordered]@{
     role_layout                = "PASS"
     role_layout_manifest       = $ManifestPath
     runtime_dirs               = $RuntimeDirs
+    optional_unprovisioned_roles = @($UnprovisionedRoles)
     key_custody                = "original HMAC key denied to every restricted role"
+    # Named explicitly so nobody reads this record as an authorization.
+    asserts_authorization      = $false
+    asserts_execution_readiness = $false
+    later_phase_artifacts      = "NOT_REQUIRED_BY_THIS_PHASE"
     blockers                   = $script:Blockers
     facts                      = $script:Facts
 }
@@ -749,13 +851,23 @@ if (-not $Report.database_unchanged) {
     Add-Blocker "database_mutated_by_phase_a" "the prepared database hash changed"
 }
 
-$ReportPath = Join-Path $OpsRoot "phase-a-report.json"
+$ReportPath = Join-Path $OpsRoot "phase-a-preparation-verdict.json"
 $Report | ConvertTo-Json -Depth 6 | Set-Content -Path $ReportPath -Encoding utf8
 Write-Host ""
-Write-Fact "REPORT" $ReportPath
+Write-Fact "PREPARATION_VERDICT" $ReportPath
 
 if ($script:Blockers.Count -gt 0) { Stop-Phase "phase_a_blockers" }
 
-Write-Host "PHASE_A=OK"
+Write-Host ""
+Write-Host "PREPARATION_VERDICT=PASS"
+Write-Host "EXECUTION_READINESS=NOT_ISSUED (Phase B issues it; this phase authorizes nothing)"
+if ($UnprovisionedRoles.Count -gt 0) {
+    Write-Host "UNPROVISIONED_OPTIONAL_ROLES=$($UnprovisionedRoles -join ',')"
+    Write-Host "  Those roles cannot be launched in Phase C until they are provisioned."
+    Write-Host "  The dashboard is optional because it is a read-only HTTP client; see"
+    Write-Host "  provision-dashboard-account.ps1 if you want it separated."
+}
+Write-Host ""
 Write-Host "Next: run phase-b-authorize.ps1 commands ONE AT A TIME, typing each phrase yourself."
+Write-Host "      Phase B does NOT start by itself: each of its six steps is your decision."
 exit 0

@@ -31,7 +31,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet("activation", "admission", "ocr-scope", "patient-b", "status", "revoke")]
+    [ValidateSet("activation", "admission", "key-init", "key-anchor", "attest", "stage",
+                 "readiness", "ocr-scope", "patient-b", "status", "revoke")]
     [string]$Decision,
 
     [Parameter(Mandatory = $true)][string]$OpsRoot,
@@ -51,7 +52,24 @@ param(
 
     [string]$BackendPython = "",
     [string]$AssessmentId = "",
-    [ValidateSet("patient-b", "ocr-scope")][string]$RevokeKind = "patient-b"
+    [ValidateSet("patient-b", "ocr-scope")][string]$RevokeKind = "patient-b",
+
+    # ---- R4 steps (key-init, key-anchor, attest, stage) ------------------- #
+    # Every one of these is an OWNER act, run as its own command. None of them is invoked
+    # by another decision and none is implied by the previous one.
+    [string]$HmacKeyPath = "",
+    [string]$BundleRoot = "",
+    [string]$TrustedLocalRoot = "",
+    [string]$AdmissionPath = "",
+    [string]$KeyDir = "",
+    [string]$AnchorPath = "",
+    [string]$AttestationPath = "",
+    [string]$PinnedBy = "",
+    [string]$DeploymentKeyId = "",
+    [string]$ProducerKeyId = "",
+    [string]$WorkerAccount = "",
+    [string]$WorkerSid = "",
+    [switch]$Replace
 )
 
 $ErrorActionPreference = 'Stop'
@@ -86,7 +104,7 @@ if (-not $DatabaseUrl)    { Stop-Decision "database_url_not_supplied" }
 # one from a different deployment -- authorized every later decision. The checks below
 # are the ones the report can actually answer: its phase, the blockers it listed, the
 # revision it reviewed, the layout verdict, and the database it was taken against.
-$ReportFile = Join-Path $OpsRoot "phase-a-report.json"
+$ReportFile = Join-Path $OpsRoot "phase-a-preparation-verdict.json"
 if (-not (Test-Path -LiteralPath $ReportFile)) {
     Stop-Decision "phase_a_report_missing: run phase-a-prepare.ps1 first and read its verdict"
 }
@@ -148,7 +166,7 @@ function Assert-ReviewedRevision {
     $tree   = ($identity | Where-Object { $_ -like "REVIEWED_TREE=*" }) -replace ".*=", ""
     $report = $script:PhaseAReport
     if (-not $report) {
-        $report = Get-Content (Join-Path $OpsRoot "phase-a-report.json") -Raw | ConvertFrom-Json
+        $report = Get-Content (Join-Path $OpsRoot "phase-a-preparation-verdict.json") -Raw | ConvertFrom-Json
     }
     if ($commit -ne $report.head) { Stop-Decision "commit_drifted_since_phase_a" }
     if ($tree   -ne $report.tree) { Stop-Decision "tree_drifted_since_phase_a" }
@@ -235,7 +253,7 @@ switch ($Decision) {
 
         # Read the document back: it must name THIS revision and THIS deployment.
         $doc = Get-Content $AdmissionPath -Raw | ConvertFrom-Json
-        $report = Get-Content (Join-Path $OpsRoot "phase-a-report.json") -Raw | ConvertFrom-Json
+        $report = Get-Content (Join-Path $OpsRoot "phase-a-preparation-verdict.json") -Raw | ConvertFrom-Json
         Write-Host "ADMISSION_COMMIT=$($doc.reviewed_execution_commit_sha)"
         Write-Host "ADMISSION_DEPLOYMENT=$($doc.deployment_id)"
         if ($doc.reviewed_execution_commit_sha -ne $report.head) { Stop-Decision "admission_names_a_different_commit" }
@@ -283,6 +301,205 @@ switch ($Decision) {
         # Read back through the read-only command, which issues a real capability.
         & $BackendPython $Operate patient-b-status --assessment-id $AssessmentId
         if ($LASTEXITCODE -ne 0) { Stop-Decision "patient_b_readback_failed" }
+    }
+
+    # ----------------------------------------------------------------------- #
+    # R4: the six-step custody handoff, each step its own command.
+    # ----------------------------------------------------------------------- #
+    # These exist because the earlier procedure documented them in prose and offered no
+    # switch, so the only way to run them was to assemble the raw CLI by hand from a
+    # runbook -- which is exactly where a step gets skipped or an argument gets retyped.
+    # Each one still runs the CLI, so the phrase is still typed by the owner and the CLI
+    # still does the refusing.
+    "key-init" {
+        if (-not $KeyDir) { Stop-Decision "key_dir_not_supplied" }
+        $existing = Join-Path $KeyDir "deployment_attestation_ed25519.key.pem"
+        if ((Test-Path -LiteralPath $existing) -and -not $Replace) {
+            Stop-Decision "deployment_key_already_exists: this script will not replace it; a replaced signing key orphans every attestation"
+        }
+        Write-Host ""
+        Write-Host "This creates ONE Ed25519 deployment signing key, in $KeyDir."
+        Write-Host "It is NOT the original HMAC key and it never replaces it."
+        Write-Host "The CLI will ask you to type the authorization phrase yourself."
+        & $BackendPython -m term1_ai_worker.d4r1_deployment_keys_cli key init --key-dir $KeyDir
+        if ($LASTEXITCODE -ne 0) { Stop-Decision "key_init_refused" }
+    }
+
+    "key-anchor" {
+        if (-not $KeyDir) { Stop-Decision "key_dir_not_supplied" }
+        if (-not $AnchorPath) { Stop-Decision "anchor_path_not_supplied" }
+        if (-not $PinnedBy) {
+            Stop-Decision "pinned_by_not_supplied: give the sha256 of the reviewed governance document that records this key; an anchor that names nothing is a key with no provenance"
+        }
+        $anchorArgs = @("-m", "term1_ai_worker.d4r1_deployment_keys_cli", "key", "anchor",
+                        "--key-dir", $KeyDir, "--anchor-path", $AnchorPath, "--pinned-by", $PinnedBy)
+        if ($Replace) { $anchorArgs += "--replace" }
+        & $BackendPython @anchorArgs
+        if ($LASTEXITCODE -ne 0) { Stop-Decision "key_anchor_refused" }
+        Write-Host ""
+        Write-Host "RECORD the PUBLIC_KEY_ID above in your own notes. Phase C pins it"
+        Write-Host "independently (-DeploymentKeyId); it is never read back from the anchor."
+    }
+
+    "attest" {
+        if (-not $HmacKeyPath) { Stop-Decision "hmac_key_path_not_supplied" }
+        if (-not $BundleRoot) { Stop-Decision "bundle_root_not_supplied" }
+        if (-not $TrustedLocalRoot) { Stop-Decision "trusted_local_root_not_supplied" }
+        if (-not $AdmissionPath) { Stop-Decision "admission_path_not_supplied" }
+        if (-not $KeyDir) { Stop-Decision "key_dir_not_supplied" }
+        if (-not $AttestationPath) { Stop-Decision "attestation_path_not_supplied" }
+        if (-not (Test-Path -LiteralPath $HmacKeyPath)) {
+            Stop-Decision "hmac_key_file_missing: the custodian runs with the ORIGINAL key and this command is the only one that reads it"
+        }
+        # The gate is read from the deployment database, so an attestation cannot be
+        # issued for a deployment that is not active. The CLI checks this again; doing it
+        # here means the refusal comes before the phrase prompt.
+        $attestArgs = @("-m", "term1_ai_worker.d4r1_deployment_keys_cli", "attest",
+                        "--source-root", $RepoRoot, "--expected-commit", $ApprovedCommit,
+                        "--admission-path", $AdmissionPath, "--bundle-dir", $BundleRoot,
+                        "--trusted-local-root", $TrustedLocalRoot,
+                        "--hmac-key-path", $HmacKeyPath, "--key-dir", $KeyDir,
+                        "--deployment-id", $DeploymentId, "--database-url", $DatabaseUrl,
+                        "--attestation-path", $AttestationPath)
+        if ($Replace) { $attestArgs += "--replace" }
+        & $BackendPython @attestArgs
+        if ($LASTEXITCODE -ne 0) { Stop-Decision "attestation_refused" }
+        Write-Host ""
+        Write-Host "The attestation is a SIGNED STATEMENT ABOUT the artifact, not a copy of it"
+        Write-Host "and not a copy of the key. The original key never leaves your custody."
+    }
+
+    "stage" {
+        if (-not $AttestationPath) { Stop-Decision "attestation_path_not_supplied" }
+        if (-not $AnchorPath) { Stop-Decision "anchor_path_not_supplied" }
+        if (-not $BundleRoot) { Stop-Decision "bundle_root_not_supplied" }
+        if (-not $DeploymentKeyId) {
+            Stop-Decision "deployment_key_id_not_supplied: the stage command refuses an anchor it has no independent pin for"
+        }
+        $StagedRoot = Join-Path $OpsRoot "staging\worker\staged"
+        if (-not (Test-Path -LiteralPath $StagedRoot)) {
+            New-Item -ItemType Directory -Path $StagedRoot -Force | Out-Null
+        }
+        & $BackendPython -m term1_ai_worker.d4r1_deployment_keys_cli stage `
+            --attestation-path $AttestationPath --anchor-path $AnchorPath `
+            --bundle-dir $BundleRoot --staging-root $StagedRoot `
+            --expected-key-id $DeploymentKeyId
+        if ($LASTEXITCODE -ne 0) { Stop-Decision "stage_refused" }
+
+        # The staged tree must be READABLE by the worker and mutable by nobody else. The
+        # policy is applied and then re-read, because applying an ACE is not the same
+        # claim as having verified it.
+        if (-not $WorkerAccount) {
+            Stop-Decision "worker_account_not_supplied: the staged tree's DACL names the worker; without the account it cannot be sealed"
+        }
+        $stagedBundle = Get-ChildItem -LiteralPath $StagedRoot -Directory | Select-Object -First 1
+        if ($null -eq $stagedBundle) { Stop-Decision "staged_bundle_absent_after_stage" }
+        Write-Host ""
+        Write-Host "STAGED_BUNDLE=$($stagedBundle.FullName)"
+        Write-Host "Applying the restricted-stage DACL: owner FULL, worker READ, nobody else."
+        & icacls $stagedBundle.FullName /inheritance:r `
+            /grant:r "${WorkerAccount}:(OI)(CI)RX" | Out-Null
+        if ($LASTEXITCODE -ne 0) { Stop-Decision "staged_acl_failed" }
+        # Re-read the tree we just sealed. Applying an ACE is not the same claim as having
+        # verified it, and the whole point of reviewing this step is that the seal is
+        # checked rather than asserted.
+        $stagedProbe = Join-Path $PSScriptRoot "probes\verify_staged_tree.py"
+        if (-not (Test-Path -LiteralPath $stagedProbe)) {
+            Stop-Decision "probe_missing: probes\verify_staged_tree.py is not in the package"
+        }
+        & $BackendPython -I $stagedProbe --staged-root $StagedRoot --repo-root $RepoRoot `
+            --custodian-sid $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) `
+            --worker-account $WorkerAccount
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Decision "staged_tree_custody_unverified: the sealed tree does not satisfy the restricted-stage policy (see VERDICT lines above)"
+        }
+        Write-Host "STAGED_TREE_CUSTODY=VERIFIED"
+    }
+
+    "readiness" {
+        # R4-R1 F02: EXECUTION_READINESS is a Phase B verdict, and it is issued only when
+        # every artifact an execution needs actually exists and is sealed. Phase A cannot
+        # issue it (it must not require these files) and Phase C must not proceed without
+        # it. That is the acyclic ordering, made checkable.
+        $checks = [ordered]@{}
+        $checks["preparation_verdict"] = (Test-Path -LiteralPath $ReportFile)
+        $checks["deployment_key"] = (Test-Path -LiteralPath (Join-Path $KeyDir "deployment_attestation_ed25519.key.pem"))
+        $checks["trust_anchor"] = (Test-Path -LiteralPath $AnchorPath)
+        $checks["attestation"] = (Test-Path -LiteralPath $AttestationPath)
+        $StagedRoot = Join-Path $OpsRoot "staging\worker\staged"
+        $checks["staged_tree"] = (Test-Path -LiteralPath $StagedRoot)
+        $checks["admission"] = (Test-Path -LiteralPath (Join-Path $OpsRoot "admission.json"))
+        # Activation is a DURABLE state, read through the gate rather than trusted from a
+        # file. A refusal here means the deployment is not active, not that a file is
+        # missing, and the two must not be reported the same way.
+        Write-Host "--- activation gate ---"
+        Read-Back -Label "readiness-activation"
+        foreach ($name in $checks.Keys) {
+            Write-Host ("{0,-34} {1}" -f ("READY_" + $name.ToUpper()), $checks[$name])
+        }
+        $missing = @($checks.Keys | Where-Object { -not $checks[$_] })
+        if ($missing.Count -gt 0) {
+            Stop-Decision ("execution_readiness_incomplete: " + ($missing -join ","))
+        }
+
+        # Existence is not readiness. A placeholder file at each path would satisfy every
+        # check above, and a readiness record that a placeholder can satisfy is the defect
+        # this phase exists to prevent. Each artifact is therefore VERIFIED:
+        #   * the attestation against the trust anchor and the staged bytes, by the same
+        #     `verify` path the worker uses at startup;
+        #   * the staged tree against the custody policy it will be read under.
+        Write-Host "--- verifying the attestation against the anchor and the staged bytes ---"
+        Push-Location $RepoRoot
+        try {
+            & $BackendPython -m term1_ai_worker.d4r1_deployment_keys_cli verify `
+                --attestation-path $AttestationPath `
+                --anchor-path $AnchorPath `
+                --staging-root $StagedRoot `
+                --commit $ApprovedCommit `
+                --tree $ApprovedTree `
+                --deployment-id $DeploymentId
+            $verifyExit = $LASTEXITCODE
+        } finally {
+            Pop-Location
+        }
+        if ($verifyExit -ne 0) {
+            Stop-Decision "execution_readiness_attestation_unverified: the attestation does not verify against the anchor for this revision and these staged bytes (exit $verifyExit)"
+        }
+        Write-Host "ATTESTATION_VERIFIED=TRUE"
+
+        Write-Host "--- verifying the staged tree custody ---"
+        $stagedProbe = Join-Path $PSScriptRoot "probes\verify_staged_tree.py"
+        if (-not (Test-Path -LiteralPath $stagedProbe)) {
+            Stop-Decision "probe_missing: probes\verify_staged_tree.py is not in the package"
+        }
+        & $BackendPython -I $stagedProbe --staged-root $StagedRoot --repo-root $RepoRoot `
+            --custodian-sid $([Security.Principal.WindowsIdentity]::GetCurrent().User.Value) `
+            --worker-account $WorkerAccount
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Decision "execution_readiness_staged_tree_unverified: the sealed tree does not satisfy the restricted-stage policy"
+        }
+        Write-Host "STAGED_TREE_CUSTODY=VERIFIED"
+        $readiness = [ordered]@{
+            record_kind               = "execution_readiness"
+            phase                     = "B"
+            deployment_id             = $DeploymentId
+            reviewed_commit_sha       = $ApprovedCommit
+            reviewed_tree_sha         = $ApprovedTree
+            preparation_verdict       = $ReportFile
+            deployment_key_id         = $DeploymentKeyId
+            producer_key_id           = $ProducerKeyId
+            anchor_path               = $AnchorPath
+            attestation_path          = $AttestationPath
+            staged_root               = $StagedRoot
+            asserts_authorization     = $true
+            issued_at_utc             = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        }
+        $readinessPath = Join-Path $OpsRoot "phase-b-execution-readiness.json"
+        $readiness | ConvertTo-Json -Depth 5 | Set-Content -Path $readinessPath -Encoding utf8
+        Write-Host ""
+        Write-Host "EXECUTION_READINESS=PASS"
+        Write-Host "READINESS_RECORD=$readinessPath"
+        Write-Host "Phase C refuses to start any role without this record."
     }
 
     # ----------------------------------------------------------------------- #

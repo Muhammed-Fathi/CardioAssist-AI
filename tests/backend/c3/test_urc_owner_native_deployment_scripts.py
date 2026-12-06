@@ -101,6 +101,14 @@ ALLOWED_MODULE_ENTRY_POINTS = (
 #: but the module and the attribute must exist.
 ALLOWED_ASGI_TARGETS = (("backend", "app", "main"), "app")
 
+#: ``d4r1_deployment_keys_cli`` has a reviewed ``__main__`` and exists so the owner can run
+#: key generation, anchoring, attestation and staging as discrete decisions rather than as
+#: one script that does all four. Phase B invokes it; that is the point of Phase B.
+ALLOWED_MODULE_ENTRY_POINTS = ALLOWED_MODULE_ENTRY_POINTS + ((
+    "term1_ai_worker",
+    "d4r1_deployment_keys_cli",
+),)
+
 
 def _invoked_modules() -> set[str]:
     pattern = re.compile(r"-m\s+([A-Za-z_][\w.]*)")
@@ -313,13 +321,26 @@ def test_every_script_refuses_to_continue_after_a_failure():
     """A deployment script that ignores a non-zero exit produces a false report."""
     for path in _powershell_files():
         text = _read(path)
-        assert "$LASTEXITCODE" in text, f"{path.name} never checks a native exit code"
+        # The rule exists because a native command that fails must not be ignored. A script
+        # that runs no native command cannot violate it -- but it must still stop on error
+        # and exit non-zero, which the assertions below cover. Deciding by presence of the
+        # variable would force a meaningless check into a script that has nothing to check.
+        runs_native = any(
+            marker in text
+            for marker in ("& $BackendPython", "& $WorkerPython", "& icacls", "Start-Process")
+        )
+        if runs_native:
+            assert "$LASTEXITCODE" in text, (
+                f"{path.name} runs a native command but never checks its exit code"
+            )
         assert "ErrorActionPreference" in text, (
             f"{path.name} must set $ErrorActionPreference = 'Stop'"
         )
         # A guard that prints and continues is the defect. Each script must have a
         # function that ENDS the phase, and must call it.
-        stops = ("Stop-Phase", "Stop-Decision", "Stop-Acceptance", "Fail ")
+        # Stop-Here is the discovery script's guard: it records the stop, writes the
+        # evidence file, and returns 2. A guard is any function that ENDS the run.
+        stops = ("Stop-Phase", "Stop-Decision", "Stop-Acceptance", "Stop-Here", "Fail ")
         assert any(stop in text for stop in stops), (
             f"{path.name} has no terminating guard"
         )

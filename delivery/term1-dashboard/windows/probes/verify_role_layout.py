@@ -48,7 +48,29 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# The probes live in ``probes/``; ``ntfs_effective_access.py`` lives one level up, in the
+# package root, because the phase scripts invoke it directly too. Both are added so the
+# probe runs with ``-I`` from ANY working directory -- the previous version added only
+# ``probes/`` and worked solely by accident when cwd happened to be the package root.
+_PROBE_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(_PROBE_DIR))
+sys.path.insert(0, str(_PROBE_DIR.parent))
+# The probes are run with ``-I``, which ignores PYTHONPATH AND the current directory. That
+# isolation is deliberate -- a package that happens to be installed should not be able to
+# change a verdict -- but it also means the repository must be added EXPLICITLY, because
+# ``ai.filesystem_security`` lives there. Without this the probe died with
+# ``ModuleNotFoundError: No module named 'ai'``, and because the phase script only looked
+# at the exit code the failure was indistinguishable from a layout violation.
+#
+# The root comes from ``--repo-root`` rather than from a hard-coded ``parents[N]``: a probe
+# that computes the repository from its own location breaks the moment the package is
+# copied, and a fixed depth is a fact about this checkout rather than about the probe.
+def _add_repo_root(explicit: str) -> None:
+    candidate = Path(explicit) if explicit else _PROBE_DIR.parents[3]
+    for required in ("ai", "term1_ai_worker"):
+        if not (candidate / required).is_dir():
+            raise SystemExit(f"LAYOUT_ERROR=repo_root_invalid:{candidate}")
+    sys.path.insert(0, str(candidate))
 
 #: Every role a layout must name. ``owner`` is not a restricted role; it is named because
 #: a layout that cannot say who the owner is cannot say what "private" means.
@@ -113,6 +135,12 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
     parser.add_argument(
+        "--repo-root",
+        default="",
+        help="the checkout holding ai/ and term1_ai_worker/; required under -I, where "
+        "PYTHONPATH is ignored",
+    )
+    parser.add_argument(
         "--json-out",
         default="",
         help="write the machine-readable cell matrix here as well as printing it",
@@ -129,7 +157,13 @@ def main(argv: list[str]) -> int:
         )
         return 2
 
+    _add_repo_root(arguments.repo_root)
+
     accounts = manifest["accounts"]
+    # R4-R1 F02/F06: a role the manifest records as unprovisioned is not evaluated -- and
+    # it is not silently treated as passing either. Every cell that would have been
+    # checked for it is reported DEFERRED with the reason, so the matrix shows the gap.
+    unprovisioned = set(manifest.get("optional_unprovisioned_roles") or ())
 
     import ntfs_effective_access as acl
     import windows_account
@@ -142,6 +176,9 @@ def main(argv: list[str]) -> int:
 
     tokens: dict[str, object] = {}
     for role in RESTRICTED_ROLES:
+        if role in unprovisioned:
+            print(f"VERDICT={role}:DEFERRED_TO_PROVISIONING (no such account on this machine)")
+            continue
         try:
             user_sid, group_sids = windows_account.resolve_account_token(accounts[role])
         except Exception as error:  # noqa: BLE001
@@ -157,6 +194,21 @@ def main(argv: list[str]) -> int:
 
     def check(object_name: str, role: str, raw: str, mode: str) -> None:
         label = f"{object_name}:{role}"
+        if role in unprovisioned:
+            # Not evaluated and not counted as a pass. The record says which role and
+            # why, so the missing identity is visible in the verdict rather than in the
+            # reader's assumptions.
+            print(f"VERDICT={label}:{mode}=DEFERRED_TO_PROVISIONING")
+            cells.append(
+                {
+                    "object": object_name,
+                    "role": role,
+                    "mode": mode,
+                    "result": "DEFERRED",
+                    "reason": "role_not_provisioned",
+                }
+            )
+            return
         path = Path(raw)
         if not path.exists():
             # A missing object is never a pass, even at NO_ACCESS: "cannot reach what is

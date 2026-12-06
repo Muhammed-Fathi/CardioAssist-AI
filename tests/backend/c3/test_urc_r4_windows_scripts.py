@@ -495,16 +495,42 @@ def test_the_worker_module_is_never_started_with_dash_m():
     The test is about the INVOCATION. The launcher generator imports the module by name,
     which is correct and must stay; the OCR entry point is the only legitimate ``-m``.
     """
+    # The prohibition is not "never -m d4r1": it is "never -m a module with no __main__".
+    # ``d4r1_deployment_keys_cli`` HAS one and is the correct way to run the key CLI;
+    # ``d4r1_educational_worker`` does not, and ``-m`` would exit 0 having served nothing.
+    # So each target is resolved and checked for an entry point rather than matched
+    # against a name list, which would also forbid the legitimate target.
     for script in PACKAGE.glob("phase-*.ps1"):
         code = _code_only(_read(script.name))
-        assert "-m d4r1" not in code, script.name
-        assert "-m term1_ai_worker" not in code, script.name
+        for module in re.findall(r"-m\s+(term1_ai_worker\.[\w.]+|d4r1[\w.]*)", code):
+            relative = module.replace(".", "/")
+            source = (ROOT / f"{relative}.py") if (ROOT / f"{relative}.py").is_file() else (
+                ROOT / relative / "__main__.py"
+            )
+            assert source.is_file(), f"{script.name}: -m {module} is not a module in the tree"
+            assert '__name__ == "__main__"' in source.read_text(encoding="utf-8"), (
+                f"{script.name}: -m {module} has no __main__ block, so -m would exit 0 "
+                "having done nothing"
+            )
         for match in re.finditer(r"[\"']-m[\"']\s*,\s*\"([^\"]+)\"", code):
             target = match.group(1)
-            assert target.startswith("backend.app.") or target == "streamlit", (
-                f"{script.name}: unexpected -m target {target}. The only -m targets are "
-                "the OCR worker entry point and the dashboard, both of which have a "
-                "__main__; the educational worker has none."
+            # Same rule as the bare ``-m <module>`` form above: the target must exist and
+            # have an entry point. A name allowlist would have to be edited every time a
+            # reviewed CLI is added, and the property it protects is the entry point.
+            if target == "streamlit":
+                # Third party, and it ships its own entry point. What matters for OUR
+                # modules is that -m does not silently no-op, which is a question about
+                # d4r1_* modules only.
+                continue
+            parts = target.split(".")
+            candidate = ROOT.joinpath(*parts)
+            source = candidate.with_suffix(".py")
+            if not source.is_file():
+                source = candidate / "__main__.py"
+            assert source.is_file(), f"{script.name}: -m {target} is not a module in the tree"
+            assert '__name__ == "__main__"' in source.read_text(encoding="utf-8"), (
+                f"{script.name}: -m {target} has no __main__, so -m would exit 0 having "
+                "done nothing"
             )
 
 
