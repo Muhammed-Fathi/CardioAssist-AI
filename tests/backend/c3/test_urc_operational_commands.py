@@ -723,6 +723,51 @@ def test_the_runbook_verifies_grants_through_the_READ_gate_not_the_writer():
     )
 
 
+def test_the_runbook_starts_the_ocr_daemon_that_exists():
+    """URC-R3: the runbook used to start a module that does not exist.
+
+    ``-m term1_ai_worker.ocr_worker`` imports nothing, serves nothing and exits 0. The
+    daemon is ``backend.app.term1_c2_documents.worker``, and it must be reached
+    through the launcher that builds its strict environment allowlist.
+    """
+    text = RUNBOOK.read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith(">")
+    )
+    assert "term1_ai_worker.ocr_worker" not in code, (
+        "the runbook still starts a module that does not exist"
+    )
+    assert "backend.app.term1_c2_documents.windows_launch_worker" in code, (
+        "the OCR daemon must be started through its clean-environment launcher"
+    )
+    assert (
+        Path(ROOT, "backend", "app", "term1_c2_documents", "worker.py").is_file()
+    ), "the named daemon module must exist"
+
+
+def test_the_runbook_does_not_set_an_environment_variable_nothing_reads():
+    """URC-R3: ``CARDIOASSIST_ALLOW_PREPARED_STAGE`` is read by no code at all.
+
+    Setting it would look like the prepared-stage opt-in and do nothing, and the
+    backend would then refuse to start against the prepared database. The opt-in is a
+    constructor argument.
+    """
+    text = RUNBOOK.read_text(encoding="utf-8")
+    code = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    # It may only appear inside an explicit "do not set this" instruction.
+    for line in code.splitlines():
+        if "CARDIOASSIST_ALLOW_PREPARED_STAGE" not in line:
+            continue
+        assert "Do not set" in line or "nothing reads it" in line or line.lstrip().startswith(">"), (
+            f"the runbook instructs a variable nothing reads: {line.strip()}"
+        )
+    assert "allow_prepared_integration_stage=True" in text, (
+        "the runbook must show the constructor opt-in it actually needs"
+    )
+
+
 def test_the_runbook_distinguishes_listener_ready_from_execution_completed():
     """F05's finding must not be undone by documentation."""
     text = RUNBOOK.read_text(encoding="utf-8")

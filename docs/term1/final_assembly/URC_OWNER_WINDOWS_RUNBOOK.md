@@ -627,12 +627,26 @@ actually run. A granted B over a fabricated artifact correctly stays status-only
 
 ```powershell
 $env:CARDIOASSIST_DATABASE_URL = $NewDbUrl
-# Only if the prepared stage is applied and intended:
-$env:CARDIOASSIST_ALLOW_PREPARED_STAGE = "1"
 
-cd $RepoRoot
-& "$BackendVenv\Scripts\python.exe" -m uvicorn backend.app.main:app `
-    --host 127.0.0.1 --port 8000 --log-level warning
+# The prepared stage is selected by a CONSTRUCTOR ARGUMENT, not by uvicorn flags and
+# not by an environment variable. Do not set CARDIOASSIST_ALLOW_PREPARED_STAGE:
+# nothing reads it, so setting it would look like an opt-in and do nothing, and the
+# backend would refuse to start against a prepared database.
+$StartBackend = @'
+import os, sys
+sys.path.insert(0, os.environ["CAI_ROOT"])
+import uvicorn
+from backend.app.main import create_app
+
+app = create_app(allow_prepared_integration_stage=True)
+uvicorn.run(app, host="127.0.0.1", port=int(os.environ.get("CAI_PORT", "8000")),
+            log_level="warning")
+'@
+Set-Content -Path "$OpsRoot\launchers\run_backend.py" -Value $StartBackend -Encoding utf8
+
+$env:CAI_ROOT = $RepoRoot
+$env:CAI_PORT = "8000"
+& "$BackendVenv\Scripts\python.exe" "$OpsRoot\launchers\run_backend.py"
 ```
 
 Confirm the live surface in a second terminal:
@@ -659,10 +673,46 @@ against it and conclude something is wrong.
 
 ## 10. Start the OCR worker (only if §7 granted a scope)
 
+> **Corrected in URC-R3.** This section previously started
+> `-m term1_ai_worker.ocr_worker`. **That module does not exist.** The OCR daemon is
+> `backend.app.term1_c2_documents.worker`, and it cannot be started directly from a
+> logon session either: `verify_sanitized_env` refuses any variable outside its strict
+> allowlist, and a normal session carries many. The reviewed launcher
+> `backend.app.term1_c2_documents.windows_launch_worker` builds that allowlist from a
+> protected config file, so it is the only documented way to start the daemon.
+
+Write the protected config first. The launcher refuses any key it does not know, and
+`CARDIOASSIST_OCR_WORKER_URL` is a **backend** setting — putting it here would make
+the launcher refuse:
+
 ```powershell
-$env:CARDIOASSIST_OCR_WORKER_URL = "http://127.0.0.1:8098"
-& "$OcrVenv\Scripts\python.exe" -m term1_ai_worker.ocr_worker
+$OcrConfig = "$OpsRoot\secrets\ocr-worker-config.json"
+@{
+    CARDIOASSIST_OCR_IPC_TOKEN   = (Read-Host "OCR IPC token, 32+ chars")
+    CARDIOASSIST_PRIVATE_DOC_DIR = "<the private document root outside the repo>"
+    CARDIOASSIST_TESSERACT_CMD   = "$Tesseract"
+    TESSDATA_PREFIX              = "<the tessdata directory beside tesseract.exe>"
+} | ConvertTo-Json | Set-Content $OcrConfig -Encoding utf8
 ```
+
+Then start it under the **OCR account**, not yours:
+
+```powershell
+$cred = Get-Credential -UserName "<the OCR account>"
+Start-Process -FilePath "$OcrVenv\Scripts\python.exe" `
+    -ArgumentList "-m", "backend.app.term1_c2_documents.windows_launch_worker",
+                  "--config", $OcrConfig, "--port", "8098" `
+    -WorkingDirectory $RepoRoot -Credential $cred
+```
+
+Verify the **child's** owner, not your own session (§10b.2), and record
+`OCR_WORKER=listener_ready` only after seeing
+`OCR worker listening on 127.0.0.1:8098`. A listener is not an OCR: no page has been
+rendered and no native binary has been used yet.
+
+The backend is the client side and needs its own three settings —
+`CARDIOASSIST_PRIVATE_DOC_DIR`, `CARDIOASSIST_OCR_WORKER_URL`,
+`CARDIOASSIST_OCR_IPC_TOKEN` — in **its** environment, with the same token value.
 
 If §7 was left ungranted, skip this section entirely and record
 `OCR_WORKER=NOT_STARTED`.
