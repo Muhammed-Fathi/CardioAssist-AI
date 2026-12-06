@@ -119,6 +119,34 @@ def _canonical_deployment_id() -> str:
     return value
 
 
+#: The exact operator phrases for the grants whose underlying functions accept no
+#: confirmation argument of their own. Each is a SEPARATE decision: granting OCR
+#: scope, granting Patient Display B and revoking a grant are different authorities
+#: and none may stand in for another, so there is no shared phrase and no default.
+#: These are defined here, in one place, and asserted against the runbook by
+#: ``tests/backend/c3/test_urc_operational_commands.py``.
+OCR_SCOPE_CONFIRMATION = (
+    "I grant the bounded OCR scope EXC-TERM1-OCR-DEMO-V1 on this local deployment only."
+)
+PATIENT_B_CONFIRMATION = (
+    "I grant Patient Display B for this exact assessment, snapshot and result on "
+    "this local deployment only."
+)
+REVOKE_CONFIRMATIONS = {
+    "patient-b": "I revoke the Patient Display B grant on this local deployment.",
+    "ocr-scope": "I revoke the bounded OCR scope on this local deployment.",
+}
+
+
+def _require_phrase(arguments, expected: str) -> bool:
+    """Refuse unless the operator typed the exact phrase for THIS decision.
+
+    A missing, wrong or merely similar phrase refuses as a non-zero exit. Nothing is
+    granted by a flag, a default or a previous decision.
+    """
+    return arguments.confirm == expected
+
+
 def _database():
     """The database the OWNER's deployment uses, from the environment."""
     from backend.app.storage.database import Database
@@ -207,7 +235,12 @@ def cmd_activation_plan(_arguments) -> int:
     from term1_ai_worker.d4r1_educational_activation import plan_activation
 
     try:
-        deployment = os.environ.get(DEPLOYMENT_ID_ENV) or None
+        # The SAME explicit canonical UUID the writing commands require. Letting this
+        # one fall back to the resolver's descriptive default would preview a
+        # deployment identity that ``activate`` then refuses, and worse, would show a
+        # non-UUID that every read gate treats as unpinned. A preview that does not
+        # match the thing it previews is a trap, so it is refused here too.
+        deployment = _canonical_deployment_id()
         decision = plan_activation(
             repo_root=_require_source_root(), deployment_id=deployment
         )
@@ -367,6 +400,9 @@ def cmd_ocr_scope(arguments) -> int:
     from backend.app.term1 import ocr_scope_grant
     from backend.app.term1.tx import write_transaction
 
+    if not _require_phrase(arguments, OCR_SCOPE_CONFIRMATION):
+        return _fail("ocr_scope_confirmation_required")
+
     database = _database()
     try:
         with write_transaction(database) as session:
@@ -437,6 +473,9 @@ def cmd_patient_b(arguments) -> int:
     from backend.app.term1 import patient_b_scope
     from backend.app.term1.tx import write_transaction
 
+    if not _require_phrase(arguments, PATIENT_B_CONFIRMATION):
+        return _fail("patient_b_confirmation_required")
+
     database = _database()
     try:
         binding = _exact_binding(database, arguments.assessment_id)
@@ -468,6 +507,9 @@ def cmd_patient_b_status(arguments) -> int:
     from backend.app.term1 import patient_b_scope
     from backend.app.term1.tx import read_transaction
 
+    if not _require_phrase(arguments, PATIENT_B_CONFIRMATION):
+        return _fail("patient_b_confirmation_required")
+
     database = _database()
     try:
         binding = _exact_binding(database, arguments.assessment_id)
@@ -497,6 +539,12 @@ def cmd_patient_b_status(arguments) -> int:
 def cmd_revoke(arguments) -> int:
     """Revoke one grant. Effective at the next read; no restart needed."""
     from backend.app.term1.tx import write_transaction
+
+    expected = REVOKE_CONFIRMATIONS.get(arguments.kind)
+    if expected is None:
+        return _fail("unsupported_revocation")
+    if not _require_phrase(arguments, expected):
+        return _fail("revocation_confirmation_required")
 
     database = _database()
     try:
