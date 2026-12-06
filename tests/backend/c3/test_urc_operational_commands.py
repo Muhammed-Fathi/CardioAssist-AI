@@ -730,3 +730,46 @@ def test_the_runbook_names_the_RESTRICTED_execution_identities():
         assert invented not in text, (
             f"the runbook must not invent an account: {invented}"
         )
+
+
+def test_confirmation_is_required_by_WRITE_commands_and_only_by_them():
+    """A read that demands consent teaches operators to type the phrase reflexively.
+
+    ``verify-identity``, ``discovery``, ``activation-plan`` and ``patient-b-status``
+    write nothing, so they must run with no phrase and no decision. The five writing
+    commands must each be gated. Asserted against the source so a future edit cannot
+    quietly gate a read or ungate a write.
+    """
+    import ast
+
+    source = (ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    gated = {
+        node.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and "confirmation" in ast.get_source_segment(source, node)
+    }
+    for writer in (
+        "cmd_activate",
+        "cmd_admission",
+        "cmd_ocr_scope",
+        "cmd_patient_b",
+        "cmd_revoke",
+    ):
+        assert writer in gated, f"{writer} writes and must require a confirmation"
+    for reader in (
+        "cmd_verify_identity",
+        "cmd_discovery",
+        "cmd_activation_plan",
+        "cmd_patient_b_status",
+    ):
+        assert reader not in gated, f"{reader} is read-only and must not require one"
+
+
+def test_a_read_only_command_runs_without_any_confirmation(disposable):
+    """The practical form of the rule above, through the real subprocess."""
+    for command in (["verify-identity"], ["discovery"], ["activation-plan"]):
+        completed = _run(command, url=disposable["url"])
+        assert completed.returncode == 0, (command, completed.stderr)
+        assert "confirmation_required" not in (completed.stderr + completed.stdout)

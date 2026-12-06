@@ -503,12 +503,13 @@ def cmd_patient_b(arguments) -> int:
 
 
 def cmd_patient_b_status(arguments) -> int:
-    """Read-only: is a Patient B grant live, and for which exact binding?"""
+    """Read-only: is a Patient B grant live, and for which exact binding?
+
+    Deliberately requires NO confirmation phrase: this writes nothing, and asking for
+    consent to read is how operators learn to type the phrase without reading it.
+    """
     from backend.app.term1 import patient_b_scope
     from backend.app.term1.tx import read_transaction
-
-    if not _require_phrase(arguments, PATIENT_B_CONFIRMATION):
-        return _fail("patient_b_confirmation_required")
 
     database = _database()
     try:
