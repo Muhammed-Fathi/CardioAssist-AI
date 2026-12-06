@@ -205,7 +205,13 @@ def build_attestation_document(
 
     # --- 6. the document --------------------------------------------------------
     admission_bytes = Path(admission_path).read_bytes()
+    # ``ActivationGate.assert_active`` returns the gate's own state snapshot:
+    # ``{"activation": {...}, "grant": {...}}``. The epoch lives on the activation row
+    # (``revocation_epoch``), not at the top level -- reading it from the wrong place
+    # produced ``attestation_epoch_missing`` on a genuinely active deployment, which
+    # would have looked like a governance refusal rather than a field mistake.
     grant = snapshot.get("grant") or {}
+    activated_row = snapshot.get("activation") or {}
     document: dict[str, Any] = {
         "schema_version": ATTESTATION_SCHEMA_VERSION,
         "attestation_kind": _ATTESTATION_KIND,
@@ -215,7 +221,7 @@ def build_attestation_document(
         "deployment_id": deployment_id,
         "admission_scope_id": admission.scope_id,
         "activation_grant_id": str(grant.get("grant_id", "")),
-        "activation_epoch": int(snapshot.get("epoch", 0)),
+        "activation_epoch": int(activated_row.get("revocation_epoch", 0)),
         "publication_grant_sha256": str(grant.get("grant_sha256", "")),
         "artifact_identity": {key: identity[key] for key in ARTIFACT_IDENTITY_KEYS},
         "artifact_file_sha256": {
