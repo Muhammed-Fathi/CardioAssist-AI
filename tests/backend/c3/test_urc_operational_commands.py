@@ -620,13 +620,24 @@ def _script_constant(name: str) -> str:
     raise AssertionError(f"{name} is not defined in scripts/term1_operate.py")
 
 
-def _documented_commands(text: str) -> list[str]:
-    """Every ``term1_operate.py <command> ...`` invocation in a document, flattened."""
+def _documented_commands(text: str) -> list[tuple[str, str]]:
+    """Every ``term1_operate.py <command> ...`` INVOCATION in a document.
+
+    Only fenced code blocks count. Prose that mentions a command (for example
+    "revoke in section 13 by `revoke --kind ocr-scope`") is documentation ABOUT the
+    command, not a command the operator is told to run, and treating it as one would
+    fail on wording rather than on a defect.
+    """
     import re
 
-    flat = re.sub(r"`\s*\n\s*", " ", text)  # PowerShell continuations span lines
-    flat = flat.replace("`", " ")
-    return re.findall(r"term1_operate\.py\s+([a-z-]+)([^|\n]*)", flat)
+    invocations: list[tuple[str, str]] = []
+    for block in re.findall(r"```[a-zA-Z]*\n(.*?)```", text, re.S):
+        # PowerShell line-continuations split one command across lines.
+        flat = re.sub(r"`\s*\n\s*", " ", block).replace("`", " ")
+        invocations.extend(
+            re.findall(r"term1_operate\.py\s+([a-z-]+)([^|\n;]*)", flat)
+        )
+    return invocations
 
 
 def test_every_documented_write_command_carries_its_EXACT_confirmation_phrase():
