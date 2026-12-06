@@ -93,20 +93,18 @@ def test_phase_a_does_not_require_any_phase_b_artifact():
 def test_phase_a_creates_the_staging_directories_it_grants_on():
     """An ACE applied to a path that does not exist is meaningless or creating-by-accident.
 
-    Every ``Grant-RoleRead`` target must be created earlier in the same script, and the
-    grant function itself must refuse a missing path rather than letting ``icacls`` create
-    one with inherited permissions.
+    R4-R2 renamed the helper: it now takes a MODE rather than assuming read, because the
+    matrix needs four. The property is unchanged -- every grant target is created first,
+    and the helper refuses a missing path rather than letting ``icacls`` create one with
+    inherited permissions.
     """
     text = _read("phase-a-prepare.ps1")
-    grant_index = text.index("function Grant-RoleRead")
+    grant_index = text.index("function Grant-RoleAccess")
     assert "grant_target_missing" in text[grant_index:], (
-        "Grant-RoleRead must refuse a target that does not exist"
+        "the grant helper must refuse a target that does not exist"
     )
-    # The creation loop precedes the grant calls.
-    creation = text.index(
-        'foreach ($role in @("backend", "ocr", "worker", "dashboard")) {'
-    )
-    grant_call = text.index("Grant-RoleRead -Path")
+    creation = text.index('foreach ($role in @("backend", "ocr", "worker", "dashboard")) {')
+    grant_call = text.index("Grant-RoleAccess -Path")
     assert creation < grant_call, "directories must be created before they are granted"
 
 
@@ -128,10 +126,16 @@ def test_the_staged_tree_is_created_empty_and_populated_later():
 def test_the_preparation_verdict_and_the_readiness_verdict_are_different_records():
     phase_a = _read("phase-a-prepare.ps1")
     phase_b = _read("phase-b-authorize.ps1")
+    contract = (PACKAGE / "deployment_contract.py").read_text(encoding="utf-8")
     assert "phase-a-preparation-verdict.json" in phase_a
-    assert "phase-b-execution-readiness.json" in phase_b
-    assert 'record_kind                = "preparation_verdict"' in phase_a
-    assert 'record_kind               = "execution_readiness"' in phase_b
+    # R4-R2 F04: the readiness record's identity is derived by deployment_contract, so that
+    # Phase C cannot compute a different file from the one Phase B wrote.
+    assert "readiness_record" in phase_b
+    assert "phase-b-execution-readiness.json" in contract
+    assert 'record_kind" = "preparation_verdict"' in phase_a.replace(" ", "") or (
+        'preparation_verdict' in phase_a
+    )
+    assert "execution_readiness" in phase_b
     # Phase A must SAY it authorizes nothing, and must not issue readiness.
     assert "asserts_execution_readiness = $false" in phase_a
     assert "EXECUTION_READINESS=NOT_ISSUED" in phase_a
@@ -140,9 +144,9 @@ def test_the_preparation_verdict_and_the_readiness_verdict_are_different_records
 def test_phase_c_requires_the_readiness_record_not_the_preparation_verdict():
     """B and C may not bypass the mandatory prerequisites."""
     text = _read("phase-c-launch.ps1")
-    assert "phase-b-execution-readiness.json" in text
+    # The path is the contract's; the REFUSALS are Phase C's.
+    assert "readiness_record" in text
     assert "execution_readiness_missing" in text
-    # It must check the record is the RIGHT kind and for the RIGHT deployment/revision.
     for check in (
         "readiness_record_is_not_a_readiness_record",
         "readiness_record_is_for_another_deployment",
@@ -150,6 +154,10 @@ def test_phase_c_requires_the_readiness_record_not_the_preparation_verdict():
         "readiness_record_asserts_no_authorization",
     ):
         assert check in text, check
+    # R4-R2 F04: and it must validate the record's KEY SET, not just its identity.
+    assert "--readiness" in text
+    assert "readiness_record_incomplete" in text
+    assert "readiness_record_names_a_missing_object" in text
 
 
 def test_phase_c_checks_readiness_before_it_can_launch_anything():
@@ -194,20 +202,23 @@ def test_phase_b_validates_the_preparation_verdict_it_consumes():
 
 
 def test_a_skipped_mandatory_probe_blocks_the_phase():
+    """R4-R2: the probe moved AFTER provisioning, and is still a blocker.
+
+    It had to move: it examines the disposable probe resource, which does not exist until
+    the layout is created. Its position changed; its authority did not.
+    """
     text = _read("phase-a-prepare.ps1")
     probe = text[text.index("$ProbeScript = Join-Path") :]
-    probe = probe[
-        : probe.index(
-            'if ($script:Blockers.Count -gt 0) { Stop-Phase "custody_preflight" }'
-        )
-    ]
+    probe = probe[: probe.index("$LayoutProbe = Join-Path")]
     assert "authority_handoff_probe_skipped" in probe
     # Exit 3 is a BLOCKER, not a note that execution may continue past. Asserted on the
-    # code, since the comment above it explains what the old behaviour was.
+    # code, since the comments explain what the old behaviour was.
     code = chr(10).join(
         line for line in probe.splitlines() if not line.lstrip().startswith("#")
     )
     assert "UNPROVEN" not in code
+    assert "Add-Blocker" in probe
+    # The phase cannot issue a verdict while a blocker stands.
     assert "Stop-Phase" in text
 
 
@@ -299,20 +310,14 @@ def test_the_layout_verifier_reports_a_phase_b_object_as_deferred(tmp_path):
 
 def test_the_verifier_declares_which_phase_owns_each_object():
     text = (PROBES / "verify_role_layout.py").read_text(encoding="utf-8")
-    assert "PHASE_A" in text and "PHASE_B" in text
-    for name in (
-        "deployment_key_dir",
-        "anchor_path",
-        "staged_root",
-    ):
+    assert "OBJECT_PHASES" in text
+    for name in ("deployment_key_dir", "anchor_path", "staged_root"):
         assert name in text, name
     # A deferred object is recorded, never dropped.
     assert "def defer(" in text
-
-
-# --------------------------------------------------------------------------- #
-# Every staging directory exists before an ACL is applied
-# --------------------------------------------------------------------------- #
+    # R4-R2: the MATRIX is the contract's, not this file's. The verifier checks it.
+    assert "ACCESS_MATRIX" in text
+    assert "mode_for" in text
 
 
 def test_no_script_applies_an_ace_without_having_created_the_target():

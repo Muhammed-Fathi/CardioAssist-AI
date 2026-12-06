@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import getpass
 import json
 import sys
 import time
@@ -68,6 +67,12 @@ def main(argv: list[str]) -> int:
         default="",
         help="this launcher terminates the role when this file appears; the owner "
         "creates it deliberately, so a stop is an act rather than a pattern match",
+    )
+    parser.add_argument(
+        "--fact-log",
+        default="",
+        help="append the ROLE_* facts to this file as well as stdout, so a caller does "
+        "not depend on pipe flush timing",
     )
     parser.add_argument(
         "--argument",
@@ -110,8 +115,28 @@ def main(argv: list[str]) -> int:
         log_path=Path(arguments.working_directory),
     )
 
-    password = getpass.getpass(f"password for {arguments.account}: ")
+    # R4-R2 F05: the credential arrives on STDIN, from the phase script's own prompt.
+    #
+    # This process is started with -WindowStyle Hidden and redirected output, so it has no
+    # console: getpass would have had nothing to prompt on. The previous version therefore
+    # could not obtain a credential at all -- the owner was expected to type into a prompt
+    # that was never displayed.
+    #
+    # One line, on a pipe. Not a command-line argument (readable from the process table),
+    # not an environment variable (inherited by every child), not a file (something to
+    # leave behind). stdin is closed by the writer, so EOF means "no more input", not
+    # "empty password".
+    if sys.stdin is None or sys.stdin.isatty():
+        return _refuse("credential_must_arrive_on_stdin_not_a_terminal")
+    password = sys.stdin.readline()
+    if not password:
+        return _refuse("credential_missing_on_stdin")
+    password = password.rstrip("\r\n")
+    if not password:
+        return _refuse("credential_is_empty")
     buffer = ctypes.create_unicode_buffer(password)
+    # The str is a separate copy from the buffer; drop the reference now so only the
+    # unicode buffer holds it, and that buffer is zeroed in the finally below.
     del password
     try:
         launched = launch_role(request, password_buf=buffer)

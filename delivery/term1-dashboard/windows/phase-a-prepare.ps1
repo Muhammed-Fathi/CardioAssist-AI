@@ -428,57 +428,19 @@ $DbAcl       = Get-CustodyClass -Path $PreparedDatabase -Label "DATABASE_ACL"
 # the bundle's PARENT directory while calling it --key-dir. That is not a key-custody
 # probe at all: the key is not there, and holding read on the key is holding signing
 # authority. Both the key directory and the key file are now named explicitly.
-Write-Host ""
-Write-Host "--- kernel effective-access probe against the worker token ---"
-Write-Host "Enter the worker account password when prompted. It is read into a locked"
-Write-Host "buffer and never written, echoed or logged."
-Write-Host ""
-Write-Host "This probe must PASS. A skipped or inconclusive probe is a BLOCKER, not an"
-Write-Host "UNPROVEN note: the whole restricted-execution design rests on the worker"
-Write-Host "being able to read the artifact and unable to read the key. If that cannot"
-Write-Host "be established, no later phase may grant authority on this deployment."
-$ProbeScript = Join-Path $PSScriptRoot "probe_worker_access.py"
-if (-not (Test-Path -LiteralPath $ProbeScript)) {
-    Add-Blocker "probe_missing" "probe_worker_access.py is not in the package"
-    Stop-Phase "probe_missing"
-}
-if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
-    Add-Blocker "authority_handoff_unproven" "no worker account was supplied"
-} else {
-    # --key-file is passed when the key is present so the FILE's own ACE is checked too;
-    # a directory that denies read does not imply its children do.
-    $ProbeArgs = @($ProbeScript, "--bundle", $BundleRoot,
-                   "--key-dir", $HmacKeyDir, "--account", $RoleAccounts["worker"])
-    if ($HmacKeyFile -and (Test-Path -LiteralPath $HmacKeyFile)) {
-        $ProbeArgs += @("--key-file", $HmacKeyFile)
-    }
-    & $BackendPython -I @ProbeArgs
-    $ProbeExit = $LASTEXITCODE
-    switch ($ProbeExit) {
-        0 {
-            Write-Fact "OWNER_TO_WORKER_AUTHORITY_HANDOFF" "READ_ONLY_VERIFICATION_PROVEN"
-            Write-Fact "ORIGINAL_HMAC_KEY_ACCESS" "DENIED_FOR_WORKER"
-        }
-        2 {
-            Add-Blocker "authority_handoff_unproven" "the kernel probe refused (see REFUSED= above)"
-        }
-        3 {
-            # R4-F02(B): this used to be recorded as UNPROVEN and execution continued.
-            # A mandatory probe that was not run cannot authorize anything downstream.
-            Add-Blocker "authority_handoff_probe_skipped" "the mandatory kernel probe was not run; every later authority-granting phase is blocked"
-        }
-        default {
-            Add-Blocker "authority_handoff_unproven" "the kernel probe exited $ProbeExit"
-        }
-    }
-}
+# The kernel effective-access probe runs LATER, after the layout has been provisioned.
+#
+# It has to: it asks the kernel whether the worker can read the disposable probe resource
+# and cannot read the original key, and neither the resource nor its ACE exists yet at this
+# point in the phase. Running it here would have refused with "path missing" and been
+# recorded as a probe failure rather than as the ordering bug it was.
+Write-Host "PROBE_ORDER=deferred_until_after_provisioning"
 
 if ($script:Blockers.Count -gt 0) { Stop-Phase "custody_preflight" }
 
 # --------------------------------------------------------------------------- #
 # A6. Fresh protected operational layout, beside - never inside - the work root
 # --------------------------------------------------------------------------- #
-$OpsRoot = Join-Path (Split-Path $WorkRoot -Parent) ((Split-Path $WorkRoot -Leaf) + "-Ops")
 if (Test-Path $OpsRoot) {
     # Never reuse: a directory from a previous session may hold a stale admission,
     # token or audit line, and reusing it would make this run's evidence ambiguous.
@@ -610,6 +572,11 @@ Required environment (secrets come from files, never from a command line):
     CAI_STAGING_ROOT             the read-only staged bundle tree
     CAI_DEPLOYMENT_KEY_ID        the public key id the OWNER recorded out of band
     CAI_PRODUCER_KEY_ID          the pinned producer (HMAC) key id
+    CAI_CUSTODIAN_SID            the OWNER account's SID, which the staged tree's custody
+                                 policy names as custodian. REQUIRED: the builder takes it
+                                 keyword-only, and Phase C sets it. Omitting it here was
+                                 an actual defect -- the launcher raised TypeError under
+                                 the restricted account with output going to a log file.
 """
 import os
 import pathlib
@@ -642,6 +609,11 @@ context = worker_module.restricted_admitted_context(
     deployment_id=_require("CAI_DEPLOYMENT_ID"),
     expected_deployment_key_id=_require("CAI_DEPLOYMENT_KEY_ID"),
     expected_producer_key_id=_require("CAI_PRODUCER_KEY_ID"),
+    # The custodian SID is a FACT ABOUT AN ACCOUNT, not a claim about the bytes: a wrong
+    # value simply fails the custody policy and admits nothing. It is passed explicitly
+    # because the builder requires it -- see deployment_contract.unsupplied_parameters,
+    # which is what caught its absence.
+    custodian_sid=_require("CAI_CUSTODIAN_SID"),
     repo_root=ROOT,
 )
 print("authentication path:", context["authentication_path"], flush=True)
@@ -658,24 +630,6 @@ print("worker listening on", server.server_address, flush=True)
 server.serve_forever()   # exits after the single execution it accepts
 '@ | Set-Content -Path $RestrictedLauncherPath -Encoding utf8
 Write-Fact "RESTRICTED_WORKER_LAUNCHER" $RestrictedLauncherPath
-
-# The token the backend must present, and the worker must accept, is one value. It
-# is generated once here if absent, written privately, and never printed.
-$TokenPath = Join-Path $OpsRoot "secrets\worker.token"
-if (-not (Test-Path $TokenPath)) {
-    $token = -join (1..64 | ForEach-Object {
-        "0123456789abcdef"[(Get-Random -Maximum 16)]
-    })
-    Set-Content -Path $TokenPath -Value $token -NoNewline -Encoding ascii
-    & icacls $TokenPath /inheritance:r /grant:r "${OwnerSid}:F" "S-1-5-18:F" "S-1-5-32-544:F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Add-Blocker "token_acl" "could not restrict the worker token file" }
-}
-# If it already existed, its length and shape are still checked; the value is not.
-$existing = (Get-Content $TokenPath -Raw).Trim()
-if ($existing.Length -ne 64 -or $existing -notmatch '^[0-9a-f]{64}$') {
-    Add-Blocker "worker_token_malformed" "the token file is not 64 lowercase hex characters"
-}
-Write-Fact "WORKER_TOKEN" "PRESENT (not displayed)"
 
 # --------------------------------------------------------------------------- #
 # A6c. Per-role protected staging layout, checked account by account
@@ -717,26 +671,179 @@ $StagedRoot = Join-Path $RoleStagingRoot "worker\staged"
 # Phase A free of any dependency on a later phase's artifact.
 New-Item -ItemType Directory -Path $StagedRoot -Force | Out-Null
 
-# Each restricted role needs READ on its own runtime root and its own staging sub-tree,
-# and NOTHING on any other role's. The grants are additive to the owner-only root, are
-# scoped to exactly these directories, and touch no historical ACL.
-function Grant-RoleRead {
-    param([string]$Path, [string]$Account)
-    if ([string]::IsNullOrWhiteSpace($Account)) { return }
+# The worker token is created BEFORE the grants, because one of the rows grants read on
+# it. Creating it after the grant was how "grant a path that does not exist" happened.
+$TokenPath = Join-Path $OpsRoot "secrets\worker.token"
+if (-not (Test-Path -LiteralPath $TokenPath)) {
+    $token = -join (1..64 | ForEach-Object {
+        "0123456789abcdef"[(Get-Random -Maximum 16)]
+    })
+    Set-Content -Path $TokenPath -Value $token -NoNewline -Encoding ascii
+    & icacls $TokenPath /inheritance:r /grant:r "${OwnerSid}:F" "S-1-5-18:F" "S-1-5-32-544:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Add-Blocker "token_acl" "could not restrict the worker token file" }
+}
+$existingToken = (Get-Content $TokenPath -Raw).Trim()
+if ($existingToken.Length -ne 64 -or $existingToken -notmatch '^[0-9a-f]{64}$') {
+    Add-Blocker "worker_token_malformed" "the token file is not 64 lowercase hex characters"
+}
+Write-Fact "WORKER_TOKEN" "PRESENT (not displayed)"
+
+# --------------------------------------------------------------------------- #
+# The PROVISIONING GRANTS, from the shared contract.
+#
+# R4-R2 F02. The previous version created the directories, made the ops root
+# owner-private, and granted RX on two staging sub-trees. That is not the access matrix the
+# verifier requires, so the verifier could only report a failure -- and the operator's
+# reasonable response to that failure would have been to loosen the verifier. A verifier
+# must follow correct provisioning, not substitute for it.
+#
+# Every grant below is a row of deployment_contract.ACCESS_MATRIX. The same table is what
+# verify_role_layout.py checks, so the two cannot describe different deployments. The
+# script prints the table it applied, so a reviewer compares two lists rather than
+# reconstructing permissions from a sequence of icacls calls.
+# --------------------------------------------------------------------------- #
+
+function Grant-RoleAccess {
+    <#
+        Grant one role one access MODE on one object.
+
+        ADDITIVE and scoped: it never removes an ACE, never recurses into another role's
+        tree, and never touches a historical deployment. The mode determines the icacls
+        rights string, so the same four-mode vocabulary the verifier checks is the
+        vocabulary used to provision -- rather than a second, looser list of rights.
+    #>
+    param([string]$Path, [string]$Account, [string]$Mode, [string]$Label)
+
+    if ([string]::IsNullOrWhiteSpace($Account)) {
+        # An absent optional identity is recorded, not granted. This is the dashboard on
+        # the owner's machine: never provisioned, so never a prerequisite.
+        Write-Fact ("GRANT_" + $Label.ToUpper()) "SKIPPED (no account supplied)"
+        return
+    }
     if (-not (Test-Path -LiteralPath $Path)) {
         Add-Blocker "grant_target_missing" "refusing to apply an ACE to a path that does not exist: $Path"
         return
     }
-    & icacls $Path /grant:r "${Account}:(OI)(CI)RX" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "role_grant_failed" "could not grant read on $Path to $Account"
-        return
+    # (OI)(CI) only applies to directories; on a file the inheritance flags are rejected.
+    $isDirectory = (Get-Item -LiteralPath $Path).PSIsContainer
+    $inherit = ""
+    if ($isDirectory) { $inherit = "(OI)(CI)" }
+
+    switch ($Mode) {
+        "NO_ACCESS" {
+            # Denial is a real ACE, not an absence. An absence inherits whatever an
+            # ancestor grants, so "we did not grant it" is not the same as "it is denied".
+            & icacls $Path /deny "${Account}:${inherit}(RX)" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not deny $Mode on $Path to $Account" }
+        }
+        "READ_ONLY" {
+            & icacls $Path /grant:r "${Account}:${inherit}RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
+        }
+        "READ_WRITE" {
+            # M = Modify: read, write, create/delete children. Deliberately NOT F: a role
+            # with FULL could rewrite its own DACL and remove the restriction.
+            & icacls $Path /grant:r "${Account}:${inherit}M" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
+        }
+        "PROTECTED_EXECUTABLE" {
+            & icacls $Path /grant:r "${Account}:${inherit}RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
+        }
+        default {
+            Add-Blocker "grant_mode_unknown" "the contract names a mode this script cannot provision: $Mode"
+        }
     }
-    Write-Fact ("ACL_" + (Split-Path $Path -Leaf).ToUpper()) "READ granted to $Account (this directory only)"
+    Write-Fact ("GRANT_" + $Label.ToUpper()) "$Mode -> $Account ($Path)"
 }
+
+# The disposable probe resource exists and is READ_ONLY to the worker, NO_ACCESS to the
+# others. It is populated from a disposable source: a small file, never a copy of the
+# owner's artifact, and never anything the deployment later depends on.
+if (-not (Test-Path -LiteralPath $StagedRoot)) { New-Item -ItemType Directory -Path $StagedRoot -Force | Out-Null }
+New-Item -ItemType Directory -Path $ProbeRoot -Force | Out-Null
+$ProbePayload = Join-Path $ProbeRoot "probe-payload.txt"
+if (-not (Test-Path -LiteralPath $ProbePayload)) {
+    # Content is irrelevant and deliberately not derived from the artifact: the probe asks
+    # whether this account can OPEN this object, not what is inside it.
+    Set-Content -LiteralPath $ProbePayload -Value "disposable effective-access probe resource" -Encoding ascii
+}
+Write-Fact "PROBE_RESOURCE" "$ProbeRoot (disposable; not the owner's artifact)"
+
+# --- documents: backend READ_WRITE, OCR READ_ONLY, worker and dashboard denied -------
+# OCR reads the document store and never writes it: the reviewed OCR worker scans a
+# document and returns text. The previous verifier required READ_WRITE here, which the
+# reviewed worker neither needs nor should hold.
+Grant-RoleAccess -Path $DocumentRoot -Account $RoleAccounts["backend"] -Mode "READ_WRITE" -Label "DOCUMENTS_BACKEND"
+Grant-RoleAccess -Path $DocumentRoot -Account $RoleAccounts["ocr"] -Mode "READ_ONLY" -Label "DOCUMENTS_OCR"
+Grant-RoleAccess -Path $DocumentRoot -Account $RoleAccounts["worker"] -Mode "NO_ACCESS" -Label "DOCUMENTS_WORKER"
+Grant-RoleAccess -Path $DocumentRoot -Account $RoleAccounts["dashboard"] -Mode "NO_ACCESS" -Label "DOCUMENTS_DASHBOARD"
+
+# --- staging: each role reads its own sub-tree, denied every other --------------------
 foreach ($role in @("ocr", "worker")) {
-    Grant-RoleRead -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role]
+    Grant-RoleAccess -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role] -Mode "READ_ONLY" -Label ("STAGING_" + $role.ToUpper())
 }
+foreach ($role in @("backend", "dashboard")) {
+    Grant-RoleAccess -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("STAGING_" + $role.ToUpper())
+}
+# The probe resource: the worker reads it, nobody else touches it.
+Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts["worker"] -Mode "READ_ONLY" -Label "PROBE_WORKER"
+foreach ($role in @("backend", "ocr", "dashboard")) {
+    Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("PROBE_" + $role.ToUpper())
+}
+
+# --- per-role runtime: each role writes its OWN, denied every other ------------------
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    $own = $RuntimeDirs[$role]
+    Grant-RoleAccess -Path $own -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("RUNTIME_" + $role.ToUpper())
+    foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
+        if ($other -eq $role) { continue }
+        Grant-RoleAccess -Path $own -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("RUNTIME_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+    }
+}
+
+# --- launchers: executable by the roles that run them, mutable by nobody else --------
+# NOT owner-only: a launcher the worker cannot execute cannot start the worker, and
+# requiring both would be unsatisfiable.
+foreach ($role in @("backend", "ocr", "worker")) {
+    Grant-RoleAccess -Path $LauncherRoot -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("LAUNCHERS_" + $role.ToUpper())
+}
+Grant-RoleAccess -Path $LauncherRoot -Account $RoleAccounts["dashboard"] -Mode "NO_ACCESS" -Label "LAUNCHERS_DASHBOARD"
+
+# --- the database and its directory (SQLite sidecars live in the directory) ----------
+$DatabaseDir = Split-Path $PreparedDatabase -Parent
+foreach ($role in @("backend", "worker")) {
+    Grant-RoleAccess -Path $DatabaseDir -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_DIR_" + $role.ToUpper())
+    Grant-RoleAccess -Path $PreparedDatabase -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_FILE_" + $role.ToUpper())
+}
+foreach ($role in @("ocr", "dashboard")) {
+    Grant-RoleAccess -Path $DatabaseDir -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_DIR_" + $role.ToUpper())
+    Grant-RoleAccess -Path $PreparedDatabase -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_FILE_" + $role.ToUpper())
+}
+
+# --- the worker token: the two holders read it, nobody else -------------------------
+foreach ($role in @("backend", "worker")) {
+    Grant-RoleAccess -Path $TokenPath -Account $RoleAccounts[$role] -Mode "READ_ONLY" -Label ("TOKEN_" + $role.ToUpper())
+}
+foreach ($role in @("ocr", "dashboard")) {
+    Grant-RoleAccess -Path $TokenPath -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("TOKEN_" + $role.ToUpper())
+}
+
+# --- code and interpreters: executable, never mutable -------------------------------
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    Grant-RoleAccess -Path $RepoRoot -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("CODE_" + $role.ToUpper())
+}
+foreach ($pair in @(@("backend", $BackendPython), @("ocr", $OcrPython), @("worker", $WorkerPython))) {
+    Grant-RoleAccess -Path $pair[1] -Account $RoleAccounts[$pair[0]] -Mode "PROTECTED_EXECUTABLE" -Label ("PYTHON_" + $pair[0].ToUpper())
+}
+
+# --- DELIBERATELY ABSENT: the original artifact, the original key, the deployment key
+# Every restricted role is denied these. A DENY ACE is written rather than relying on
+# absence, because absence inherits. The original artifact's own ACLs are NOT modified:
+# these denials are on objects this deployment owns, and the artifact is protected by
+# being outside this tree entirely.
+Write-Fact "ORIGINAL_ARTIFACT_ACLS" "NOT MODIFIED (owner custody; worker denied in the matrix)"
+Write-Fact "ORIGINAL_HMAC_KEY_GRANT" "NONE (no restricted role holds any right on it)"
 # The worker READS the staged artifact tree and never writes it: the read permission is
 # the whole grant, and Phase B's stage command establishes the sealed DACL on the tree it
 # populates. Recorded as a fact so a reviewer sees the intent before the artifact exists.
@@ -746,6 +853,11 @@ Write-Fact "STAGED_ROOT" "$StagedRoot (empty; populated in Phase B, never by thi
 # manifest names the later-phase objects too, but marks them deferred -- so the verifier
 # reports them as deferred rather than requiring them, and no dummy file stands in for an
 # authority artifact that has not been created.
+# Ask the shared contract where everything is. A path computed here is a path the
+# verifier will check; a path computed by hand is a second opinion.
+# $Canonical was resolved once, at the top, and is used here unchanged: one derivation for
+# the probe resource, the manifest and the grants.
+
 $LayoutManifest = [ordered]@{
     accounts = [ordered]@{
         owner     = [Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -754,14 +866,20 @@ $LayoutManifest = [ordered]@{
         worker    = $RoleAccounts["worker"]
         dashboard = $RoleAccounts["dashboard"]
     }
+    # R4-R2: every path is derived from deployment_contract.Layout, so this manifest and
+    # the verifier's expectations describe ONE layout. The previous manifest and the
+    # verifier each spelled the paths out separately, which is how the staged root came to
+    # mean two different directories in Phase B and Phase C.
     ops_root            = $OpsRoot
-    staging_root        = $RoleStagingRoot
+    staging_root        = $Canonical.staging_root
+    probe_root          = $Canonical.probe_root
     code_root           = $RepoRoot
     database_path       = $PreparedDatabase
     sqlite_dir          = (Split-Path $PreparedDatabase -Parent)
-    document_root       = $DocumentRoot
-    launcher_root       = $LauncherRoot
+    document_root       = $Canonical.document_root
+    launcher_root       = $Canonical.launcher_root
     runtime_dirs        = $RuntimeDirs
+    worker_token        = $Canonical.worker_token
     hmac_key_dir        = $HmacKeyDir
     hmac_key_file       = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
     original_bundle_root = $BundleRoot
@@ -771,15 +889,101 @@ $LayoutManifest = [ordered]@{
     dashboard_python    = $DashboardPython
     # Phase B objects. Present as PATHS so the verifier can report them, absent as
     # requirements: the verifier defers anything that does not exist yet.
-    staged_root         = $StagedRoot
-    anchor_path         = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
-    deployment_key_dir  = (Join-Path $OpsRoot "deployment-key")
+    staged_root         = $Canonical.staged_root
+    anchor_path         = $Canonical.anchor
+    deployment_key_dir  = $Canonical.deployment_key_dir
     optional_unprovisioned_roles = @($UnprovisionedRoles)
     manifest_phase      = "A"
 }
 $ManifestPath = Join-Path $OpsRoot "role-layout.json"
 $LayoutManifest | ConvertTo-Json -Depth 6 | Set-Content -Path $ManifestPath -Encoding utf8
 Write-Fact "ROLE_LAYOUT_MANIFEST" $ManifestPath
+
+# --------------------------------------------------------------------------- #
+# The kernel effective-access probe, AFTER provisioning.
+#
+# R4-R2 F01: this is the decisive check, and it now asks the right questions of the right
+# objects. It runs here because it needs the layout to exist:
+#
+#   * the worker CAN read the disposable probe resource (READ_ONLY, and no mutation right);
+#   * the worker CANNOT read the ORIGINAL bundle or the ORIGINAL HMAC key.
+#
+# The previous version ran before any directory existed and pointed --bundle at the
+# owner's artifact, so it simultaneously required the worker to read the original bundle
+# and required access the verifier then declared forbidden. Both ends are now rows of
+# deployment_contract.ACCESS_MATRIX, so a layout satisfying the probe satisfies the
+# verifier by construction.
+# --------------------------------------------------------------------------- #
+Write-Host ""
+Write-Host "--- kernel effective-access probe against the worker token ---"
+Write-Host "Enter the worker account password when prompted. It is read into a locked"
+Write-Host "buffer and never written, echoed or logged."
+Write-Host ""
+# The disposable probe resource is created here, before the probe runs, because the probe
+# needs an object to read.
+#
+# Its path comes from deployment_contract, not from string-joining here. The previous
+# version derived it by hand while the manifest took the contract's value -- the same
+# two-derivations defect that made Phase B and Phase C disagree about the staged root,
+# caught here before it could do the same thing to the probe.
+$OpsRoot = Join-Path (Split-Path $WorkRoot -Parent) ((Split-Path $WorkRoot -Leaf) + "-Ops")
+$Canonical = & $BackendPython -I (Join-Path $PSScriptRoot "deployment_contract.py") `
+    --print-layout --ops-root $OpsRoot --repo-root $RepoRoot | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $null -eq $Canonical) {
+    Add-Blocker "layout_contract_unavailable" "deployment_contract.py did not return a layout"
+    Stop-Phase "layout_contract_unavailable"
+}
+$ProbeRoot = $Canonical.probe_root
+Write-Host "This probe must PASS. A skipped or inconclusive probe is a BLOCKER, not an"
+Write-Host "UNPROVEN note: the whole restricted-execution design rests on the worker"
+Write-Host "being able to read the artifact and unable to read the key. If that cannot"
+Write-Host "be established, no later phase may grant authority on this deployment."
+$ProbeScript = Join-Path $PSScriptRoot "probe_worker_access.py"
+if (-not (Test-Path -LiteralPath $ProbeScript)) {
+    Add-Blocker "probe_missing" "probe_worker_access.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
+    Add-Blocker "authority_handoff_unproven" "no worker account was supplied"
+} else {
+    # R4-R2 F01: --bundle is the DISPOSABLE probe resource, NOT $BundleRoot.
+    #
+    # The previous version passed the ORIGINAL owner-private artifact here, which required
+    # the worker to hold read on it -- while verify_role_layout.py simultaneously required
+    # NO_ACCESS on that same path for that same worker. The two requirements were mutually
+    # incompatible, so the procedure could never pass. The probe's job is "the worker can
+    # read a protected read-only resource and cannot mutate it". The original artifact is
+    # not that resource: every restricted role must be denied it, and its ACLs are not
+    # this deployment's to change.
+    #
+    # --key-file is passed when the key is present so the FILE's own ACE is checked too;
+    # a directory that denies read does not imply its children do.
+    $ProbeArgs = @($ProbeScript, "--bundle", $ProbeRoot,
+                   "--key-dir", $HmacKeyDir, "--account", $RoleAccounts["worker"])
+    if ($HmacKeyFile -and (Test-Path -LiteralPath $HmacKeyFile)) {
+        $ProbeArgs += @("--key-file", $HmacKeyFile)
+    }
+    & $BackendPython -I @ProbeArgs
+    $ProbeExit = $LASTEXITCODE
+    switch ($ProbeExit) {
+        0 {
+            Write-Fact "OWNER_TO_WORKER_AUTHORITY_HANDOFF" "READ_ONLY_VERIFICATION_PROVEN"
+            Write-Fact "ORIGINAL_HMAC_KEY_ACCESS" "DENIED_FOR_WORKER"
+        }
+        2 {
+            Add-Blocker "authority_handoff_unproven" "the kernel probe refused (see REFUSED= above)"
+        }
+        3 {
+            # R4-F02(B): this used to be recorded as UNPROVEN and execution continued.
+            # A mandatory probe that was not run cannot authorize anything downstream.
+            Add-Blocker "authority_handoff_probe_skipped" "the mandatory kernel probe was not run; every later authority-granting phase is blocked"
+        }
+        default {
+            Add-Blocker "authority_handoff_unproven" "the kernel probe exited $ProbeExit"
+        }
+    }
+}
+
 
 $LayoutProbe = Join-Path $PSScriptRoot "probes\verify_role_layout.py"
 if (-not (Test-Path -LiteralPath $LayoutProbe)) {

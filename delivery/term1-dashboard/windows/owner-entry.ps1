@@ -70,6 +70,11 @@ param(
     [string]$RemoteUrl = "https://github.com/Muhammed-Fathi/CardioAssist-AI.git",
     [string]$Branch = "arena/4cda2423-cardioassist-ai",
     [string]$DatabasePath = "E:\CAI-URC-Final-01\urc.sqlite3",
+    # The accepted database's hash, from Central's brief. A mismatch is a STOP, not a
+    # warning: every later step -- the attestation, the activation gate, the staged
+    # artifact -- assumes THIS database, and "a database that looks right" is not the same
+    # claim as "the accepted database".
+    [string]$ExpectedDatabaseSha256 = "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C",
     [string]$OriginalBundleRoot = "",
     [string]$HmacKeyPath = "",
     [switch]$WhatIfOnly
@@ -88,6 +93,13 @@ $ShippedRevision = "R4-R1"
 $LASTEXITCODE = 0
 
 $script:Facts = [ordered]@{}
+#: The accounts discovered in step 5, so the printed next command names the REAL ones
+#: rather than a guess. Empty means "not supplied", never an empty string argument.
+$script:RoleAccountNames = @{ backend = ""; ocr = ""; worker = ""; dashboard = "" }
+#: The reviewed tree, resolved from the fresh checkout in step 2.
+$reviewedTree = ""
+#: Where Phase A will write its verdict, derived from the same contract Phase A uses.
+$phaseAVerdictPath = ""
 $script:Stops = New-Object System.Collections.Generic.List[string]
 $script:NextCommands = New-Object System.Collections.Generic.List[string]
 
@@ -270,6 +282,10 @@ if ($WhatIfOnly) {
         # Already there and at the right revision: reuse rather than fail, so a second run
         # of this script is possible without deleting evidence.
         Fact "FRESH_CHECKOUT_CREATED" "ALREADY_PRESENT_AT_REVIEWED_REVISION"
+        $treeAgain = Invoke-Captured -Program $git.Source -Arguments @(
+            "-C", $freshCheckout, "rev-parse", "HEAD^{tree}")
+        $reviewedTree = $treeAgain.Output.Trim()
+        Fact "FRESH_CHECKOUT_TREE" $reviewedTree
     } else {
         Stop-Here "fresh_checkout_exists_at_another_revision" (
             "$freshCheckout exists and is not at $ReviewedCommit. Move it aside rather than overwriting: it may hold evidence.")
@@ -294,6 +310,7 @@ if ($WhatIfOnly) {
                 "-C", $freshCheckout, "rev-parse", "HEAD^{tree}")
             Fact "FRESH_CHECKOUT_HEAD" $actual.Output.Trim()
             Fact "FRESH_CHECKOUT_TREE" $actualTree.Output.Trim()
+            $reviewedTree = $actualTree.Output.Trim()
             if ($actual.Output.Trim() -ne $ReviewedCommit) {
                 Stop-Here "fresh_checkout_head_mismatch" "The checkout is not at the reviewed commit."
             } else {
@@ -335,6 +352,15 @@ if (-not (Test-Path -LiteralPath $DatabasePath)) {
     Fact "DATABASE_SIDECARS" $sidecarText
     $hash = (Get-FileHash -LiteralPath $DatabasePath -Algorithm SHA256).Hash.ToLowerInvariant()
     Fact "DATABASE_SHA256" $hash
+    Fact "EXPECTED_DATABASE_SHA256" $ExpectedDatabaseSha256.ToLowerInvariant()
+    if ($ExpectedDatabaseSha256) {
+        if ($hash -ne $ExpectedDatabaseSha256.ToLowerInvariant()) {
+            Stop-Here "database_hash_is_not_the_accepted_hash" (
+                "The database at $DatabasePath does not hash to the accepted value. It has been modified, or it is a different database. Do not proceed: restore the accepted database from your backup rather than recreating one.")
+        } else {
+            Fact "DATABASE_IS_THE_ACCEPTED_DATABASE" "TRUE"
+        }
+    }
     if ($sidecars.Count -gt 0) {
         # A preserved copy is only a copy if it is taken correctly. Copying the main file
         # while the database is open loses the WAL contents.
@@ -435,6 +461,7 @@ foreach ($role in $requiredAccounts.Keys) {
     } catch { $sid = $null }
     if ($sid) {
         Fact ("ACCOUNT_" + $role.ToUpper()) "$name ($sid)"
+        $script:RoleAccountNames[$role] = ".\$name"
     } else {
         Fact ("ACCOUNT_" + $role.ToUpper()) "$name NOT_PROVISIONED"
         Stop-Here "account_not_provisioned:$role" (
@@ -452,6 +479,7 @@ foreach ($role in $optionalAccounts.Keys) {
     # an account that has never existed must not gate the three that do.
     if ($sid) {
         Fact ("ACCOUNT_" + $role.ToUpper()) "$name ($sid)"
+        $script:RoleAccountNames[$role] = ".\$name"
     } else {
         Fact ("ACCOUNT_" + $role.ToUpper()) "$name NOT_PROVISIONED (optional)"
         $script:NextCommands.Add(
@@ -529,25 +557,119 @@ Write-Host "ACCOUNT_CREATED=NO"
 Write-Host "KEY_PROVISIONED=NO"
 Write-Host "ACTIVATION_GRANTED=NO"
 Write-Host ""
+# --------------------------------------------------------------------------- #
+# 7. The next command -- BUILT FROM THE CONTRACT, not from memory.
+#
+# R4-R2 F06. The previous version printed
+#     phase-a-prepare.ps1 -OpsRoot ... -BackendAccount ... -OcrAccount ... -WorkerAccount ...
+# Phase A accepts NO -OpsRoot parameter at all (it derives the ops root from -WorkRoot),
+# and it has ELEVEN mandatory parameters, six of which were missing. PowerShell rejects an
+# unknown parameter before the body runs, so the first command the owner was given could
+# not execute. It was never run here, so nothing caught it.
+#
+# So the command is assembled from deployment_contract.PHASE_A_CONTRACT and then CHECKED
+# against it. A command with a missing mandatory parameter or an unknown one is not
+# printed and not returned as success: the script fails instead, because printing a broken
+# first command is worse than printing none.
+# --------------------------------------------------------------------------- #
+
+$phaseAArgs = [ordered]@{
+    RepoRoot         = $freshCheckout
+    WorkRoot         = $WorkRoot
+    PreparedDatabase = $DatabasePath
+    ApprovedCommit   = $ReviewedCommit
+    ApprovedTree     = $reviewedTree
+    BackendPython    = "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe"
+    OcrPython        = "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe"
+    WorkerPython     = "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe"
+    BundleRoot       = $OriginalBundleRoot
+    HmacKeyDir       = (Split-Path -Parent $HmacKeyPath)
+    Tesseract        = "C:\Program Files\Tesseract-OCR\tesseract.exe"
+}
+# Only supplied when known, so an absent optional identity stays absent rather than
+# becoming an empty string the phase has to interpret.
+$phaseAOptional = [ordered]@{}
+foreach ($pair in @(
+    @("HmacKeyFile", $HmacKeyPath),
+    @("BackendAccount", $script:RoleAccountNames["backend"]),
+    @("OcrAccount", $script:RoleAccountNames["ocr"]),
+    @("WorkerAccount", $script:RoleAccountNames["worker"])
+)) {
+    if ($pair[1]) { $phaseAOptional[$pair[0]] = $pair[1] }
+}
+
+$contractPath = Join-Path $freshCheckout "delivery\term1-dashboard\windows\deployment_contract.py"
+if (-not (Test-Path -LiteralPath $contractPath)) {
+    Stop-Here "deployment_contract_missing" (
+        "The reviewed checkout does not contain deployment_contract.py, so the next command cannot be checked against the phase's real parameters.")
+}
+
+if (-not $reviewedTree) {
+    # Printing a Phase A command with an empty -ApprovedTree would fail the phase's own
+    # revision check. Better to stop here than to hand over a command that cannot work.
+    Stop-Here "reviewed_tree_not_established" (
+        "The tree SHA of the fresh checkout could not be read, so -ApprovedTree cannot be supplied.")
+    Complete-Discovery
+    exit 2
+}
+
+# Phase A derives its ops root as "<WorkRoot>-Ops"; ask the contract rather than
+# reconstructing the rule, so the printed verdict path is the file Phase A really writes.
+$opsRootForA = "$WorkRoot-Ops"
+$layoutJson = & $BackendPython -I $contractPath --print-layout --ops-root $opsRootForA --repo-root $freshCheckout 2>&1
+if ($LASTEXITCODE -eq 0) {
+    $canonical = ($layoutJson -join "`n") | ConvertFrom-Json
+    $phaseAVerdictPath = $canonical.preparation_verdict
+} else {
+    $phaseAVerdictPath = (Join-Path $opsRootForA "phase-a-preparation-verdict.json")
+}
+
+$phaseAPath = Join-Path $freshCheckout "delivery\term1-dashboard\windows\phase-a-prepare.ps1"
+$scriptLines = New-Object System.Collections.Generic.List[string]
+$scriptLines.Add("& `"$phaseAPath`" ``")
+$allArgs = [ordered]@{}
+foreach ($key in $phaseAArgs.Keys) { $allArgs[$key] = $phaseAArgs[$key] }
+foreach ($key in $phaseAOptional.Keys) { $allArgs[$key] = $phaseAOptional[$key] }
+$index = 0
+foreach ($key in $allArgs.Keys) {
+    $index++
+    $trailing = " ``"
+    if ($index -eq $allArgs.Count) { $trailing = "" }
+    $scriptLines.Add(("    -{0} `"{1}`"{2}" -f $key, $allArgs[$key], $trailing))
+}
+$nextCommand = ($scriptLines -join "`n")
+
+# Ask the contract whether this command is complete and valid. The check is on the
+# contract module's own declarations, which a test compares against each script's real
+# param() block -- so the contract cannot drift from the scripts either.
+$suppliedNames = @($allArgs.Keys)
+$missing, $unknown = $null, $null
+$checkJson = & $BackendPython -I $contractPath --check-command phase-a-prepare.ps1 `
+    --supplied ($suppliedNames -join ",") --ops-root $WorkRoot --repo-root $freshCheckout 2>&1
+if ($LASTEXITCODE -ne 0) {
+    Stop-Here "next_command_does_not_satisfy_the_phase_contract" (
+        "The assembled Phase A command was rejected by deployment_contract.py: $($checkJson -join ' ')")
+}
+
 Write-Host "=== Your next command, and it needs ELEVATED ===" -ForegroundColor Cyan
 Write-Host ""
 Write-Host "  Open an elevated PowerShell, then:"
 Write-Host ""
-Write-Host "    & `"$freshCheckout\delivery\term1-dashboard\windows\phase-a-prepare.ps1`" ``"
-Write-Host "        -OpsRoot `"E:\CAI-URC-Final-01-Ops`" ``"
-Write-Host "        -BackendAccount '.\cai-backend' ``"
-Write-Host "        -OcrAccount '.\cai-ocr' ``"
-Write-Host "        -WorkerAccount '.\cai-a1-stage-worker'"
+Write-Host $nextCommand
 Write-Host ""
 Write-Host "  Phase A creates directories and applies ACEs. It authorizes NOTHING, and it"
 Write-Host "  will print PREPARATION_VERDICT=PASS and EXECUTION_READINESS=NOT_ISSUED."
 Write-Host "  Read the verdict file before continuing:"
 Write-Host ""
-Write-Host "    $freshCheckout\...\phase-a-preparation-verdict.json"
+Write-Host ("    " + $phaseAVerdictPath)
 Write-Host ""
 Write-Host "  Then STOP. Phase B is nine separate decisions, each with a phrase you type,"
 Write-Host "  and none of them may be skipped. Do not run key-init until you have read"
 Write-Host "  section 11 of the R4 handoff record."
+Write-Host ""
+Write-Host "NEXT_COMMAND_PARAMETERS_CHECKED=TRUE"
+Write-Host "NEXT_COMMAND="
+Write-Host $nextCommand
 Write-Host ""
 if ($script:NextCommands.Count -gt 0) {
     Write-Host "Also:"

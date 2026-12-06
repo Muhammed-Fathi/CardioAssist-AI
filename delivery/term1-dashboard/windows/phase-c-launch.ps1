@@ -76,6 +76,22 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Async stream drains, keyed by role: a long-lived supervisor must never block on a full
+# pipe, and the phase must never block waiting for the supervisor to exit.
+$script:StdoutTasks = @{}
+$script:StderrTasks = @{}
+
+# The credential helpers are a dot-sourced LIBRARY, not a phase. Without this line
+# Start-RoleProcess would call Read-RoleCredential and Write-CredentialToProcessStdin and
+# fail at the first launch -- which is precisely the class of defect this checkpoint is
+# about: a function that exists, is reviewed, and is never loaded.
+$credentialLibrary = Join-Path $PSScriptRoot "role-credentials.ps1"
+if (-not (Test-Path -LiteralPath $credentialLibrary)) {
+    Write-Host "FAIL=credential_library_missing: role-credentials.ps1 is not in the package"
+    exit 2
+}
+. $credentialLibrary
+
 # PRIVILEGE=standard
 
 $Logs = Join-Path $OpsRoot "logs"
@@ -103,7 +119,9 @@ function Assert-ExecutionReadiness {
         launch happen with no key, no anchor, no attestation and no staged tree, and the
         role would fail later in a way that looks like a runtime error.
     #>
-    $readinessPath = Join-Path $OpsRoot "phase-b-execution-readiness.json"
+    # R4-R2 F04: the record's location is derived from the SAME contract Phase B writes
+    # with, rather than spelled out again here.
+    $readinessPath = $script:Layout.readiness_record
     if (-not (Test-Path -LiteralPath $readinessPath)) {
         Fail "execution_readiness_missing: run phase-b-authorize.ps1 -Decision readiness after the six R4 steps"
     }
@@ -121,7 +139,30 @@ function Assert-ExecutionReadiness {
         $readiness.reviewed_tree_sha -ne $ApprovedTree) {
         Fail "readiness_record_is_for_another_revision"
     }
+
+    # R4-R2 F04: the record must NAME every path a launch consumes, and every named path
+    # must exist. A record that omits the staged root cannot be repaired downstream without
+    # re-deriving a path -- which is the defect. ``deployment_contract`` declares the key
+    # set, so a key Phase C needs and a key Phase B writes cannot drift apart.
+    & $BackendPython -I $script:ContractPath --readiness $readinessPath `
+        --ops-root $OpsRoot --repo-root $RepoRoot | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Fail "readiness_record_incomplete: it does not name everything a launch consumes"
+    }
+    foreach ($name in @("anchor_path", "attestation_path", "staged_root", "staging_root")) {
+        if (-not (Test-Path -LiteralPath $readiness.$name)) {
+            Fail ("readiness_record_names_a_missing_object: {0}={1}" -f $name, $readiness.$name)
+        }
+    }
+    foreach ($name in @("bundle_name", "custodian_sid", "worker_account", "deployment_key_id", "producer_key_id")) {
+        if ([string]::IsNullOrWhiteSpace([string]$readiness.$name)) {
+            Fail "readiness_record_has_an_empty_field: $name"
+        }
+    }
+    $script:Readiness = $readiness
     Write-Host "EXECUTION_READINESS=PASS ($readinessPath)"
+    Write-Host "READINESS_STAGED_ROOT=$($readiness.staged_root)"
+    Write-Host "READINESS_BUNDLE_NAME=$($readiness.bundle_name)"
 }
 
 function Assert-RevisionStillApproved {
@@ -222,27 +263,78 @@ function Start-RoleProcess {
         "--executable", $Executable,
         "--working-directory", $WorkingDirectory,
         "--env-json", $envPath,
-        "--stop-file", $stopFile
+        "--stop-file", $stopFile,
+        "--fact-log", (Join-Path $Logs "$RoleName.launch.log")
     )
     foreach ($argument in $Arguments) { $launchArgs += @("--argument", $argument) }
 
     $outLog = Join-Path $Logs "$RoleName.supervisor.out.log"
     $errLog = Join-Path $Logs "$RoleName.supervisor.err.log"
-    # NOT -Wait: the launcher is a long-lived supervisor, and waiting would block the
-    # phase before it could check readiness. NOT -Credential: the credentials are entered
-    # by the owner into the launcher's own prompt and never appear in this script.
-    $supervisor = Start-Process -FilePath $Python -ArgumentList $launchArgs `
-        -WorkingDirectory $RepoRoot -PassThru -WindowStyle Hidden `
-        -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+
+    # R4-R2 F05: the credential goes through STDIN, and the prompt is the OWNER'S OWN.
+    #
+    # The previous version used Start-Process -WindowStyle Hidden with redirected output
+    # and expected a getpass prompt inside that hidden process to be answerable. It was
+    # not: a hidden process with redirected output has no console to prompt on. Asking here
+    # -- in the console the owner is already looking at -- and writing one line to the
+    # launcher's stdin is a transport that actually works, and it never puts the password
+    # on a command line, in an environment block, in a file, or in a report.
+    $credential = Read-RoleCredential -Account $Account
+    try {
+        $plain = $null
+        if ($credential -is [System.Security.SecureString]) {
+            $plain = ConvertTo-OneLineCredential -Secure $credential
+        } else {
+            # Non-interactive test path: the value was supplied, not typed.
+            $plain = [string]$credential
+        }
+
+        # ProcessStartInfo directly rather than Start-Process: Start-Process cannot
+        # redirect stdin, and stdin is the transport.
+        $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $startInfo.FileName = $Python
+        foreach ($launchArg in $launchArgs) { $startInfo.ArgumentList.Add([string]$launchArg) }
+        $startInfo.WorkingDirectory = $RepoRoot
+        $startInfo.UseShellExecute = $false
+        $startInfo.CreateNoWindow = $true
+        $startInfo.RedirectStandardInput = $true
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $supervisor = New-Object System.Diagnostics.Process
+        $supervisor.StartInfo = $startInfo
+        if (-not $supervisor.Start()) { Fail "${RoleName}_supervisor_did_not_start" }
+
+        # Drain both streams ASYNCHRONOUSLY. A long-lived supervisor fills a pipe buffer
+        # and then blocks forever on its next write; a synchronous ReadToEnd would also
+        # block this phase for the supervisor's whole life.
+        $script:StdoutTasks[$RoleName] = $supervisor.StandardOutput.ReadToEndAsync()
+        $script:StderrTasks[$RoleName] = $supervisor.StandardError.ReadToEndAsync()
+
+        try {
+            Write-CredentialToProcessStdin -Process $supervisor -Credential $plain
+        } finally {
+            # Drop the last managed reference to the password immediately.
+            $plain = $null
+        }
+        # The helper closed stdin, so the launcher sees EOF after exactly one line.
+    } finally {
+        $credential = $null
+    }
+
     Write-Host ("{0,-34} {1}" -f ("SUPERVISOR_PID_" + $RoleName.ToUpper()), $supervisor.Id)
 
     # Read the launcher's own identity facts. Each is a separate fact, so a launch that
     # got the identity wrong is distinguishable from one that never started.
+    # The launcher writes its facts to BOTH stdout and the role's own launcher file, so
+    # this reads the file. That is why the file exists: a redirected stdout is a stream
+    # whose timing depends on buffering, and readiness must not depend on how a pipe
+    # flushes.
+    $factFile = Join-Path $Logs "$RoleName.launch.log"
     $facts = @{}
     $deadline = (Get-Date).AddSeconds(90)
     while ((Get-Date) -lt $deadline) {
-        if (Test-Path -LiteralPath $outLog) {
-            foreach ($line in (Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue)) {
+        if (Test-Path -LiteralPath $factFile) {
+            foreach ($line in (Get-Content -LiteralPath $factFile -ErrorAction SilentlyContinue)) {
                 if ($line -match '^([A-Z_]+)=(.*)$') { $facts[$Matches[1]] = $Matches[2] }
             }
         }
@@ -348,6 +440,19 @@ function Wait-ForListener {
     }
     return $null
 }
+
+# R4-R2 F04: the layout comes from the shared contract, so every path this script checks
+# or exports is the same path Phase A provisioned and Phase B verified. It is resolved
+# BEFORE the readiness gate, because the gate needs the record's own location.
+$script:ContractPath = Join-Path $PSScriptRoot "deployment_contract.py"
+if (-not (Test-Path -LiteralPath $script:ContractPath)) {
+    Fail "deployment_contract_missing: deployment_contract.py is not in the package"
+}
+$layoutJson = & $BackendPython -I $script:ContractPath --print-layout --ops-root $OpsRoot --repo-root $RepoRoot
+if ($LASTEXITCODE -ne 0 -or -not $layoutJson) {
+    Fail "layout_contract_failed: deployment_contract.py did not return a layout"
+}
+$script:Layout = ($layoutJson -join "`n") | ConvertFrom-Json
 
 Assert-RevisionStillApproved
 Assert-ExecutionReadiness
@@ -559,23 +664,39 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             foreach ($name in @("CAI_ADMISSION_PATH", "CARDIOASSIST_LOCAL_HMAC_KEY_PATH", "CAI_BUNDLE_DIR")) {
                 if ($workerVariables.ContainsKey($name)) { Fail "${name}_must_not_be_set_for_the_restricted_worker" }
             }
-            $workerVariables.CAI_ATTESTATION_PATH  = (Join-Path $OpsRoot "attestation.json")
-            $workerVariables.CAI_TRUST_ANCHOR_PATH = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
-            $workerVariables.CAI_STAGING_ROOT      = (Join-Path $OpsRoot "staging\worker")
-            $workerVariables.CAI_DEPLOYMENT_KEY_ID = $DeploymentKeyId
-            $workerVariables.CAI_PRODUCER_KEY_ID   = $ProducerKeyId
-            # The owner account's SID: the staged tree's custodian. The worker reads the
-            # staging boundary under a policy that names the custodian, so it must be told
-            # which account that is -- a fact about an account, not a claim about bytes.
-            $workerVariables.CAI_CUSTODIAN_SID     = $OwnerSid
-            foreach ($name in @("CAI_ATTESTATION_PATH", "CAI_TRUST_ANCHOR_PATH", "CAI_STAGING_ROOT")) {
+            # R4-R2 F04: EVERY value below is READ FROM THE READINESS RECORD.
+            #
+            # The previous version re-derived them here, and derived CAI_STAGING_ROOT as
+            # ``staging\worker`` while Phase B had staged into
+            # ``staging\worker\staged``. Because the loader resolves
+            # bundle_dir = staging_root / bundle_name, the worker looked one directory too
+            # high and would have refused with a missing-bundle error under the restricted
+            # account. Reading the verified record makes re-derivation impossible.
+            $ready = $script:Readiness
+            $workerVariables.CAI_ATTESTATION_PATH  = $ready.attestation_path
+            $workerVariables.CAI_TRUST_ANCHOR_PATH = $ready.anchor_path
+            $workerVariables.CAI_STAGING_ROOT      = $ready.staging_root
+            $workerVariables.CAI_STAGED_ROOT       = $ready.staged_root
+            $workerVariables.CAI_BUNDLE_NAME       = $ready.bundle_name
+            $workerVariables.CAI_DEPLOYMENT_KEY_ID = $ready.deployment_key_id
+            $workerVariables.CAI_PRODUCER_KEY_ID   = $ready.producer_key_id
+            # The owner account's SID: the staged tree's custodian. Recorded by Phase B from
+            # the account it actually sealed the tree with, so Phase C cannot substitute a
+            # different one. A wrong value fails the custody policy and admits nothing.
+            $workerVariables.CAI_CUSTODIAN_SID     = $ready.custodian_sid
+            foreach ($name in @("CAI_ATTESTATION_PATH", "CAI_TRUST_ANCHOR_PATH",
+                                "CAI_STAGING_ROOT", "CAI_STAGED_ROOT")) {
                 if (-not (Test-Path -LiteralPath $workerVariables[$name])) {
                     Fail "${name}_missing: $($workerVariables[$name])"
                 }
             }
-            if (-not $DeploymentKeyId -or -not $ProducerKeyId) {
-                Fail "restricted_worker_pins_missing: supply -DeploymentKeyId and -ProducerKeyId from the owner's records, not from a file this script reads"
+            # The staged BUNDLE is what the loader opens, so it is checked too -- the root
+            # existing is not the same claim as the bundle being where the record says.
+            $stagedBundle = Join-Path $ready.staged_root $ready.bundle_name
+            if (-not (Test-Path -LiteralPath $stagedBundle)) {
+                Fail "staged_bundle_missing: $stagedBundle -- the readiness record names a bundle that is not there"
             }
+            Write-Host "WORKER_STAGED_BUNDLE=$stagedBundle"
         } else {
             $workerVariables.CAI_ADMISSION_PATH = $Admission
             $workerVariables.CAI_BUNDLE_DIR     = $BundleRoot
@@ -593,28 +714,76 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
                          "--worker-script", $WorkerScript, "--max-workers", "50") `
             -Variables $workerVariables
 
-        Wait-ForOwnedListener -Port $EducationalWorkerPort -ExpectedPid $workerRole.Pid -RoleName "worker"
-        Write-Host "WORKER_STAGE=listener_ready"
-        Write-Host "WORKER_NOTE=LISTENED is not proof of execution; execution admitted/completed and a durable result are recorded separately."
-
-        # The supervisor's identity and its children's are NOT the same claim. Each child
-        # is checked against the same expected SID, for equality.
-        Start-Sleep -Seconds 2
-        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($workerRole.Pid)"
-        foreach ($child in $children) {
-            $childOwner = $child | Invoke-CimMethod -MethodName GetOwner
-            $childSid = $null
-            try {
-                $childSid = (New-Object System.Security.Principal.NTAccount(
-                    "$($childOwner.Domain)\$($childOwner.User)")).Translate(
-                        [System.Security.Principal.SecurityIdentifier]).Value
-            } catch { $childSid = "UNRESOLVED" }
-            Write-Host "WORKER_CHILD_PID=$($child.ProcessId) SID=$childSid"
-            if ($childSid -ne $workerSid) {
-                Stop-RoleProcess -RoleName "worker" | Out-Null
-                Fail "worker_child_is_not_the_worker_identity: pid $($child.ProcessId)"
-            }
+        # R4-R2 F05: readiness belongs to the CHILD that owns the listener.
+        #
+        # The previous version called
+        #     Wait-ForOwnedListener -ExpectedPid $workerRole.Pid
+        # where $workerRole.Pid is the SUPERVISOR. The supervisor never binds the port:
+        # worker_supervisor.py spawns run_worker.py as a child and drains its stdout, so
+        # the listener is always a grandchild of the launcher and a CHILD of the
+        # supervisor. The comparison could never succeed, and a genuinely ready worker was
+        # reported as "listener belongs to another process".
+        #
+        # The worker is ONE-SHOT: it exits after one execution and the supervisor starts a
+        # fresh child on the same port. So readiness is not "this PID is the listener" for
+        # the deployment's whole life -- it is "the CURRENT child of THIS supervisor owns
+        # the listener". That stays true across replacement, which is the contract.
+        $supervisorPid = [int]$workerRole.Pid
+        $supervisorSid = $workerSid
+        $childPids = @()
+        $deadline = (Get-Date).AddSeconds(120)
+        $listener = $null
+        while ((Get-Date) -lt $deadline) {
+            $childPids = @(
+                Get-CimInstance Win32_Process -Filter "ParentProcessId = $supervisorPid" -ErrorAction SilentlyContinue |
+                    ForEach-Object { [int]$_.ProcessId }
+            )
+            $conn = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                Where-Object { $_.LocalPort -eq $EducationalWorkerPort -and
+                               $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::1") } |
+                Select-Object -First 1
+            if ($conn) { $listener = $conn; break }
+            if ($workerRole.HasExited) { break }
+            Start-Sleep -Milliseconds 500
         }
+
+        if ($null -eq $listener) {
+            Stop-RoleProcess -RoleName "worker" | Out-Null
+            Fail "worker_never_listened: no listener on port $EducationalWorkerPort; no listener means no readiness, and cleanup was requested"
+        }
+
+        # The listener's identity, resolved from the PROCESS, not from its name.
+        $listenerSid = $null
+        try {
+            $listenerProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($listener.OwningProcess)"
+            $owner = $listenerProcess | Invoke-CimMethod -MethodName GetOwner
+            $listenerSid = (New-Object System.Security.Principal.NTAccount(
+                "$($owner.Domain)\$($owner.User)")).Translate(
+                    [System.Security.Principal.SecurityIdentifier]).Value
+        } catch { $listenerSid = "UNRESOLVED" }
+
+        Write-Host "WORKER_SUPERVISOR_PID=$supervisorPid SID=$supervisorSid"
+        Write-Host "WORKER_CHILD_PIDS=$($childPids -join ',')"
+        Write-Host "WORKER_LISTENER_PID=$($listener.OwningProcess) SID=$listenerSid"
+
+        # Ask the shared contract whether this is readiness. The same function is what the
+        # tests exercise, so the rule has one implementation rather than two.
+        $verdictJson = & $BackendPython -I $script:ContractPath --readiness-claim `
+            --supervisor-pid $supervisorPid --listener-pid $listener.OwningProcess `
+            --listener-sid $listenerSid --supervisor-sid $supervisorSid `
+            --worker-sid $workerSid --child-pids ($childPids -join ",") `
+            --ops-root $OpsRoot --repo-root $RepoRoot
+        $verdictExit = $LASTEXITCODE
+        $verdictJson | Out-Host
+        if ($verdictExit -ne 0) {
+            # A wrong identity or a listener the supervisor does not own is not a warning:
+            # the tree is stopped, so nothing keeps running under an identity nobody
+            # verified.
+            Stop-RoleProcess -RoleName "worker" | Out-Null
+            Fail "worker_readiness_refused: the listener does not satisfy the child-listener rule (see LISTENER_DEFECT lines above); cleanup requested"
+        }
+        Write-Host "WORKER_STAGE=listener_ready child_owned"
+        Write-Host "WORKER_NOTE=LISTENED is not proof of execution; execution admitted/completed and a durable result are recorded separately."
         Write-Host "WORKER=READY"
     }
 

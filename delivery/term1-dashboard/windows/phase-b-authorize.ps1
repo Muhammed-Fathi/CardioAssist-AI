@@ -69,6 +69,7 @@ param(
     [string]$ProducerKeyId = "",
     [string]$WorkerAccount = "",
     [string]$WorkerSid = "",
+    [string]$WorkerPort = "",
     [switch]$Replace
 )
 
@@ -82,6 +83,27 @@ $script:ApprovedTree = $ApprovedTree
 $script:PhaseAReport = $null
 
 # PRIVILEGE=standard
+
+function Get-DeploymentLayout {
+    <#
+        Ask the shared contract where everything is (R4-R2 F04).
+
+        Phase B does not compute paths. It asks deployment_contract.Layout, which is also
+        what Phase A's manifest and the verifier use, and what Phase C will read back out
+        of the readiness record this decision writes. One derivation, three consumers.
+    #>
+    if ($script:Layout) { return $script:Layout }
+    $contract = Join-Path $PSScriptRoot "deployment_contract.py"
+    if (-not (Test-Path -LiteralPath $contract)) {
+        Stop-Decision "deployment_contract_missing: deployment_contract.py is not in the package"
+    }
+    $json = & $BackendPython -I $contract --print-layout --ops-root $OpsRoot --repo-root $RepoRoot
+    if ($LASTEXITCODE -ne 0 -or -not $json) {
+        Stop-Decision "layout_contract_failed: deployment_contract.py did not return a layout"
+    }
+    $script:Layout = ($json -join "`n") | ConvertFrom-Json
+    return $script:Layout
+}
 
 function Stop-Decision {
     param([string]$Reason)
@@ -376,7 +398,13 @@ switch ($Decision) {
         if (-not $DeploymentKeyId) {
             Stop-Decision "deployment_key_id_not_supplied: the stage command refuses an anchor it has no independent pin for"
         }
-        $StagedRoot = Join-Path $OpsRoot "staging\worker\staged"
+        # R4-R2 F04: the staged root comes from the SHARED contract, not from a string
+        # written here. Phase C previously handed the worker ``staging\worker`` while the
+        # stage command wrote to ``staging\worker\staged``; because the loader resolves
+        # bundle_dir = staging_root / bundle_name, the worker looked one directory too
+        # high. Deriving both from deployment_contract.Layout removes the possibility.
+        $Canonical = Get-DeploymentLayout
+        $StagedRoot = $Canonical.staged_root
         if (-not (Test-Path -LiteralPath $StagedRoot)) {
             New-Item -ItemType Directory -Path $StagedRoot -Force | Out-Null
         }
@@ -414,6 +442,23 @@ switch ($Decision) {
             Stop-Decision "staged_tree_custody_unverified: the sealed tree does not satisfy the restricted-stage policy (see VERDICT lines above)"
         }
         Write-Host "STAGED_TREE_CUSTODY=VERIFIED"
+
+        # R4-R2 F04: the bundled name is recorded so consumers never re-derive it and the
+        # readiness record can carry the exact staged path.
+        $StagedBundleName = $stagedBundle.Name
+        Write-Host "STAGED_BUNDLE_NAME=$StagedBundleName"
+        $StageRecordPath = Join-Path $OpsRoot "phase-b-stage-record.json"
+        ([ordered]@{
+            record_kind  = "stage_record"
+            staged_root  = $StagedRoot
+            bundle_name  = $StagedBundleName
+            staged_bundle = $stagedBundle.FullName
+            attestation_path = $AttestationPath
+            anchor_path  = $AnchorPath
+            worker_account = $WorkerAccount
+            issued_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        } | ConvertTo-Json -Depth 4) | Set-Content -Path $StageRecordPath -Encoding utf8
+        Write-Host "STAGE_RECORD=$StageRecordPath"
     }
 
     "readiness" {
@@ -421,13 +466,32 @@ switch ($Decision) {
         # every artifact an execution needs actually exists and is sealed. Phase A cannot
         # issue it (it must not require these files) and Phase C must not proceed without
         # it. That is the acyclic ordering, made checkable.
+        # R4-R2 F04: every path Phase C will consume is resolved HERE, from the shared
+        # contract, and written into the record. Phase C then reads them rather than
+        # recomputing -- which is the entire fix: a consumer that re-derives a path is a
+        # consumer that can derive a different one.
+        $Canonical = Get-DeploymentLayout
+        $StagedRoot = $Canonical.staged_root
+        # The staged bundle name comes from the stage record, so this decision cannot name
+        # a directory the stage decision did not create.
+        $StageRecordPath = Join-Path $OpsRoot "phase-b-stage-record.json"
+        if (-not (Test-Path -LiteralPath $StageRecordPath)) {
+            Stop-Decision "stage_record_missing: run -Decision stage first; readiness is a verdict about what stage produced"
+        }
+        $StageRecord = Get-Content -LiteralPath $StageRecordPath -Raw | ConvertFrom-Json
+        $BundleName = $StageRecord.bundle_name
+        $StagedBundlePath = $StageRecord.staged_bundle
+        if (-not $BundleName -or -not (Test-Path -LiteralPath $StagedBundlePath)) {
+            Stop-Decision "staged_bundle_missing: the record names $StagedBundlePath, which is not there"
+        }
+
         $checks = [ordered]@{}
         $checks["preparation_verdict"] = (Test-Path -LiteralPath $ReportFile)
         $checks["deployment_key"] = (Test-Path -LiteralPath (Join-Path $KeyDir "deployment_attestation_ed25519.key.pem"))
         $checks["trust_anchor"] = (Test-Path -LiteralPath $AnchorPath)
         $checks["attestation"] = (Test-Path -LiteralPath $AttestationPath)
         $StagedRoot = Join-Path $OpsRoot "staging\worker\staged"
-        $checks["staged_tree"] = (Test-Path -LiteralPath $StagedRoot)
+        $checks["staged_tree"] = (Test-Path -LiteralPath $StagedBundlePath)
         $checks["admission"] = (Test-Path -LiteralPath (Join-Path $OpsRoot "admission.json"))
         # Activation is a DURABLE state, read through the gate rather than trusted from a
         # file. A refusal here means the deployment is not active, not that a file is
@@ -479,6 +543,27 @@ switch ($Decision) {
             Stop-Decision "execution_readiness_staged_tree_unverified: the sealed tree does not satisfy the restricted-stage policy"
         }
         Write-Host "STAGED_TREE_CUSTODY=VERIFIED"
+
+        # R4-R2 F04: the bundled name is recorded so consumers never re-derive it and the
+        # readiness record can carry the exact staged path.
+        $StagedBundleName = $stagedBundle.Name
+        Write-Host "STAGED_BUNDLE_NAME=$StagedBundleName"
+        $StageRecordPath = Join-Path $OpsRoot "phase-b-stage-record.json"
+        ([ordered]@{
+            record_kind  = "stage_record"
+            staged_root  = $StagedRoot
+            bundle_name  = $StagedBundleName
+            staged_bundle = $stagedBundle.FullName
+            attestation_path = $AttestationPath
+            anchor_path  = $AnchorPath
+            worker_account = $WorkerAccount
+            issued_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        } | ConvertTo-Json -Depth 4) | Set-Content -Path $StageRecordPath -Encoding utf8
+        Write-Host "STAGE_RECORD=$StageRecordPath"
+        # R4-R2 F04: the record carries EVERY value Phase C consumes, including the exact
+        # staged root, the bundle name and the custodian SID. ``deployment_contract``
+        # declares the required key set and Phase C validates against it, so a key this
+        # records and a key Phase C needs cannot drift apart.
         $readiness = [ordered]@{
             record_kind               = "execution_readiness"
             phase                     = "B"
@@ -488,14 +573,33 @@ switch ($Decision) {
             preparation_verdict       = $ReportFile
             deployment_key_id         = $DeploymentKeyId
             producer_key_id           = $ProducerKeyId
-            anchor_path               = $AnchorPath
-            attestation_path          = $AttestationPath
+            anchor_path               = $Canonical.anchor
+            attestation_path          = $Canonical.attestation
+            staging_root              = $Canonical.staging_root
             staged_root               = $StagedRoot
+            bundle_name               = $BundleName
+            staged_bundle             = $StagedBundlePath
+            custodian_sid             = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            worker_account            = $WorkerAccount
+            worker_sid                = $WorkerSid
+            database_url              = $DatabaseUrl
+            worker_port               = $WorkerPort
+            deployment_key_dir        = $Canonical.deployment_key_dir
+            worker_token              = $Canonical.worker_token
             asserts_authorization     = $true
             issued_at_utc             = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
-        $readinessPath = Join-Path $OpsRoot "phase-b-execution-readiness.json"
-        $readiness | ConvertTo-Json -Depth 5 | Set-Content -Path $readinessPath -Encoding utf8
+        $readinessPath = $Canonical.readiness_record
+
+        # Validate our own output against the contract before announcing a PASS. A record
+        # that Phase C would reject is not readiness, and finding that out at Phase C --
+        # under the restricted account, after the owner has moved on -- is too late.
+        $readiness | ConvertTo-Json -Depth 6 | Set-Content -Path $readinessPath -Encoding utf8
+        & $BackendPython -I (Join-Path $PSScriptRoot "deployment_contract.py") `
+            --readiness $readinessPath --ops-root $OpsRoot --repo-root $RepoRoot
+        if ($LASTEXITCODE -ne 0) {
+            Stop-Decision "readiness_record_incomplete: the record does not name everything Phase C consumes (see READINESS_MISSING_KEY above)"
+        }
         Write-Host ""
         Write-Host "EXECUTION_READINESS=PASS"
         Write-Host "READINESS_RECORD=$readinessPath"

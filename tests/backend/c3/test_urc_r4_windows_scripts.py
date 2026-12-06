@@ -87,15 +87,26 @@ def test_probes_are_isolated_from_the_ambient_environment():
 
 
 def test_icacls_grants_use_explicit_sids_or_accounts_with_inheritance_flags():
-    """R4-F02(E): the icacls SID syntax must be explicit about inheritance."""
+    """R4-F02(E): the icacls SID syntax must be explicit about inheritance.
+
+    R4-R2 parameterises the inheritance flags (``${inherit}``): a DIRECTORY takes
+    ``(OI)(CI)`` and a FILE must not, because icacls rejects inheritance flags on a file.
+    So the check is on what the script actually emits, which means expanding the variable
+    the way PowerShell would rather than looking for a literal.
+    """
     text = _code_only(_read("phase-a-prepare.ps1"))
-    grants = re.findall(r"icacls[^\n|]*?/grant:r[^\n|]*", text)
-    assert grants, "no icacls grant found; the assertion below would be vacuous"
-    for grant in grants:
-        assert "(OI)(CI)" in grant or ":F" in grant or ":RX" in grant, (
-            "an icacls grant without inheritance flags applies to the object only, "
-            f"which is rarely what is meant: {grant.strip()}"
+    # The helper sets the flags from the object's own kind, and emits them in every arm.
+    assert '$inherit = "(OI)(CI)"' in text, "the directory inheritance flags must be explicit"
+    assert "PSIsContainer" in text, "the flags must follow the object's kind, not a guess"
+    grants = re.findall(r"icacls \$Path /(?:grant:r|deny) \"\$\{Account\}:\$\{inherit\}(\w+)\"", text)
+    assert grants, "no parameterised grant found; the assertion below would be vacuous"
+    for rights in grants:
+        assert rights in ("RX", "M", "F"), (
+            f"unexpected rights string in a grant: {rights}. The four modes map to RX "
+            "(read / execute / denial), M (modify) and F (owner custody) only."
         )
+    # And the expansion is what the four modes mean.
+    assert '"(OI)(CI)"' in text
 
 
 def test_the_historical_deployments_are_never_targeted_by_an_acl_change():
@@ -128,12 +139,20 @@ def test_a_skipped_authority_probe_blocks_instead_of_recording_unproven():
 
 
 def test_a_skipped_probe_cannot_reach_any_later_phase():
-    """The blocker must actually stop the phase, not merely be printed."""
+    """The blocker must actually stop the phase, not merely be printed.
+
+    R4-R2 moved the probe after provisioning, so it is no longer adjacent to the
+    ``custody_preflight`` stop. What must hold is that a blocker recorded by the probe
+    reaches a stop that ends the phase before any verdict is written.
+    """
     text = _read("phase-a-prepare.ps1")
-    after_probe = text[text.index("authority_handoff_probe_skipped") :]
-    assert 'Stop-Phase "custody_preflight"' in after_probe, (
-        "the custody preflight must stop the phase when any blocker is present"
-    )
+    assert "authority_handoff_probe_skipped" in text
+    assert "authority_handoff_unproven" in text
+    assert 'Stop-Phase "custody_preflight"' in text
+    # The verdict is written only after the stop check.
+    stop = text.index('Stop-Phase "custody_preflight"')
+    verdict = text.index("PREPARATION_VERDICT=PASS")
+    assert stop < verdict, "a verdict is issued before the blocker check"
 
 
 def test_the_key_custody_probe_asserts_denial_not_read_only():
@@ -202,38 +221,17 @@ def test_phase_b_requires_the_layout_verdict_not_merely_a_report():
 
 
 def test_the_layout_verifier_checks_each_role_separately():
-    """R4-R1 F03: the matrix is explicit, and every cell names the MODE it requires."""
-    text = _read("probes/verify_role_layout.py")
-    for role in ("worker", "backend", "ocr", "dashboard"):
-        assert f'"{role}"' in text, role
-    # No bare expectation strings survive: the vocabulary is the four modes and nothing
-    # else, because "read" was the word that silently meant "read and not write". Asserted
-    # on CODE ONLY -- the module docstring names the old string while explaining it.
-    from tests.backend.c3._code_only import code_only
-
-    # ``code_only`` strips docstrings and string literals, so the module's own explanation
-    # of the old vocabulary does not count as still using it.
-    assert "expectation=" not in code_only(PACKAGE / "probes" / "verify_role_layout.py")
-    for mode in (
-        "acl.NO_ACCESS",
-        "acl.READ_ONLY",
-        "acl.READ_WRITE",
-        "acl.PROTECTED_EXECUTABLE",
-    ):
-        assert mode in text, mode
-    # The objects the mandate calls out are all still reachable by name.
-    for literal in (
-        "original_bundle_root",
-        "hmac_key_dir",
-        "hmac_key_file",
-        "deployment_key_dir",
-        "staged_root",
-        "anchor_path",
-        "sqlite_dir",
-        "document_root",
-        "runtime_dirs",
-    ):
-        assert literal in text, literal
+    """Every restricted role against every row, from the shared contract."""
+    source = _code_only((PACKAGE / "probes" / "verify_role_layout.py").read_text())
+    assert "RESTRICTED_ROLES" in source
+    assert "ACCESS_MATRIX" in source
+    assert "mode_for" in source
+    # Each role is resolved to its own token, and an unresolvable one refuses the run.
+    assert "resolve_account_token" in source
+    assert "account_unresolvable" in source
+    # NO_ACCESS is now the contract's name for it, not a local acl attribute.
+    contract_source = (PACKAGE / "deployment_contract.py").read_text()
+    assert 'NO_ACCESS = "NO_ACCESS"' in contract_source
 
 
 def test_the_layout_verifier_does_not_claim_to_be_the_kernel():
@@ -296,15 +294,41 @@ def test_an_unknown_access_mode_refuses_rather_than_defaulting():
 
 
 def test_the_layout_verifier_acknowledges_the_trusted_completion_writer():
-    """The worker writes the shared database. Saying otherwise would be false."""
-    text = _read("probes/verify_role_layout.py")
-    assert "EXISTING, ACCEPTED" in text or "EXISTING TRUSTED COMPLETION WRITER" in text
-    assert '"database_path", "worker"' in text
+    """The worker's database grant is RECORDED, not claimed away.
+
+    The educational worker is an existing, accepted trusted completion writer. Its
+    READ_WRITE on the database is a fact about the accepted design; the contract must state
+    it rather than quietly omitting the row.
+    """
+    contract_source = (PACKAGE / "deployment_contract.py").read_text()
+    assert "TRUSTED completion writer" in contract_source or (
+        "trusted completion writer" in contract_source.lower()
+    )
+    import deployment_contract as contract
+
+    assert contract.mode_for("database_path", "worker") == contract.READ_WRITE
+    assert contract.mode_for("database_path", "backend") == contract.READ_WRITE
+    assert contract.mode_for("database_path", "ocr") == contract.NO_ACCESS
+    assert contract.mode_for("database_path", "dashboard") == contract.NO_ACCESS
 
 
 def test_the_layout_verifier_checks_sqlite_sidecars_via_the_directory():
-    text = _read("probes/verify_role_layout.py")
-    assert "-wal/-shm/-journal" in text or "sidecar" in text.lower()
+    """-wal/-shm/-journal appear beside the database with names unknown in advance.
+
+    So the DIRECTORY carries the requirement: a role with write on the file but not the
+    directory cannot commit.
+    """
+    import deployment_contract as contract
+
+    assert contract.mode_for("sqlite_dir", "backend") == contract.READ_WRITE
+    assert contract.mode_for("sqlite_dir", "worker") == contract.READ_WRITE
+    assert contract.mode_for("sqlite_dir", "ocr") == contract.NO_ACCESS
+    assert contract.mode_for("sqlite_dir", "dashboard") == contract.NO_ACCESS
+    note = contract.resource("sqlite_dir").note
+    # The note must actually name the three sidecars; a generic "the directory matters"
+    # would leave a reader unable to see WHY the directory is the object being checked.
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert suffix in note, suffix
 
 
 def test_the_layout_verifier_refuses_a_null_dacl():
@@ -424,21 +448,20 @@ def test_the_restricted_launcher_reads_no_key_and_no_bundle_dir():
 
 
 def test_the_restricted_pins_are_supplied_by_the_caller_not_read_from_the_anchor():
-    """The two key ids come from the owner's records, not from the anchor file.
+    """A pin read out of the anchor it is meant to constrain is not a pin.
 
-    Reading them out of the trust anchor would verify a file against its own claim. The
-    script must take them as parameters and put them in the mapping, and it must refuse
-    when they are absent.
+    R4-R2 F04: the values now come from the readiness record, which Phase B wrote from the
+    OWNER's supplied identifiers -- still not from the anchor.
     """
-    launch = _read("phase-c-launch.ps1")
-    assert "$DeploymentKeyId" in launch and "$ProducerKeyId" in launch
-    assert "CAI_DEPLOYMENT_KEY_ID = $DeploymentKeyId" in launch
-    assert "CAI_PRODUCER_KEY_ID   = $ProducerKeyId" in launch
-    assert "restricted_worker_pins_missing" in launch
-    # Not read from the anchor: the anchor is a path in the mapping, never a source of
-    # the pins.
-    assert "public_key_id" not in launch
-    assert "ConvertFrom-Json" not in launch.split("$workerVariables")[1].split("}")[0]
+    phase_c = _code_only(_read("phase-c-launch.ps1"))
+    assert "$ready.deployment_key_id" in phase_c
+    assert "$ready.producer_key_id" in phase_c
+    # The forbidden coupling: taking the pin from the anchor's own key_id.
+    assert "expected_key_id=anchor.key_id" not in phase_c
+    assert "anchor.key_id" not in phase_c
+    # And Phase B requires the caller to supply them.
+    phase_b = _code_only(_read("phase-b-authorize.ps1"))
+    assert "deployment_key_id_not_supplied" in phase_b
 
 
 def test_the_backend_receives_the_worker_url_and_token_before_starting():

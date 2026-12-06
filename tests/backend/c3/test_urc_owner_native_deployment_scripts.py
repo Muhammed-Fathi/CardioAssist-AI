@@ -321,6 +321,20 @@ def test_every_script_refuses_to_continue_after_a_failure():
     """A deployment script that ignores a non-zero exit produces a false report."""
     for path in _powershell_files():
         text = _read(path)
+        # A LIBRARY is dot-sourced into a phase and never runs on its own, so it has no
+        # exit code to set. Its contract is different and stricter: it must THROW, so the
+        # phase's own terminating guard runs. A library that swallowed an error and
+        # returned a null credential would hand the launcher an empty password and report
+        # it as a wrong password.
+        if "Dot-sourced by" in text:
+            assert "throw " in text, f"{path.name} is a library but never throws"
+            assert "ErrorActionPreference" in text, (
+                f"{path.name} is a library but does not set $ErrorActionPreference"
+            )
+            assert "exit " not in text, (
+                f"{path.name} is a library and must not call exit; that would end the phase"
+            )
+            continue
         # The rule exists because a native command that fails must not be ignored. A script
         # that runs no native command cannot violate it -- but it must still stop on error
         # and exit non-zero, which the assertions below cover. Deciding by presence of the
