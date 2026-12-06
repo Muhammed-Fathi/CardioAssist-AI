@@ -346,10 +346,17 @@ differ, the checkout moved — stop and re-verify rather than proceeding.
 & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py activate `
     --confirm "I authorize educational result admission on this local deployment only." `
     --audit "$WorkRoot\audit.jsonl"
+if ($LASTEXITCODE -ne 0) {
+    throw "EDUCATIONAL ACTIVATION FAILED (exit $LASTEXITCODE). STOP. Do not continue to 6b or beyond."
+}
 ```
 
-The confirmation is the phrase in `d4r1_educational_admission.py`; it is required,
-not a default. Success looks like:
+The confirmation is the exact phrase the reviewed function requires; it is required,
+not a default, and a missing or wrong phrase exits non-zero without writing. Every
+write command below checks `$LASTEXITCODE` for the same reason: a procedure that
+continues past a failed grant produces a report whose grants were never made.
+
+Success looks like:
 
 ```
 ACTIVATION_STATE=ACTIVE
@@ -388,6 +395,23 @@ deployment. This is the same reviewed function the D4-R4 procedure uses.
 & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py admission `
     --confirm "I authorize one local educational execution of the approved Cleveland D-047 artifact on synthetic inputs only." `
     --path "$WorkRoot\admission.json"
+if ($LASTEXITCODE -ne 0) {
+    throw "ADMISSION FAILED (exit $LASTEXITCODE). STOP. The worker will refuse to start without it."
+}
+```
+
+It refuses `admission_path_exists` rather than overwriting: a previous admission may
+be the only record of an earlier authorized session, so remove it deliberately if you
+really mean to replace it.
+
+Verify the file is private and names this revision — do not take the command's own
+success message as proof:
+
+```powershell
+$Admission = Get-Content "$WorkRoot\admission.json" -Raw | ConvertFrom-Json
+$Admission.reviewed_execution_commit_sha   # must equal $ApprovedCommit
+$Admission.deployment_id                   # must equal $env:CAI_DEPLOYMENT_ID
+(Get-Acl "$WorkRoot\admission.json").Access | Select-Object IdentityReference, FileSystemRights
 ```
 
 Two different phrases are required — activation and admission are deliberately
@@ -409,7 +433,12 @@ rendered page and the native binary were actually used, which §1c told you.
 ```powershell
 $OcrGrant = Read-Host "Type GRANT-OCR-SCOPE to grant the bounded OCR scope, or press Enter to leave it ungranted"
 if ($OcrGrant -eq "GRANT-OCR-SCOPE") {
-    & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py ocr-scope --audit "$WorkRoot\audit.jsonl"
+    & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py ocr-scope `
+        --confirm "I grant the bounded OCR scope EXC-TERM1-OCR-DEMO-V1 on this local deployment only." `
+        --audit "$WorkRoot\audit.jsonl"
+    if ($LASTEXITCODE -ne 0) {
+        throw "OCR SCOPE GRANT FAILED (exit $LASTEXITCODE). STOP. Do not continue to section 8."
+    }
 }
 ```
 
@@ -436,6 +465,49 @@ RESULT=DONE
 
 Record the `SCOPE_*` lines verbatim; they are the evidence that the bounded scope
 names exactly one template, panel and version.
+
+**Then verify it through the READ gate, not the writer's own message.** The writer
+reports what it wrote; the gate reports what the application will honor, and those
+are different claims:
+
+```powershell
+$ScopeAssert = @'
+import os, sqlite3
+from backend.app.storage.database import Database
+from backend.app.term1 import actual_integration as ai
+from backend.app.term1.tx import read_transaction
+db = Database(os.environ["CARDIOASSIST_DATABASE_URL"])
+try:
+    with read_transaction(db) as session:
+        activation = ai._activation_pinned_row(session)
+        print("PUBLICATION_STATUS=" + str(ai._read_publication_status(session, activation)))
+finally:
+    db.dispose()
+con = sqlite3.connect(os.environ["CARDIOASSIST_DB_PATH"])
+row = con.execute("SELECT state, scope_id, template_id, panel_id, reviewed_commit "
+                  "FROM a3_ocr_scope_grant WHERE singleton = 1").fetchone()
+con.close()
+print("DURABLE_SCOPE=" + repr(row))
+assert row is not None and row[0] == "GRANTED", "the scope did NOT persist"
+assert row[1] == "EXC-TERM1-OCR-DEMO-V1", row[1]
+assert row[4].lower() == os.environ["CAI_REVIEWED_COMMIT"].lower(), row[4]
+print("SCOPE_READBACK=OK")
+'@
+$env:CAI_REVIEWED_COMMIT = $ApprovedCommit
+$env:CARDIOASSIST_DB_PATH = $NewDb
+& "$BackendVenv\Scripts\python.exe" -c $ScopeAssert
+if ($LASTEXITCODE -ne 0) { throw "SCOPE READBACK FAILED. The grant is not durably in force." }
+```
+
+Note the last assertion: the scope row's reviewed commit must be the commit you are
+running, or the application is working from a stale grant that cannot bind this
+checkout.
+
+**Revocation parity.** The scope is revoked in §13 (revocation block) by
+`scripts\term1_operate.py revoke --kind ocr-scope` with its own phrase. Verify the
+revocation durably by re-running the block above and expecting the assertion to FAIL
+with `state='REVOKED'` — a revocation you did not read back is a revocation you do
+not know happened.
 
 If you did not grant it, record `OCR_OPERATIONAL_AUTHORIZATION=NOT_GRANTED`. The
 connected dashboard will render the backend's real `403
@@ -473,7 +545,12 @@ $Eligible = Read-Host "Paste the assessment_id of the COMPLETED assessment you a
 
 if ($BGrant -eq "GRANT-PATIENT-B") {
     & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py patient-b `
-        --assessment-id $Eligible --audit "$WorkRoot\audit.jsonl"
+        --assessment-id $Eligible `
+        --confirm "I grant Patient Display B for this exact assessment, snapshot and result on this local deployment only." `
+        --audit "$WorkRoot\audit.jsonl"
+    if ($LASTEXITCODE -ne 0) {
+        throw "PATIENT DISPLAY B GRANT FAILED (exit $LASTEXITCODE). STOP."
+    }
 }
 ```
 
@@ -589,6 +666,129 @@ $env:CARDIOASSIST_OCR_WORKER_URL = "http://127.0.0.1:8098"
 
 If §7 was left ungranted, skip this section entirely and record
 `OCR_WORKER=NOT_STARTED`.
+
+---
+
+## 10b. Execution identity — read this before starting the workers
+
+**A different Python interpreter is not a different Windows security identity.**
+`subprocess.Popen` inherits the launching account, so a supervisor started from your
+ordinary or administrative session produces worker processes running as **you**. That
+is not the accepted isolation model, and it must not be reported as if it were.
+
+`TERM1_A1_R1_R4_SECURITY_DESIGN.md` requires, on a disposable NTFS volume, a
+separate provisioned **custodian account** and a least-privileged **worker account**
+with no administrator membership and no access to the private real bundle or key; and
+`TERM1_A1_WINDOWS_A2_CONDITIONAL_RUNBOOK.md` requires the owner and reviewer to check
+owner/SYSTEM-only DACLs, all inherited grants and reparse points, with **separate AI
+and OCR accounts**. Those documents are the authority. This section does not replace
+them and does not invent account names or paths.
+
+### 10b.1 Establish the real identities by read-only discovery
+
+Do not assume — read. Run each command in the session that will actually start the
+process, and record the output locally (`icacls` output is local-sensitive and must
+not be copied into public review):
+
+```powershell
+# who is this session? (do this IN each intended session)
+whoami /user
+whoami /groups | Select-String "Mandatory Label|Administrators"
+
+# the three execution identities the accepted model requires
+#   1. backend      -> the account that hosts the API
+#   2. OCR          -> the separate OCR account
+#   3. educational  -> the least-privileged worker account
+Get-LocalUser | Select-Object Name, Enabled, Description
+
+# what does the worker interpreter's ACL actually allow?
+icacls "<path to the worker interpreter, e.g. the worker venv python.exe>"
+icacls "<the reviewed run_worker.py>"
+```
+
+Record, for each of the three: the account used, its SID, whether it is in
+`Administrators`, and whether it can read the model bundle and signing key.
+
+**Stop conditions.** Do not start a worker under an account that is an
+administrator, that can write the artefact or key, or that shares a token with the
+OCR account. Do not continue on a DACL you have not read.
+
+### 10b.2 Start the supervisor under the intended restricted identity
+
+The supervisor must be launched **as the worker account**, not as you. The accepted
+mechanism is a separate logon session for that account; two forms are acceptable,
+whichever the owner's machine policy allows:
+
+```powershell
+# FORM 1 - a separate interactive/credentialed session for the worker account.
+# Credentials are entered interactively by the owner and never written to a file,
+# a script, an environment variable or this report.
+Start-Process -FilePath "$WorkerVenv\Scripts\python.exe" `
+    -ArgumentList "scripts\worker_supervisor.py",
+                  "--worker-python", "$WorkerVenv\Scripts\python.exe",
+                  "--worker-script", "$WorkRoot\run_worker.py",
+                  "--max-workers", "50" `
+    -WorkingDirectory "$RepoRoot\delivery\term1-dashboard" `
+    -Credential (Get-Credential -UserName "<the provisioned worker account>")
+```
+
+```powershell
+# FORM 2 - if the machine runs the worker as a service under that account, start the
+# service instead and skip the supervisor entirely; the service manager performs the
+# same one-process-per-assessment role.
+Start-Service -Name "<the provisioned worker service>"
+```
+
+Verify the identity **from inside the worker's own process**, not from yours. The
+supervisor prints the child pid; check that pid's owner:
+
+```powershell
+$WorkerPid = <the pid the supervisor printed>
+Get-CimInstance Win32_Process -Filter "ProcessId = $WorkerPid" |
+    Invoke-CimMethod -MethodName GetOwner |
+    Select-Object Domain, User, ReturnValue
+```
+
+`User` must be the provisioned worker account. If it is your own account, the
+isolation is **not** in place — stop and record `WORKER_IDENTITY=FAILED`. A POSIX
+test in Arena cannot establish this; it can only show the supervisor starts *a*
+process.
+
+### 10b.3 The five things to record, and they are not interchangeable
+
+`LISTENED` is evidence that the worker announced its listener. It is **not** evidence
+that an assessment executed. Record each separately, and record what you actually saw:
+
+| Stage | How you know | What it does NOT prove |
+| --- | --- | --- |
+| process started | the supervisor printed a pid, and §10b.2 confirmed its owner | that it bound anything |
+| listener ready | the `worker listening on` line / `LISTENED` verdict | that it was authorized to run |
+| execution admitted | the backend accepted the dispatch (no `403`, no refusal code) | that it finished |
+| execution completed | the worker returned `PENDING_REVIEW` for that attempt | that it was published |
+| durable result committed | the assessment reads back `PENDING_REVIEW` with a result id | that any patient may see it |
+
+A session where every generation prints `exited 0 NEVER_LISTENED` served **nothing**;
+the supervisor says so and exits non-zero. Do not record such a session as served.
+
+### 10b.4 Cleanup
+
+Stop the supervisor with Ctrl-C: it stops its current child in order, so no worker is
+left holding the port or the token. If you used FORM 2, stop the service. Then
+confirm nothing is left:
+
+```powershell
+Get-CimInstance Win32_Process |
+    Where-Object { $_.CommandLine -like "*run_worker.py*" } |
+    Select-Object ProcessId, Name, CommandLine
+```
+
+An empty result is the expected one. Record `WORKER_CLEANUP=COMPLETE|INCOMPLETE`.
+
+**What Arena did and did not verify.** The supervisor's verdict logic, its non-zero
+session exit and its orphan-free shutdown are pinned by POSIX tests against a
+stand-in launcher (`tests/term1_dashboard/test_worker_supervisor_lifecycle.py`).
+Those tests prove the *verdict*; they cannot prove Windows account isolation, DACLs,
+or the owner's actual machine identities. Those remain owner-local acceptance items.
 
 ---
 
@@ -730,11 +930,49 @@ Record: assessment id, final status, reason code.
    the same `403`.
 
 ```powershell
-& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind ocr-scope
-& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind patient-b
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind ocr-scope `
+    --confirm "I revoke the bounded OCR scope on this local deployment."
+if ($LASTEXITCODE -ne 0) { throw "OCR SCOPE REVOCATION FAILED (exit $LASTEXITCODE)" }
+
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind patient-b `
+    --confirm "I revoke the Patient Display B grant on this local deployment."
+if ($LASTEXITCODE -ne 0) { throw "PATIENT DISPLAY B REVOCATION FAILED (exit $LASTEXITCODE)" }
 ```
 
+Verify the revocation durably — the exit code says the command ran, not that the
+row changed:
+
+```powershell
+$RevokeAssert = @'
+import os, sqlite3, sys
+con = sqlite3.connect(os.environ["CARDIOASSIST_DB_PATH"])
+row = con.execute("SELECT state, scope_id FROM a3_ocr_scope_grant "
+                  "WHERE singleton = 1").fetchone()
+con.close()
+print("DURABLE_SCOPE_AFTER_REVOKE=" + repr(row))
+ok = row is not None and row[0] == "REVOKED"
+print("REVOCATION_EFFECTIVE=" + ("YES" if ok else "NO"))
+sys.exit(0 if ok else 1)
+'@
+$env:CARDIOASSIST_DB_PATH = $NewDb
+& "$BackendVenv\Scripts\python.exe" -c $RevokeAssert
+if ($LASTEXITCODE -ne 0) { throw "REVOCATION DID NOT PERSIST. Nothing else in this report is trustworthy." }
+```
+
+Then submit one more OCR-confirmed assessment through the dashboard. It must be
+refused with `403 ocr_inference_not_authorized` — that refusal, arriving over the
+real route after a real revocation, is the evidence that revocation is enforced and
+not merely recorded.
+
 Record `OCR_SCOPE_REVOCATION_EFFECTIVE=YES|NO`.
+
+**The same revoke now also refuses an OCR dispatch and an OCR completion that were
+already admitted.** That is URC-R2's production change: the scope is re-decided
+immediately before worker dispatch and again inside the completion transaction, so a
+revocation landing between admission and completion stops the result from being
+committed. What it does **not** do is cancel a worker that already started — no
+cancellation exists, and none should be reported. Record
+`OCR_POST_INTAKE_ENFORCEMENT=OBSERVED|NOT_OBSERVED` only if you actually observed it.
 
 ---
 

@@ -264,10 +264,29 @@ Set-Content -Path "$WorkRoot\grant_readiness.py" -Value $Grant -Encoding utf8
 & "$BackendVenv\Scripts\python.exe" "$WorkRoot\grant_readiness.py"
 ```
 
-Only when readiness prints `READY` should the write step be attempted. The exact
-call is `ocr_scope_grant.apply_grant(session, clock=Clock(), repo_root=...)` inside
-a `write_transaction`; it refuses (`ScopeGrantRefused`) rather than writing a
-partially bound row, and the refusal code is the diagnosis.
+Only when readiness prints `READY` should the write step be attempted.
+
+**Use the canonical executable procedure, not an ad-hoc snippet.** The grant is
+written by `scripts/term1_operate.py`, which calls the same reviewed function and
+adds the two things a bare Python call lacks: the operator's explicit confirmation
+phrase, and a recorded audit line.
+
+```powershell
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py ocr-scope `
+    --confirm "I grant the bounded OCR scope EXC-TERM1-OCR-DEMO-V1 on this local deployment only." `
+    --audit "$WorkRoot\audit.jsonl"
+if ($LASTEXITCODE -ne 0) { throw "OCR SCOPE GRANT FAILED (exit $LASTEXITCODE). STOP." }
+```
+
+The underlying call is `ocr_scope_grant.apply_grant(session, clock=Clock(),
+repo_root=...)` inside a `write_transaction`; it refuses (`ScopeGrantRefused`) rather
+than writing a partially bound row, and the refusal code is the diagnosis. The CLI
+prints that code and exits non-zero, so you never have to read a success you did not
+get.
+
+> **Do not run `python -m backend.app.term1.ocr_scope_grant apply-grant`.** The
+> module has no `__main__`: the command imports it, ignores the argument and exits
+> **0 having written nothing**. It reports success and grants nothing.
 
 ### 3e. Start the backend with the prepared-stage opt-in
 
@@ -545,34 +564,31 @@ This procedure does **not** grant it, and nothing in it should be read as granti
 it. If a separate authorization exists, the operator procedure is a Python call
 inside a write transaction, exactly like the OCR grant:
 
-```powershell
-$GrantB = @'
-import os
-from backend.app.storage.database import Database
-from backend.app.term1 import patient_b_scope
-from backend.app.term1.timeutil import Clock
-from backend.app.term1.tx import write_transaction
+**Use the canonical executable procedure.** This grant is bound to ONE exact
+`(assessment, snapshot, result)` triple, so it cannot be issued before the assessment
+exists — the CLI takes only the assessment id and reads the other two from the
+database rather than inventing them.
 
-database = Database(os.environ["CARDIOASSIST_DATABASE_URL"])
-with write_transaction(database) as session:
-    print("readiness:", patient_b_scope.grant_readiness(session))
-with write_transaction(database) as session:
-    record = patient_b_scope.apply_grant(
-        session, clock=Clock(),
-        audit_path=None,   # or a real path, to append the audit line
-    )
-print("granted:", record)
-with write_transaction(database) as session:
-    print("readiness now:", patient_b_scope.grant_readiness(session))
-'@
-Set-Content -Path "$WorkRoot\grant_patient_b.py" -Value $GrantB -Encoding utf8
-$env:CARDIOASSIST_DATABASE_URL = "sqlite:///$NewDb"
-& "$BackendVenv\Scripts\python.exe" "$WorkRoot\grant_patient_b.py"
+```powershell
+$Eligible = Read-Host "Paste the assessment_id of the COMPLETED assessment you are granting"
+
+# read-only: confirms eligibility and shows the exact triple, grants nothing
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py patient-b-status `
+    --assessment-id $Eligible
+
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py patient-b `
+    --assessment-id $Eligible `
+    --confirm "I grant Patient Display B for this exact assessment, snapshot and result on this local deployment only." `
+    --audit "$WorkRoot\audit.jsonl"
+if ($LASTEXITCODE -ne 0) { throw "PATIENT DISPLAY B GRANT FAILED (exit $LASTEXITCODE). STOP." }
 ```
 
-It refuses (`PatientBGrantRefused`) unless the table exists, the activation is fully
-pinned, and the running checkout IS the revision the grant names. Then re-run 6a and
-expect **arm B**:
+> **Do not run `python -m backend.app.term1.patient_b_scope apply-grant`.** Same
+> defect as the OCR module: no `__main__`, so it exits 0 having written nothing.
+
+The underlying call refuses (`PatientBGrantRefused`) unless the table exists, the
+activation is fully pinned, and the running checkout IS the revision the grant names.
+Then re-run 6a and expect **arm B**:
 
 ```powershell
 # after a successful grant, arm B additionally requires verified durable D4 evidence

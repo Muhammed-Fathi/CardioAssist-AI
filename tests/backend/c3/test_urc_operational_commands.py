@@ -510,3 +510,147 @@ def test_admission_is_signed_private_and_written_once(disposable, tmp_path):
     )
     assert again.returncode != 0
     assert "admission_path_exists" in again.stderr
+
+
+# --------------------------------------------------------------------------- #
+# 8. Runbook parity: the documented commands must be the enforced ones
+# --------------------------------------------------------------------------- #
+
+RUNBOOK = ROOT / "docs" / "term1" / "final_assembly" / "URC_OWNER_WINDOWS_RUNBOOK.md"
+D5C_RUNBOOK = ROOT / "docs" / "term1" / "d5_c" / "OWNER_WINDOWS_FINAL_RUNBOOK.md"
+
+
+def _script_constant(name: str) -> str:
+    """Read a confirmation phrase out of the CLI, without importing it as a module."""
+    import ast
+
+    tree = ast.parse((ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(t, "id", None) == name for t in node.targets
+        ):
+            value = ast.literal_eval(node.value)
+            if isinstance(value, dict):
+                return value
+            return value
+    raise AssertionError(f"{name} is not defined in scripts/term1_operate.py")
+
+
+def _documented_commands(text: str) -> list[str]:
+    """Every ``term1_operate.py <command> ...`` invocation in a document, flattened."""
+    import re
+
+    flat = re.sub(r"`\s*\n\s*", " ", text)  # PowerShell continuations span lines
+    flat = flat.replace("`", " ")
+    return re.findall(r"term1_operate\.py\s+([a-z-]+)([^|\n]*)", flat)
+
+
+def test_every_documented_write_command_carries_its_EXACT_confirmation_phrase():
+    """Central's F02: a documented command must be a command that works.
+
+    A write command documented without ``--confirm`` does not run at all — the CLI
+    refuses with exit 2. A write command documented with a *different* phrase is
+    worse: it looks correct and silently grants nothing. Both are checked against the
+    phrases the implementation actually enforces.
+    """
+    text = RUNBOOK.read_text(encoding="utf-8")
+    expected = {
+        "activate": _script_constant("ACTIVATION_PHRASE")
+        if "ACTIVATION_PHRASE" in (ROOT / "scripts" / "term1_operate.py").read_text()
+        else None,
+        "ocr-scope": _script_constant("OCR_SCOPE_CONFIRMATION"),
+        "patient-b": _script_constant("PATIENT_B_CONFIRMATION"),
+        "revoke": _script_constant("REVOKE_CONFIRMATIONS"),
+    }
+    documented = _documented_commands(text)
+    writes = [
+        (command, rest)
+        for command, rest in documented
+        if command in ("activate", "admission", "ocr-scope", "patient-b", "revoke")
+    ]
+    assert writes, "the runbook must document at least one write command"
+
+    for command, rest in writes:
+        assert "--confirm" in rest, (
+            f"the runbook documents `{command}` without --confirm; it would exit 2"
+        )
+        if command == "revoke":
+            kind = rest.split("--kind")[1].split()[0] if "--kind" in rest else "patient-b"
+            phrase = expected["revoke"][kind]
+        else:
+            phrase = expected[command]
+        if phrase is None:
+            continue  # activate/admission phrases live in their own modules
+        assert phrase in rest, (
+            f"the runbook's `{command}` phrase does not match the enforced one"
+        )
+
+
+def test_the_runbook_never_documents_the_inert_module_invocation():
+    """The `-m ... apply-grant` form must not appear as a command anywhere active."""
+    for path in (RUNBOOK, D5C_RUNBOOK):
+        text = path.read_text(encoding="utf-8")
+        for line in text.splitlines():
+            if "apply-grant" not in line and "revoke-grant" not in line:
+                continue
+            # It may only ever appear as an explicit warning, never as an instruction.
+            assert "Do not" in line or "do not" in line, (
+                f"{path.name} still instructs the inert invocation: {line.strip()}"
+            )
+
+
+def test_the_runbook_checks_exit_codes_after_every_write():
+    """A procedure that continues past a failed grant produces a false report."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert text.count("$LASTEXITCODE") >= 6, (
+        "each write command must be followed by an explicit exit-code check"
+    )
+    for fragment in (
+        "EDUCATIONAL ACTIVATION FAILED",
+        "ADMISSION FAILED",
+        "OCR SCOPE GRANT FAILED",
+        "PATIENT DISPLAY B GRANT FAILED",
+    ):
+        assert fragment in text, f"missing a stop-on-failure guard: {fragment}"
+
+
+def test_the_runbook_verifies_grants_through_the_READ_gate_not_the_writer():
+    """The writer reports what it wrote; the gate reports what will be honored."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "SCOPE_READBACK" in text, "the OCR grant needs a durable readback"
+    assert "REVOCATION_EFFECTIVE" in text, "the revocation needs a durable readback"
+    assert "_read_publication_status" in text, (
+        "the grant must be confirmed through the read gate"
+    )
+
+
+def test_the_runbook_distinguishes_listener_ready_from_execution_completed():
+    """F05's finding must not be undone by documentation."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "NEVER_LISTENED" in text
+    for stage in (
+        "process started",
+        "listener ready",
+        "execution admitted",
+        "execution completed",
+        "durable result committed",
+    ):
+        assert stage in text, f"the five-stage distinction is missing: {stage}"
+
+
+def test_the_runbook_requires_the_exact_approved_revision_not_a_branch():
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "$ApprovedCommit" in text and "$ApprovedTree" in text
+    assert "--detach" in text, "the checkout must be detached at the approved commit"
+    assert "COMMIT MISMATCH" in text and "TREE MISMATCH" in text
+
+
+def test_the_runbook_names_the_RESTRICTED_execution_identities():
+    """A different interpreter is not a different Windows security identity."""
+    text = RUNBOOK.read_text(encoding="utf-8")
+    assert "is not a different Windows security identity" in text
+    assert "GetOwner" in text, "the worker's process owner must be verified"
+    assert "WORKER_IDENTITY" in text
+    # It must not invent account names.
+    for invented in ("CAIWorker", "cai_worker", "svc_cai"):
+        assert invented not in text, f"the runbook must not invent an account: {invented}"
