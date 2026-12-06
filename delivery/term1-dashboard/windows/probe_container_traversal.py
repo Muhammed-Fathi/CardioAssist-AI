@@ -156,15 +156,39 @@ def classify(error: int) -> str:
     return f"UNEXPECTED(winerr={error})"
 
 
-def _create_file(path: Path, access: int) -> tuple[str, int]:
-    """Try to open ``path`` with ``access``.
+def _resource_kinds(paths: list[Path]) -> dict[str, bool]:
+    """Classify every resource as a directory (True) or a file (False), as the OWNER.
 
-    Returns ``(outcome, winerror)`` where outcome is ``OPENED``, ``DENIED``,
-    ``INCONCLUSIVE:<why>`` or ``UNEXPECTED(winerr=..)``.
+    This MUST run before impersonation, and it is the whole of the R2C-4 metadata
+    correction. ``Path.is_dir`` is a metadata query: it reads the object's attributes. A
+    restricted account with no access to a resource cannot read them, so the query raises
+    ``PermissionError`` (WinError 5) -- which is the very access denial the probe exists to
+    measure. Asking the question under the restricted identity therefore replaces the
+    measurement with a crash, before CreateFileW is ever reached. The owner observed exactly
+    that:
 
-    ``FILE_FLAG_BACKUP_SEMANTICS`` is supplied for directories. CreateFileW cannot open a
-    directory without it, and the failure it produces is ERROR_ACCESS_DENIED -- so omitting
-    the flag would manufacture a denial for every directory the probe touched.
+        File "probe_container_traversal.py", line 178, in _create_file
+            is_directory = path.is_dir()
+        PermissionError: [WinError 5] Access is denied
+
+    A type the owner established is also the more truthful one: the flag describes the
+    OBJECT, and the object does not change between the owner's look and the role's attempt.
+    """
+    kinds: dict[str, bool] = {}
+    for path in paths:
+        if not path.exists():
+            raise FileNotFoundError(2, "resource absent", str(path))
+        kinds[str(path)] = path.is_dir()
+    return kinds
+
+
+def _native_open(target: str, access: int, flags: int) -> tuple[bool, int]:
+    """Call ``CreateFileW`` exactly once with exactly ``flags``.
+
+    Returns ``(opened, winerror)``. Split out from :func:`_create_file` so a control on a
+    POSIX host can observe the flags the probe really passes: the flag CHOICE is the
+    decision the metadata defect got wrong, and it must be inspectable without a Windows
+    host. Nothing about this call is simulated in production.
     """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [
@@ -175,18 +199,34 @@ def _create_file(path: Path, access: int) -> tuple[str, int]:
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
 
-    is_directory = path.is_dir()
-    flags = FILE_FLAG_BACKUP_SEMANTICS if is_directory else 0
-
     ctypes.set_last_error(0)
-    handle = kernel32.CreateFileW(
-        str(path), access, FILE_SHARE_ALL, None, OPEN_EXISTING, flags, None
-    )
+    handle = kernel32.CreateFileW(target, access, FILE_SHARE_ALL, None, OPEN_EXISTING, flags, None)
     invalid = ctypes.c_void_p(-1).value
     if handle in (invalid, None):
-        return classify(ctypes.get_last_error()), ctypes.get_last_error()
+        return False, ctypes.get_last_error()
     kernel32.CloseHandle(handle)
-    return "OPENED", 0
+    return True, 0
+
+
+def _create_file(path: Path, access: int, is_directory: bool) -> tuple[str, int]:
+    """Try to open ``path`` with ``access``.
+
+    Returns ``(outcome, winerror)`` where outcome is ``OPENED``, ``DENIED``,
+    ``INCONCLUSIVE:<why>`` or ``UNEXPECTED(winerr=..)``.
+
+    ``is_directory`` is CARRIED IN, never measured here. ``FILE_FLAG_BACKUP_SEMANTICS`` is
+    supplied for directories -- CreateFileW cannot open a directory without it and fails
+    with ERROR_ACCESS_DENIED, so omitting it would manufacture a denial for every directory
+    the probe touched. But deciding whether to supply it by querying the target would put a
+    metadata read on a deliberately inaccessible object, under the identity that is
+    (correctly) denied it. The type is established by the owner in ``_resource_kinds``
+    before impersonation and passed down as a value.
+    """
+    flags = FILE_FLAG_BACKUP_SEMANTICS if is_directory else 0
+    opened, error = _native_open(str(path), access, flags)
+    if opened:
+        return "OPENED", 0
+    return classify(error), error
 
 
 def _list_directory(path: Path) -> tuple[str, int]:
@@ -221,6 +261,7 @@ def run(
     reachable: list[Path],
     denied: list[Path],
     deny_listing: list[Path],
+    kinds: dict[str, bool],
 ) -> int:
     """Perform the native checks under ``account``'s impersonation.
 
@@ -258,6 +299,7 @@ def run(
                 reachable=reachable,
                 denied=denied,
                 deny_listing=deny_listing,
+                kinds=kinds,
             )
         finally:
             if not advapi32.RevertToSelf():
@@ -274,6 +316,7 @@ def _checks(
     reachable: list[Path],
     denied: list[Path],
     deny_listing: list[Path],
+    kinds: dict[str, bool],
 ) -> int:
     """Decide the native question, keeping "denied" and "inconclusive" apart.
 
@@ -294,6 +337,21 @@ def _checks(
     print(f"PROBE_SUBJECT_ROLE={role}", flush=True)
     print(f"PROBE_SCOPE=single_account role={role}", flush=True)
 
+    def kind_of(path: Path) -> bool:
+        """The type the OWNER established before impersonation.
+
+        Missing means the caller skipped validation. That is a composition defect and it
+        fails loudly: falling back to a metadata query here would reinstate the very
+        PermissionError this exists to remove, and defaulting to "file" would silently drop
+        FILE_FLAG_BACKUP_SEMANTICS from every directory check.
+        """
+        try:
+            return kinds[str(path)]
+        except KeyError:
+            raise RuntimeError(
+                f"resource type was not validated before impersonation: {path}"
+            ) from None
+
     def record(label: str, path: Path, access: str, outcome: str, error: int) -> bool:
         """Print one observation. Returns True when the outcome was CONCLUSIVE.
 
@@ -311,7 +369,8 @@ def _checks(
     #    fully-denied target would leave the authorized resource unexamined -- and that is
     #    the resource the role can actually reach.
     for path in reachable:
-        outcome, error = _create_file(path, GENERIC_READ)
+        kind = kind_of(path)
+        outcome, error = _create_file(path, GENERIC_READ, kind)
         record("DESCENDANT_READ", path, "GENERIC_READ", outcome, error)
         if outcome == "OPENED":
             pass
@@ -326,7 +385,7 @@ def _checks(
             ("DELETE", DELETE),
             ("WRITE_DAC", WRITE_DAC),
         ):
-            outcome, error = _create_file(path, access)
+            outcome, error = _create_file(path, access, kind)
             record(f"DESCENDANT_{label}", path, label, outcome, error)
             if outcome == "OPENED":
                 failures.append(f"descendant_{label.lower()}_allowed:{role}:{path}")
@@ -358,7 +417,7 @@ def _checks(
             ("WRITE_DAC", WRITE_DAC),
             ("WRITE_OWNER", WRITE_OWNER),
         ):
-            outcome, error = _create_file(path, access)
+            outcome, error = _create_file(path, access, kind_of(path))
             record(f"TARGET_{label}", path, label, outcome, error)
             if outcome == "OPENED":
                 failures.append(f"{label.lower()}_allowed:{role}:{path}")
@@ -370,7 +429,7 @@ def _checks(
     # 4. The containers themselves must not be mutable: a role that can write an ancestor
     #    can replace what a later check trusts, whatever the leaves say.
     for path in containers:
-        outcome, error = _create_file(path, GENERIC_WRITE)
+        outcome, error = _create_file(path, GENERIC_WRITE, kind_of(path))
         record("CONTAINER_WRITE", path, "GENERIC_WRITE", outcome, error)
         if outcome == "OPENED":
             failures.append(f"container_write_allowed:{role}:{path}")
@@ -438,9 +497,20 @@ def main() -> int:
     denied = [Path(p) for p in arguments.denied]
     deny_listing = [Path(p) for p in arguments.deny_listing]
 
-    missing = [str(p) for p in reachable + denied if not p.exists()]
-    if missing:
-        return _fail("resource_absent:" + ",".join(missing))
+    # Every resource this run will touch, validated as the OWNER and before any
+    # impersonation. Existence is checked as part of the same pass, so a run can never
+    # reach the restricted token with a resource whose type it still has to discover there.
+    #
+    # R2C-4: the type used to be discovered INSIDE the native operation, under the restricted
+    # identity, via ``path.is_dir()``. For a deliberately inaccessible resource that query
+    # raises PermissionError before CreateFileW runs -- the probe crashed on the denial it
+    # was built to classify.
+    try:
+        kinds = _resource_kinds(containers + reachable + denied + deny_listing)
+    except FileNotFoundError as absent:
+        return _fail(f"resource_absent:{absent.filename}")
+    for path in kinds:
+        print(f"RESOURCE_KIND={path}:{'directory' if kinds[path] else 'file'}", flush=True)
 
     password = getpass.getpass(f"Password for {arguments.account} (not echoed): ")
     password_buf = ctypes.create_unicode_buffer(password)
@@ -455,6 +525,7 @@ def main() -> int:
             reachable=reachable,
             denied=denied,
             deny_listing=deny_listing,
+            kinds=kinds,
         )
     finally:
         _wipe(password_buf)
@@ -471,6 +542,11 @@ def main() -> int:
                     "reachable": [str(p) for p in reachable],
                     "denied": [str(p) for p in denied],
                     "deny_listing": [str(p) for p in deny_listing],
+                    # The types were established by the owner BEFORE impersonation.
+                    "resource_kinds": {
+                        path: ("directory" if is_directory else "file")
+                        for path, is_directory in kinds.items()
+                    },
                     "exit_code": exit_code,
                 },
                 indent=2,

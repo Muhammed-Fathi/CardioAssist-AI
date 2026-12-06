@@ -697,6 +697,37 @@ def _probe_module():
     return module
 
 
+def _run_checks(
+    probe,
+    *,
+    role="worker",
+    containers=(),
+    reachable=(),
+    denied=(),
+    deny_listing=(),
+):
+    """Drive ``_checks`` with the types the OWNER establishes before impersonation.
+
+    Mirrors ``_resource_kinds`` grouped the way Phase A groups the arguments: containers and
+    deny-listing targets are directories, reachable and denied targets are files. The probe
+    no longer discovers either under the restricted identity, so a control that omits the
+    map is exercising the old contract.
+    """
+    kinds: dict[str, bool] = {}
+    for path in list(reachable) + list(denied):
+        kinds[str(path)] = False
+    for path in list(containers) + list(deny_listing):
+        kinds[str(path)] = True
+    return probe._checks(
+        role=role,
+        containers=list(containers),
+        reachable=list(reachable),
+        denied=list(denied),
+        deny_listing=list(deny_listing),
+        kinds=kinds,
+    )
+
+
 def test_the_native_control_requires_mutation_to_be_DENIED():
     """EXECUTED. Traversal is not authority. A control that only demonstrated "can open"
     would be evidence for the opposite proposition, so every mutation is a denial check."""
@@ -705,7 +736,7 @@ def test_the_native_control_requires_mutation_to_be_DENIED():
     target = Path("C:/ops/probes/probe-payload.txt")
     container = Path("C:/ops")
 
-    def correct(path, access):
+    def correct(path, access, is_directory):
         if path == reachable and access == probe.GENERIC_READ:
             return "OPENED", 0
         return "DENIED", 5
@@ -713,7 +744,8 @@ def test_the_native_control_requires_mutation_to_be_DENIED():
     probe._create_file = correct
     probe._list_directory = lambda _p: ("DENIED", 5)
     assert (
-        probe._checks(
+        _run_checks(
+            probe,
             role="worker",
             containers=[container],
             reachable=[reachable],
@@ -724,9 +756,10 @@ def test_the_native_control_requires_mutation_to_be_DENIED():
     )
 
     # Falsifier: a mutation that is ALLOWED must make the control refuse.
-    probe._create_file = lambda _p, _a: ("OPENED", 0)
+    probe._create_file = lambda _p, _a, _d: ("OPENED", 0)
     assert (
-        probe._checks(
+        _run_checks(
+            probe,
             role="worker",
             containers=[container],
             reachable=[reachable],
@@ -746,7 +779,7 @@ def test_mutation_denial_is_checked_on_the_authorized_descendant_too():
 
     seen: list[tuple[Path, int]] = []
 
-    def read_ok_write_allowed(path, access):
+    def read_ok_write_allowed(path, access, is_directory):
         seen.append((path, access))
         if path == reachable and access == probe.GENERIC_READ:
             return "OPENED", 0
@@ -757,7 +790,8 @@ def test_mutation_denial_is_checked_on_the_authorized_descendant_too():
     probe._create_file = read_ok_write_allowed
     probe._list_directory = lambda _p: ("DENIED", 5)
     assert (
-        probe._checks(
+        _run_checks(
+            probe,
             role="worker",
             containers=[Path("C:/ops")],
             reachable=[reachable],
@@ -801,10 +835,11 @@ def test_an_inconclusive_result_is_not_a_pass():
     """EXECUTED. If every open fails with FILE_NOT_FOUND the probe must refuse -- not
     report that isolation was established."""
     probe = _probe_module()
-    probe._create_file = lambda _p, _a: ("INCONCLUSIVE:resource_absent", 2)
+    probe._create_file = lambda _p, _a, _d: ("INCONCLUSIVE:resource_absent", 2)
     probe._list_directory = lambda _p: ("INCONCLUSIVE:resource_absent", 2)
     assert (
-        probe._checks(
+        _run_checks(
+            probe,
             role="worker",
             containers=[Path("C:/ops")],
             reachable=[Path("C:/ops/runtime/worker/tmp/x")],
@@ -815,19 +850,174 @@ def test_an_inconclusive_result_is_not_a_pass():
     )
 
 
+class _InaccessibleResource:
+    """A Path stand-in whose metadata query is DENIED, exactly as the owner observed.
+
+    Reading a file's attributes is itself an access check, so ``is_dir`` raises
+    ``PermissionError(winerror=5)`` for an account with no access to the object. This is the
+    owner's native traceback, reduced to the one call that produced it:
+
+        is_directory = path.is_dir()
+        PermissionError: [WinError 5] Access is denied
+    """
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __str__(self) -> str:
+        return self._name
+
+    def is_dir(self) -> bool:
+        raise PermissionError(5, "Access is denied")
+
+    # ``exists`` is a metadata query too, and is denied the same way.
+    exists = is_dir
+
+
 def test_directory_handles_use_backup_semantics():
     """PARSED. CreateFileW cannot open a DIRECTORY without FILE_FLAG_BACKUP_SEMANTICS; it
     fails with ERROR_ACCESS_DENIED, which is indistinguishable from a real denial. Omitting
-    the flag made the probe measure its own argument list on every container."""
-    probe = _probe_module()
+    the flag made the probe measure its own argument list on every container.
+
+    R2C-4 metadata correction: the flag must still be supplied for directories, but the type
+    must NOT be discovered by querying the target under the restricted identity.
+    """
     import inspect
 
+    probe = _probe_module()
     assert probe.FILE_FLAG_BACKUP_SEMANTICS == 0x02000000
-    source = inspect.getsource(probe._create_file)
-    assert "is_dir()" in source, "the flag must be selected from the target's type"
-    assert "FILE_FLAG_BACKUP_SEMANTICS if is_directory" in source
-    # The flags argument must be the variable, not a literal 0.
-    assert "OPEN_EXISTING, flags, None" in source
+
+    # The flag is selected from the CARRIED type.
+    create = inspect.getsource(probe._create_file)
+    assert "is_directory: bool" in create
+    assert "FILE_FLAG_BACKUP_SEMANTICS if is_directory" in create
+
+    # And the native call receives the computed variable, not a literal 0.
+    native = inspect.getsource(probe._native_open)
+    assert "OPEN_EXISTING, flags, None" in native
+
+    # The carried type reaches CreateFileW as the flag word.
+    seen: list[int] = []
+
+    def fake_open(target, access, flags):
+        seen.append(flags)
+        return False, 5
+
+    probe._native_open = fake_open
+    probe._create_file(_InaccessibleResource("E:/ops/private"), probe.GENERIC_WRITE, True)
+    probe._create_file(_InaccessibleResource("E:/ops/private"), probe.GENERIC_WRITE, False)
+    assert seen == [probe.FILE_FLAG_BACKUP_SEMANTICS, 0]
+
+
+def test_the_owner_observed_metadata_permissionerror_is_reproduced_and_avoided():
+    """EXECUTED. Reproduces the owner's native failure, then shows the corrected probe
+    reaches the requested native operation instead of crashing on a metadata query.
+
+    The owner's run stopped at ``path.is_dir()`` on the negative control with
+    ``PermissionError: [WinError 5]``. The probe was killed by the denial it was built to
+    classify -- and the file it died on was the control, not the resource under test.
+    """
+    probe = _probe_module()
+    resource = _InaccessibleResource(
+        r"E:\CAI-URC-TraversalProbe-1692227-2481225ff669\owner-private.txt"
+    )
+
+    # 1. Reproduce the observation: the metadata query is denied, under the restricted token.
+    with pytest.raises(PermissionError) as denied:
+        resource.is_dir()
+    # ERROR_ACCESS_DENIED. Windows reports it as ``winerror``; a POSIX host reports the
+    # same numeric code as ``errno``, and this stand-in must behave the same on both.
+    caught = denied.value
+    assert getattr(caught, "winerror", caught.errno) == 5
+
+    # 2. The corrected call performs NO metadata query and reaches CreateFileW, which is
+    #    the operation under test. Note the denial is CLASSIFIED from the native error --
+    #    it is not assumed, and no PermissionError is swallowed to manufacture a pass.
+    seen: list[tuple[str, int, int]] = []
+
+    def fake_open(target, access, flags):
+        seen.append((target, access, flags))
+        return False, 5
+
+    probe._native_open = fake_open
+    outcome, error = probe._create_file(resource, probe.GENERIC_READ, is_directory=False)
+
+    assert seen == [(str(resource), probe.GENERIC_READ, 0)], seen
+    assert (outcome, error) == ("DENIED", 5)
+
+    # 3. A denial is still only a denial because the native call said so: an inconclusive
+    #    native error on the same object must NOT become a pass.
+    probe._native_open = lambda target, access, flags: (False, 2)
+    assert probe._create_file(resource, probe.GENERIC_READ, False)[0].startswith("INCONCLUSIVE")
+
+
+def test_resource_types_are_established_before_impersonation():
+    """PARSED. The type must be resolved as the OWNER, before the restricted logon.
+
+    Any metadata query left inside the restricted section re-introduces the crash for
+    exactly the resources the probe is pointed at: the protected ones.
+    """
+    import inspect
+
+    probe = _probe_module()
+    main = inspect.getsource(probe.main)
+
+    # Classified before the impersonating call is made.
+    assert main.index("_resource_kinds(") < main.index("exit_code = run("), (
+        "resource types are still discovered after impersonation"
+    )
+    # Every group the run touches is validated, not just the ones that are convenient.
+    kinds_call = main[main.index("_resource_kinds("):]
+    kinds_call = kinds_call[: kinds_call.index(")")]
+    for group in ("containers", "reachable", "denied", "deny_listing"):
+        assert group in kinds_call, f"{group} is not validated before impersonation"
+
+    # Nothing that runs under the restricted identity queries metadata.
+    for name in ("run", "_checks", "_create_file", "_list_directory", "_native_open"):
+        assert "is_dir()" not in inspect.getsource(getattr(probe, name)), (
+            f"{name} still queries metadata under the restricted identity"
+        )
+
+
+def test_a_resource_whose_type_was_never_validated_fails_loudly():
+    """EXECUTED. The probe must refuse a resource it was not told about rather than guess.
+
+    Guessing "file" would silently drop FILE_FLAG_BACKUP_SEMANTICS from a directory check,
+    and guessing by querying would reinstate the PermissionError. Both are worse than
+    stopping.
+    """
+    import contextlib
+    import io
+
+    probe = _probe_module()
+    probe._create_file = lambda _p, _a, _d: ("DENIED", 5)
+    probe._list_directory = lambda _p: ("DENIED", 5)
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        with pytest.raises(RuntimeError, match="not validated before impersonation"):
+            probe._checks(
+                role="worker",
+                containers=[Path("C:/ops")],
+                reachable=[Path("C:/r")],
+                denied=[Path("C:/t")],
+                deny_listing=[Path("C:/ops")],
+                kinds={},
+            )
+
+
+def test_resource_kinds_classifies_and_refuses_an_absent_resource():
+    """EXECUTED. The owner-side pass answers exactly one question, and refuses to answer it
+    for a resource that is not there -- which is a refusal, not a denial."""
+    probe = _probe_module()
+    directory = ROOT / "delivery" / "term1-dashboard" / "windows"
+    the_file = directory / "probe_container_traversal.py"
+
+    kinds = probe._resource_kinds([directory, the_file])
+    assert kinds[str(directory)] is True
+    assert kinds[str(the_file)] is False
+
+    with pytest.raises(FileNotFoundError):
+        probe._resource_kinds([directory / "no-such-resource.txt"])
 
 
 def test_the_evidence_names_the_role_it_tested():
@@ -836,13 +1026,14 @@ def test_the_evidence_names_the_role_it_tested():
     import contextlib
     import io
 
-    probe._create_file = lambda p, a: (
+    probe._create_file = lambda p, a, _d: (
         ("OPENED", 0) if p == Path("C:/r") and a == probe.GENERIC_READ else ("DENIED", 5)
     )
     probe._list_directory = lambda _p: ("DENIED", 5)
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
-        probe._checks(
+        _run_checks(
+            probe,
             role="worker",
             containers=[Path("C:/ops")],
             reachable=[Path("C:/r")],
