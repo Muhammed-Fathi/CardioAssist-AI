@@ -106,6 +106,48 @@ function Fail {
     exit 2
 }
 
+function Invoke-ScopedGit {
+    <#
+        R2C item 4: revision verification under the restricted role.
+
+        Phase C verifies the checkout it is about to execute, and on Windows that check
+        runs into two Git behaviours that have nothing to do with the revision:
+
+          ownership   Git refuses a repository owned by another account. The protected
+                      source is created by the owner and read by a restricted role, so
+                      the refusal is guaranteed unless the path is trusted. It is trusted
+                      per invocation, for THIS path only. A global ``safe.directory=*``
+                      would delete the protection for every repository on the machine.
+
+          locking     ``status`` may refresh the index. This checkout is deliberately not
+                      writable by the role, so ``GIT_OPTIONAL_LOCKS=0`` stops Git asking
+                      for a lock it does not need.
+
+        The environment is set for the child only and restored afterwards, so the scoped
+        settings cannot leak into anything else the script launches.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Repository,
+        [Parameter(Mandatory = $true)][string[]] $Arguments
+    )
+
+    $previousLocks = $env:GIT_OPTIONAL_LOCKS
+    $previousPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_OPTIONAL_LOCKS = "0"
+    $env:GIT_TERMINAL_PROMPT = "0"
+    try {
+        $output = & git -c ("safe.directory=" + $Repository) -C $Repository @Arguments 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $env:GIT_OPTIONAL_LOCKS = $previousLocks
+        $env:GIT_TERMINAL_PROMPT = $previousPrompt
+    }
+    if ($code -ne 0) {
+        Fail ("git_failed_under_restricted_role: {0} exited {1}: {2}" -f ($Arguments -join " "), $code, ($output -join "; "))
+    }
+    return (($output | ForEach-Object { "$_" }) -join "`n")
+}
+
 function Assert-ExecutionReadiness {
     <#
         R4-R1 F02: B and C may not bypass the mandatory prerequisites.
@@ -173,12 +215,12 @@ function Assert-ExecutionReadiness {
     if (-not (Test-Path -LiteralPath (Join-Path $script:ProtectedSource ".git"))) {
         Fail "protected_source_is_not_a_checkout: $($script:ProtectedSource) has no .git"
     }
-    $liveHead = (& git -C $script:ProtectedSource rev-parse HEAD).Trim()
-    $liveTree = (& git -C $script:ProtectedSource rev-parse "HEAD^{tree}").Trim()
+    $liveHead = (Invoke-ScopedGit -Repository $script:ProtectedSource -Arguments @("rev-parse", "HEAD")).Trim()
+    $liveTree = (Invoke-ScopedGit -Repository $script:ProtectedSource -Arguments @("rev-parse", "HEAD^{tree}")).Trim()
     if ($liveHead -ne $readiness.protected_source_head -or $liveTree -ne $readiness.protected_source_tree) {
         Fail ("protected_source_drifted: {0}/{1} is not the recorded {2}/{3}" -f $liveHead, $liveTree, $readiness.protected_source_head, $readiness.protected_source_tree)
     }
-    if ((& git -C $script:ProtectedSource status --porcelain) -join "") {
+    if ((Invoke-ScopedGit -Repository $script:ProtectedSource -Arguments @("status", "--porcelain")).Trim()) {
         Fail "protected_source_dirty"
     }
 
@@ -198,18 +240,43 @@ function Assert-ExecutionReadiness {
 
     # Every role is launched through ITS OWN protected interpreter, and the historical
     # ones are not consulted at all.
-    $RepoRoot      = $script:ProtectedSource
-    $BackendPython = $readiness.backend_python
-    $OcrPython     = $readiness.ocr_python
-    $WorkerPython  = $readiness.worker_python
-    $DatabaseUrl   = "sqlite:///" + ($script:OperationalDatabase -replace '\\', '/')
+    # R2C item 3: these MUST be script scope. PowerShell creates a FUNCTION-LOCAL
+    # variable on assignment, so `$RepoRoot = ...` inside this function changed a local and
+    # left the script-level `param()` binding -- the historical path the owner passed on the
+    # command line -- in place for every launch below. The function then reported the
+    # protected values while the launches used the historical ones, which is the worst
+    # arrangement: the evidence looked right.
+    $script:RepoRoot      = $script:ProtectedSource
+    $script:BackendPython = $readiness.backend_python
+    $script:OcrPython     = $readiness.ocr_python
+    $script:WorkerPython  = $readiness.worker_python
+    $script:DatabaseUrl   = "sqlite:///" + ($script:OperationalDatabase -replace '\\', '/')
 
-    Write-Host "LAUNCH_SOURCE=$RepoRoot"
+    # Role temp directories come from the record too. They used to be invented here as
+    # `run\<role>-temp`, which is a path Phase A never created, never permissioned and
+    # never verified -- so a role either could not write to it or wrote somewhere the
+    # layout did not describe.
+    $script:RoleTempDirs = $readiness.role_temp_dirs
+    if (-not $script:RoleTempDirs) {
+        Fail "readiness_record_has_no_role_temp_dirs: Phase A must record them; they are not re-derived here"
+    }
+    foreach ($roleName in @("backend", "ocr", "worker")) {
+        $tempPath = $script:RoleTempDirs.$roleName
+        if (-not $tempPath) { Fail ("role_temp_dir_not_recorded: {0}" -f $roleName) }
+        if (-not (Test-Path -LiteralPath $tempPath)) {
+            Fail ("role_temp_dir_missing: {0}={1}" -f $roleName, $tempPath)
+        }
+    }
+
+    Write-Host "LAUNCH_SOURCE=$script:RepoRoot"
     Write-Host "LAUNCH_SOURCE_REVISION=$liveHead"
     Write-Host "LAUNCH_DATABASE=$script:OperationalDatabase"
-    Write-Host "LAUNCH_BACKEND_PYTHON=$BackendPython"
-    Write-Host "LAUNCH_OCR_PYTHON=$OcrPython"
-    Write-Host "LAUNCH_WORKER_PYTHON=$WorkerPython"
+    Write-Host "LAUNCH_BACKEND_PYTHON=$script:BackendPython"
+    Write-Host "LAUNCH_OCR_PYTHON=$script:OcrPython"
+    Write-Host "LAUNCH_WORKER_PYTHON=$script:WorkerPython"
+    Write-Host "LAUNCH_TEMP_BACKEND=$($script:RoleTempDirs.backend)"
+    Write-Host "LAUNCH_TEMP_OCR=$($script:RoleTempDirs.ocr)"
+    Write-Host "LAUNCH_TEMP_WORKER=$($script:RoleTempDirs.worker)"
     foreach ($name in @("bundle_name", "custodian_sid", "worker_account", "deployment_key_id", "producer_key_id")) {
         if ([string]::IsNullOrWhiteSpace([string]$readiness.$name)) {
             Fail "readiness_record_has_an_empty_field: $name"
@@ -227,12 +294,9 @@ function Assert-RevisionStillApproved {
         revision is exactly how an unreviewed change gets executed. Check it here.
     #>
     $report = Get-Content (Join-Path $OpsRoot "phase-a-preparation-verdict.json") -Raw | ConvertFrom-Json
-    Push-Location $RepoRoot
-    try {
-        $head = (& git rev-parse HEAD).Trim()
-        $tree = (& git rev-parse 'HEAD^{tree}').Trim()
-        $dirty = (& git status --porcelain)
-    } finally { Pop-Location }
+    $head = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("rev-parse", "HEAD")).Trim()
+    $tree = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("rev-parse", "HEAD^{tree}")).Trim()
+    $dirty = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("status", "--porcelain")).Trim()
     if ($head -ne $report.head) { Fail "commit_drifted_since_phase_a" }
     if ($tree -ne $report.tree) { Fail "tree_drifted_since_phase_a" }
     if ($dirty) { Fail "working_tree_dirty" }
@@ -571,8 +635,8 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             SystemRoot                         = $env:SystemRoot
             SystemDrive                        = $env:SystemDrive
             PATH                               = "$env:SystemRoot\system32;$env:SystemRoot"
-            TEMP                               = (Join-Path $OpsRoot "run\backend-temp")
-            TMP                                = (Join-Path $OpsRoot "run\backend-temp")
+            TEMP                               = $script:RoleTempDirs.backend
+            TMP                                = $script:RoleTempDirs.backend
             PYTHONPATH                         = $RepoRoot
             PYTHONDONTWRITEBYTECODE            = "1"
             CAI_ROOT                           = $RepoRoot
@@ -647,8 +711,8 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             SystemRoot             = $env:SystemRoot
             SystemDrive            = $env:SystemDrive
             PATH                   = "$env:SystemRoot\system32;$env:SystemRoot"
-            TEMP                   = (Join-Path $OpsRoot "run\ocr-temp")
-            TMP                    = (Join-Path $OpsRoot "run\ocr-temp")
+            TEMP                   = $script:RoleTempDirs.ocr
+            TMP                    = $script:RoleTempDirs.ocr
             PYTHONPATH             = $RepoRoot
             PYTHONDONTWRITEBYTECODE = "1"
             CAI_ROOT               = $RepoRoot
@@ -694,8 +758,8 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             SystemRoot                              = $env:SystemRoot
             SystemDrive                             = $env:SystemDrive
             PATH                                    = "$env:SystemRoot\system32;$env:SystemRoot"
-            TEMP                                    = (Join-Path $OpsRoot "run\worker-temp")
-            TMP                                     = (Join-Path $OpsRoot "run\worker-temp")
+            TEMP                                    = $script:RoleTempDirs.worker
+            TMP                                     = $script:RoleTempDirs.worker
             PYTHONPATH                              = $RepoRoot
             PYTHONDONTWRITEBYTECODE                 = "1"
             CAI_ROOT                                = $RepoRoot
@@ -874,8 +938,11 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
                 SystemRoot                    = $env:SystemRoot
                 SystemDrive                   = $env:SystemDrive
                 PATH                          = "$env:SystemRoot\system32;$env:SystemRoot"
-                TEMP                          = (Join-Path $OpsRoot "run\dashboard-temp")
-                TMP                           = (Join-Path $OpsRoot "run\dashboard-temp")
+                # The dashboard is optional and may be unprovisioned, so it has no
+                # recorded temp dir; it gets its own runtime directory (created and
+                # permissioned in Phase A) rather than an invented `run\dashboard-temp`.
+                TEMP                          = $script:Layout.runtime_root.dashboard
+                TMP                           = $script:Layout.runtime_root.dashboard
                 PYTHONDONTWRITEBYTECODE       = "1"
                 CARDIOASSIST_API_BASE_URL     = "http://127.0.0.1:$BackendPort"
             }

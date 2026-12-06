@@ -74,6 +74,52 @@ function Write-Fact {
     Write-Host ("{0,-34} {1}" -f $Name, $Value)
 }
 
+function Invoke-ScopedGit {
+    <#
+        R2C item 4: revision verification that works regardless of which account owns
+        the checkout.
+
+        Windows Git refuses a repository owned by a different account ("detected dubious
+        ownership"), and every revision check in this deployment is exposed to that: the
+        candidate is downloaded by the owner, this script may be elevated under a
+        different administrative account, and the protected copy is read later by three
+        restricted roles. Trust is therefore granted PER INVOCATION and PER PATH, with
+        ``-c safe.directory=<this repository>``. A machine-wide ``safe.directory=*`` would
+        switch the protection off for every repository on the machine -- including ones
+        this deployment never selected -- so it is never used.
+
+        ``GIT_OPTIONAL_LOCKS=0`` covers the other failure: a read-only checkout makes
+        ``status`` fail on an index refresh it does not need. ``GIT_TERMINAL_PROMPT=0``
+        keeps a credential prompt from hanging a non-interactive run.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Repository,
+        [Parameter(Mandatory = $true)][string[]] $Arguments
+    )
+
+    $scoped = @("-c", ("safe.directory=" + $Repository), "-C", $Repository) + $Arguments
+    $previousLocks = $env:GIT_OPTIONAL_LOCKS
+    $previousPrompt = $env:GIT_TERMINAL_PROMPT
+    $previousCeiling = $env:GIT_CEILING_DIRECTORIES
+    $env:GIT_OPTIONAL_LOCKS = "0"
+    $env:GIT_TERMINAL_PROMPT = "0"
+    # Never walk above the checkout: a stray repository in a parent directory must not be
+    # discovered and reported as this one.
+    $env:GIT_CEILING_DIRECTORIES = Split-Path -Parent $Repository
+    try {
+        $output = & git @scoped 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $env:GIT_OPTIONAL_LOCKS = $previousLocks
+        $env:GIT_TERMINAL_PROMPT = $previousPrompt
+        $env:GIT_CEILING_DIRECTORIES = $previousCeiling
+    }
+    if ($code -ne 0) {
+        throw ("git_failed: {0} exited {1}: {2}" -f ($Arguments -join " "), $code, ($output -join "; "))
+    }
+    return (($output | ForEach-Object { "$_" }) -join "`n").Trim()
+}
+
 function Add-Blocker {
     param([string]$Code, [string]$Detail)
     $script:Blockers.Add("${Code}: $Detail")
@@ -148,11 +194,9 @@ if (-not (Test-Path (Join-Path $RepoRoot ".git"))) {
     Stop-Phase "not_a_git_checkout"
 }
 
-Push-Location $RepoRoot
 try {
-    $Head = (& git rev-parse HEAD).Trim()
-    $Tree = (& git rev-parse 'HEAD^{tree}').Trim()
-    if ($LASTEXITCODE -ne 0) { Stop-Phase "git_unavailable" }
+    $Head = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("rev-parse", "HEAD"))
+    $Tree = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("rev-parse", "HEAD^{tree}"))
 
     Write-Fact "HEAD" $Head
     Write-Fact "TREE" $Tree
@@ -165,7 +209,7 @@ try {
 
     # A dirty tree cannot be the approved revision: the activation gate and the
     # signed admission both resolve the SAME cleanliness rule and would refuse.
-    $Dirty = (& git status --porcelain)
+    $Dirty = (Invoke-ScopedGit -Repository $RepoRoot -Arguments @("status", "--porcelain"))
     if ($Dirty) {
         Write-Fact "WORKTREE" "DIRTY"
         Add-Blocker "working_tree_dirty" "the activation gate refuses a dirty checkout"
@@ -173,7 +217,10 @@ try {
     }
     Write-Fact "WORKTREE" "CLEAN"
 }
-finally { Pop-Location }
+catch [System.Management.Automation.RuntimeException] {
+    # Invoke-ScopedGit throws when git itself is unavailable or refuses the repository.
+    Stop-Phase "git_unavailable"
+}
 
 # --------------------------------------------------------------------------- #
 # A2. The prepared database: identity and pristine stage state, read-only
@@ -884,6 +931,44 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     }
 }
 
+# --- protected RUNTIME COPIES: execute-and-read for the owning role, mutation for nobody
+#
+# R2C item 2. These trees are the interpreters the roles actually run, and they had NO
+# ACEs at all: the grants above cover `runtime\<role>`, which is the WRITABLE directory,
+# not `runtimes\<role>`, which is the executable one. So the role could not execute the
+# interpreter it was told to launch, while the layout check reported a protected runtime.
+#
+# The two trees are deliberately separate and must stay separate:
+#   runtime\<role>   WRITABLE   logs, temp, anything the role writes
+#   runtimes\<role>  EXECUTE    the interpreter and package closure, writable by nobody
+# One directory cannot be both -- a role that can write the interpreter it runs can change
+# what it executes, which is the whole thing PROTECTED_EXECUTABLE exists to prevent.
+foreach ($role in @("backend", "ocr", "worker")) {
+    $copy = $Canonical.runtime_copies.$role
+    if (-not $copy -or -not (Test-Path -LiteralPath $copy)) {
+        Add-Blocker "runtime_copy_missing" "$role protected runtime tree is absent: $copy"
+        continue
+    }
+    Grant-RoleAccess -Path $copy -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper())
+    foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
+        if ($other -eq $role) { continue }
+        Grant-RoleAccess -Path $copy -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+    }
+    # The interpreter file itself is checked separately from its directory: a directory
+    # that denies mutation does not imply its children do.
+    $copyPython = $Canonical.runtime_copy_python.$role
+    if ($copyPython -and (Test-Path -LiteralPath $copyPython)) {
+        Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper())
+        # The TREES contain other roles' entries; every non-owner is denied.
+        foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
+            if ($other -eq $role) { continue }
+            Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+        }
+    } else {
+        Add-Blocker "runtime_copy_python_missing" "$role interpreter is not inside its protected tree: $copyPython"
+    }
+}
+
 # --- launchers: executable by the roles that run them, mutable by nobody else --------
 # NOT owner-only: a launcher the worker cannot execute cannot start the worker, and
 # requiring both would be unsatisfiable.
@@ -1014,10 +1099,16 @@ try {
 # VERIFY the copy's identity with the SAME commands the later phases use. This is the
 # check that makes "protected source" mean the reviewed source rather than "a tree that
 # was made from something".
-$CopyHead = (& git -C $SourceCheckout rev-parse HEAD).Trim()
-$CopyTree = (& git -C $SourceCheckout rev-parse "HEAD^{tree}").Trim()
-$CopyDirty = (& git -C $SourceCheckout status --porcelain) -join ""
-if ($LASTEXITCODE -ne 0) { Add-Blocker "source_revision_unreadable" "the protected copy's revision could not be read" }
+# Read through the scoped helper: the copy is made here but is EXECUTED later by
+# restricted roles, and the ownership question is the same one Phase C faces.
+try {
+    $CopyHead = (Invoke-ScopedGit -Repository $SourceCheckout -Arguments @("rev-parse", "HEAD"))
+    $CopyTree = (Invoke-ScopedGit -Repository $SourceCheckout -Arguments @("rev-parse", "HEAD^{tree}"))
+    $CopyDirty = (Invoke-ScopedGit -Repository $SourceCheckout -Arguments @("status", "--porcelain"))
+} catch {
+    Add-Blocker "source_revision_unreadable" "the protected copy's revision could not be read: $_"
+    $CopyHead = ""; $CopyTree = ""; $CopyDirty = ""
+}
 if ($CopyHead -ne $Head) {
     Add-Blocker "protected_source_head_mismatch" "the protected copy is at $CopyHead, not the reviewed $Head"
 }
@@ -1087,10 +1178,18 @@ if (-not (Test-Path -LiteralPath $RuntimeBuilder)) {
 $RuntimePlan = @(
     @{ Role = "backend"; Source = $BackendPython; Expect = "3.11.9"
        Require = @("fastapi", "sqlalchemy", "uvicorn", "alembic", "httpx", "pydantic", "pypdfium2")
-       Forbid  = @("sklearn") },
+       # The backend environment contains scikit-learn 1.6.1. Presence confers no
+       # authority; the import boundary attests that the application process never reaches
+       # it. See the comment above.
+       Forbid  = @() },
     @{ Role = "ocr"; Source = $OcrPython; Expect = "3.11.9"
        Require = @("pytesseract", "PIL", "pdfminer", "pypdfium2")
-       Forbid  = @("sklearn", "scipy", "cryptography") },
+       # Deliberately NOT forbidding sklearn/scipy/cryptography. The owner's OCR
+       # environment contains cryptography 50.0.2, and refusing the copy over it would
+       # either block a correct environment or force someone to "fix" it by weakening this
+       # list. What the OCR role must not DO is import them, and that is attested from the
+       # source tree by --attest-import-boundary.
+       Forbid  = @() },
     @{ Role = "worker"; Source = $WorkerPython; Expect = "3.12.9"
        Require = @("numpy", "scipy", "sklearn", "joblib", "threadpoolctl", "cryptography")
        Forbid  = @() }
@@ -1100,9 +1199,19 @@ foreach ($plan in $RuntimePlan) {
     $destination = $Canonical.runtime_copies.$role
     Write-Host ""
     Write-Host "--- protected runtime: $role ---"
+    # --attest-import-boundary points the builder at the source tree whose first-party
+    # imports define this role's authority boundary. The boundary is a property of the
+    # CODE, not of site-packages: the backend's historical interpreter contains
+    # scikit-learn 1.6.1 and the OCR one contains cryptography 50.0.2, and neither role
+    # imports either. Refusing on presence would have blocked a correct environment while
+    # leaving the real question unasked.
     $buildArgs = @($RuntimeBuilder, "--role", $role, "--source", $plan.Source,
-                   "--destination", $destination, "--expect-version", $plan.Expect)
+                   "--destination", $destination, "--expect-version", $plan.Expect,
+                   "--attest-import-boundary", $SourceCheckout)
     foreach ($module in $plan.Require) { $buildArgs += @("--require", $module) }
+    # --forbid is a CALLER'S refinement (do not ship the full ML stack into the OCR tree),
+    # and it is kept only where it is a genuine selection requirement rather than a
+    # boundary claim.
     foreach ($module in $plan.Forbid)  { $buildArgs += @("--forbid", $module) }
     & $BackendPython -I @buildArgs
     if ($LASTEXITCODE -ne 0) {
@@ -1163,6 +1272,13 @@ $LayoutManifest = [ordered]@{
     launcher_root       = $Canonical.launcher_root
     runtime_dirs        = $RuntimeDirs
     role_temp_dirs      = $RoleTempDirs
+    # R2C item 2: the EXECUTABLE trees, distinct from the writable ones above. The
+    # verifier must evaluate these, because they are what the roles launch.
+    runtime_copies      = $(if ($ProtectedPython.Count) {
+        $t = [ordered]@{}
+        foreach ($r in @("backend", "ocr", "worker")) { $t[$r] = $Canonical.runtime_copies.$r }
+        $t
+    } else { $null })
     worker_token        = $Canonical.worker_token
     hmac_key_dir        = $HmacKeyDir
     hmac_key_file       = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
@@ -1354,6 +1470,14 @@ $Report = [ordered]@{
     worker_python              = $ProtectedPython["worker"]
     operational_database       = $DeploymentDb
     preserved_source_database  = $PreparedDatabase
+    # Phase B compares the preserved source against this. Absent, the preserved-mode check
+    # would be asked to verify against an empty expected hash -- and "no expected hash"
+    # must never read as "unchanged".
+    owner_database_sha256      = $ExpectedDatabaseSha256
+    # The protected interpreter per role, as recorded by the builder. Phase B carries these
+    # forward; a later phase reading a role's runtime must not have to guess which of the
+    # two trees on disk is the protected one.
+    runtime_copies             = $(if ($ProtectedPython.Count) { @{} + $ProtectedPython } else { $null })
     role_temp_dirs             = $RoleTempDirs
     launcher_root              = $Canonical.launcher_root
     staging_root               = $Canonical.staging_root

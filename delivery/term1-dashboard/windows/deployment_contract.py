@@ -356,6 +356,10 @@ class Layout:
         """
         return self.runtime_copy(role) / "Scripts" / "python.exe"
 
+    def runtime_copy_map(self) -> Mapping[str, Path]:
+        """Every role's protected interpreter tree, for per-role expansion."""
+        return {role: self.runtime_copy(role) for role in RESTRICTED_ROLES}
+
     def runtime_closure_record(self, role: str) -> Path:
         """Where the role's verified closure and pins are recorded."""
         return self.runtime_copy(role) / "protected-runtime.json"
@@ -607,6 +611,24 @@ def _matrix() -> tuple[Resource, ...]:
             ),
         ),
         # ---- F02: per-role temporary directories --------------------------- #
+        # ---- R2C item 2: the EXECUTABLE runtime trees ----------------------- #
+        Resource(
+            name="runtime_copies",
+            path_key="runtime_copies",
+            modes={role: PROTECTED_EXECUTABLE for role in RESTRICTED_ROLES},
+            note=(
+                "The protected interpreter trees the roles actually launch. EXECUTE and "
+                "read for the owning role, mutation for nobody -- a role that can write "
+                "the interpreter it runs can change what it executes. Deliberately a "
+                "different object from ``runtime_dirs``, which is the WRITABLE directory: "
+                "one directory cannot be both, and treating it as interchangeable is how "
+                "the copies ended up with no ACEs while the layout check passed."
+            ),
+            provisioning=(
+                "built in Phase A by probes/build_protected_runtime.py and verified by "
+                "executing the destination interpreter; ACLed PROTECTED_EXECUTABLE"
+            ),
+        ),
         Resource(
             name="role_temp_dirs",
             path_key="role_temp_dirs",
@@ -719,12 +741,13 @@ def expected_layout_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
             cells.append((entry.name, role, str(path), mode_for(entry.name, role)))
     cells.extend(runtime_cells(layout))
     cells.extend(temp_cells(layout))
+    cells.extend(runtime_copy_cells(layout))
     return cells
 
 
 def _resolver(layout: Layout) -> Callable[[Resource], Path | None]:
     def resolve(entry: Resource) -> Path | None:
-        if entry.name in ("runtime_dirs", "role_temp_dirs"):
+        if entry.name in ("runtime_dirs", "role_temp_dirs", "runtime_copies"):
             return None  # expanded per role by the caller
         if entry.name == "code_root":
             # The protected COPY, not layout.repo_root: the owner's clone keeps its
@@ -738,6 +761,16 @@ def _resolver(layout: Layout) -> Callable[[Resource], Path | None]:
         return Path(value) if value is not None else None
 
     return resolve
+
+
+def runtime_copy_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
+    """Per-role executable trees: the owner reads/executes, every other role is denied."""
+    cells = []
+    for owner, path in layout.runtime_copy_map().items():
+        for role in RESTRICTED_ROLES:
+            mode = PROTECTED_EXECUTABLE if role == owner else NO_ACCESS
+            cells.append((f"runtime_copies.{owner}", role, str(path), mode))
+    return cells
 
 
 def temp_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
@@ -808,6 +841,11 @@ READINESS_PATH_KEYS: tuple[str, ...] = (
     "launcher_root",
     "worker_token",
     "deployment_key_dir",
+    # R2C item 3: Phase C points each role's TEMP/TMP at the recorded directory, so the
+    # record must carry them. Inventing `run\<role>-temp` meant launching with a path no
+    # phase had created or permissioned.
+    "role_temp_dirs",
+    "runtime_root",
 )
 
 #: R2B item 3: every key the preparation verdict must carry as the single authoritative

@@ -1,0 +1,376 @@
+"""R4-R2C: the four bounded corrections, checked EXECUTABLY where that is possible.
+
+Each control here is a FALSIFIER: it is written so that the pre-correction behaviour fails
+it. That is the whole point of the checkpoint -- R4-R1's suites passed while the
+contradictions existed, because they asserted substrings inside one file instead of
+running the code that disagreed.
+
+Evidence labels are honest:
+
+``executed``  a real Python function ran on real inputs.
+``parsed``    a PowerShell construct was parsed by a tree-sitter grammar; no PowerShell
+              ran. No test here is a claim about native Windows behaviour.
+``stubbed``   a fake supplied an interface; the real control flow ran.
+
+Native acceptance remains ``OWNER_LOCAL_REQUIRED``.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+PACKAGE = ROOT / "delivery" / "term1-dashboard" / "windows"
+PROBES = PACKAGE / "probes"
+
+sys.path.insert(0, str(PACKAGE))
+sys.path.insert(0, str(PROBES))
+
+import deployment_contract as contract
+
+GIT = shutil.which("git")
+
+
+def _read(name: str) -> str:
+    return (PACKAGE / name).read_text(encoding="utf-8")
+
+
+def _probe(name: str) -> str:
+    return (PROBES / name).read_text(encoding="utf-8")
+
+
+def _code(name: str) -> str:
+    """A script with its COMMENTS removed.
+
+    A control must assert on what the script DOES. Explanatory prose that names the
+    rejected construct ("never a global safe.directory=*") would otherwise satisfy a
+    negative assertion, or fail it, without any code changing.
+    """
+    # PowerShell has TWO comment forms. ``<# ... #>`` blocks are the ones the explanatory
+    # prose lives in, and a line-based stripper passes them straight through -- which is
+    # exactly how a comment satisfied (or broke) a negative assertion here.
+    text = re.sub(r"<#.*?#>", "", _read(name), flags=re.DOTALL)
+
+    lines = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        # Strip a trailing comment that is not inside a string; the scripts here do not
+        # put '#' inside revision arguments, so a plain scan is sufficient and honest.
+        if " #" in line:
+            line = line.split(" #", 1)[0]
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _py_code(module) -> str:
+    """A Python module's code with docstrings and comments removed.
+
+    Same rule as ``_code``: a docstring that explains WHY a wildcard is refused must not
+    be mistaken for a call site that uses one. The AST is the authority on that.
+    """
+    tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            body = node.body
+            if (
+                body
+                and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)
+            ):
+                node.body = body[1:] or [ast.Pass()]
+    return ast.unparse(tree)
+
+
+# --------------------------------------------------------------------------- #
+# ITEM 1 -- dependency policy
+# --------------------------------------------------------------------------- #
+def test_presence_of_an_unneeded_package_is_not_a_refusal():
+    """EXECUTED. The probe refused a CORRECT environment because scikit-learn was
+    installed. Installation is not authority: the boundary is what the process imports."""
+    import check_runtime
+
+    observed = check_runtime.evaluate(
+        "backend", present=lambda name: name in {"fastapi", "sqlalchemy", "sklearn"}
+    )
+    # scikit-learn is present, the role does not need it, and the closure is still judged
+    # only on what the role REQUIRES.
+    assert "sklearn" in observed["not_required_present"]
+
+
+def test_check_runtime_passes_when_only_unneeded_packages_are_extra():
+    """EXECUTED. A complete closure plus extra packages must SUCCEED and report them."""
+    import check_runtime
+
+    required = {name for name, _why in check_runtime.REQUIRED["backend"]}
+    observed = check_runtime.evaluate(
+        "backend", present=lambda name: name in required | {"sklearn"}
+    )
+    assert observed["closure"] == "COMPLETE"
+    assert observed["missing"] == []
+    assert observed["exit_code"] == 0
+    assert "sklearn" in observed["not_required_present"]
+    # The pre-correction behaviour refused exactly this environment.
+    assert "RUNTIME_FORBIDDEN_PRESENT" not in _probe("check_runtime.py")
+
+
+def test_a_missing_required_module_still_refuses():
+    """EXECUTED. Demoting presence must not demote the real requirement."""
+    import check_runtime
+
+    observed = check_runtime.evaluate("backend", present=lambda name: name != "fastapi")
+    assert observed["closure"] == "INCOMPLETE"
+    assert observed["missing"] == ["fastapi"]
+    assert observed["exit_code"] == 4
+
+
+def test_the_import_boundary_follows_the_reachable_graph_not_every_file():
+    """EXECUTED. Walking every .py in the worker would flag the scientific worker's
+    legitimate numpy/sklearn use as a backend violation. The boundary is the REACHABLE
+    graph: the app, plus only the worker modules the app imports."""
+    import build_protected_runtime as builder
+
+    findings = builder.attest_import_boundary(ROOT, "backend")
+    assert findings == [], findings
+    findings = builder.attest_import_boundary(ROOT, "worker")
+    assert findings == [], findings
+
+
+def test_the_boundary_attestation_actually_detects_a_violation(tmp_path):
+    """EXECUTED. A control that cannot fail is not a control."""
+    import build_protected_runtime as builder
+
+    shutil.copytree(ROOT / "backend" / "app", tmp_path / "backend" / "app")
+    shutil.copytree(ROOT / "term1_ai_worker", tmp_path / "term1_ai_worker")
+    (tmp_path / "backend" / "app" / "leak.py").write_text(
+        "import sklearn\nfrom numpy import array\n", encoding="utf-8"
+    )
+    backend = builder.attest_import_boundary(tmp_path, "backend")
+    assert any(f.startswith("sklearn:") for f in backend), backend
+    assert any(f.startswith("numpy:") for f in backend), backend
+    # The OCR role reaches the same file, the worker role does not reach it at all.
+    assert any(
+        f.startswith("sklearn:")
+        for f in builder.attest_import_boundary(tmp_path, "ocr")
+    )
+    assert builder.attest_import_boundary(tmp_path, "worker") == []
+
+
+# --------------------------------------------------------------------------- #
+# ITEM 2 -- executable runtime copies
+# --------------------------------------------------------------------------- #
+def test_executable_tree_is_a_different_object_from_the_writable_directory():
+    """EXECUTED. The defect was provisioning ACLs on ``runtime\\<role>`` (the WRITABLE
+    directory) while the role launched ``runtimes\\<role>`` (the interpreter tree), which
+    had no ACEs at all. The two are different objects and must never be the same path."""
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/repo"))
+    writable = layout.runtime_root
+    for role in contract.RESTRICTED_ROLES:
+        assert writable[role] != layout.runtime_copy(role)
+        assert layout.runtime_copy(role).parent == layout.runtime_copies_root
+        assert layout.runtime_copy_python(role).parent.name.lower() == "scripts"
+        assert layout.runtime_copy_python(role).parent.parent == layout.runtime_copy(
+            role
+        )
+
+
+def test_every_role_can_execute_only_its_own_interpreter():
+    """EXECUTED. Read/execute for the owner, NO_ACCESS for every other role. A role that
+    can write the interpreter it runs can change what it executes."""
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/repo"))
+    cells = contract.expected_layout_cells(layout)
+    for owner in contract.RESTRICTED_ROLES:
+        rows = {
+            role: mode
+            for name, role, _path, mode in cells
+            if name == f"runtime_copies.{owner}"
+        }
+        assert set(rows) == set(contract.RESTRICTED_ROLES), (owner, rows)
+        for role, mode in rows.items():
+            expected = (
+                contract.PROTECTED_EXECUTABLE if role == owner else contract.NO_ACCESS
+            )
+            assert mode == expected, (owner, role, mode)
+
+
+def test_the_access_modes_are_distinct_and_the_deny_mask_covers_mutation():
+    """EXECUTED. "No mutation rights" must be a mask, not a comment: the DENY set has to
+    include every right that can write, append, delete or re-permission."""
+    assert len(set(contract.MODES)) == len(contract.MODES)
+    assert contract.PROTECTED_EXECUTABLE != contract.READ_WRITE
+    denied = [int(part, 16) for part in contract.DENY_MUTATION_AND_READ_MASK.split("|")]
+    for right, label in (
+        (0x00000002, "FILE_WRITE_DATA"),
+        (0x00000004, "FILE_APPEND_DATA"),
+        (0x00000010, "FILE_WRITE_EA"),
+        (0x00000040, "FILE_DELETE_CHILD"),
+        (0x00010000, "DELETE"),
+        (0x00040000, "WRITE_DAC"),
+        (0x00080000, "WRITE_OWNER"),
+    ):
+        assert right in denied, label
+
+
+def test_the_verifier_requires_a_row_for_every_executable_tree():
+    """EXECUTED (contract) + parsed (verifier). Phase A grants what the verifier requires."""
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/repo"))
+    names = {name for name, _r, _p, _m in contract.expected_layout_cells(layout)}
+    for owner in contract.RESTRICTED_ROLES:
+        assert f"runtime_copies.{owner}" in names
+    source = _probe("verify_role_layout.py")
+    assert "runtime_copies" in source
+
+
+# --------------------------------------------------------------------------- #
+# ITEM 3 -- Phase C scope
+# --------------------------------------------------------------------------- #
+def test_the_readiness_assignments_reach_the_launch_code():
+    """PARSED. PowerShell creates a FUNCTION-LOCAL variable on assignment. The five values
+    were assigned inside ``Assert-ExecutionReadiness`` without ``$script:``, so the launch
+    code kept reading the param() defaults -- the historical paths -- while the function
+    printed the newly resolved ones. The evidence looked right."""
+    source = _read("phase-c-launch.ps1")
+    for name in (
+        "RepoRoot",
+        "BackendPython",
+        "OcrPython",
+        "WorkerPython",
+        "DatabaseUrl",
+    ):
+        assert re.search(r"\$script:" + name + r"\s*=", source), (
+            f"{name} is assigned without script scope"
+        )
+
+
+def test_role_temp_dirs_come_from_the_record_with_no_historical_fallback():
+    """PARSED. The temps were a path Phase A never created or permissioned. They must come
+    from the readiness record, and their absence must REFUSE rather than fall back to a
+    historical path."""
+    source = _code("phase-c-launch.ps1")
+    # No invented "<role>-temp" path may remain in executable code in the launch phase.
+    assert "-temp" not in source.replace("RoleTempDirs", "")
+    assert "role_temp_dirs" in source
+    assert "readiness_record_has_no_role_temp_dirs" in source
+    assert "role_temp_dir_not_recorded" in source
+    assert "role_temp_dir_missing" in source
+    for role in ("backend", "ocr", "worker"):
+        assert f"$script:RoleTempDirs.{role}" in source, role
+
+
+def test_the_contract_admits_the_readiness_keys_phase_c_reads():
+    """EXECUTED. The contract is the only place that says which keys the record must
+    carry; a key Phase C reads but the contract does not list is an unenforced read."""
+    assert "role_temp_dirs" in contract.READINESS_PATH_KEYS
+    assert "runtime_root" in contract.READINESS_PATH_KEYS
+
+
+# --------------------------------------------------------------------------- #
+# ITEM 4 -- Git under the restricted role
+# --------------------------------------------------------------------------- #
+def test_git_trust_is_scoped_to_one_path_and_never_global():
+    """PARSED. ``safe.directory=*`` would disable the ownership check for every repository
+    on the machine. Trust is granted per invocation, for this path, and no phase may pass
+    a wildcard."""
+    for name in ("phase-a-prepare.ps1", "phase-b-authorize.ps1", "phase-c-launch.ps1"):
+        source = _code(name)
+        assert "function Invoke-ScopedGit" in source, name
+        assert "safe.directory=*" not in source, name
+        assert "safe.directory=*" not in source.replace(" ", ""), name
+        # The path is concatenated into the -c value, not hard-coded to one machine.
+        assert '("safe.directory=" + ' in source or '"safe.directory=" +' in source, (
+            name
+        )
+        assert "GIT_OPTIONAL_LOCKS" in source, name
+        # No Git invocation may escape the helper in the revision-verifying phases.
+        for line in source.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("& git", "git ")):
+                assert (
+                    "@scoped" in stripped
+                    or "clone" in stripped
+                    or "checkout" in stripped
+                ), (
+                    name,
+                    stripped,
+                )
+
+
+def test_the_python_readers_scope_git_trust_and_disable_optional_locks():
+    """EXECUTED. The activation reader is what runs under the restricted role, and it used
+    a bare ``git`` call with the inherited environment."""
+    from term1_ai_worker import d4r1_educational_activation as activation
+
+    environment = activation.restricted_git_environment()
+    assert environment["GIT_OPTIONAL_LOCKS"] == "0"
+    assert environment["GIT_TERMINAL_PROMPT"] == "0"
+    source = _py_code(activation)
+    assert "safe.directory=" in source
+    assert "env" in source and "GIT_OPTIONAL_LOCKS" in source
+    # No CALL SITE may pass the wildcard. The docstring that explains the refusal is not
+    # code and is stripped before this assertion.
+    assert "safe.directory=*" not in source
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+def test_the_reader_works_on_a_read_only_checkout(tmp_path):
+    """EXECUTED. A restricted role cannot write the protected copy, so the revision read
+    must not need to write. Before the correction ``status`` could die on an index
+    refresh, and the ownership check could refuse the repository outright.
+
+    The tree is built from the INDEX (the committed content) so the working tree in this
+    sandbox, which may be dirty while a change is under construction, does not decide it.
+    """
+    from term1_ai_worker.d4r1_educational_activation import _git
+
+    checkout = tmp_path / "ro"
+    checkout.mkdir()
+    subprocess.run([GIT, "-C", str(checkout), "init", "--quiet"], check=True)
+    subprocess.run(
+        [GIT, "-C", str(checkout), "config", "user.email", "t@example.invalid"],
+        check=True,
+    )
+    subprocess.run(
+        [GIT, "-C", str(checkout), "config", "user.name", "control"], check=True
+    )
+    (checkout / "a.txt").write_text("one\n", encoding="utf-8")
+    subprocess.run([GIT, "-C", str(checkout), "add", "a.txt"], check=True)
+    subprocess.run(
+        [GIT, "-C", str(checkout), "commit", "--quiet", "-m", "one"], check=True
+    )
+    head = subprocess.run(
+        [GIT, "-C", str(checkout), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    # Make the ENTIRE tree read-only, .git included: this is the role's view.
+    for path in sorted(checkout.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        path.chmod(0o555 if path.is_dir() else 0o444)
+    checkout.chmod(0o555)
+    try:
+        assert _git(checkout, "rev-parse", "HEAD") == head
+        assert _git(checkout, "rev-parse", "HEAD^{tree}") != ""
+        assert _git(checkout, "status", "--porcelain") == ""
+    finally:
+        for path in sorted(checkout.rglob("*"), key=lambda p: len(p.parts)):
+            path.chmod(0o755 if path.is_dir() else 0o644)
+        checkout.chmod(0o755)
+
+
+def test_the_owner_command_names_a_declared_parameter_set():
+    """PARSED. The printed first command must not name something the script refuses."""
+    source = _read("phase-a-prepare.ps1")
+    for required in ("HmacKeyFile", "PreparedStageApplied", "ExpectedDatabaseSha256"):
+        assert re.search(r"\$" + required + r"\b", source), required

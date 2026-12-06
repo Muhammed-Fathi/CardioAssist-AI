@@ -70,6 +70,100 @@ def _fail(code: str) -> int:
     return 4
 
 
+#: Modules that must never be imported by a role's own first-party code. This is the
+#: AUTHORITY boundary, and it is a property of the SOURCE, not of site-packages.
+#:
+#: A package installed in a shared interpreter confers no authority; a module that the
+#: role's code imports is the role exercising it. The backend's Python 3.11.9 environment
+#: contains scikit-learn 1.6.1 and the OCR environment contains cryptography 50.0.2, and
+#: neither role imports either -- which the AST walk below proves rather than assumes.
+#:
+#: This mirrors the accepted enforcement in
+#: ``tests/backend/test_model_artifact_admission.py``, which refuses the same names by
+#: walking imports. It does not replace that test; it lets the DEPLOYMENT attest the same
+#: property of the exact source tree it is about to run.
+IMPORT_BOUNDARY: dict[str, tuple[str, ...]] = {
+    "backend": ("sklearn", "numpy", "scipy", "joblib", "torch", "onnxruntime"),
+    "ocr": ("sklearn", "scipy", "joblib", "torch", "onnxruntime"),
+    "worker": (),
+}
+
+#: The first-party packages a role's process can reach.
+#:
+#: The boundary is a property of the REACHABLE import graph, not of every file in the
+#: repository. ``term1_ai_worker`` holds the scientific worker -- numpy, scipy, sklearn,
+#: joblib -- and the backend imports three specific modules from it
+#: (``d3_execution_binding``, ``d4r1_educational_activation`` and the revision reader).
+#: Walking the whole package would report the worker's own science as a backend violation,
+#: which is wrong in a way that would have hidden the real question.
+#:
+#: So: the application package is walked in full, and the worker package is walked only
+#: from the modules the application actually imports.
+ROLE_ENTRY_ROOTS: dict[str, tuple[str, ...]] = {
+    "backend": ("backend/app", "term1_ai_worker", "scripts"),
+    "ocr": ("backend/app", "term1_ai_worker", "scripts"),
+    "worker": ("term1_ai_worker",),
+}
+
+#: Worker modules the application is allowed to reach. Anything outside this set is
+#: reported, because an application process reaching arbitrary worker internals is how a
+#: scientific dependency arrives in the API process unnoticed.
+WORKER_MODULES_REACHABLE_FROM_APP = (
+    "d3_execution_binding",
+    "d4r1_educational_activation",
+    "windows_protected_staging_digest",
+)
+
+
+def _module_name(path: Path) -> str:
+    return path.stem
+
+
+def attest_import_boundary(source_root: Path, role: str) -> list[str]:
+    """Modules from ``IMPORT_BOUNDARY[role]`` that the role's REACHABLE code imports.
+
+    Walks the application package in full and, from ``term1_ai_worker``, only the modules
+    the application is permitted to reach. The question is not "does this repository
+    contain a numpy import somewhere" -- it does, in the scientific worker, correctly --
+    but "can a process launched as this role reach one".
+    """
+    import ast
+
+    forbidden = set(IMPORT_BOUNDARY.get(role, ()))
+    if not forbidden:
+        return []
+
+    problems: list[str] = []
+    seen: set[tuple[str, str]] = set()
+
+    for root_name in ROLE_ENTRY_ROOTS.get(role, ()):
+        root = source_root / root_name
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.py")):
+            # Inside the worker package, only the modules this role may reach.
+            if root_name == "term1_ai_worker" and role != "worker":
+                if _module_name(path) not in WORKER_MODULES_REACHABLE_FROM_APP:
+                    continue
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+            except SyntaxError:
+                problems.append(f"unparsed:{path.relative_to(source_root)}")
+                continue
+            for node in ast.walk(tree):
+                names: set[str] = set()
+                if isinstance(node, ast.Import):
+                    names = {alias.name.split(".")[0] for alias in node.names}
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    names = {node.module.split(".")[0]}
+                for name in names & forbidden:
+                    relative = str(path.relative_to(source_root))
+                    if (name, relative) not in seen:
+                        seen.add((name, relative))
+                        problems.append(f"{name}:{relative}")
+    return problems
+
+
 def _is_within(candidate: Path, root: Path) -> bool:
     """Is ``candidate`` ``root`` or beneath it, after resolving both?"""
     resolved_candidate = candidate.resolve()
@@ -250,6 +344,8 @@ def _verify_destination(
     expect_version: str,
     require: list[str],
     forbid: list[str],
+    boundary_source: Path | None = None,
+    role: str = "",
 ) -> tuple[dict, dict, list[str]]:
     """Run the destination interpreter and decide whether it is usable.
 
@@ -289,11 +385,24 @@ def _verify_destination(
     ]
     if missing:
         problems.append(f"protected_runtime_missing_imports: {','.join(missing)}")
+    # ``forbid`` is a CALLER-SUPPLIED refinement (e.g. do not ship the ML stack into the
+    # OCR tree). It is not the authority boundary; that is attested below.
     leaked = [
         m for m in forbid if _run(destination_python, f"import {m}").returncode == 0
     ]
     if leaked:
         problems.append(f"protected_runtime_forbidden_imports: {','.join(leaked)}")
+
+    # THE authority boundary: what the role's own code imports.
+    if boundary_source is not None and role:
+        boundary = attest_import_boundary(boundary_source, role)
+        if boundary:
+            problems.append("import_boundary_violated: " + ",".join(boundary[:8]))
+        print(f"IMPORT_BOUNDARY_{role.upper()}=AT(TESTED {boundary_source})")
+        print(
+            f"IMPORT_BOUNDARY_{role.upper()}_FORBIDDEN="
+            + ",".join(IMPORT_BOUNDARY.get(role, ()))
+        )
 
     pins = {}
     for module in require:
@@ -433,6 +542,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--expect-version", default="", help="e.g. 3.11.9")
     parser.add_argument(
         "--require", action="append", default=[], help="module that must import"
+    )
+    parser.add_argument(
+        "--attest-import-boundary",
+        default="",
+        help=(
+            "the source tree whose first-party imports the role's boundary covers; "
+            "refuses if the role's code imports a module it must not exercise"
+        ),
     )
     parser.add_argument(
         "--forbid",

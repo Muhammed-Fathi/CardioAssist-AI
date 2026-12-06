@@ -91,17 +91,29 @@ def _canonical_uuid(value: str) -> str:
 
 def _git_identity(source_root: Path) -> tuple[str, str]:
     """Exact HEAD commit and tree for the checkout being attested. Fails closed."""
+    # The same two Windows requirements as the activation reader: ownership trust scoped
+    # to THIS path (never a global wildcard, which would disable the check everywhere) and
+    # no optional index locks, because the protected copy is not writable by the role.
     import subprocess
+
+    from term1_ai_worker.d4r1_educational_activation import restricted_git_environment
+
+    environment = restricted_git_environment()
 
     def _run(*args: str) -> str:
         result = subprocess.run(
-            args, cwd=source_root, capture_output=True, text=True, check=False
+            ["git", "-c", f"safe.directory={Path(source_root)}", *args],
+            cwd=source_root,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=environment,
         )
         if result.returncode != 0:
             raise ValueError("revision_unreadable")
         return result.stdout.strip()
 
-    return _run("git", "rev-parse", "HEAD"), _run("git", "rev-parse", "HEAD^{tree}")
+    return _run("rev-parse", "HEAD"), _run("rev-parse", "HEAD^{tree}")
 
 
 # --------------------------------------------------------------------------- #

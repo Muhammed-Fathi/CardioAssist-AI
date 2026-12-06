@@ -322,6 +322,21 @@ def main(argv: list[str]) -> int:
                 role_reachable.append(Path(str(raw_dir)))
             continue
 
+        if entry.name == "runtime_copies":
+            # R2C item 2: the EXECUTABLE trees. Evaluated per role against the actual
+            # destination, and against the interpreter FILE inside it -- a directory that
+            # denies mutation does not imply its children do.
+            for owner, raw_copy in (manifest.get("runtime_copies") or {}).items():
+                for role in contract.RESTRICTED_ROLES:
+                    mode = (
+                        contract.PROTECTED_EXECUTABLE
+                        if role == owner
+                        else contract.NO_ACCESS
+                    )
+                    check(f"runtime_copies.{owner}", role, str(raw_copy), mode)
+                role_reachable.append(Path(str(raw_copy)))
+            continue
+
         if entry.name == "role_temp_dirs":
             # Expanded per role, exactly as runtime_dirs is: each role owns its own temp
             # and is denied every other role's, because a shared temp is a place to plant
@@ -385,6 +400,10 @@ def main(argv: list[str]) -> int:
     protected_copies += [
         ("role_temp_dirs", str(path))
         for path in (manifest.get("role_temp_dirs") or {}).values()
+    ]
+    protected_copies += [
+        ("runtime_copies", str(path))
+        for path in (manifest.get("runtime_copies") or {}).values()
     ]
     for name in (
         "code_root",

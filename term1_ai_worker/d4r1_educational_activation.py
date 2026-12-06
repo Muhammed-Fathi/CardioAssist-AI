@@ -104,12 +104,43 @@ class ActivationDecision:
         }
 
 
+def restricted_git_environment() -> dict[str, str]:
+    """The environment a Git invocation needs when the caller is a restricted role.
+
+    R2C item 4. Two separate Windows requirements, and neither is solved by loosening a
+    global setting:
+
+    * **Ownership.** Git refuses a repository whose owner differs from the caller --
+      "detected dubious ownership" -- which is exactly the situation created here on
+      purpose: the protected copy is made by the owner and executed by a restricted
+      account. Machine-wide ``safe.directory=*`` would disable that protection for every
+      repository on the machine, including ones this deployment never inspected. Instead
+      the trust is granted per invocation, to THIS path only, with ``-c``.
+
+    * **Write access.** ``git status`` may refresh the index. The protected copy is not
+      writable by the role (that is the point), so ``GIT_OPTIONAL_LOCKS=0`` tells Git not
+      to take the optional locks it would otherwise need. Without it a read-only checkout
+      can fail on a write it never needed to perform.
+
+    The returned mapping is the caller's environment with those settings applied, so the
+    process still inherits PATH while the trust decision stays scoped.
+    """
+    import os
+
+    environment = dict(os.environ)
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    # Deterministic, non-interactive: a credential prompt has no one to answer it.
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    return environment
+
+
 def _git(repo_root: Path, *args: str) -> str:
     import subprocess
 
+    root = Path(repo_root)
     completed = subprocess.run(
-        ["git", *args], cwd=Path(repo_root), capture_output=True, text=True,
-        check=False,
+        ["git", "-c", f"safe.directory={root}", *args], cwd=root, capture_output=True,
+        text=True, check=False, env=restricted_git_environment(),
     )
     if completed.returncode != 0:
         raise EducationalActivationRefused("revision_unavailable")

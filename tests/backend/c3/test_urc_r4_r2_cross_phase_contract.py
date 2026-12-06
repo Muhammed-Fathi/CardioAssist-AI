@@ -1806,13 +1806,16 @@ def test_the_protected_source_identity_is_verified_with_the_consumers_commands()
     establish that those readers succeed.
     """
     script = _read("phase-a-prepare.ps1")
-    for probe in (
-        "rev-parse HEAD",
-        'rev-parse "HEAD^{tree}"',
-        "status --porcelain",
-    ):
+    # R2C item 4: the three calls are now made through ``Invoke-ScopedGit``, which passes
+    # ``-c safe.directory=<this repository>`` and ``GIT_OPTIONAL_LOCKS=0``. The COMMAND
+    # still has to be the consumers' command -- the wrapper changes how Git is trusted,
+    # not what is asked -- so the probes are asserted against the argument lists.
+    for probe in ('"rev-parse", "HEAD"', '"rev-parse", "HEAD^{tree}"', '"status", "--porcelain"'):
         assert probe in script, f"the protected source is not verified with {probe}"
     assert "PROTECTED_SOURCE_HAS_GIT" in script
+    # And the trust must be scoped, never global.
+    assert '("safe.directory=" + $Repository)' in script
+    assert "safe.directory=*" not in script.replace("``safe.directory=*``", "")
     assert "protected_source_head_mismatch" in script
     assert "protected_source_tree_mismatch" in script
 
@@ -1929,9 +1932,19 @@ def test_phase_c_launches_the_recorded_resources() -> None:
     """(3) Phase C's launch values come from the record, and the parameters are checked."""
     text = _read("phase-c-launch.ps1")
     assert "$script:ProtectedSource = $readiness.protected_source" in text
-    assert "$BackendPython = $readiness.backend_python" in text
-    assert "$OcrPython     = $readiness.ocr_python" in text
-    assert "$WorkerPython  = $readiness.worker_python" in text
+    # R2C item 3: these four were assigned WITHOUT ``$script:``. PowerShell creates a
+    # function-local on assignment, so the launch code kept reading the param() defaults
+    # while the function printed the resolved values -- correct-looking evidence over the
+    # wrong execution. The scope prefix is what makes the record authoritative.
+    for name in ("BackendPython", "OcrPython", "WorkerPython"):
+        assert re.search(r"\$script:" + name + r"\s*=\s*\$readiness\.", text), name
+    # RepoRoot and DatabaseUrl are DERIVED from record fields rather than copied, and must
+    # still be script-scoped: the derivations are what the launch code reads.
+    assert "$script:RepoRoot      = $script:ProtectedSource" in text
+    assert "$script:DatabaseUrl   = \"sqlite:///\" + ($script:OperationalDatabase" in text
+    # A param() default must never remain the effective value.
+    for name in ("RepoRoot", "BackendPython", "OcrPython", "WorkerPython", "DatabaseUrl"):
+        assert re.search(r"^\s*\$" + name + r"\s*=", text, re.MULTILINE) is None, name
     assert "launch_database_is_not_the_operational_copy" in text
     assert "operational_database_is_the_preserved_source" in text
     assert "protected_source_drifted" in text

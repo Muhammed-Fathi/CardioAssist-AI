@@ -105,6 +105,39 @@ function Get-DeploymentLayout {
     return $script:Layout
 }
 
+function Invoke-ScopedGit {
+    <#
+        R2C item 4. Revision verification has to work from whatever account runs this
+        phase, and Windows Git refuses a repository owned by another account
+        ("detected dubious ownership"). Trust is granted PER INVOCATION for THIS path --
+        ``-c safe.directory=<repository>`` -- and never as a global ``safe.directory=*``,
+        which would disable the check for every repository on the machine.
+
+        ``GIT_OPTIONAL_LOCKS=0`` because the protected copy is not written by the caller
+        and ``status`` must not fail on an index refresh it does not need.
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string] $Repository,
+        [Parameter(Mandatory = $true)][string[]] $Arguments
+    )
+    $scoped = @("-c", ("safe.directory=" + $Repository), "-C", $Repository) + $Arguments
+    $previousLocks = $env:GIT_OPTIONAL_LOCKS
+    $previousPrompt = $env:GIT_TERMINAL_PROMPT
+    $env:GIT_OPTIONAL_LOCKS = "0"
+    $env:GIT_TERMINAL_PROMPT = "0"
+    try {
+        $output = & git @scoped 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $env:GIT_OPTIONAL_LOCKS = $previousLocks
+        $env:GIT_TERMINAL_PROMPT = $previousPrompt
+    }
+    if ($code -ne 0) {
+        throw ("git_failed: {0} exited {1}: {2}" -f ($Arguments -join " "), $code, ($output -join "; "))
+    }
+    return (($output | ForEach-Object { "$_" }) -join "`n").Trim()
+}
+
 function Stop-Decision {
     param([string]$Reason)
     Write-Host ""
@@ -232,9 +265,13 @@ if (-not $ProtectedSource -or -not (Test-Path -LiteralPath $ProtectedSource)) {
 if (-not (Test-Path -LiteralPath (Join-Path $ProtectedSource ".git"))) {
     Stop-Decision "protected_source_is_not_a_checkout: $ProtectedSource has no .git, so no revision can be verified against it"
 }
-$SourceHead = (& git -C $ProtectedSource rev-parse HEAD).Trim()
-$SourceTree = (& git -C $ProtectedSource rev-parse "HEAD^{tree}").Trim()
-$SourceDirty = (& git -C $ProtectedSource status --porcelain) -join ""
+try {
+    $SourceHead = (Invoke-ScopedGit -Repository $ProtectedSource -Arguments @("rev-parse", "HEAD"))
+    $SourceTree = (Invoke-ScopedGit -Repository $ProtectedSource -Arguments @("rev-parse", "HEAD^{tree}"))
+    $SourceDirty = (Invoke-ScopedGit -Repository $ProtectedSource -Arguments @("status", "--porcelain"))
+} catch {
+    Stop-Decision "protected_source_revision_unreadable: $_"
+}
 if ($SourceHead -ne $ApprovedCommit) {
     Stop-Decision "protected_source_head_mismatch: $SourceHead is not the reviewed $ApprovedCommit"
 }
@@ -699,6 +736,8 @@ switch ($Decision) {
             owner_database_sha256     = $PhaseA.owner_database_sha256
             role_temp_dirs            = $PhaseA.role_temp_dirs
             launcher_root             = $PhaseA.launcher_root
+            runtime_root              = $PhaseA.runtime_dirs
+            runtime_copies            = $PhaseA.runtime_copies
             asserts_authorization     = $true
             issued_at_utc             = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
