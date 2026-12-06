@@ -721,6 +721,14 @@ If §7 was left ungranted, skip this section entirely and record
 
 ## 10b. Execution identity — read this before starting the workers
 
+> **URC-R3: the executable form of this section now exists.**
+> `delivery/term1-dashboard/windows/` implements §1-§14 as four scripts with the
+> identity checks below built in, and `URC_R3_OWNER_NATIVE_HANDOFF.md` records the one
+> item that can legitimately stop Phase C (the worker's key custody). Prefer the
+> package: it generates the launchers instead of having you type them, and it verifies
+> each child's process owner rather than assuming. This section remains the authority
+> for *what* must be true; the package is *how*.
+
 **A different Python interpreter is not a different Windows security identity.**
 `subprocess.Popen` inherits the launching account, so a supervisor started from your
 ordinary or administrative session produces worker processes running as **you**. That
