@@ -631,12 +631,10 @@ def _documented_commands(text: str) -> list[tuple[str, str]]:
     import re
 
     invocations: list[tuple[str, str]] = []
-    for block in re.findall(r"```[a-zA-Z]*\n(.*?)```", text, re.S):
+    for block in re.findall(r"```[a-zA-Z]*\n(.*?)```", text, re.DOTALL):
         # PowerShell line-continuations split one command across lines.
         flat = re.sub(r"`\s*\n\s*", " ", block).replace("`", " ")
-        invocations.extend(
-            re.findall(r"term1_operate\.py\s+([a-z-]+)([^|\n;]*)", flat)
-        )
+        invocations.extend(re.findall(r"term1_operate\.py\s+([a-z-]+)([^|\n;]*)", flat))
     return invocations
 
 
@@ -771,6 +769,7 @@ def test_confirmation_is_required_by_WRITE_commands_and_only_by_them():
 
     source = (ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+
     def _enforces(node) -> bool:
         segment = ast.get_source_segment(source, node) or ""
         return (
