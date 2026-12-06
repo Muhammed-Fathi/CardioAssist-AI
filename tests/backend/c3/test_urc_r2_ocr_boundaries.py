@@ -998,3 +998,42 @@ def test_H_a_revocation_committed_before_completion_refuses(
     assert "ocr_inference_not_authorized" in str(intake_refusal.value) or (
         intake_refusal.value.status == 403
     ), intake_refusal.value
+
+
+# --------------------------------------------------------------------------- #
+# I. Fail-closed when provenance cannot be established
+# --------------------------------------------------------------------------- #
+
+
+def test_I_dispatch_without_a_database_handle_cannot_establish_provenance(
+    monkeypatch,
+):
+    """A dispatch that cannot read provenance must refuse an OCR assessment.
+
+    ``dispatch_educational_execution`` is also reachable without a database handle,
+    and in that case it genuinely cannot tell an OCR assessment from a manual one.
+    Assuming "probably manual" would be exactly the kind of default this finding
+    exists to remove, so it refuses. A manual assessment is unaffected because its
+    provenance is established from the row before the handle is ever needed.
+
+    This is the unit-level statement of the rule the boundary tests exercise
+    end-to-end; both are kept because this one stays true even if the call site moves.
+    """
+    monkeypatch.setenv(educational_dispatch.ENV_WORKER_URL, WORKER_URL)
+    monkeypatch.setenv(educational_dispatch.ENV_WORKER_TOKEN, WORKER_TOKEN)
+    contacted: list[bytes] = []
+    monkeypatch.setattr(
+        educational_dispatch, "_post", lambda url, token, payload: contacted.append(payload)
+    )
+
+    view = SimpleNamespace(
+        assessment_id="aaaa0000-0000-4000-8000-00000000beef",
+        attempt_id="aaaa0000-0000-4000-8000-00000000cafe",
+        snapshot_id="aaaa0000-0000-4000-8000-00000000f00d",
+    )
+    with pytest.raises(educational_dispatch.EducationalDispatchUnavailable) as refusal:
+        educational_dispatch.dispatch_educational_execution(
+            assessment=view, attempt=view, database=None
+        )
+    assert refusal.value.code == "ocr_scope_not_authorized"
+    assert contacted == [], "an unestablished provenance must never reach a worker"
