@@ -68,6 +68,44 @@ to revision A, and either pin moving yields refusal.
 publication*; it does not, and must not implicitly, authorize *OCR-sourced intake*.
 A fully bound A3 deployment without the scope row still refuses OCR.
 
+## 3b. Where the scope is enforced (URC-R2 correction)
+
+**This section supersedes the earlier intake-only reading.** An earlier revision of
+this document and of `test_urc_ocr_dispatch_completion_revocation.py` stated that the
+scope was consulted at intake and nowhere else, and tested post-intake revocation by
+revoking the *publication* grant. Central rejected that substitution: the two are
+different authorities, and a publication grant still at `GRANTED` says nothing about
+whether OCR intake is still in scope.
+
+For the unified release candidate the scope is enforced at **three** boundaries:
+
+| boundary | entry point | what it proves |
+| --- | --- | --- |
+| intake | `assessments.submit_assessment` | an OCR assessment may not even be created outside the scope |
+| dispatch | `assessments.finalize_educational_dispatch` → `educational_dispatch.dispatch_educational_execution` | the scope is re-decided immediately before the worker is contacted; a revocation after admission refuses with **zero worker invocations** |
+| completion | `actual_integration.complete_success` (gate 2b) | a scope revoked after dispatch cannot land a result, execution evidence or publication audit row |
+
+Each boundary re-decides from durable rows. Nothing is cached and nothing carries
+over from the previous boundary, which is what makes a revocation effective without
+a restart.
+
+The completion also re-samples the scope in the mandatory precommit window, alongside
+the activation and publication re-samples. **That layer is defence-in-depth, not an
+independently falsifiable control**: under SQLite's single-writer model a revocation
+cannot land between gate 2b and `COMMIT` of the same transaction, so removing the
+precommit recheck alone breaks no test. It is measured, not assumed, and it is
+reported that way rather than claimed as a passing control.
+
+**Provenance is read, never supplied.** Every boundary reads the PERSISTED
+`assessment.source_kind` and the PERSISTED `assessment_document` binding that intake
+committed. A request cannot relabel an OCR assessment as manual, and no document or
+extraction identity is invented. Manual assessments never consult the scope at all,
+so their authorization remains exactly the publication authority it always was.
+
+**What is NOT claimed.** Revocation does not cancel a worker that was already
+admitted. It prevents new admissions and prevents an unauthorized result from
+committing; it does not reach into a running process, and no cancellation exists.
+
 ## 4. What cannot grant the scope
 
 | mechanism | can it grant? |
