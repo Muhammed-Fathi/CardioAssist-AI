@@ -109,6 +109,32 @@ def disposable(tmp_path):
 DEPLOYMENT = "3f2a1b4c-5d6e-4f70-8a91-b2c3d4e5f601"
 
 
+def _cli_phrase(name: str):
+    """Read a confirmation phrase from the CLI itself, so the two cannot drift.
+
+    Parsed from the source rather than imported: the CLI is a script, and importing
+    it would execute its ``sys.path`` setup in this process. Reading the literal is
+    enough and keeps one authority for the phrase.
+    """
+    import ast
+
+    tree = ast.parse(
+        (ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8")
+    )
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            getattr(t, "id", None) == name for t in node.targets
+        ):
+            return ast.literal_eval(node.value)
+    raise AssertionError(f"{name} not found in scripts/term1_operate.py")
+
+
+OCR_PHRASE = _cli_phrase("OCR_SCOPE_CONFIRMATION")
+PATIENT_B_PHRASE = _cli_phrase("PATIENT_B_CONFIRMATION")
+REVOKE_PATIENT_B = _cli_phrase("REVOKE_CONFIRMATIONS")["patient-b"]
+REVOKE_OCR = _cli_phrase("REVOKE_CONFIRMATIONS")["ocr-scope"]
+
+
 # --------------------------------------------------------------------------- #
 # 1. The defect itself, documented as a test
 # --------------------------------------------------------------------------- #
