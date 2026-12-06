@@ -519,8 +519,12 @@ def test_ancestor_access_is_evaluated_per_role_and_against_that_roles_need():
     assert "for role in contract.RESTRICTED_ROLES:" in section
     assert "acl.READ_ONLY" not in section, "ancestors still demand READ_ONLY"
     assert "acl.READ_OR_TRAVERSE_MASK" in section
-    # And it must report the container-policy conflict specifically.
-    assert "ops_root_not_traversable" in section
+    # R2C-3 superseded the single "ops_root_not_traversable" diagnostic with the
+    # three-authority model, and the controls for that model are below. What this control
+    # retains is the ORIGINAL intent: a traversal question must be reported by name, with
+    # its own state, rather than as an anonymous missing right.
+    assert "TRAVERSE_PRIVILEGE=" in section
+    assert "ANCESTOR_AUTHORITY=" in section
 
 
 def test_a_denied_role_is_never_required_to_traverse_another_roles_subtree():
@@ -614,3 +618,256 @@ def test_the_contract_records_the_git_resource_across_phases():
     assert "git_directory" in contract.READINESS_PATH_KEYS
     assert "git_executable" in _code("phase-a-prepare.ps1")
     assert "git_executable" in _code("phase-b-authorize.ps1")
+
+
+# --------------------------------------------------------------------------- #
+# R2C-3 -- the container-policy reconciliation
+# --------------------------------------------------------------------------- #
+#
+# These controls are about ONE question Central raised: the pure DACL evaluator reported
+# that the strict-private ops root makes every role resource beneath it unreachable. That
+# conclusion was drawn from ACL arithmetic alone. On Windows the traversal decision is made
+# by the I/O manager during IRP_MJ_CREATE using SeChangeNotifyPrivilege, so an evaluator
+# that models only the DACL cannot settle it.
+#
+# Nothing here runs Windows. The native control is supplied for the owner to run;
+# WINDOWS_NATIVE_ACCEPTANCE=OWNER_LOCAL_REQUIRED.
+BYPASS_TRAVERSE_URL = (
+    "https://learn.microsoft.com/en-us/windows/security/threat-protection/"
+    "security-policy-settings/bypass-traverse-checking"
+)
+
+
+def test_the_ancestor_check_distinguishes_dacl_privilege_and_native_access():
+    """PARSED. Reporting a missing FILE_TRAVERSE as a FAILURE asserted impossibility from
+    an evaluator that only models the DACL. The three authorities are now separate."""
+    verifier = _probe("verify_role_layout.py")
+    section = verifier[verifier.index("# ANCESTORS: traverse") :]
+    section = section[: section.index("Owner-custody objects")]
+    for state in (
+        "EXPLICIT_TRAVERSE",
+        "TRAVERSE_BY_PRIVILEGE",
+        "NO_TRAVERSE_NO_PRIVILEGE",
+        "TRAVERSE_UNDETERMINED",
+    ):
+        assert state in section, state
+    # A missing DACL grant must NOT, on its own, be a failure any more.
+    assert "ancestor_unreachable:{role}:{ancestor}:no_traverse\"" not in section
+    # And the privilege must actually be consulted.
+    assert "role_bypasses_traverse" in verifier
+    assert "SeChangeNotifyPrivilege" in verifier
+
+
+def test_undetermined_is_not_recorded_as_failure_or_as_pass():
+    """PARSED. "We could not find out" leads to the opposite conclusion from "the role
+    does not hold the right", so the two must not share a list."""
+    verifier = _probe("verify_role_layout.py")
+    assert "unproven: list[str] = []" in verifier
+    section = verifier[verifier.index("# ANCESTORS: traverse") :]
+    section = section[: section.index("Owner-custody objects")]
+    undetermined = section[section.index("TRAVERSE_UNDETERMINED") :]
+    undetermined = undetermined[: undetermined.index("if mutation:")]
+    assert "unproven.append" in undetermined
+    assert "failures.append" not in undetermined
+
+
+def test_the_privilege_lookup_reports_undeterminable_rather_than_false():
+    """EXECUTED. On a host with no local security policy the lookup must answer None,
+    never False -- and the caller must map the error to None, not to a finding."""
+    sys.path.insert(0, str(PROBES))
+    import windows_account
+
+    assert hasattr(windows_account, "token_holds_privilege")
+    if sys.platform != "win32":
+        with pytest.raises(OSError):
+            windows_account.token_holds_privilege(".\\someone", "SeChangeNotifyPrivilege")
+    verifier = _probe("verify_role_layout.py")
+    # The except branch assigns None, so a refusal becomes UNRESOLVED.
+    assert "role_bypasses_traverse[role] = None" in verifier
+
+
+def test_the_native_control_requires_mutation_to_be_DENIED():
+    """EXECUTED. Traversal is not authority. A control that only demonstrated "can open"
+    would be evidence for the opposite proposition, so every mutation is a denial check."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "probe_container_traversal",
+        PACKAGE / "probe_container_traversal.py",
+    )
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+
+    reachable = Path("C:/ops/runtime/worker/tmp/x")
+    target = Path("C:/ops/deployment-keys/private.key")
+    container = Path("C:/ops")
+
+    def correct(path, access):
+        if path == reachable:
+            return access == probe.GENERIC_READ, 0
+        return False, 5
+
+    probe._create_file = correct
+    probe._list_directory = lambda _p: (False, 5)
+    assert (
+        probe._checks(
+            containers=[container],
+            reachable=[reachable],
+            denied=[target],
+            deny_listing=[container],
+        )
+        == 0
+    )
+
+    # Falsifier: if a mutation is ALLOWED the control must refuse.
+    probe._create_file = lambda p, a: (True, 0)
+    assert (
+        probe._checks(
+            containers=[container],
+            reachable=[reachable],
+            denied=[target],
+            deny_listing=[container],
+        )
+        == 2
+    )
+
+
+def test_the_native_control_refuses_when_the_descendant_is_unreachable():
+    """EXECUTED. The finding must be able to fail: if a role cannot open the descendant,
+    the control refuses instead of assuming the privilege made it work."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "probe_container_traversal2", PACKAGE / "probe_container_traversal.py"
+    )
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    probe._create_file = lambda p, a: (False, 5)
+    probe._list_directory = lambda _p: (False, 5)
+    assert (
+        probe._checks(
+            containers=[Path("C:/ops")],
+            reachable=[Path("C:/ops/runtime/worker/tmp/x")],
+            denied=[Path("C:/ops/deployment-keys/private.key")],
+            deny_listing=[Path("C:/ops")],
+        )
+        == 2
+    )
+
+
+def test_the_native_control_denies_listing_even_when_traversal_works():
+    """EXECUTED. Microsoft states the right "doesn't allow the user to list the contents
+    of a folder". A control that let listing pass would not be testing that."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "probe_container_traversal3", PACKAGE / "probe_container_traversal.py"
+    )
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+    probe._create_file = lambda p, a: (False, 5)
+    probe._list_directory = lambda _p: (True, 0)
+    assert (
+        probe._checks(
+            containers=[Path("C:/ops")],
+            reachable=[Path("C:/ops/runtime/worker/tmp/x")],
+            denied=[Path("C:/ops/deployment-keys/private.key")],
+            deny_listing=[Path("C:/ops")],
+        )
+        == 2
+    )
+
+
+def test_the_native_control_is_not_run_on_a_non_windows_host():
+    """EXECUTED. Exit 3 is NOT_RUN, which is neither a pass nor a failure -- and the phase
+    treats it as a blocker rather than as success."""
+    import subprocess
+
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(PACKAGE / "probe_container_traversal.py"),
+            "--account", ".\\nobody",
+            "--reachable", str(ROOT),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    if sys.platform != "win32":
+        assert completed.returncode == 3, completed.stdout
+        assert "NOT_RUN" in completed.stdout
+        # And the phase must not treat a skip as authority.
+        assert "container_traversal_skipped" in _code("phase-a-prepare.ps1")
+
+
+def test_the_historical_strict_private_verifier_is_unchanged():
+    """EXECUTED (git). Central authorised preserving it unchanged. Proven against history,
+    not asserted in prose."""
+    import subprocess
+
+    baseline = subprocess.run(
+        ["git", "log", "--oneline", "--all", "--", "ai/filesystem_security.py"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    if baseline.returncode != 0:
+        pytest.skip("git unavailable")
+    diff = subprocess.run(
+        ["git", "diff", "--stat", "1bdffe8ce2d45851cdcc04eb40cd577f572be482", "--",
+         "ai/filesystem_security.py"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    )
+    assert diff.returncode == 0, diff.stderr
+    assert diff.stdout.strip() == "", f"strict-private verifier was modified: {diff.stdout}"
+    # And the ops-root policy probe still calls it with strict_private=True.
+    policy = _probe("check_ops_root_policy.py")
+    assert "strict_private=True" in policy
+
+
+def test_the_git_installation_is_verified_not_modified():
+    """PARSED. An additive ACE is still an ACL modification, and the owner's Git
+    installation is not this deployment's to change."""
+    # Use the raw text for slicing on a comment heading, then strip comments from the
+    # slice: _code() removes the headings, so it cannot be used to FIND a section.
+    raw = _read("phase-a-prepare.ps1")
+    start = raw.index("# --- the GIT installation: CHECKED, never modified")
+    end = raw.index("# --- protected RUNTIME COPIES", start)
+    section = raw[start:end]
+    body = "\n".join(
+        line for line in section.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "Grant-RoleAccess" not in body, "the Git install is still being re-ACLed"
+    assert "Get-Acl" in body
+    assert "GIT_INSTALLATION_MODIFIED" in body
+    # A negative result must be a blocker, not a silent grant.
+    assert "git_not_executable_by_restricted_roles" in body
+    # The scoped executable handling is preserved. Phase A RECORDS the executable; it is
+    # Phase C that hands it to the role, so the variable is asserted where it is set.
+    assert "git_executable" in _code("phase-a-prepare.ps1")
+    assert "CAI_GIT_EXECUTABLE" in _code("phase-c-launch.ps1")
+
+
+def test_a_native_parser_check_is_supplied_for_the_owner():
+    """PARSED. An independent grammar accepting a script is not evidence that Windows will
+    parse it: tree-sitter accepts a duplicate hashtable key, which PowerShell rejects at
+    parse time. The check that settles it must run on Windows."""
+    native = (PACKAGE / "check-script-parses-native.ps1").read_text(encoding="utf-8")
+    assert "Parser]::ParseFile" in native
+    assert "[System.Management.Automation.Language.Parser]" in native
+    assert "PARSE_ONLY=TRUE" in native
+    assert "NATIVE_PARSE=PASS" in native
+    # It must be a genuine engine call, not a grammar emulation.
+    assert "tree-sitter" not in native.lower() or "not the parser" in native.lower()
+
+
+def test_the_independent_grammar_is_not_accepted_as_the_windows_parser():
+    """EXECUTED falsifier for the claim above, where the grammar is available."""
+    try:
+        sys.path.insert(0, "/tmp/psmods")
+        import tree_sitter_powershell
+        from tree_sitter import Language, Parser
+    except Exception:  # noqa: BLE001 - an absent optional grammar skips, never fails
+        pytest.skip("tree-sitter grammar not installed")
+    parser = Parser(Language(tree_sitter_powershell.language()))
+    duplicate = b"$x = @{\n  a = 1\n  a = 2\n}\n"
+    # The independent grammar does NOT reject this; PowerShell does. That gap is why the
+    # native parse check exists and why a duplicate-key scanner is still needed here.
+    assert parser.parse(duplicate).root_node.has_error is False

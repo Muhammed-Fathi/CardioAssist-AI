@@ -139,3 +139,163 @@ def read_path_aces(path: Path) -> list:
 
 if __name__ == "__main__":  # pragma: no cover - manual probe
     raise SystemExit(0 if IS_WINDOWS else 2)
+
+
+def token_holds_privilege(account: str, privilege_name: str) -> bool | None:
+    """Does ``account`` hold the user right ``privilege_name`` on this computer?
+
+    ``None`` means NOT DETERMINABLE, and that is a real answer rather than a failure:
+
+    * this is not Windows, so no local security policy exists to read;
+    * or the policy store could not be opened.
+
+    The distinction matters more here than anywhere else in this package. "The role does
+    not hold SeChangeNotifyPrivilege" and "we could not find out" lead to opposite
+    conclusions -- the first makes a descendant genuinely unreachable, the second says
+    nothing at all -- and collapsing them into one boolean would let a guessing failure
+    masquerade as a security finding.
+
+    This reads the USER RIGHT assignment, not a live process token. The right is baked
+    into a logon token at authentication time, so the assignment is what a role launched
+    by Phase C will actually carry. ``LsaEnumerateAccountRights`` answers exactly that
+    question and needs no password.
+    """
+    _require_windows()
+
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    class LSA_UNICODE_STRING(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.USHORT),
+            ("MaximumLength", wintypes.USHORT),
+            ("Buffer", ctypes.c_void_p),
+        ]
+
+    class LSA_OBJECT_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("Length", wintypes.ULONG),
+            ("RootDirectory", ctypes.c_void_p),
+            ("ObjectName", ctypes.c_void_p),
+            ("Attributes", wintypes.ULONG),
+            ("SecurityDescriptor", ctypes.c_void_p),
+            ("SecurityQualityOfService", ctypes.c_void_p),
+        ]
+
+    policy_handle = ctypes.c_void_p()
+    attributes = LSA_OBJECT_ATTRIBUTES()
+    attributes.Length = ctypes.sizeof(LSA_OBJECT_ATTRIBUTES)
+
+    advapi32.LsaOpenPolicy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(LSA_OBJECT_ATTRIBUTES),
+        wintypes.ULONG,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.LsaOpenPolicy.restype = wintypes.LONG
+
+    # POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES
+    status = advapi32.LsaOpenPolicy(
+        None, ctypes.byref(attributes), 0x00000001 | 0x00000800, ctypes.byref(policy_handle)
+    )
+    if status != 0:
+        return None
+
+    try:
+        sid_string = _account_to_sid_string(account)
+        if sid_string is None:
+            return None
+
+        advapi32.ConvertStringSidToSidW.argtypes = [
+            wintypes.LPCWSTR,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+        sid_ptr = ctypes.c_void_p()
+        if not advapi32.ConvertStringSidToSidW(sid_string, ctypes.byref(sid_ptr)):
+            return None
+        try:
+            rights_ptr = ctypes.POINTER(LSA_UNICODE_STRING)()
+            rights_count = wintypes.ULONG(0)
+            advapi32.LsaEnumerateAccountRights.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.POINTER(LSA_UNICODE_STRING)),
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            advapi32.LsaEnumerateAccountRights.restype = wintypes.LONG
+            status = advapi32.LsaEnumerateAccountRights(
+                policy_handle, sid_ptr, ctypes.byref(rights_ptr), ctypes.byref(rights_count)
+            )
+            # STATUS_OBJECT_NAME_NOT_FOUND (0xC0000034): the account holds NO explicit
+            # rights, which is a definite "no" and not an error. It still inherits any
+            # right granted to a group it belongs to, so the caller is told the explicit
+            # answer and the group case is reported as unresolved rather than denied.
+            if status == 0xC0000034:
+                return None
+            if status != 0:
+                return None
+
+            try:
+                for index in range(int(rights_count.value)):
+                    entry = rights_ptr[index]
+                    if not entry.Buffer:
+                        continue
+                    name = ctypes.wstring_at(
+                        entry.Buffer, int(entry.Length) // ctypes.sizeof(ctypes.c_wchar)
+                    )
+                    if name.lower() == privilege_name.lower():
+                        return True
+                return None
+            finally:
+                advapi32.LsaFreeMemory.argtypes = [ctypes.c_void_p]
+                advapi32.LsaFreeMemory.restype = wintypes.LONG
+                advapi32.LsaFreeMemory(rights_ptr)
+        finally:
+            advapi32.LocalFree.argtypes = [ctypes.c_void_p]
+            advapi32.LocalFree(sid_ptr)
+    finally:
+        advapi32.LsaClose.argtypes = [ctypes.c_void_p]
+        advapi32.LsaClose.restype = wintypes.LONG
+        advapi32.LsaClose(policy_handle)
+
+
+def _account_to_sid_string(account: str) -> str | None:
+    """Resolve ``DOMAIN\\name`` to a SID string, or ``None`` if it cannot be resolved."""
+    _require_windows()
+
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    sid_size = wintypes.DWORD(0)
+    domain_size = wintypes.DWORD(0)
+    use = wintypes.DWORD(0)
+    advapi32.LookupAccountNameW(
+        None, account, None, ctypes.byref(sid_size), None, ctypes.byref(domain_size),
+        ctypes.byref(use),
+    )
+    if sid_size.value == 0:
+        return None
+
+    sid_buffer = ctypes.create_string_buffer(sid_size.value)
+    domain_buffer = ctypes.create_unicode_buffer(domain_size.value or 1)
+    if not advapi32.LookupAccountNameW(
+        None, account, sid_buffer, ctypes.byref(sid_size), domain_buffer,
+        ctypes.byref(domain_size), ctypes.byref(use),
+    ):
+        return None
+
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.LPWSTR),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    string_ptr = wintypes.LPWSTR()
+    if not advapi32.ConvertSidToStringSidW(sid_buffer, ctypes.byref(string_ptr)):
+        return None
+    try:
+        return string_ptr.value
+    finally:
+        ctypes.WinDLL("kernel32").LocalFree(string_ptr)

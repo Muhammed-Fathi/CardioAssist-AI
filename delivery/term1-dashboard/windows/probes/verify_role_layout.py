@@ -213,8 +213,29 @@ def main(argv: list[str]) -> int:
             return 2
         tokens[role] = acl.TokenView(user_sid=user_sid, group_sids=tuple(group_sids))
 
+    # R2C-3: does each role's TOKEN carry SeChangeNotifyPrivilege ("Bypass traverse
+    # checking")? This is a separate authority from the DACL, and Windows decides path
+    # traversal with it before it ever consults an intermediate directory's ACL.
+    #
+    # None means "not determinable here": on a non-Windows host the privilege is
+    # unknowable, and the value must be reported as unresolved rather than guessed. The
+    # native probe reads it from the real logon token.
+    role_bypasses_traverse: dict[str, bool | None] = {}
+    for role in contract.RESTRICTED_ROLES:
+        if role in unprovisioned:
+            continue
+        try:
+            role_bypasses_traverse[role] = windows_account.token_holds_privilege(
+                accounts[role], "SeChangeNotifyPrivilege"
+            )
+        except Exception:  # noqa: BLE001 - unanswerable is UNRESOLVED, not False
+            role_bypasses_traverse[role] = None
+
     cells: list[dict[str, object]] = []
     failures: list[str] = []
+    # Not failures and not passes: questions this probe cannot answer, which the native
+    # probe must. Kept apart so "unproven" never inflates or deflates the verdict.
+    unproven: list[str] = []
 
     def record(
         object_name: str,
@@ -559,6 +580,23 @@ def main(argv: list[str]) -> int:
 
     ancestor_checks = 0
     ancestor_failures = 0
+    # R2C-3: THREE SEPARATE QUESTIONS, kept separate.
+    #
+    #  1. DACL EXPLICIT. Does the ancestor's own DACL grant FILE_TRAVERSE to the role?
+    #  2. TOKEN PRIVILEGE. Does the role's token hold SeChangeNotifyPrivilege ("Bypass
+    #     traverse checking")? Microsoft documents that this right lets a caller navigate a
+    #     path "without being checked for the Traverse Folder special access permission",
+    #     and that it "doesn't allow the user to list the contents of a folder".
+    #  3. NATIVE ACCESS. Can the role actually open the authorized DESCENDANT?
+    #
+    # Question 1 alone cannot answer 3. The check is performed by the I/O manager during
+    # IRP_MJ_CREATE, not by a user-mode AccessCheck on an intermediate directory, so no
+    # amount of DACL arithmetic settles it. That is why this section now reports 1 and 2
+    # as EVIDENCE and defers 3 to the native probe, which opens real descendant handles
+    # under the real restricted token.
+    #
+    # Reporting a missing FILE_TRAVERSE as a FAILURE was the specific error: it asserted
+    # impossibility from an evaluator that models only the DACL.
     for role in contract.RESTRICTED_ROLES:
         if role in unprovisioned:
             continue
@@ -571,6 +609,8 @@ def main(argv: list[str]) -> int:
                 if _denied(role, ancestor):
                     continue
                 seen[str(ancestor)] = None
+
+        bypass = role_bypasses_traverse.get(role)
         for ancestor in sorted(seen):
             path = Path(ancestor)
             ancestor_checks += 1
@@ -582,47 +622,56 @@ def main(argv: list[str]) -> int:
             try:
                 aces = windows_account.read_path_aces(path)
                 verdict = acl.evaluate_access(aces, tokens[role])
-                # Traverse, read attributes, synchronise. Not READ_ONLY: listing an
-                # ancestor is not required to descend through it, and demanding it would
-                # be a requirement the contract never made.
-                descend = bool(verdict.granted_mask & acl.READ_OR_TRAVERSE_MASK)
+                explicit_traverse = bool(verdict.granted_mask & acl.READ_OR_TRAVERSE_MASK)
                 mutation = verdict.granted_mask & acl.MUTATION_MASK
             except Exception as error:  # noqa: BLE001
                 print(f"ANCESTORS={role}:{ancestor}=UNKNOWN({type(error).__name__})")
                 failures.append(f"ancestor_unreachable:{role}:{ancestor}:unknown")
                 ancestor_failures += 1
                 continue
-            if not descend:
-                if path == ops_root:
-                    # A SPECIFIC, actionable message. The ops root is verified separately
-                    # as strict_private, which admits only the owner, SYSTEM and
-                    # Administrators -- while every role-readable object lives beneath it.
-                    # A role cannot open anything under the ops root without traverse on
-                    # it, so those two requirements cannot both hold. Reported as the
-                    # contradiction it is, rather than as a generic missing right.
-                    print(
-                        f"ANCESTORS={role}:{ancestor}=NO_TRAVERSE "
-                        "(ops root is strict_private: owner/SYSTEM/Administrators only, "
-                        "but every role object is beneath it)"
-                    )
-                    failures.append(
-                        f"ops_root_not_traversable:{role}:container_policy_conflict"
-                    )
-                else:
-                    print(f"ANCESTORS={role}:{ancestor}=NO_TRAVERSE")
-                    failures.append(
-                        f"ancestor_unreachable:{role}:{ancestor}:no_traverse"
-                    )
+
+            if explicit_traverse:
+                state = "EXPLICIT_TRAVERSE"
+            elif bypass is True:
+                # Descendable by PRIVILEGE, not by DACL. Indistinguishable from a DACL
+                # grant in the masks, which is exactly why it is named separately.
+                state = "TRAVERSE_BY_PRIVILEGE"
+            elif bypass is False:
+                # Neither the DACL nor the token permits descent: the descendant really is
+                # unreachable, and this is a genuine failure.
+                state = "NO_TRAVERSE_NO_PRIVILEGE"
+                failures.append(f"ancestor_unreachable:{role}:{ancestor}:no_traverse_no_privilege")
                 ancestor_failures += 1
-            elif mutation:
-                # Traverse is a GRANT the contract does not make on shared parents, and an
-                # ancestor that is writable is one a role can retarget. Report it rather
-                # than pass silently.
-                print(f"ANCESTORS={role}:{ancestor}=TRAVERSABLE_MUTABLE")
+            else:
+                # Whether the token holds SeChangeNotifyPrivilege could not be read here.
+                # Unresolved is not the same as failed, and must not be recorded as either.
+                state = "TRAVERSE_UNDETERMINED"
+                unproven.append(f"ancestor_traverse:{role}:{ancestor}")
+
+            if mutation:
+                # Mutation on a shared ancestor is a real finding regardless of traversal:
+                # a role that can rewrite a container can retarget it.
+                print(f"ANCESTORS={role}:{ancestor}={state}_MUTABLE")
                 failures.append(f"ancestor_mutable:{role}:{ancestor}:0x{mutation:08x}")
                 ancestor_failures += 1
             else:
-                print(f"ANCESTORS={role}:{ancestor}=TRAVERSABLE")
+                print(f"ANCESTORS={role}:{ancestor}={state}")
+
+    if role_bypasses_traverse:
+        print(
+            "TRAVERSE_PRIVILEGE="
+            + ",".join(
+                f"{role}={'YES' if value else 'NO' if value is False else 'UNKNOWN'}"
+                for role, value in sorted(role_bypasses_traverse.items())
+            )
+        )
+        if any(value is None for value in role_bypasses_traverse.values()):
+            print(
+                "ANCESTOR_AUTHORITY=UNRESOLVED_BY_THIS_PROBE "
+                "(the native probe decides descendant access)"
+            )
+        else:
+            print("ANCESTOR_AUTHORITY=RESOLVED_BY_PRIVILEGE_OR_DACL")
 
     # ------------------------------------------------------------------ #
     # Owner-custody objects: strict-private, unchanged, and NOT applied to anything a

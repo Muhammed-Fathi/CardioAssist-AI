@@ -1230,24 +1230,42 @@ foreach ($plan in $RuntimePlan) {
     Write-Fact ("PROTECTED_PYTHON_" + $role.ToUpper()) $ProtectedPython[$role]
 }
 
-# --- the GIT directory the restricted roles run ---------------------------------------
+# --- the GIT installation: CHECKED, never modified -----------------------------------
 #
-# R2C-2. The roles' sanitized PATH cannot see Git, so Phase C adds exactly one directory
-# to it. That only works if the role can EXECUTE there, and Git for Windows installs under
-# "C:\Program Files", whose default DACL gives BUILTIN\Users read-and-execute -- but
-# relying on an inherited default is the same mistake as assuming the interpreter was
-# executable. The grant is made explicitly and is ADDITIVE: it does not modify the
-# historical Git install's own ACL, it adds one ACE for one account.
-if ($GitDirectory) {
-    foreach ($role in @("backend", "ocr", "worker")) {
-        Grant-RoleAccess -Path $GitDirectory -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("GIT_DIR_" + $role.ToUpper())
-    }
-    # The Git executable itself, because a directory that grants execute does not grant it
-    # to every file inside, and this is the file that will actually be invoked.
-    if (Test-Path -LiteralPath $GitExecutable) {
-        foreach ($role in @("backend", "ocr", "worker")) {
-            Grant-RoleAccess -Path $GitExecutable -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("GIT_EXE_" + $role.ToUpper())
-        }
+# R2C-3 item 2. The previous revision called Grant-RoleAccess on the installed Git
+# directory and executable. An additive ACE is still an ACL modification, and the owner's
+# Git installation is not this deployment's to change -- the same rule that already
+# protects the bundle, the key and the historical interpreters.
+#
+# The question is not "can we make it work" but "does it already work". Git for Windows
+# installs under %ProgramFiles%, whose default DACL gives BUILTIN\Users read-and-execute,
+# and every restricted role is a member of Users. So the check comes first, and only a
+# negative result triggers the separately scoped alternative: a deployment-owned copy,
+# built and verified like the interpreters.
+#
+# The probe records what it found rather than asserting what it expected.
+if ($GitExecutable) {
+    $gitDirectoryAcl = Get-Acl -LiteralPath $GitDirectory
+    $gitFileAcl = Get-Acl -LiteralPath $GitExecutable
+    $usersOnDirectory = @($gitDirectoryAcl.Access | Where-Object {
+        $_.IdentityReference.Value -match 'BUILTIN\\Users|Everyone' -and
+        $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -match 'ReadAndExecute|Read|FullControl')
+    })
+    $usersOnFile = @($gitFileAcl.Access | Where-Object {
+        $_.IdentityReference.Value -match 'BUILTIN\\Users|Everyone' -and
+        $_.AccessControlType -eq 'Allow' -and
+        ($_.FileSystemRights -match 'ReadAndExecute|Read|FullControl')
+    })
+    Write-Fact "GIT_DIRECTORY_READ_EXECUTE_FOR_USERS" $(if ($usersOnDirectory.Count) { "YES" } else { "NO" })
+    Write-Fact "GIT_EXECUTABLE_READ_EXECUTE_FOR_USERS" $(if ($usersOnFile.Count) { "YES" } else { "NO" })
+    Write-Fact "GIT_INSTALLATION_MODIFIED" "NO (verified in place; no ACE applied by this phase)"
+    if (-not $usersOnDirectory.Count -or -not $usersOnFile.Count) {
+        # NOT an ACE this phase applies. The alternative is a deployment-owned copy, which
+        # is its own change to the layout and is left to a separately scoped decision.
+        Add-Blocker "git_not_executable_by_restricted_roles" (
+            "the installed Git at $GitExecutable does not grant read-and-execute to " +
+            "BUILTIN\Users; a deployment-owned copy is required and is not created here")
     }
 }
 
@@ -1502,6 +1520,57 @@ if ($LASTEXITCODE -ne 0) {
     Stop-Phase "role_layout_failed"
 }
 Write-Fact "ROLE_LAYOUT" "PASS (role-layout.json)"
+
+# --------------------------------------------------------------------------- #
+# A6e. NATIVE container-traversal control (R2C-3 item 1)
+# --------------------------------------------------------------------------- #
+# The layout verifier classifies DACLs. It cannot decide whether a role can actually
+# descend through the strict-private ops root, because Windows decides that in the I/O
+# manager during IRP_MJ_CREATE using SeChangeNotifyPrivilege -- not by an AccessCheck on
+# each intermediate directory. So the question is put to Windows directly, under the
+# role's real token, against real resources.
+#
+# It is a MANDATORY control, and skipping it is a blocker: "we could not tell" must never
+# read as "it works".
+$TraversalProbe = Join-Path $PSScriptRoot "probe_container_traversal.py"
+if (-not (Test-Path -LiteralPath $TraversalProbe)) {
+    Add-Blocker "probe_missing" "probe_container_traversal.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
+    Add-Blocker "container_traversal_unproven" "no worker account was supplied"
+} else {
+    Write-Host ""
+    Write-Host "--- native container-traversal control (as the worker account) ---"
+    Write-Host "This opens real descendant handles under the restricted token. It does NOT"
+    Write-Host "modify any ACL, and traversal is never treated as authority to read or"
+    Write-Host "mutate a protected target: every mutation below is required to FAIL."
+    # The REACHABLE resource is the worker's own protected runtime interpreter: an object
+    # the role must be able to run, beneath the same private root, with no ACE of its own
+    # on any ancestor. The DENIED target is the deployment key directory, which the role
+    # must reach by path (to be refused) and must never open.
+    $TraversalArgs = @(
+        $TraversalProbe,
+        "--account", $RoleAccounts["worker"],
+        "--container", $OpsRoot,
+        "--deny-listing", $OpsRoot,
+        "--reachable", $Canonical.runtime_copy_python["worker"],
+        "--denied", $Canonical.deployment_key_dir,
+        "--json-out", (Join-Path $OpsRoot "container-traversal-verdict.json")
+    )
+    & $BackendPython -I @TraversalArgs
+    switch ($LASTEXITCODE) {
+        0 {
+            Write-Fact "CONTAINER_TRAVERSAL" "PASS (descendant reachable; listing and mutation denied)"
+        }
+        3 {
+            Add-Blocker "container_traversal_skipped" "the mandatory native control was not run"
+        }
+        default {
+            Add-Blocker "container_traversal_failed" "see DESCENDANT_READ / TARGET_* lines above"
+        }
+    }
+}
 
 # --------------------------------------------------------------------------- #
 # A7. Report
