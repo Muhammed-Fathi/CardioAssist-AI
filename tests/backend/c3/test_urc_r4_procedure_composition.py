@@ -153,13 +153,28 @@ def test_phase_c_requires_the_readiness_record_not_the_preparation_verdict():
 
 
 def test_phase_c_checks_readiness_before_it_can_launch_anything():
-    text = _read("phase-c-launch.ps1")
-    readiness = text.index("Assert-ExecutionReadiness\n")
-    switch = text.index("switch ($Role)")
+    """The gate must be CALLED, and called before any role body runs.
+
+    Searching for the name alone is not enough. It appears in the function's own
+    definition, so a check for the substring passes even when every call has been removed
+    or commented out -- which is exactly what a mutation test showed. The call is therefore
+    located as an uncommented, unconditional statement at the script's top level.
+    """
+    lines = _read("phase-c-launch.ps1").splitlines()
+    calls = [
+        index for index, line in enumerate(lines) if line.strip() == "Assert-ExecutionReadiness"
+    ]
+    assert calls, "phase C never calls Assert-ExecutionReadiness"
+    readiness = calls[0]
+    switch = next(
+        index for index, line in enumerate(lines) if line.strip().startswith("switch (")
+    )
     assert readiness < switch, "readiness must be established before any role body runs"
-    # And inside a role body, nothing may start before the call.
-    backend_start = text.index('Start-RoleProcess -RoleName "backend"')
-    assert readiness < backend_start
+    # Unconditional: a gate inside an `if` is a bypass waiting to be taken.
+    for line in (lines[max(0, readiness - 3) : readiness]):
+        assert not line.strip().startswith("if ("), (
+            f"Assert-ExecutionReadiness is guarded by a condition: {line.strip()}"
+        )
 
 
 def test_phase_b_validates_the_preparation_verdict_it_consumes():
