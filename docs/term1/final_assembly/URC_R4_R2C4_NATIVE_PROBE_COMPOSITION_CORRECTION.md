@@ -7,14 +7,20 @@
 | first — four composition defects | `eaec654` / tree `528907be` | `c175860` / tree `30b0ec57` |
 | second — negative-control binding | `1692227b84419dc7fe3bd0cfd0630294c4746dc8` / tree `2914a18fd19a225254e2db25fcfb7d6943efe47f` | `c22052ad7e69720931c08ca007feb63deef38e76` / tree `0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` |
 | third — probe metadata | `264c6b05f11bf574a07400a9bce08ef3be809e1c` / tree `d86da55182f75f0ee977431bc0e0629d89583d52` | `832d42b0f509796f27be99e5e2a515336e405f30` / tree `3dbfb08472bdbe3368add1adbd1a44c33341e99d` |
-| **fourth — native group membership (this revision)** | `fc88abc73677a91da28455c86f6b56bb2e894738` / tree `f2b0b4529aaa05d491d0d00bd5d0fe013001d50b` | `a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b` / tree `f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac` |
+| fourth — native group membership | `fc88abc73677a91da28455c86f6b56bb2e894738` / tree `f2b0b4529aaa05d491d0d00bd5d0fe013001d50b` | `a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b` / tree `f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac` |
+| **fifth — custody descriptor transport (this revision)** | `ed76c346f35d4a4074d782dee28f3367c4a91405` / tree `ba5eec49577a67127e8ce1ecfb8562c1ec9d1f06` | `19b603344bbd4178214fd018821a8b797e6109f0` / tree `a6e371712a55d7ef441968c30c67beee8559642c` |
 
 Each pass was forced by what the previous one could not do. The first corrected how the
 probe *asks* its question. The second corrected *what it was pointed at*. The third
 corrected *when it asks the operating system for the answer* — which the owner's native run
 exposed by crashing on the negative control itself. The fourth is downstream of a probe that
 now survives: with `CONTAINER_TRAVERSAL=PASS role=worker` established, Phase A could run far
-enough to reach the identity section, and stopped there.
+enough to reach the identity section, and stopped there. The fifth is the first pass that is
+not about the probe at all: membership resolved, Phase A reached the custody section, and the
+descriptor itself turned out never to have been transported.
+
+The probe passes are settled and are not reopened. `CONTAINER_TRAVERSAL=PASS role=worker` and
+`TRAVERSAL_IS_NOT_AUTHORITY=ESTABLISHED` were reported by the owner and stand.
 
 The container-policy reconciliation is accepted within its implementation scope. This
 checkpoint does not reopen it. It corrects the composition of the one native control that
@@ -306,6 +312,110 @@ the effective-token privilege and access checks downstream are byte-identical.
 
 ---
 
+## F08 — The descriptor never survived the journey
+
+**The owner's evidence.** Group membership is accepted on the real machine: the native parser
+passes 8/8, all three mandatory identities resolve, and direct enumeration shows every role in
+`Users` and none in `Administrators`. Phase A then stopped at custody classification with all
+four resources unclassified and `PHASE_A_EXIT=2`. Preservation checks passed; Phase B and C
+were not invoked.
+
+Four resources failing identically is a composition problem, not four permission problems.
+Three defects were stacked, and the middle one was a **false pass**.
+
+### F01 — the producer sent the wrong object
+
+Phase A sent the ACE *collection*; `classify_acl.py` read the *descriptor* that contains it.
+
+```powershell
+$acesJson = $sd.aces | ConvertTo-Json -Depth 4 -Compress          # a collection
+$class = & $BackendPython classify_acl.py $acesJson $sd.owner
+```
+```python
+descriptor = json.loads(argv[1])
+descriptor.get("aces", [])                                        # expects a descriptor
+```
+
+The three collection shapes behaved three different ways, and only one of them was visibly
+wrong. Reproduced against the entry revision:
+
+| Producer sends | Consumer does | Result |
+| --- | --- | --- |
+| multiple ACEs | `list.get` → `AttributeError` | exit 1 — "classification failed" |
+| exactly one ACE | parses as an object, `"aces"` absent → empty list | **exit 0, `PROTECTED`** |
+| no ACEs | the same empty list | **exit 0, `PROTECTED`** |
+
+`ConvertTo-Json` emits a bare object for a one-element array. So the commonest private
+resource — owner, SYSTEM, Administrators, one ACE each — was reported private **without a
+single ACE being examined**. The `AttributeError` was the lucky outcome; a singleton list is
+the one that would have passed quietly.
+
+### F02 — the transport could not carry it anyway
+
+Raw JSON was passed as a native command-line argument. PowerShell 5.1 re-quotes arguments
+handed to a native command, so embedded quotes and braces do not arrive intact. The descriptor
+is now one JSON document on **stdin** and `classify_acl.py` accepts **no arguments at all** —
+not "usually no arguments", but a refusal if any are supplied, so the fragile route cannot
+creep back. Nothing is forced onto `$OutputEncoding` either: the document is SIDs, integers and
+booleans, so it is ASCII by construction and both the 5.1 and 7.x defaults encode it
+identically.
+
+Refusals now print their causal code on **both** streams, and Phase A quotes it into the
+blocker:
+
+```
+custody_classify_failed: DATABASE_ACL classification refused: null_dacl_grants_full_access
+```
+
+"Classification failed" was true and useless. The owner had four of them and no way to tell a
+truncated descriptor from a null DACL from a broken pipe.
+
+### F03 — the "mask" was a byte count
+
+```python
+ace_type, ace_flags, ace_mask = struct.unpack_from("<BBH", raw, offset)
+```
+
+`<BBH` reads `AceType`, `AceFlags`, `AceSize`. The access mask is a **32-bit** field at offset
+4. Every mask this package ever reported was therefore an ACE byte length — `0x001F01FF`
+arrived as `0x0024`. It is a plausible-looking number in the right field, which is why it
+survived review.
+
+Decoding now defers to the accepted reader, `ai.filesystem_security.parse_windows_acl_bytes`:
+it reads the mask at offset 4, rejects malformed lengths, and refuses to promote an unsupported
+ACE type into something benign. The module is loaded **by path** rather than through the `ai`
+package, because `ai/__init__.py` imports the model stack and an ACL reader has no business
+requiring numpy inside `-I`.
+
+### Absent, null and empty DACLs are three different things
+
+| State | `dacl_present` | `dacl_is_null` | Meaning | Verdict |
+| --- | --- | --- | --- | --- |
+| absent | `False` | — | no DACL: every caller allowed | **refused** |
+| null | `True` | `True` | NULL DACL: every caller allowed | **refused** |
+| empty | `True` | `False` | real DACL, no ACEs: denies everyone | `PROTECTED` |
+
+A NULL DACL has no ACEs. Any rule of the form "no ACEs, so nothing to object to" calls it
+private. Refusing it is the whole point of separating the states.
+
+### The preflight
+
+`custody_preflight.py` classifies the four resources read-only, on the owner's machine,
+without running Phase A. It calls `describe_acl.describe` and
+`classify_acl.classify_descriptor` — the same two functions the phase calls — so a preflight
+verdict *is* the phase's verdict. It writes nothing: the only Win32 calls in its path are
+`GetNamedSecurityInfoW` and `ConvertSidToStringSidW`.
+
+**Also corrected: `phase-c-launch.ps1`.** Two call sites had the identical composition. Same
+correction, same reason; the owner would have met it at launch.
+
+**Untouched.** `ntfs_effective_access.py` (the classification policy), the traversal probe, the
+historical strict-private verifier, `ai/filesystem_security.py`, `deployment_contract.py` and
+every probe under `probes/` are byte-identical to the entry revision. No ACL was changed, no
+account created, no key or model touched.
+
+---
+
 ## Evidence
 
 Two files changed, plus their controls. The probe's behaviour was executed, not inspected,
@@ -379,11 +489,27 @@ AssertionError: phase-a-prepare.ps1 still reads .SID off a collection that is $n
 AssertionError: phase-a-prepare.ps1 still silences a membership query
 ```
 
-**Directly affected suites only** — **303 passed, 8 skipped**. The skips are Windows-only
-tests and are skipped at entry too. The suites: `test_urc_r4_r2c4_group_membership_controls`,
-`test_urc_r4_procedure_composition`, `test_urc_r4_windows_scripts`,
-`test_urc_owner_native_deployment_scripts`, `test_urc_r4_r2_cross_phase_contract`,
-`test_urc_r4_r2c_native_preparation_controls`, `test_urc_r4_restricted_worker`.
+F08 adds `test_urc_r4_r2c4_custody_descriptor_transport.py` — **28 passed**. Most of them are
+EXECUTED: `classify_acl.py` runs as a subprocess and the accepted MS-DTYP reader is driven with
+real ACL byte buffers. Against the entry revision all 28 fail, and two of them are the defects
+themselves rather than a changed interface:
+
+```
+AttributeError: module 'describe_acl' has no attribute '_load_accepted_reader'
+AssertionError: Phase A still sends only the ACE collection
+```
+
+The pre-existing control `test_no_deployment_script_reads_a_variable_before_assigning_it`
+caught a real regression in the first draft of this correction (`$OutputEncoding` read before
+any assignment). Rather than weaken the control, the encoding handling was removed: the
+descriptor is ASCII by construction, so forcing an encoding bought nothing.
+
+**Directly affected suites only** — **331 passed, 8 skipped**. The skips are Windows-only
+tests and are skipped at entry too. The suites: `test_urc_r4_r2c4_custody_descriptor_transport`,
+`test_urc_r4_r2c4_group_membership_controls`, `test_urc_r4_procedure_composition`,
+`test_urc_r4_windows_scripts`, `test_urc_owner_native_deployment_scripts`,
+`test_urc_r4_r2_cross_phase_contract`, `test_urc_r4_r2c_native_preparation_controls`,
+`test_urc_r4_restricted_worker`.
 
 No full regression campaign was run.
 
@@ -431,32 +557,36 @@ before it produces a verdict — which is the defect F05 corrects.
 
 ## The owner's Phase A command
 
-Checkout the code revision `a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b` / tree
-`f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac` — e.g.
-`E:\CardioAssist-URC-R2C4-a48bb22`. Elevated PowerShell. Phase A authorizes nothing.
+Checkout the code revision `19b603344bbd4178214fd018821a8b797e6109f0` / tree
+`a6e371712a55d7ef441968c30c67beee8559642c` — e.g.
+`E:\CardioAssist-URC-R2C4-19b6033`. Elevated PowerShell. Phase A authorizes nothing.
+
+The account identities are now **fully qualified** (`$env:COMPUTERNAME\...`). The dot-prefixed
+form was the identity that failed to resolve; `.\name` is a shorthand the token APIs do not
+consistently accept.
 
 `-BundleRoot` is corrected here to the **actual previously authenticated original artifact**.
 The previous handoff pointed at a directory under the work root that was never the owner's
 artifact.
 
 ```
-$C = "E:\CardioAssist-URC-R2C4-a48bb22\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
+$C = "E:\CardioAssist-URC-R2C4-19b6033\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
 
 & $C `
-    -RepoRoot                "E:\CardioAssist-URC-R2C4-a48bb22" `
+    -RepoRoot                "E:\CardioAssist-URC-R2C4-19b6033" `
     -WorkRoot                "E:\CAI-URC-Final-01" `
     -PreparedDatabase        "E:\CAI-URC-Final-01\urc.sqlite3" `
     -ExpectedDatabaseSha256  "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C" `
-    -ApprovedCommit          "a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b" `
-    -ApprovedTree            "f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac" `
+    -ApprovedCommit          "19b603344bbd4178214fd018821a8b797e6109f0" `
+    -ApprovedTree            "a6e371712a55d7ef441968c30c67beee8559642c" `
     -BackendPython           "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe" `
     -OcrPython               "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe" `
     -WorkerPython            "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" `
     -BundleRoot              "E:\CardioAssist_AI_GitHub_Starter\data\experiments\cai_real_cleveland_d047_20261027T070610Z_deffa577" `
     -Tesseract               "C:\Program Files\Tesseract-OCR\tesseract.exe" `
-    -BackendAccount          ".\cai-backend" `
-    -OcrAccount              ".\cai-ocr" `
-    -WorkerAccount           ".\cai-a1-stage-worker" `
+    -BackendAccount          "$env:COMPUTERNAME\cai-backend" `
+    -OcrAccount              "$env:COMPUTERNAME\cai-ocr" `
+    -WorkerAccount           "$env:COMPUTERNAME\cai-a1-stage-worker" `
     -HmacKeyDir              "$env:LOCALAPPDATA\CardioAssistAI" `
     -HmacKeyFile             "$env:LOCALAPPDATA\CardioAssistAI\local_bundle_hmac_v1.key" `
     -PreparedStageApplied
@@ -468,7 +598,7 @@ Validated by the repository's own checker, not by inspection:
 $ python delivery/term1-dashboard/windows/deployment_contract.py `
     --check-command phase-a-prepare.ps1 `
     --supplied "RepoRoot,WorkRoot,PreparedDatabase,ExpectedDatabaseSha256,ApprovedCommit,ApprovedTree,BackendPython,OcrPython,WorkerPython,BundleRoot,Tesseract,BackendAccount,OcrAccount,WorkerAccount,HmacKeyDir,HmacKeyFile,PreparedStageApplied" `
-    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-a48bb22"
+    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-19b6033"
 COMMAND_CONTRACT=PASS supplied=17 mandatory=12
 ```
 
@@ -493,6 +623,44 @@ phase will halt with `container_traversal_failed` rather than accept it.
 
 ---
 
+## The read-only custody preflight
+
+Run this first. It classifies the same four resources Phase A classifies, with the same code,
+and changes nothing. Elevated PowerShell is not required; read-only on the four paths is.
+
+```
+$Checkout = "E:\CardioAssist-URC-R2C4-19b6033"
+$Python   = "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe"
+
+& $Python -I "$Checkout\delivery\term1-dashboard\windows\custody_preflight.py" `
+    --bundle-root "E:\CardioAssist_AI_GitHub_Starter\data\experiments\cai_real_cleveland_d047_20261027T070610Z_deffa577" `
+    --work-root   "E:\CAI-URC-Final-01" `
+    --database    "E:\CAI-URC-Final-01\urc.sqlite3"
+```
+
+Four `LABEL=` lines, then one summary line.
+
+| Line | Meaning |
+| --- | --- |
+| `BUNDLE_ACL=PROTECTED …` | owner / SYSTEM / Administrators only — the expected answer |
+| `BUNDLE_ACL=BROAD_READ …` | something broader may read it |
+| `BUNDLE_ACL=BROAD_WRITE …` | something broader may write it |
+| `BUNDLE_ACL=REFUSED reason=null_dacl_grants_full_access` | the DACL is NULL: **everyone** has full control |
+| `BUNDLE_ACL=REFUSED reason=absent_dacl_grants_full_access` | no DACL at all: same meaning |
+| `BUNDLE_ACL=REFUSED reason=malformed_dacl:…` | the bytes did not decode; nothing was concluded |
+| `BUNDLE_ACL=UNREADABLE reason=get_security_info_failed:5` | the descriptor could not be read |
+| `CUSTODY_PREFLIGHT=PASS` / `REFUSED` | every resource private / at least one not |
+
+Every refusal carries a cause. `reason=` is the classifier's own code, which is also what Phase
+A now quotes into its blocker — so a preflight and a phase run describe the same problem in the
+same words.
+
+`REFUSED reason=null_dacl_grants_full_access` on `WORK_ROOT_ACL` is a **decision for you**, not
+a script defect: a NULL DACL on a work root means the deployment cannot claim custody of it, and
+the preflight is telling you so before Phase A stops on it.
+
+---
+
 ## Status
 
 | Limit | Value |
@@ -505,6 +673,10 @@ phase will halt with `container_traversal_failed` rather than accept it.
 | `GROUP_MEMBERSHIP_EMPTY_VS_UNKNOWN` | `DISTINCT` |
 | `ADMINISTRATORS_IDENTITY` | `S-1-5-32-544` (never the localized name) |
 | `ACCOUNT_PASSWORDS_MODIFIED` | `NO` |
+| `WINDOWS_NATIVE_GROUP_MEMBERSHIP` | `PASS_OWNER_REPORTED` |
+| `WINDOWS_NATIVE_CUSTODY_CLASSIFICATION` | `OWNER_LOCAL_REQUIRED` |
+| `CUSTODY_DESCRIPTOR_TRANSPORT` | `STDIN` (no descriptor on any command line) |
+| `ACE_ACCESS_MASK_WIDTH` | `32-bit` (accepted reader) |
 | `WORKER_ACCESS_PROBE_RESOURCE` | `UNCHANGED` (`$ProbeRoot` / `$ProbePayload`) |
 | `ORIGINAL_MODEL_MODIFIED` | `NO` |
 | `ORIGINAL_KEY_REGENERATED` | `NO` |
