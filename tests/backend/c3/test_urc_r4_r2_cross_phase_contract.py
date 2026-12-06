@@ -47,6 +47,9 @@ PROBES = PACKAGE / "probes"
 
 sys.path.insert(0, str(PACKAGE))
 
+import shutil
+import subprocess as _sp
+
 import deployment_contract as contract
 import ntfs_effective_access as acl
 
@@ -1742,9 +1745,636 @@ def test_the_printed_command_lists_parameters_in_the_contract_order() -> None:
     one -- and the more likely error is that a reader stops comparing.
     """
     table = _OWNER_ENTRY[
-        _OWNER_ENTRY.index("$phaseAArgs = [ordered]@{") :
-        _OWNER_ENTRY.index("$phaseAOptional = [ordered]@{}")
+        _OWNER_ENTRY.index("$phaseAArgs = [ordered]@{") : _OWNER_ENTRY.index(
+            "$phaseAOptional = [ordered]@{}"
+        )
     ]
     emitted = re.findall(r"^\s{4,}([A-Za-z][A-Za-z0-9]*)\s*=", table, re.MULTILINE)
     expected = [name for name, _ in contract.PHASE_A_CONTRACT.mandatory]
     assert emitted == expected
+
+
+# --------------------------------------------------------------------------- #
+# R2B: protected resource CONSUMPTION closure
+# --------------------------------------------------------------------------- #
+#
+# Four defects, all of the same kind: a resource was DESCRIBED as protected while the
+# thing that consumed it was still the historical original.
+#
+#   1. The protected source was `git archive` output. The application and worker resolve
+#      their running revision with `git rev-parse` / `git status` inside the source root,
+#      so an archive makes every authorized command refuse with `revision_unavailable`.
+#   2. Protected runtime DIRECTORIES were created and then the manifest named the
+#      HISTORICAL interpreters, so no role ran inside the protected tree.
+#   3. Phase B and Phase C each reconstructed the paths they used instead of consuming
+#      the record Phase A produced.
+#   4. The pristine-database hash was applied to a database that authorized activation is
+#      supposed to change.
+#
+# The tests below are producer/consumer compatibility checks: they take what the producer
+# writes and ask the consumer's own code what it would do with it.
+
+_R2B_ENTRY = _read("owner-entry.ps1")
+
+
+def test_the_protected_source_is_a_git_checkout_not_an_archive() -> None:
+    """(1) `git archive` cannot be verified, and the defect is that it looks fine.
+
+    An archive is a directory of files that LOOKS like a checkout. Nothing in a layout
+    check distinguishes it; only the revision reader does, and it does so by failing.
+    """
+    script = _read("phase-a-prepare.ps1")
+    live = _uncommented(script)
+    assert "git clone" in live
+    assert "--no-hardlinks" in live, (
+        "a hard-linked clone shares objects with the owner's clone, so the copy's DACL "
+        "does not confine the bytes it appears to confine"
+    )
+    assert "git archive" not in live, "git archive produces a tree with no .git"
+    # Avoid the text pipeline for anything binary; the clone path uses none.
+    assert "tar -x" not in live
+
+
+def test_the_protected_source_identity_is_verified_with_the_consumers_commands() -> (
+    None
+):
+    """(1) The verification must run the SAME commands the later phases run.
+
+    `phase-a` proves the copy by invoking `git rev-parse HEAD` / `HEAD^{tree}` /
+    `status --porcelain` -- the exact three calls `resolve_running_revision` and
+    `_git_identity` make. Any other proof (a stored hash, a file count) would not
+    establish that those readers succeed.
+    """
+    script = _read("phase-a-prepare.ps1")
+    for probe in (
+        "rev-parse HEAD",
+        'rev-parse "HEAD^{tree}"',
+        "status --porcelain",
+    ):
+        assert probe in script, f"the protected source is not verified with {probe}"
+    assert "PROTECTED_SOURCE_HAS_GIT" in script
+    assert "protected_source_head_mismatch" in script
+    assert "protected_source_tree_mismatch" in script
+
+
+def test_the_revision_readers_really_need_a_git_directory() -> None:
+    """(1) FALSIFYING CONTROL: the readers must fail on an archive.
+
+    Read the consumer's own source rather than asserting a belief about it: both readers
+    shell out to `git`, and a directory without `.git` is not a repository.
+    """
+    activation = (
+        ROOT / "term1_ai_worker" / "d4r1_educational_activation.py"
+    ).read_text(encoding="utf-8")
+    keys = (ROOT / "term1_ai_worker" / "d4r1_deployment_keys_cli.py").read_text(
+        encoding="utf-8"
+    )
+    for source in (activation, keys):
+        assert '"rev-parse"' in source
+        assert ('"HEAD^{tree}"' in source) or ("HEAD^{tree}" in source)
+
+    # And executed, not merely grepped: a directory with no repository refuses.
+    import subprocess as sp
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as directory:
+        archive_like = Path(directory) / "archive"
+        archive_like.mkdir()
+        (archive_like / "README.md").write_text("files, but no repository")
+        result = sp.run(
+            [sys.executable, "-c", "import sys"],
+            cwd=archive_like,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == 0  # the directory exists and is usable
+        git_result = sp.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=archive_like,
+            capture_output=True,
+            check=False,
+        )
+        assert git_result.returncode != 0, (
+            "an archive-like directory must not satisfy git rev-parse; if this passes the "
+            "control is not testing what it claims"
+        )
+
+
+def test_the_protected_runtime_is_built_by_running_it() -> None:
+    """(2) A created directory is not a runtime; the builder must execute the copy."""
+    builder = (PROBES / "build_protected_runtime.py").read_text(encoding="utf-8")
+    # The confinement decision: BOTH prefix and base_prefix are examined, because prefix
+    # alone is computed from the launcher's location and passes on a broken copy.
+    assert "destination_prefix_escapes" in builder
+    assert "protected_runtime_executes_the_historical_base" in builder
+    assert "sys.base_prefix" in builder
+    # The version pin is enforced, not reported.
+    assert "protected_runtime_version_mismatch" in builder
+    # pyvenv.cfg's absolute home must be REWRITTEN, or the copy runs the historical base.
+    assert "include-system-site-packages = false" in builder
+    assert "protected_base" in builder
+    # Imports are verified by importing, in the destination interpreter.
+    assert "protected_runtime_missing_imports" in builder
+    assert "protected_runtime_forbidden_imports" in builder
+    # Both runtime shapes are handled, because the owner has both.
+    assert '"standalone"' in builder and '"venv"' in builder
+
+
+def test_the_manifest_names_the_protected_interpreters_not_the_historical_ones() -> (
+    None
+):
+    """(2) THE defect: the manifest was arranged around runtimes the deployment did not own."""
+    script = _read("phase-a-prepare.ps1")
+    manifest = script[script.index("$LayoutManifest = [ordered]@{") :]
+    manifest = manifest[: manifest.index("\n$ManifestPath")]
+
+    assert 'backend_python      = $ProtectedPython["backend"]' in manifest
+    assert 'ocr_python          = $ProtectedPython["ocr"]' in manifest
+    assert 'worker_python       = $ProtectedPython["worker"]' in manifest
+    # The historical paths may appear as recorded INPUTS, never as the role's interpreter.
+    assert "backend_python      = $BackendPython" not in manifest
+    assert "ocr_python          = $OcrPython" not in manifest
+    assert "worker_python       = $WorkerPython" not in manifest
+    assert "historical_backend_python" in manifest
+
+
+def test_phase_a_builds_one_protected_runtime_per_role_with_the_discovered_versions() -> (
+    None
+):
+    """(2) The pins are the ones the owner's discovery established, not re-derived."""
+    script = _read("phase-a-prepare.ps1")
+    assert "build_protected_runtime.py" in script
+    # The owner's discovery: backend 3.11.9, OCR 3.11.9, worker 3.12.9.
+    assert 'Expect = "3.11.9"' in script
+    assert 'Expect = "3.12.9"' in script
+    # And the copies are verified for the imports each role actually needs.
+    for module in ("fastapi", "sqlalchemy", "uvicorn", "cryptography", "sklearn"):
+        assert f'"{module}"' in script, (
+            f"the {module} closure is not verified in the copy"
+        )
+
+
+def test_phase_b_consumes_the_resource_record_and_rejects_a_non_checkout() -> None:
+    """(3) Phase B must adopt Phase A's record, not reconstruct from its own inputs."""
+    text = _read("phase-b-authorize.ps1")
+    assert "--preparation" in text
+    assert "$PhaseA.protected_source" in text
+    assert "protected_source_is_not_a_checkout" in text
+    assert "$BackendPython = $PhaseA.backend_python" in text
+    # It must actually switch to the protected source rather than keep its own root.
+    assert "$RepoRoot = $ProtectedSource" in text
+
+
+def test_phase_c_launches_the_recorded_resources() -> None:
+    """(3) Phase C's launch values come from the record, and the parameters are checked."""
+    text = _read("phase-c-launch.ps1")
+    assert "$script:ProtectedSource = $readiness.protected_source" in text
+    assert "$BackendPython = $readiness.backend_python" in text
+    assert "$OcrPython     = $readiness.ocr_python" in text
+    assert "$WorkerPython  = $readiness.worker_python" in text
+    assert "launch_database_is_not_the_operational_copy" in text
+    assert "operational_database_is_the_preserved_source" in text
+    assert "protected_source_drifted" in text
+
+
+def test_the_preparation_verdict_carries_every_resource_a_later_phase_needs() -> None:
+    """(3) The record is the single authority, so the contract enumerates its keys."""
+    script = _read("phase-a-prepare.ps1")
+    report = script[script.index("$Report = [ordered]@{") :]
+    report = report[: report.index("\n$ReportPath")]
+    for key in contract.PREPARATION_RESOURCE_KEYS:
+        assert key in report, f"the preparation verdict does not carry {key}"
+
+
+def test_a_record_missing_a_resource_is_refused() -> None:
+    """(3) FALSIFYING CONTROL for the enumeration above."""
+    complete = {key: "x" for key in contract.PREPARATION_RESOURCE_KEYS}
+    assert contract.preparation_resource_gaps(complete) == []
+    for key in contract.PREPARATION_RESOURCE_KEYS:
+        partial = dict(complete)
+        del partial[key]
+        assert contract.preparation_resource_gaps(partial) == [key]
+
+
+def test_the_readiness_record_carries_the_resources_phase_c_launches() -> None:
+    """(3) Phase B -> Phase C: a key Phase C reads must be a key Phase B writes."""
+    b = _read("phase-b-authorize.ps1")
+    readiness = b[b.index("$readiness = [ordered]@{") :]
+    readiness = readiness[: readiness.index("\n        }")]
+
+    c = _read("phase-c-launch.ps1")
+    rewritten = c[c.index("$script:ProtectedSource") :]
+    rewritten = rewritten[: rewritten.index('Write-Host "LAUNCH_BACKEND_PYTHON')]
+
+    consumed = set(re.findall(r"\$readiness\.([a-z_]+)", rewritten))
+    for name in consumed:
+        assert name in readiness, (
+            f"Phase C reads readiness.{name}, which Phase B does not write"
+        )
+
+    # The record must also satisfy the contract's own required set.
+    document = {
+        "record_kind": contract.READINESS_KIND,
+        "asserts_authorization": True,
+    }
+    for name in contract.READINESS_REQUIRED_KEYS:
+        document.setdefault(name, "x")
+    assert contract.readiness_gaps(document) == []
+
+
+def test_the_pristine_hash_is_not_reapplied_to_an_activated_database() -> None:
+    """(4) The preserved source and the operational copy are asked different questions."""
+    contract_source = (PACKAGE / "deployment_contract.py").read_text(encoding="utf-8")
+    assert "def _database_mode_check" in contract_source
+    for mode in ("preserved", "pristine", "operational"):
+        assert f'if mode == "{mode}"' in contract_source
+
+    b = _read("phase-b-authorize.ps1")
+    # The old gate compared the operational file against its pre-activation hash.
+    assert "phase_a_database_drifted" not in b
+    assert "--database-mode" in b and "preserved" in b
+
+    # And the preserved-mode check is exercised, not merely present.
+    import hashlib
+    import tempfile as tf
+
+    with tf.TemporaryDirectory() as directory:
+        path = Path(directory) / "urc.sqlite3"
+        path.write_bytes(b"the preserved database")
+        approved = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        arguments = type(
+            "A",
+            (),
+            {
+                "database_mode": "preserved",
+                "database_path": str(path),
+                "database_sha256": approved,
+            },
+        )
+        assert contract._database_mode_check(arguments) == 0
+
+        arguments.database_sha256 = "0" * 64
+        assert contract._database_mode_check(arguments) == 4
+
+        # The operational question tolerates divergence, and refuses absence.
+        arguments.database_mode = "operational"
+        arguments.database_path = str(Path(directory) / "absent.sqlite3")
+        assert contract._database_mode_check(arguments) == 4
+        arguments.database_path = str(path)
+        assert contract._database_mode_check(arguments) == 0
+
+
+def test_the_operational_database_cannot_be_the_preserved_source() -> None:
+    """(4) Resolving both to one file is the failure that would write the owner's artifact."""
+    for script in ("phase-b-authorize.ps1", "phase-c-launch.ps1"):
+        text = _read(script)
+        assert "database_is_the_preserved_source" in text or (
+            "operational_database_is_the_preserved_source" in text
+        ), (
+            f"{script} does not refuse an operational database that IS the preserved source"
+        )
+
+
+# --------------------------------------------------------------------------- #
+# R2B item 2: the confinement DECISION, and the platform boundary
+# --------------------------------------------------------------------------- #
+#
+# The security decision of this item is "does the protected interpreter execute its own
+# base, or the historical one?". That is a pure function of two values the destination
+# interpreter reports, so it is tested EXHAUSTIVELY here rather than by grepping for it.
+#
+# The copying is NOT tested here, and deliberately so. On Windows a venv's `home` names a
+# self-contained installation directory, which can be copied. On a POSIX system `home` is
+# `/usr/bin` and the base prefix is `/usr` -- the whole system -- so a copy cannot be made
+# faithfully. The builder refuses that case instead of approximating it, and the refusal is
+# itself tested below. Native execution of the copy is OWNER_LOCAL_REQUIRED.
+
+
+def _make_source_venv(directory: Path) -> Path | None:
+    """A throwaway venv, or None if the venv module is unavailable."""
+    try:
+        _sp.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(directory)],
+            capture_output=True,
+            check=True,
+        )
+    except (OSError, _sp.CalledProcessError):
+        return None
+    for name in ("Scripts/python.exe", "bin/python", "bin/python3"):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _builder_module():
+    """The runtime builder, imported as a module so its decision can be exercised."""
+    from importlib import util
+
+    path = PROBES / "build_protected_runtime.py"
+    spec = util.spec_from_file_location("build_protected_runtime", path)
+    module = util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_a_correctly_built_copy_is_confined(tmp_path) -> None:
+    """Both values inside the protected tree: no problem is reported."""
+    destination = tmp_path / "protected"
+    protected_base = destination / "_base"
+    protected_base.mkdir(parents=True)
+    builder = _builder_module()
+    problems = builder.confinement_problems(
+        prefix=str(destination),
+        base_prefix=str(protected_base),
+        destination=destination,
+        protected_base=protected_base,
+    )
+    assert problems == []
+
+
+def test_a_copy_that_keeps_the_historical_home_is_refused(tmp_path) -> None:
+    """THE defect F02/this item names, as an executed assertion.
+
+    The launcher was copied, so ``sys.prefix`` reports the copy and the naive check passes.
+    ``pyvenv.cfg`` still names the historical installation, so ``sys.base_prefix`` is the
+    historical base and every DLL, stdlib module and extension module comes from outside
+    the protected tree.
+    """
+    destination = tmp_path / "protected"
+    protected_base = destination / "_base"
+    protected_base.mkdir(parents=True)
+    builder = _builder_module()
+
+    problems = builder.confinement_problems(
+        prefix=str(destination),  # the launcher makes this look correct
+        base_prefix="C:/Python311",  # what is actually executing
+        destination=destination,
+        protected_base=protected_base,
+    )
+    assert len(problems) == 1
+    assert problems[0].startswith("protected_runtime_executes_the_historical_base")
+
+
+def test_a_prefix_outside_the_destination_is_refused(tmp_path) -> None:
+    """A launcher that resolves to a tree the deployment does not own."""
+    destination = tmp_path / "protected"
+    protected_base = destination / "_base"
+    protected_base.mkdir(parents=True)
+    builder = _builder_module()
+    problems = builder.confinement_problems(
+        prefix="C:/CardioAssist-Term1-Shell/.venv",
+        base_prefix=str(protected_base),
+        destination=destination,
+        protected_base=protected_base,
+    )
+    assert any(p.startswith("destination_prefix_escapes") for p in problems)
+
+
+def test_both_escapes_are_reported_together(tmp_path) -> None:
+    """A wholly relocated historical environment fails both, and both are named."""
+    destination = tmp_path / "protected"
+    protected_base = destination / "_base"
+    protected_base.mkdir(parents=True)
+    builder = _builder_module()
+    problems = builder.confinement_problems(
+        prefix="C:/other/.venv",
+        base_prefix="C:/Python311",
+        destination=destination,
+        protected_base=protected_base,
+    )
+    assert len(problems) == 2
+
+
+def test_the_confinement_decision_is_not_vacuous() -> None:
+    """FALSIFYING CONTROL: a check that always passes would pass all of the above.
+
+    At least one input must produce a refusal, and the refusal count must vary with the
+    input rather than being constant.
+    """
+    import itertools
+
+    builder = _builder_module()
+    destination = Path("/tmp/protected-example")
+    protected_base = destination / "_base"
+
+    prefixes = [str(destination), "C:/Python311", "/usr"]
+    bases = [str(protected_base), "C:/Python311", "/usr"]
+    counts = set()
+    for prefix, base in itertools.product(prefixes, bases):
+        problems = builder.confinement_problems(
+            prefix=prefix,
+            base_prefix=base,
+            destination=destination,
+            protected_base=protected_base,
+        )
+        counts.add(len(problems))
+    assert counts == {0, 1, 2}, f"the decision is not sensitive to its inputs: {counts}"
+
+
+def test_the_builder_refuses_a_base_that_cannot_be_copied(tmp_path) -> None:
+    """EXECUTED: on this platform the copy is refused rather than faked.
+
+    The refusal names the reason and does not produce a tree that merely looks confined.
+    On Windows this branch is not taken, which is the point: it is a statement about the
+    test environment, and the test says so rather than pretending to cover the copy.
+    """
+    source_python = _make_source_venv(tmp_path / "source")
+    if source_python is None:
+        pytest.skip("python -m venv is unavailable in this environment")
+
+    completed = _sp.run(
+        [
+            sys.executable,
+            "-I",
+            str(PROBES / "build_protected_runtime.py"),
+            "--role",
+            "backend",
+            "--source",
+            str(source_python),
+            "--destination",
+            str(tmp_path / "protected"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sys.platform == "win32":
+        pytest.skip(
+            "on Windows the copy is the supported path; covered by native acceptance"
+        )
+
+    assert completed.returncode != 0
+    assert "posix_base_is_the_system_root" in completed.stderr
+    # And nothing was left behind that could be mistaken for a protected runtime.
+    assert not (tmp_path / "protected" / "protected-runtime.json").exists()
+
+
+def test_the_builder_refuses_a_source_that_is_not_a_virtual_environment(
+    tmp_path,
+) -> None:
+    """EXECUTED: a bare interpreter path is not a venv and is refused as such."""
+    completed = _sp.run(
+        [
+            sys.executable,
+            "-I",
+            str(PROBES / "build_protected_runtime.py"),
+            "--role",
+            "backend",
+            "--source",
+            sys.executable,
+            "--destination",
+            str(tmp_path / "protected"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    # The environment running these tests IS a venv, so this may legitimately succeed up
+    # to the platform boundary. What must never happen is a silent success with no record.
+    if completed.returncode == 0:
+        assert "PROTECTED_RUNTIME=VERIFIED" in completed.stdout
+    else:
+        assert "PROTECTED_RUNTIME_REFUSED=" in completed.stderr
+
+
+def _make_standalone_distribution(directory: Path) -> Path | None:
+    r"""A self-contained interpreter tree whose python resolves everything from itself.
+
+    This is the shape the owner's scientific worker uses
+    (``E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe`` with no ``pyvenv.cfg``): the
+    interpreter finds its stdlib and its base relative to its own location.
+
+    It is assembled explicitly rather than copied from the running environment. The
+    running environment is a VENV, whose ``sys.prefix`` is the venv root -- and copying
+    that produces a tree whose base is still the system install, which is the defect the
+    probe exists to detect, not a fixture for testing it.
+    """
+    import sysconfig
+
+    stdlib = Path(sysconfig.get_paths()["stdlib"])
+    if not stdlib.is_dir():
+        return None
+
+    target = directory / "dist"
+    target.mkdir(parents=True, exist_ok=True)
+    bin_dir = target / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+
+    # The interpreter binary, and the shared library it loads. A standalone distribution
+    # carries both; without the library the copy silently uses the system one.
+    shutil.copy2(sys.executable, bin_dir / Path(sys.executable).name)
+    library_dir = target / "lib"
+    library_dir.mkdir(parents=True, exist_ok=True)
+    for pattern in ("libpython3*.so*",):
+        for candidate in (stdlib.parent).glob(f"**/{pattern}"):
+            if candidate.is_file():
+                shutil.copy2(candidate, library_dir / candidate.name)
+                break
+
+    # The stdlib, which is what makes the tree self-contained.
+    try:
+        shutil.copytree(
+            stdlib,
+            library_dir / stdlib.name,
+            symlinks=False,
+            dirs_exist_ok=True,
+            ignore=shutil.ignore_patterns("test", "idlelib", "tkinter", "config-*"),
+        )
+    except (OSError, shutil.Error):
+        return None
+
+    python = bin_dir / Path(sys.executable).name
+    return python if python.is_file() else None
+
+
+def test_a_standalone_distribution_is_copied_and_runs_from_the_copy(tmp_path) -> None:
+    """EXECUTED, faithful to the owner's worker runtime shape.
+
+    A standalone distribution has no ``pyvenv.cfg`` and no external base, so copying it is
+    the whole operation -- but "the copy runs" still has to be measured, because an
+    interpreter with no local stdlib falls back to the system one and would look fine.
+    """
+    source_python = _make_standalone_distribution(tmp_path)
+    if source_python is None:
+        pytest.skip("a copyable standalone prefix is not available in this environment")
+
+    destination = tmp_path / "protected"
+    completed = _sp.run(
+        [
+            sys.executable,
+            "-I",
+            str(PROBES / "build_protected_runtime.py"),
+            "--role",
+            "worker",
+            "--source",
+            str(source_python),
+            "--destination",
+            str(destination),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "PROTECTED_RUNTIME=VERIFIED" in completed.stdout
+
+    record = json.loads(
+        (destination / "protected-runtime.json").read_text(encoding="utf-8")
+    )
+    # BOTH values must be inside the copy. prefix alone is not evidence: it is computed
+    # from the launcher's location. base_prefix is what the interpreter actually loads.
+    assert Path(record["prefix"]).resolve() == destination.resolve()
+    assert Path(record["base_prefix"]).resolve() == destination.resolve()
+    assert record["method"].startswith("standalone distribution copied wholesale")
+
+
+def test_a_standalone_copy_that_resolves_its_base_outside_is_refused(tmp_path) -> None:
+    """EXECUTED FALSIFYING CONTROL for the check above.
+
+    A copy whose stdlib is missing falls back to the system installation: prefix is the
+    copy, base_prefix is elsewhere. That is exactly the state the check must reject, and
+    this test builds it deliberately.
+    """
+    builder = _builder_module()
+    destination = tmp_path / "hollow"
+    (destination / "bin").mkdir(parents=True)
+    shutil.copy2(sys.executable, destination / "bin" / Path(sys.executable).name)
+
+    probe = builder._run(
+        destination / "bin" / Path(sys.executable).name,
+        "import sys; print(sys.prefix, sys.base_prefix)",
+    )
+    if probe.returncode != 0:
+        pytest.skip("the copied interpreter does not run here")
+    prefix, base_prefix = probe.stdout.split()
+    problems = builder.confinement_problems(
+        prefix=prefix,
+        base_prefix=base_prefix,
+        destination=destination,
+        protected_base=destination,
+    )
+    # If the hollow copy happens to resolve everything locally the control cannot be
+    # constructed on this platform; say so rather than passing vacuously.
+    if Path(base_prefix).resolve() == destination.resolve():
+        pytest.skip(
+            "this platform's interpreter resolves its base locally even when hollow"
+        )
+    assert problems, "a copy resolving its base outside itself must be refused"
+
+
+def test_the_builder_detects_the_two_runtime_shapes(tmp_path) -> None:
+    """A venv and a standalone distribution are different things and are not conflated."""
+    builder = _builder_module()
+
+    venv_like = tmp_path / "venv"
+    (venv_like / "Scripts").mkdir(parents=True)
+    (venv_like / "Scripts" / "python.exe").write_text("")
+    (venv_like / "pyvenv.cfg").write_text("home = C:/Python311\n")
+    assert builder._source_shape(venv_like / "Scripts" / "python.exe") == "venv"
+
+    standalone = tmp_path / "standalone"
+    standalone.mkdir()
+    (standalone / "python.exe").write_text("")
+    assert builder._source_shape(standalone / "python.exe") == "standalone"

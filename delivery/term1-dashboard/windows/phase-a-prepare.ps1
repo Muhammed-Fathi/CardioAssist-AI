@@ -967,33 +967,88 @@ foreach ($role in @("ocr", "dashboard")) {
 # the private ops root, so it inherits nothing broad, and the restricted roles execute
 # THAT. The owner's clone and the live interpreters keep their ACLs untouched; the copy
 # is what satisfies the row, and no historical object is rewritten.
-$SourceCheckout = Join-Path $OpsRoot "code"
+$SourceCheckout = $Canonical.source_checkout
 if (Test-Path -LiteralPath $SourceCheckout) {
-    # Never reuse a copy that a previous run left: its DACL was composed for that run and
-    # the code in it may predate the reviewed commit.
+    # Never reuse a copy from a previous run: its DACL was composed for that run and it may
+    # hold a different commit.
     Remove-Item -LiteralPath $SourceCheckout -Recurse -Force
 }
 New-Item -ItemType Directory -Path $SourceCheckout -Force | Out-Null
 & icacls $SourceCheckout /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { Add-Blocker "source_copy_acl" "could not sever inheritance on the code copy" }
 
-# Copy from the reviewed commit, not from whatever the working tree holds: the tree was
-# already proven CLEAN above, and exporting the commit is what makes the copy's contents
-# equal to the reviewed revision by construction rather than by inspection.
-Push-Location $RepoRoot
-try {
-    # Quoted, so the argument is unambiguous to PowerShell's tokenizer: an unquoted
-    # ``--format=tar`` is legal PowerShell but is also where a parser can mis-split on the
-    # ``=``. Quoting costs nothing and removes the ambiguity.
-    & git archive "--format=tar" $Head | tar -x -C $SourceCheckout
-    if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "source_copy_failed" "git archive of $Head into $SourceCheckout failed"
-    }
-} finally {
-    Pop-Location
+# R2B item 1: a REAL Git checkout, not an archive.
+#
+# ``git archive`` was the previous implementation and it produced a tree the revision
+# verifier cannot read. ``resolve_running_revision`` (activation) and ``_git_identity``
+# (key CLI) both run ``git rev-parse``/``git status`` inside the source root; an archive
+# has no ``.git``, so every command the owner authorizes would refuse with
+# ``revision_unavailable`` -- after the authorization, under the restricted account.
+# It also could not PROVE the copy was the reviewed revision, which is the property the
+# protected-copy argument depends on.
+#
+# A cloned repository fixes both. It is cloned from the owner's checkout over ``file://``
+# rather than from the network, so the copy is made from bytes the owner already has and
+# the operation is local and repeatable. ``--no-hardlinks`` makes it independent: a hard
+# linked clone would share objects with the owner's clone, so the DACL on the protected
+# copy would not actually confine access to those bytes.
+#
+# The owner's checkout is only READ. ``--no-local`` is deliberately NOT used: it would
+# re-pack the source and can write into it.
+& git clone --no-hardlinks --quiet --no-checkout ("file:///" + ($RepoRoot -replace '\\', '/')) $SourceCheckout 2>&1 | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Add-Blocker "source_clone_failed" "git clone of $RepoRoot into $SourceCheckout failed"
+    Stop-Phase "source_clone_failed"
 }
-Write-Fact "SOURCE_CHECKOUT_COPY" "$SourceCheckout (from commit $Head; original clone ACLs NOT modified)"
-Write-Fact "SOURCE_CHECKOUT_ORIGINAL" "$RepoRoot (ACLs unchanged by this phase)"
+Push-Location $SourceCheckout
+try {
+    # Detach onto the exact reviewed commit. A branch checkout would follow the branch and
+    # could land somewhere else on a later fetch; a detached HEAD names one commit.
+    & git checkout --quiet --detach $Head 2>&1 | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Add-Blocker "source_checkout_failed" "the protected copy could not check out $Head"
+        Stop-Phase "source_checkout_failed"
+    }
+} finally { Pop-Location }
+
+# VERIFY the copy's identity with the SAME commands the later phases use. This is the
+# check that makes "protected source" mean the reviewed source rather than "a tree that
+# was made from something".
+$CopyHead = (& git -C $SourceCheckout rev-parse HEAD).Trim()
+$CopyTree = (& git -C $SourceCheckout rev-parse "HEAD^{tree}").Trim()
+$CopyDirty = (& git -C $SourceCheckout status --porcelain) -join ""
+if ($LASTEXITCODE -ne 0) { Add-Blocker "source_revision_unreadable" "the protected copy's revision could not be read" }
+if ($CopyHead -ne $Head) {
+    Add-Blocker "protected_source_head_mismatch" "the protected copy is at $CopyHead, not the reviewed $Head"
+}
+if ($CopyTree -ne $Tree) {
+    Add-Blocker "protected_source_tree_mismatch" "the protected copy's tree is $CopyTree, not the reviewed $Tree"
+}
+if ($CopyDirty) {
+    # A clone checked out onto a commit is clean unless something wrote to it. A dirty
+    # protected copy fails ``resolve_running_revision`` with ``working_tree_not_clean``,
+    # so this is checked here rather than discovered at activation.
+    Add-Blocker "protected_source_dirty" "the protected copy is not clean: $CopyDirty"
+}
+Write-Fact "PROTECTED_SOURCE" "$SourceCheckout (git clone of $RepoRoot, detached at $CopyHead)"
+Write-Fact "PROTECTED_SOURCE_REVISION" "head=$CopyHead tree=$CopyTree clean=$(if ($CopyDirty) { 'NO' } else { 'YES' })"
+Write-Fact "PROTECTED_SOURCE_HAS_GIT" "$(Test-Path -LiteralPath (Join-Path $SourceCheckout '.git'))"
+
+# Record the identity for the later phases, so they consume a recorded fact instead of
+# re-deriving one. Phase B and Phase C compare their own revision against THIS file.
+$ProtectedSourceRecord = $Canonical.source_revision_record
+[ordered]@{
+    record_kind     = "protected_source"
+    source_checkout = $SourceCheckout
+    source_origin   = $RepoRoot
+    head            = $CopyHead
+    tree            = $CopyTree
+    clean           = $(if ($CopyDirty) { $false } else { $true })
+    method          = "git clone --no-hardlinks from the owner's checkout; detached at the reviewed commit"
+    original_modified = $false
+} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ProtectedSourceRecord -Encoding utf8
+Write-Fact "PROTECTED_SOURCE_RECORD" $ProtectedSourceRecord
+Write-Fact "SOURCE_CHECKOUT_ORIGINAL" "$RepoRoot (read only; ACLs unchanged by this phase)"
 
 foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     Grant-RoleAccess -Path $SourceCheckout -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("CODE_" + $role.ToUpper())
@@ -1003,8 +1058,61 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
 # manifest names, so the interpreter each role runs is the one INSIDE the protected copy
 # where that is true, and the historical interpreter is recorded as an input pin instead
 # of being re-ACLed.
+# R2B item 2: the HISTORICAL interpreters are INPUTS. They are read to build the
+# protected copies and are then recorded as untouched; they are never what a role runs.
 foreach ($pair in @(@("backend", $BackendPython), @("ocr", $OcrPython), @("worker", $WorkerPython))) {
-    Write-Fact ("PYTHON_INPUT_" + $pair[0].ToUpper()) "$($pair[1]) (historical runtime; ACLs NOT modified)"
+    Write-Fact ("PYTHON_INPUT_" + $pair[0].ToUpper()) "$($pair[1]) (historical runtime; read only, ACLs NOT modified)"
+}
+
+# --------------------------------------------------------------------------- #
+# A6c-2. Protected RUNTIME copies: an interpreter per role, built and RUN
+# --------------------------------------------------------------------------- #
+# Creating ``runtime\<role>`` establishes a writable DIRECTORY. It does not establish
+# that an interpreter or its package closure exists inside it, and until now the manifest
+# named the historical ``BackendPython``/``OcrPython``/``WorkerPython`` -- so the
+# protected layout was arranged around runtimes the deployment did not own.
+#
+# ``probes\build_protected_runtime.py`` builds one per role and then executes it. The
+# construction is the part that is easy to get wrong: a Windows venv is a LAUNCHER that
+# resolves its base through ``pyvenv.cfg``, so copying a launcher without rewriting
+# ``home`` produces a "protected" interpreter that runs the historical one. The probe
+# rewrites ``home`` to the protected base and refuses unless the destination's own
+# ``sys.prefix`` resolves inside the destination.
+$ProtectedPython = [ordered]@{}
+$RuntimeBuilder = Join-Path $PSScriptRoot "probes\build_protected_runtime.py"
+if (-not (Test-Path -LiteralPath $RuntimeBuilder)) {
+    Add-Blocker "probe_missing" "probes\build_protected_runtime.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+$RuntimePlan = @(
+    @{ Role = "backend"; Source = $BackendPython; Expect = "3.11.9"
+       Require = @("fastapi", "sqlalchemy", "uvicorn", "alembic", "httpx", "pydantic", "pypdfium2")
+       Forbid  = @("sklearn") },
+    @{ Role = "ocr"; Source = $OcrPython; Expect = "3.11.9"
+       Require = @("pytesseract", "PIL", "pdfminer", "pypdfium2")
+       Forbid  = @("sklearn", "scipy", "cryptography") },
+    @{ Role = "worker"; Source = $WorkerPython; Expect = "3.12.9"
+       Require = @("numpy", "scipy", "sklearn", "joblib", "threadpoolctl", "cryptography")
+       Forbid  = @() }
+)
+foreach ($plan in $RuntimePlan) {
+    $role = $plan.Role
+    $destination = $Canonical.runtime_copies.$role
+    Write-Host ""
+    Write-Host "--- protected runtime: $role ---"
+    $buildArgs = @($RuntimeBuilder, "--role", $role, "--source", $plan.Source,
+                   "--destination", $destination, "--expect-version", $plan.Expect)
+    foreach ($module in $plan.Require) { $buildArgs += @("--require", $module) }
+    foreach ($module in $plan.Forbid)  { $buildArgs += @("--forbid", $module) }
+    & $BackendPython -I @buildArgs
+    if ($LASTEXITCODE -ne 0) {
+        Add-Blocker "protected_runtime_failed" "$role protected runtime could not be built and verified (see PROTECTED_RUNTIME_REFUSED above)"
+        continue
+    }
+    # The interpreter the LATER PHASES launch is the one inside the protected tree. This
+    # is the single value recorded, so Phase C cannot fall back to the historical path.
+    $ProtectedPython[$role] = $Canonical.runtime_copy_python.$role
+    Write-Fact ("PROTECTED_PYTHON_" + $role.ToUpper()) $ProtectedPython[$role]
 }
 
 # --- DELIBERATELY ABSENT: the original artifact, the original key, the deployment key
@@ -1064,9 +1172,26 @@ $LayoutManifest = [ordered]@{
     owner_repo_root          = $RepoRoot
     owner_prepared_database  = $PreparedDatabase
     owner_database_sha256    = $ExpectedDatabaseSha256
-    backend_python      = $BackendPython
-    ocr_python          = $OcrPython
-    worker_python       = $WorkerPython
+    # The historical interpreters, read to build the copies and left exactly as found.
+    historical_backend_python = $BackendPython
+    historical_ocr_python     = $OcrPython
+    historical_worker_python  = $WorkerPython
+    # The protected source identity, so the later phases compare against a RECORDED value
+    # rather than re-deriving one from a working tree that may have changed.
+    protected_source          = $SourceCheckout
+    protected_source_head     = $CopyHead
+    protected_source_tree     = $CopyTree
+    protected_source_record   = $Canonical.source_revision_record
+    # The operational database is the COPY; the owner's database is the preserved source.
+    operational_database      = $DeploymentDb
+    preserved_source_database = $PreparedDatabase
+    # R2B item 2: the manifest names the PROTECTED interpreters -- the ones the roles
+    # actually run -- not the historical inputs they were built from. The historical
+    # paths are recorded separately below as read-only inputs.
+    backend_python      = $ProtectedPython["backend"]
+    ocr_python          = $ProtectedPython["ocr"]
+    worker_python       = $ProtectedPython["worker"]
+    runtime_copies      = $(if ($ProtectedPython.Count) { @{} + $ProtectedPython } else { $null })
     # The dashboard interpreter is OPTIONAL, exactly like the dashboard account: on the
     # owner's machine there is no fourth role, so there is no fourth python. Emitting a
     # null here is correct and the verifier reports it as NOT_NAMED rather than failing --
@@ -1216,6 +1341,27 @@ $Report = [ordered]@{
     role_layout                = "PASS"
     role_layout_manifest       = $ManifestPath
     runtime_dirs               = $RuntimeDirs
+    # --- R2B item 3: the authoritative operational-resource record ------------- #
+    # Phase B and Phase C consume these strings. They are validated against
+    # deployment_contract.PREPARATION_RESOURCE_KEYS before this file is written, so a
+    # key a later phase needs cannot be absent from what this phase produced.
+    protected_source           = $SourceCheckout
+    protected_source_head      = $CopyHead
+    protected_source_tree      = $CopyTree
+    protected_source_record    = $Canonical.source_revision_record
+    backend_python             = $ProtectedPython["backend"]
+    ocr_python                 = $ProtectedPython["ocr"]
+    worker_python              = $ProtectedPython["worker"]
+    operational_database       = $DeploymentDb
+    preserved_source_database  = $PreparedDatabase
+    role_temp_dirs             = $RoleTempDirs
+    launcher_root              = $Canonical.launcher_root
+    staging_root               = $Canonical.staging_root
+    staged_root                = $Canonical.staged_root
+    worker_token               = $Canonical.worker_token
+    deployment_key_dir         = $Canonical.deployment_key_dir
+    anchor_path                = $Canonical.anchor
+    attestation_path           = $Canonical.attestation
     optional_unprovisioned_roles = @($UnprovisionedRoles)
     key_custody                = "original HMAC key denied to every restricted role"
     # Named explicitly so nobody reads this record as an authorization.
@@ -1231,7 +1377,24 @@ if (-not $Report.database_unchanged) {
 }
 
 $ReportPath = Join-Path $OpsRoot "phase-a-preparation-verdict.json"
-$Report | ConvertTo-Json -Depth 6 | Set-Content -Path $ReportPath -Encoding utf8
+# R2B item 3: a record that a later phase cannot consume is not a preparation verdict.
+# Checked here, where the phase can still refuse, rather than discovered at Phase C.
+$Report | ConvertTo-Json -Depth 8 | Set-Content -Path $ReportPath -Encoding utf8
+& $BackendPython -I (Join-Path $PSScriptRoot "deployment_contract.py") --preparation $ReportPath --ops-root $OpsRoot --repo-root $RepoRoot
+if ($LASTEXITCODE -ne 0) {
+    Add-Blocker "preparation_record_incomplete" "the verdict does not name every resource a later phase consumes (see PREPARATION_MISSING_KEY above)"
+}
+# And every resource that must EXIST by the end of Phase A must actually exist. A recorded
+# path that is absent is worse than an absent key: it reads as provisioned.
+foreach ($name in @("protected_source", "backend_python", "ocr_python", "worker_python",
+                    "operational_database", "launcher_root", "staging_root", "staged_root",
+                    "worker_token")) {
+    $value = $Report[$name]
+    if (-not $value) { continue }
+    if (-not (Test-Path -LiteralPath $value)) {
+        Add-Blocker ("resource_missing_" + $name) "the verdict names $name=$value but it does not exist"
+    }
+}
 Write-Host ""
 Write-Fact "PREPARATION_VERDICT" $ReportPath
 

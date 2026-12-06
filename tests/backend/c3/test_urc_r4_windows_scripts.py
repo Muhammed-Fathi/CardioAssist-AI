@@ -204,7 +204,14 @@ def test_phase_b_stops_when_phase_a_reported_blockers():
     text = _code_only(_read("phase-b-authorize.ps1"))
     assert "phase_a_reported_blockers" in text
     assert "phase_a_role_layout_not_proven" in text
-    assert "phase_a_database_drifted" in text
+    # R2B item 3 replaced the single "database drifted" gate with two distinct questions:
+    # the PRESERVED source must still be the approved artifact, and the OPERATIONAL copy
+    # must be the file the deployment actually operates on. Comparing the operational
+    # database against its pre-activation hash could only hold while nothing had been
+    # activated, so it was the wrong question to ask of a database that is working.
+    assert "preserved_database_modified" in text
+    assert "database_is_not_the_operational_copy" in text
+    assert "database_is_the_preserved_source" in text
     assert "phase_a_report_stale" in text
 
 

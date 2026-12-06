@@ -150,11 +150,66 @@ function Assert-ExecutionReadiness {
     if ($LASTEXITCODE -ne 0) {
         Fail "readiness_record_incomplete: it does not name everything a launch consumes"
     }
-    foreach ($name in @("anchor_path", "attestation_path", "staged_root", "staging_root")) {
+    foreach ($name in @("anchor_path", "attestation_path", "staged_root", "staging_root",
+                        "protected_source", "backend_python", "ocr_python", "worker_python",
+                        "operational_database", "launcher_root")) {
         if (-not (Test-Path -LiteralPath $readiness.$name)) {
             Fail ("readiness_record_names_a_missing_object: {0}={1}" -f $name, $readiness.$name)
         }
     }
+
+    # ----------------------------------------------------------------------- #
+    # R2B item 3: LAUNCH THE RECORDED RESOURCES
+    # ----------------------------------------------------------------------- #
+    # Phase C used to launch whatever -RepoRoot and -DatabaseUrl named, so a launch could
+    # execute a different checkout and write a different database from the ones Phase A
+    # provisioned and Phase B authorized, and nothing in the evidence would show it.
+    #
+    # Every consumed value is now taken from the readiness record. The parameters remain
+    # required, but they are CHECKED AGAINST the record rather than trusted.
+    $script:ProtectedSource = $readiness.protected_source
+    $script:OperationalDatabase = $readiness.operational_database
+
+    if (-not (Test-Path -LiteralPath (Join-Path $script:ProtectedSource ".git"))) {
+        Fail "protected_source_is_not_a_checkout: $($script:ProtectedSource) has no .git"
+    }
+    $liveHead = (& git -C $script:ProtectedSource rev-parse HEAD).Trim()
+    $liveTree = (& git -C $script:ProtectedSource rev-parse "HEAD^{tree}").Trim()
+    if ($liveHead -ne $readiness.protected_source_head -or $liveTree -ne $readiness.protected_source_tree) {
+        Fail ("protected_source_drifted: {0}/{1} is not the recorded {2}/{3}" -f $liveHead, $liveTree, $readiness.protected_source_head, $readiness.protected_source_tree)
+    }
+    if ((& git -C $script:ProtectedSource status --porcelain) -join "") {
+        Fail "protected_source_dirty"
+    }
+
+    $namedDb = ($DatabaseUrl -replace "^sqlite:///", "")
+    if ($namedDb -and (Test-Path -LiteralPath $namedDb)) {
+        if ((Resolve-Path -LiteralPath $namedDb).Path -ne (Resolve-Path -LiteralPath $script:OperationalDatabase).Path) {
+            Fail ("launch_database_is_not_the_operational_copy: -DatabaseUrl names {0}, the record names {1}" -f $namedDb, $script:OperationalDatabase)
+        }
+    }
+    if ($readiness.preserved_source_database -and
+        (Test-Path -LiteralPath $readiness.preserved_source_database)) {
+        if ((Resolve-Path -LiteralPath (Resolve-Path -LiteralPath $script:OperationalDatabase).Path).Path -eq
+            (Resolve-Path -LiteralPath $readiness.preserved_source_database).Path) {
+            Fail "operational_database_is_the_preserved_source"
+        }
+    }
+
+    # Every role is launched through ITS OWN protected interpreter, and the historical
+    # ones are not consulted at all.
+    $RepoRoot      = $script:ProtectedSource
+    $BackendPython = $readiness.backend_python
+    $OcrPython     = $readiness.ocr_python
+    $WorkerPython  = $readiness.worker_python
+    $DatabaseUrl   = "sqlite:///" + ($script:OperationalDatabase -replace '\\', '/')
+
+    Write-Host "LAUNCH_SOURCE=$RepoRoot"
+    Write-Host "LAUNCH_SOURCE_REVISION=$liveHead"
+    Write-Host "LAUNCH_DATABASE=$script:OperationalDatabase"
+    Write-Host "LAUNCH_BACKEND_PYTHON=$BackendPython"
+    Write-Host "LAUNCH_OCR_PYTHON=$OcrPython"
+    Write-Host "LAUNCH_WORKER_PYTHON=$WorkerPython"
     foreach ($name in @("bundle_name", "custodian_sid", "worker_account", "deployment_key_id", "producer_key_id")) {
         if ([string]::IsNullOrWhiteSpace([string]$readiness.$name)) {
             Fail "readiness_record_has_an_empty_field: $name"

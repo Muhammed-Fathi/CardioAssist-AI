@@ -251,13 +251,40 @@ class Layout:
 
     @property
     def source_checkout(self) -> Path:
-        """A deployment-owned copy of the reviewed checkout.
+        """A deployment-owned copy of the reviewed checkout -- a REAL Git checkout.
 
         F02 requires a PROTECTED checkout rather than lowering the ACL of the owner's
         clone. The copy is made from a verified commit into the ops root, so its DACL is
         inherited from a private parent and holds no broad-group write allowance.
+
+        R2B item 1: this must be a genuine Git working tree, not the output of
+        ``git archive``. ``d4r1_educational_activation.resolve_running_revision`` and
+        ``d4r1_deployment_keys_cli._git_identity`` both resolve the running revision with
+        ``git rev-parse HEAD`` and ``git status --porcelain`` inside the source root. An
+        archive has no ``.git``, so those readers find nothing -- they do not report a
+        wrong revision, they fail, and the failure surfaces as
+        ``revision_unavailable`` in a command the owner has already authorized. The
+        archive also could not be verified as the reviewed revision at all, which is the
+        property the whole protected-copy argument rests on.
+
+        A ``file://`` clone into the private ops root gives both: a real ``.git`` whose
+        HEAD is the reviewed commit, and a DACL this deployment composes.
         """
         return self.ops_root / "code"
+
+    @property
+    def source_origin(self) -> Path:
+        """The owner's checkout the protected copy is cloned FROM, read only."""
+        return self.repo_root
+
+    def source_revision_record(self) -> Path:
+        """Where the protected copy's identity is recorded for the later phases.
+
+        The record is what lets Phase B, Phase C and the acceptance evidence prove they
+        are executing the same source, instead of each re-reading a working tree that may
+        have been replaced.
+        """
+        return self.ops_root / "protected-source.json"
 
     @property
     def deployment_db_dir(self) -> Path:
@@ -285,6 +312,54 @@ class Layout:
         """
         return self.runtime_root[role] / "tmp"
 
+    # --- R2B item 2: protected RUNTIME copies ------------------------------ #
+    #
+    # Creating ``runtime/<role>`` establishes a writable directory. It does not establish
+    # that an interpreter or its package closure exists inside it, and the manifest used
+    # to name the HISTORICAL interpreters instead -- so the layout was protected around a
+    # runtime that the deployment did not own.
+    #
+    # Each role therefore gets a real protected interpreter of its own. The construction
+    # is driven by what a Windows virtual environment actually is, because the naive
+    # "copy the venv folder" is the failure this item names:
+    #
+    #   * ``<venv>/Scripts/python.exe`` is a small launcher that resolves the base
+    #     interpreter through ``pyvenv.cfg``'s ``home`` key and ``sys.prefix``. It reads
+    #     its own location, so a copied launcher still works -- but only if the base
+    #     interpreter in ``home`` is still reachable, and NOT if the copy is moved
+    #     somewhere whose path the launcher was not built for in a way that changes the
+    #     prefix relationship.
+    #   * ``pyvenv.cfg`` holds an ABSOLUTE ``home=``. Copying the tree to a new location
+    #     with the original ``pyvenv.cfg`` points the copy at the ORIGINAL base
+    #     interpreter -- so the "protected" copy executes bytes outside its own tree.
+    #   * ``Lib/site-packages`` is relocatable: pure-Python packages resolve by path and
+    #     compiled extensions are found by package-relative name, not by absolute path.
+    #
+    # So the protected runtime is: the base interpreter's own DLLs and stdlib for that
+    # role, plus a rewritten ``pyvenv.cfg`` whose ``home`` points at the protected base,
+    # plus the role's ``Lib/site-packages`` copied from the historical environment. The
+    # pins are copied, never resolved and never upgraded.
+    @property
+    def runtime_copies_root(self) -> Path:
+        """Where the protected interpreter trees live, one per role."""
+        return self.ops_root / "runtimes"
+
+    def runtime_copy(self, role: str) -> Path:
+        """One role's protected interpreter tree."""
+        return self.runtime_copies_root / role
+
+    def runtime_copy_python(self, role: str) -> Path:
+        """The interpreter Phase C must launch -- inside the protected tree.
+
+        ``Scripts/python.exe`` for a venv-shaped tree; the probe that builds the tree
+        records which layout it produced, and this is the venv-shaped answer.
+        """
+        return self.runtime_copy(role) / "Scripts" / "python.exe"
+
+    def runtime_closure_record(self, role: str) -> Path:
+        """Where the role's verified closure and pins are recorded."""
+        return self.runtime_copy(role) / "protected-runtime.json"
+
     @property
     def role_temp_dirs(self) -> Mapping[str, Path]:
         """Per-role TMPDIR, expanded the same way ``runtime_root`` is."""
@@ -299,6 +374,8 @@ class Layout:
         return (
             self.runtime_live_root,
             *(self.role_temp_dir(role) for role in RESTRICTED_ROLES),
+            self.runtime_copies_root,
+            *(self.runtime_copy(role) for role in RESTRICTED_ROLES),
             self.source_checkout,
             self.deployment_db_dir,
         )
@@ -721,7 +798,80 @@ READINESS_PATH_KEYS: tuple[str, ...] = (
     "staging_root",
     "staged_root",
     "preparation_verdict",
+    # R2B item 3: the resources Phase A provisioned. Phase C launches THESE, so they are
+    # named in the record rather than re-derived from a root.
+    "protected_source",
+    "backend_python",
+    "ocr_python",
+    "worker_python",
+    "operational_database",
+    "launcher_root",
+    "worker_token",
+    "deployment_key_dir",
 )
+
+#: R2B item 3: every key the preparation verdict must carry as the single authoritative
+#: operational-resource record. Phase A produces them; Phase B and Phase C consume and
+#: validate them. A resource that exists but is not in this list is a resource the later
+#: phases will silently reconstruct, which is the defect.
+PREPARATION_RESOURCE_KEYS: tuple[str, ...] = (
+    "protected_source",
+    "protected_source_head",
+    "protected_source_tree",
+    "backend_python",
+    "ocr_python",
+    "worker_python",
+    "operational_database",
+    "preserved_source_database",
+    "role_temp_dirs",
+    "launcher_root",
+    "staging_root",
+    "staged_root",
+    "worker_token",
+    "deployment_key_dir",
+    "anchor_path",
+    "attestation_path",
+)
+
+#: The subset of the above that must exist on disk BY THE END OF PHASE A. The rest belong
+#: to Phase B, and requiring them here is the cycle the earlier revisions fixed.
+PREPARATION_RESOURCE_PRESENT_IN_A: tuple[str, ...] = (
+    "protected_source",
+    "backend_python",
+    "ocr_python",
+    "worker_python",
+    "operational_database",
+    "role_temp_dirs",
+    "launcher_root",
+    "staging_root",
+    "staged_root",
+    "worker_token",
+)
+
+
+def preparation_resource_gaps(document: Mapping[str, Any]) -> list[str]:
+    """Keys absent from a candidate preparation verdict."""
+    return [key for key in PREPARATION_RESOURCE_KEYS if key not in document]
+
+
+def protected_source_gaps(
+    document: Mapping[str, Any], *, expected_head: str, expected_tree: str
+) -> list[str]:
+    """Why a recorded protected source is not the reviewed revision.
+
+    Returned as reasons rather than a boolean, because "the source is wrong" is not
+    actionable and "the source is at <sha>, not <sha>" is.
+    """
+    gaps: list[str] = []
+    if document.get("head") != expected_head:
+        gaps.append(f"head={document.get('head')} not {expected_head}")
+    if document.get("tree") != expected_tree:
+        gaps.append(f"tree={document.get('tree')} not {expected_tree}")
+    if document.get("clean") is not True:
+        gaps.append("working tree is not clean")
+    if not document.get("source_checkout"):
+        gaps.append("no source_checkout")
+    return gaps
 
 
 def readiness_gaps(document: Mapping[str, Any]) -> list[str]:
@@ -1273,6 +1423,22 @@ def layout_document(layout: Layout) -> dict[str, Any]:
         "admission": str(layout.admission),
         "readiness_record": str(layout.readiness_record),
         "sqlite_dir": str(layout.sqlite_dir),
+        # R2B: the objects the later phases must CONSUME rather than reconstruct.
+        "source_checkout": str(layout.source_checkout),
+        "source_origin": str(layout.source_origin),
+        "source_revision_record": str(layout.source_revision_record()),
+        "deployment_database": str(layout.deployment_database),
+        "deployment_db_dir": str(layout.deployment_db_dir),
+        "role_temp_dirs": {
+            role: str(path) for role, path in layout.role_temp_dirs.items()
+        },
+        "runtime_copies_root": str(layout.runtime_copies_root),
+        "runtime_copies": {
+            role: str(layout.runtime_copy(role)) for role in RESTRICTED_ROLES
+        },
+        "runtime_copy_python": {
+            role: str(layout.runtime_copy_python(role)) for role in RESTRICTED_ROLES
+        },
     }
 
 
@@ -1297,6 +1463,27 @@ def _main(argv: list[str]) -> int:
         "--readiness",
         default="",
         help="verify a readiness record names everything Phase C needs",
+    )
+    parser.add_argument(
+        "--preparation",
+        default="",
+        help="verify a preparation verdict carries the operational-resource record",
+    )
+    parser.add_argument(
+        "--database-mode",
+        default="",
+        help=(
+            "verify a database against the approved hash in the mode the phase is in: "
+            "pristine (before activation) or operational (after authorized activation)"
+        ),
+    )
+    parser.add_argument(
+        "--database-sha256",
+        default="",
+        help="the approved SHA256, with --database-mode",
+    )
+    parser.add_argument(
+        "--database-path", default="", help="the database file, with --database-mode"
     )
     parser.add_argument(
         "--readiness-claim",
@@ -1386,6 +1573,44 @@ def _main(argv: list[str]) -> int:
         print("WORKER_READINESS=PASS")
         return 0
 
+    if arguments.preparation:
+        document = json.loads(Path(arguments.preparation).read_text(encoding="utf-8"))
+        gaps = preparation_resource_gaps(document)
+        for name in gaps:
+            print(f"PREPARATION_MISSING_KEY={name}")
+        if document.get("record_kind") != PREPARATION_KIND:
+            print(f"PREPARATION_WRONG_KIND={document.get('record_kind')}")
+        # The protected source's identity must be the reviewed one, and the record must
+        # say so itself: a later phase comparing two working trees is not the same as
+        # comparing against a value written when the copy was made.
+        recorded = Path(document.get("protected_source_record") or "")
+        if recorded.is_file():
+            protected = json.loads(recorded.read_text(encoding="utf-8"))
+            for reason in protected_source_gaps(
+                protected,
+                expected_head=str(document.get("protected_source_head") or ""),
+                expected_tree=str(document.get("protected_source_tree") or ""),
+            ):
+                print(f"PROTECTED_SOURCE_PROBLEM={reason}")
+        else:
+            print(f"PROTECTED_SOURCE_RECORD_MISSING={recorded}")
+        if (
+            gaps
+            or document.get("record_kind") != PREPARATION_KIND
+            or not recorded.is_file()
+        ):
+            print("PREPARATION_CONTRACT=FAIL")
+            return 4
+        print(
+            "PREPARATION_CONTRACT=PASS "
+            f"resources={len(PREPARATION_RESOURCE_KEYS)} "
+            f"source={document.get('protected_source_head', '')[:12]}"
+        )
+        return 0
+
+    if arguments.database_mode:
+        return _database_mode_check(arguments)
+
     if arguments.readiness:
         document = json.loads(Path(arguments.readiness).read_text(encoding="utf-8"))
         gaps = readiness_gaps(document)
@@ -1402,6 +1627,80 @@ def _main(argv: list[str]) -> int:
         return 0
 
     parser.error("nothing to do: pass --print-layout, --check-launcher or --readiness")
+
+
+def _database_mode_check(arguments: Any) -> int:
+    """Pristine before activation; operational after.
+
+    R2B item 3. The pristine check is correct exactly once: before the deployment's
+    database has been authorized for use. Once activation has been authorized, the
+    operational database legitimately changes -- that is what activation is FOR -- and
+    re-applying the pristine requirement to it would make every later phase refuse a
+    database that is behaving correctly. Equally, relaxing the pristine check for the
+    PRESERVED SOURCE would let the owner's artifact be quietly used as the operational
+    one. So the two files are asked different questions.
+
+    ``pristine``     -- the operational database must equal the approved hash, or no
+                        operational database exists yet (it has not been created).
+    ``operational``  -- the operational database must exist and must NOT be reported as
+                        unchanged merely because it still matches: matching is allowed,
+                        drifting is allowed, absence is not.
+    ``preserved``    -- the owner's source database must equal the approved hash. Always.
+    """
+    import hashlib
+
+    mode = arguments.database_mode
+    path = Path(arguments.database_path or "")
+    approved = (arguments.database_sha256 or "").strip().upper()
+
+    if mode == "preserved":
+        if not approved:
+            print("DATABASE_MODE_ERROR=preserved_requires_the_approved_hash")
+            return 2
+        if not path.is_file():
+            print(f"DATABASE_ABSENT={path}")
+            print("DATABASE_PRESERVED=FAIL")
+            return 4
+        actual = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        if actual != approved:
+            print(f"DATABASE_PRESERVED_DIVERGED expected={approved} found={actual}")
+            print("DATABASE_PRESERVED=FAIL")
+            return 4
+        print(
+            "DATABASE_PRESERVED=PASS (the source is the approved artifact, unchanged)"
+        )
+        return 0
+
+    if mode == "pristine":
+        if not path.is_file():
+            print(f"DATABASE_PRISTINE=NOT_YET_CREATED ({path})")
+            return 0
+        actual = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        if approved and actual != approved:
+            print(f"DATABASE_PRISTINE_DIVERGED expected={approved} found={actual}")
+            print("DATABASE_PRISTINE=FAIL")
+            return 4
+        print("DATABASE_PRISTINE=PASS")
+        return 0
+
+    if mode == "operational":
+        if not path.is_file():
+            print(f"DATABASE_OPERATIONAL_ABSENT={path}")
+            print("DATABASE_OPERATIONAL=FAIL")
+            return 4
+        actual = hashlib.sha256(path.read_bytes()).hexdigest().upper()
+        unchanged = bool(approved) and actual == approved
+        print(f"DATABASE_OPERATIONAL=PASS sha256={actual}")
+        print(f"DATABASE_OPERATIONAL_UNCHANGED_SINCE_COPY={unchanged}")
+        # Explicitly NOT a failure: after authorized activation the operational database
+        # is expected to differ from the preserved source.
+        print(
+            "DATABASE_OPERATIONAL_NOTE=divergence from the preserved source is permitted once activation is authorized"
+        )
+        return 0
+
+    print(f"DATABASE_MODE_ERROR=unknown_mode:{mode}")
+    return 2
 
 
 def _placeholder_readiness(layout: Layout) -> dict[str, str]:

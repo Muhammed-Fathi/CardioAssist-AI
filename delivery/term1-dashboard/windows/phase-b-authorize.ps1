@@ -150,18 +150,117 @@ if ($PhaseA.role_layout -ne "PASS") {
 if ($PhaseA.worktree -ne "CLEAN") {
     Stop-Decision "phase_a_worktree_not_clean"
 }
-$ReportDbHash = "$($PhaseA.database_sha256_post)".ToUpperInvariant()
-$ActualDbPath = $DatabaseUrl -replace "^sqlite:///", ""
+# The contract is resolved from this script's own package: the protected source may not
+# exist yet when a decision that only reads the record is being made.
+$ContractPath = Join-Path $PSScriptRoot "deployment_contract.py"
+
+# R2B item 3: the OPERATIONAL database is a different file from the PRESERVED SOURCE,
+# and they are asked different questions.
+#
+#   preserved source  = $PhaseA.preserved_source_database -- must still be the approved
+#                       artifact. It is never written by the deployment.
+#   operational       = $PhaseA.operational_database -- the copy every phase and every
+#                       role uses. After an AUTHORIZED activation it is EXPECTED to
+#                       change, so a pristine hash requirement applied here would make
+#                       every decision after activation refuse a correct database.
+#
+# The previous check compared the activated database against the hash Phase A took before
+# activation, which can only hold while nothing has been activated.
+$PreservedSource = $PhaseA.preserved_source_database
+if ($PreservedSource) {
+    $preservedArgs = @($ContractPath, "--database-mode", "preserved",
+                       "--database-path", $PreservedSource,
+                       "--database-sha256", $PhaseA.owner_database_sha256,
+                       "--ops-root", $OpsRoot, "--repo-root", $RepoRoot)
+    & $BackendPython -I @preservedArgs | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Decision "preserved_database_modified: the owner's source database is no longer the approved artifact"
+    }
+} else {
+    Stop-Decision "preserved_source_database_not_recorded: Phase A did not name the source it preserved"
+}
+
+# The operational database must be the one Phase A recorded. It is compared by IDENTITY,
+# not by hash, and it must live under the ops root -- if it resolves to the preserved
+# source, an operational write would land on the owner's artifact.
+$ActualDbPath = ($DatabaseUrl -replace "^sqlite:///", "")
 if (-not (Test-Path -LiteralPath $ActualDbPath)) {
     Stop-Decision "database_missing: $ActualDbPath"
 }
-$ActualDbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ActualDbPath).Hash.ToUpperInvariant()
-if ($ReportDbHash -and $ReportDbHash -ne $ActualDbHash) {
-    Stop-Decision "phase_a_database_drifted: the prepared database is not the one Phase A reviewed"
+$RecordedOperational = $PhaseA.operational_database
+if ($RecordedOperational -and `
+    ((Resolve-Path -LiteralPath $ActualDbPath).Path -ne (Resolve-Path -LiteralPath $RecordedOperational).Path)) {
+    Stop-Decision ("database_is_not_the_operational_copy: -DatabaseUrl names {0} but the deployment operates on {1}" -f $ActualDbPath, $RecordedOperational)
+}
+if ($PreservedSource -and `
+    ((Resolve-Path -LiteralPath $ActualDbPath).Path -eq (Resolve-Path -LiteralPath $PreservedSource).Path)) {
+    Stop-Decision "database_is_the_preserved_source: operational writes would modify the owner's artifact"
+}
+
+# Pre-activation the copy is expected to equal the source; afterwards it legitimately will
+# not. Reported, not enforced.
+$OperationalHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ActualDbPath).Hash.ToUpperInvariant()
+$PreservedHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $PreservedSource).Hash.ToUpperInvariant()
+if ($OperationalHash -eq $PreservedHash) {
+    Write-Host "OPERATIONAL_DATABASE_STATE=IDENTICAL_TO_PRESERVED_SOURCE (no authorized activation yet)"
+} else {
+    Write-Host "OPERATIONAL_DATABASE_STATE=DIVERGED_FROM_PRESERVED_SOURCE (activation has been authorized)"
 }
 if ($PhaseA.ops_root -ne $OpsRoot) {
     Stop-Decision "phase_a_ops_root_mismatch: the report describes '$($PhaseA.ops_root)'"
 }
+
+# --------------------------------------------------------------------------- #
+# R2B item 3: CONSUME the operational-resource record, do not reconstruct it
+# --------------------------------------------------------------------------- #
+# Phase A names the protected source, the protected interpreters, the operational
+# database, the launcher/staging/authority paths and the role temp dirs. Phase B adopts
+# those values. Re-deriving any of them here would be a second opinion about a layout, and
+# a second opinion is what produced the staged-root defect in the first place.
+& $BackendPython -I $ContractPath --preparation $ReportFile --ops-root $OpsRoot --repo-root $RepoRoot | Out-Host
+if ($LASTEXITCODE -ne 0) {
+    Stop-Decision "phase_a_record_incomplete: the verdict does not carry the operational-resource record (see PREPARATION_MISSING_KEY above); re-run Phase A with this build"
+}
+
+$ProtectedSource = $PhaseA.protected_source
+if (-not $ProtectedSource -or -not (Test-Path -LiteralPath $ProtectedSource)) {
+    Stop-Decision "protected_source_missing: the record names '$ProtectedSource'"
+}
+# The protected source must BE a git checkout at the reviewed revision. Phase A proved
+# that when it made the copy; this proves the copy has not been replaced since, and it is
+# the identity the revision-verifying commands below will read.
+if (-not (Test-Path -LiteralPath (Join-Path $ProtectedSource ".git"))) {
+    Stop-Decision "protected_source_is_not_a_checkout: $ProtectedSource has no .git, so no revision can be verified against it"
+}
+$SourceHead = (& git -C $ProtectedSource rev-parse HEAD).Trim()
+$SourceTree = (& git -C $ProtectedSource rev-parse "HEAD^{tree}").Trim()
+$SourceDirty = (& git -C $ProtectedSource status --porcelain) -join ""
+if ($SourceHead -ne $ApprovedCommit) {
+    Stop-Decision "protected_source_head_mismatch: $SourceHead is not the reviewed $ApprovedCommit"
+}
+if ($SourceTree -ne $ApprovedTree) {
+    Stop-Decision "protected_source_tree_mismatch: $SourceTree is not the reviewed $ApprovedTree"
+}
+if ($SourceDirty) {
+    Stop-Decision "protected_source_dirty: the protected checkout has local changes"
+}
+Write-Host "PROTECTED_SOURCE=VALIDATED ($ProtectedSource at $SourceHead)"
+
+# THE NAMED COMMANDS RUN FROM THE PROTECTED SOURCE, not from a path passed on the command
+# line. If they ran from $RepoRoot, the revision they verified would not be the revision
+# the roles execute.
+$RepoRoot = $ProtectedSource
+$BackendPython = $PhaseA.backend_python
+if (-not $BackendPython -or -not (Test-Path -LiteralPath $BackendPython)) {
+    Stop-Decision "protected_backend_python_missing: the record names '$BackendPython'"
+}
+$OperationalDatabase = $PhaseA.operational_database
+if (-not $OperationalDatabase -or -not (Test-Path -LiteralPath $OperationalDatabase)) {
+    Stop-Decision "operational_database_missing: the record names '$OperationalDatabase'"
+}
+Write-Host "OPERATIONAL_DATABASE=$OperationalDatabase"
+Write-Host "PROTECTED_BACKEND_PYTHON=$BackendPython"
+
 Write-Host "PHASE_A_REPORT=VALIDATED (phase A, no blockers, layout PASS, database unchanged)"
 Write-Host "PHASE_A_OPS_ROOT=$($PhaseA.ops_root)"
 $script:PhaseAReport = $PhaseA
@@ -586,6 +685,20 @@ switch ($Decision) {
             worker_port               = $WorkerPort
             deployment_key_dir        = $Canonical.deployment_key_dir
             worker_token              = $Canonical.worker_token
+            # R2B item 3: carried straight through from Phase A's record, so Phase C
+            # launches the resources Phase A provisioned rather than re-deriving any of
+            # them from a root.
+            protected_source          = $PhaseA.protected_source
+            protected_source_head     = $PhaseA.protected_source_head
+            protected_source_tree     = $PhaseA.protected_source_tree
+            backend_python            = $PhaseA.backend_python
+            ocr_python                = $PhaseA.ocr_python
+            worker_python             = $PhaseA.worker_python
+            operational_database      = $PhaseA.operational_database
+            preserved_source_database = $PhaseA.preserved_source_database
+            owner_database_sha256     = $PhaseA.owner_database_sha256
+            role_temp_dirs            = $PhaseA.role_temp_dirs
+            launcher_root             = $PhaseA.launcher_root
             asserts_authorization     = $true
             issued_at_utc             = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }
