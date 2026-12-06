@@ -60,17 +60,62 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 
 
+#: The line ``run_worker.py`` prints once the socket is bound and serving. It is the
+#: only positive evidence this supervisor can obtain that a worker actually came up,
+#: and it is why exit status alone is not enough (see ``main``).
+LISTENING_MARKER = "worker listening on"
+
+
 def _spawn(worker_python: str, worker_script: str) -> subprocess.Popen:
     """Start ONE worker through the reviewed entry point, unmodified.
 
     The port is not passed here: ``run_worker.py`` reads ``CAI_WORKER_PORT`` from
     its environment (backend runbook §4b), so the operator sets it once and every
     generation inherits it.
+
+    ``stdout`` is piped so this process can see the listening banner; the child is
+    otherwise untouched -- same interpreter, same script, same environment.
+
+    On POSIX the child is given its own process group, so the operator's Ctrl-C
+    reaches only this supervisor, which then shuts the child down in order. Without
+    that, the terminal signal would kill the supervisor and could leave the worker
+    running -- an orphan holding the port and the token.
     """
+    options: dict[str, object] = {}
+    if os.name == "posix":
+        options["start_new_session"] = True
     return subprocess.Popen(
         [worker_python, worker_script],
         cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        **options,
     )
+
+
+def _drain(child: subprocess.Popen, seen: dict[str, bool]) -> None:
+    """Forward the child's output and note whether it ever announced listening."""
+    if child.stdout is None:
+        return
+    for line in child.stdout:
+        if LISTENING_MARKER in line:
+            seen["listening"] = True
+        sys.stdout.write("    " + line)
+    sys.stdout.flush()
+
+
+def _shutdown(child: subprocess.Popen) -> None:
+    """Stop a child we started, in order, so nothing is left holding the port."""
+    if child.poll() is not None:
+        return
+    child.terminate()
+    try:
+        child.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait(timeout=15)
 
 
 def main() -> int:
@@ -109,17 +154,45 @@ def main() -> int:
     )
 
     started = 0
+    failed = 0
+    served = 0
+    child: subprocess.Popen | None = None
     try:
         while started < arguments.max_workers:
+            seen = {"listening": False}
             child = _spawn(arguments.worker_python, arguments.worker_script)
             started += 1
             print(f"[{started}/{arguments.max_workers}] worker pid {child.pid} up")
 
-            # The worker exits by itself after one execution. Wait for that, then
-            # stand the next one up. A non-zero exit is reported but does not stop
-            # the supervisor: one bad run must not take the whole session down.
+            # The worker exits by itself after one execution. Read its output as it
+            # goes, so the operator sees the real reason rather than only a number.
+            _drain(child, seen)
             code = child.wait()
-            print(f"[{started}/{arguments.max_workers}] worker pid {child.pid} exited {code}")
+
+            # A ZERO EXIT IS NOT EVIDENCE THAT A WORKER SERVED.
+            #
+            # The worker also exits 0 when it never bound at all, and an operator
+            # reading only "exited 0" would record a served assessment that did not
+            # happen. The only positive evidence available here is the listening
+            # banner, so its absence is reported as a FAILURE even when the exit
+            # status is 0.
+            if seen["listening"]:
+                served += 1
+                verdict = "LISTENED"
+            else:
+                failed += 1
+                verdict = "NEVER_LISTENED"
+            print(
+                f"[{started}/{arguments.max_workers}] worker pid {child.pid} "
+                f"exited {code} {verdict}"
+            )
+            if not seen["listening"]:
+                print(
+                    f"    FAILURE: pid {child.pid} never announced listening, so it "
+                    "served nothing. Read the lines above for the cause; do not "
+                    "record this assessment as served.",
+                    file=sys.stderr,
+                )
 
             # The worker drains the request stream before closing, so it leaves
             # no TIME_WAIT on its own port and the next generation binds
@@ -127,11 +200,17 @@ def main() -> int:
             # tearing the process down; it is NOT a substitute for that drain.
             time.sleep(0.25)
         print(
-            "worker supervisor: reached --max-workers; restart it to continue serving"
+            "worker supervisor: reached --max-workers; "
+            f"{served} worker(s) listened, {failed} failed to start; "
+            "restart it to continue serving"
         )
-        return 0
+        # A session where NOTHING came up is a failed session, not a quiet one.
+        return 0 if failed == 0 else 1
     except KeyboardInterrupt:
         print("\nworker supervisor: interrupted by operator")
+        if child is not None:
+            _shutdown(child)
+            print(f"worker pid {child.pid} stopped; no worker left running")
         return 0
 
 
