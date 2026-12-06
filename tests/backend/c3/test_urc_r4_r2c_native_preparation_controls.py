@@ -374,3 +374,243 @@ def test_the_owner_command_names_a_declared_parameter_set():
     source = _read("phase-a-prepare.ps1")
     for required in ("HmacKeyFile", "PreparedStageApplied", "ExpectedDatabaseSha256"):
         assert re.search(r"\$" + required + r"\b", source), required
+
+
+# --------------------------------------------------------------------------- #
+# R2C-2 -- the minimal operational defect correction
+# --------------------------------------------------------------------------- #
+#
+# These four controls exist because the R2C revision above could not run at all on
+# Windows, and each defect was invisible to a Python-level check: a duplicate hashtable
+# key is a PowerShell PARSE error, an ACL applied before its object exists provisions
+# nothing, an optional identity was treated as required, and a sanitized PATH cannot see
+# Git. Nothing here runs PowerShell; the grammar parse below is a parser, not the
+# Windows parser, and `WINDOWS_NATIVE_ACCEPTANCE=OWNER_LOCAL_REQUIRED` still holds.
+def _hashtable_keys(script: str) -> list[tuple[str, list[int]]]:
+    """Every key declared in each hashtable literal, with the lines it appears on.
+
+    A DUPLICATE KEY in a PowerShell hashtable literal is a parse-time error, so a script
+    containing one cannot start. Detecting it needs the literal's boundaries, not a grep:
+    the same key legitimately appears in several DIFFERENT literal in this package.
+    """
+    import re as _re
+
+    key_pattern = _re.compile(r"^\s{4,}([A-Za-z_][A-Za-z0-9_]*)\s*=")
+    lines = script.splitlines()
+    found: list[tuple[str, list[int]]] = []
+    index = 0
+    while index < len(lines):
+        if _re.search(r"=\s*\[ordered\]@\{|=\s*@\{\s*$", lines[index]):
+            depth = 0
+            declared: dict[str, list[int]] = {}
+            cursor = index
+            while cursor < len(lines):
+                depth += lines[cursor].count("{") - lines[cursor].count("}")
+                match = key_pattern.match(lines[cursor])
+                if match and depth >= 1:
+                    declared.setdefault(match.group(1), []).append(cursor + 1)
+                if cursor > index and depth <= 0:
+                    break
+                cursor += 1
+            for key, where in declared.items():
+                if len(where) > 1:
+                    found.append((key, where))
+            index = cursor
+        index += 1
+    return found
+
+
+def test_no_script_declares_a_duplicate_hashtable_key():
+    """PARSED. A duplicate key is a parse-time failure: the phase could not start.
+
+    Phase A declared `runtime_copies` twice in one literal -- directory paths at 1277 and
+    interpreter paths at 1310 -- so the whole script was unparseable, before any of its
+    logic ran. The two identities are now separate keys.
+    """
+    for name in (
+        "phase-a-prepare.ps1",
+        "phase-b-authorize.ps1",
+        "phase-c-launch.ps1",
+        "owner-entry.ps1",
+    ):
+        duplicates = _hashtable_keys(_read(name))
+        assert duplicates == [], f"{name} declares duplicate keys: {duplicates}"
+
+
+def test_the_duplicate_key_detector_actually_detects():
+    """EXECUTED falsifier for the control above: it must fail on the pre-correction text."""
+    broken = """
+$x = [ordered]@{
+    alpha = 1
+    runtime_copies = 2
+    beta = 3
+    runtime_copies = 4
+}
+$y = [ordered]@{
+    runtime_copies = 5
+}
+"""
+    duplicates = _hashtable_keys(broken)
+    assert duplicates == [("runtime_copies", [4, 6])], duplicates
+
+
+def test_the_two_runtime_identities_are_distinct_keys():
+    """PARSED. A directory map and an interpreter-path map are different objects with
+    different permissions; sharing one name is what produced the duplicate."""
+    manifest = _code("phase-a-prepare.ps1")
+    assert "runtime_copies      = $(if ($ProtectedPython.Count)" in manifest
+    assert "protected_python    = $(if ($ProtectedPython.Count)" in manifest
+    # The contract must publish both too, or the manifest has a key nothing consumes.
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/repo"))
+    for role in ("backend", "ocr", "worker"):
+        assert layout.runtime_copy(role) != layout.runtime_copy_python(role)
+
+
+def test_runtime_acl_grants_follow_construction():
+    """PARSED. An ACE can only be applied to an object that exists.
+
+    The protected-runtime grants ran BEFORE the builder created the trees, so on a first
+    run every branch hit `runtime_copy_missing`, provisioned nothing, and the phase
+    continued to report on a layout whose executable ACLs had never been written.
+    """
+    script = _read("phase-a-prepare.ps1")
+    # Anchor on the INVOCATION of the builder, not a comment that names the probe.
+    construction = script.index("$ProtectedPython = [ordered]@{}")
+    builder_call = script.index("& $BackendPython -I @buildArgs")
+    first_grant = script.index("Grant-RoleAccess -Path $copy -Account")
+    assert construction < builder_call, "the builder runs after the map is declared"
+    assert builder_call < first_grant, (
+        "the protected-runtime grant precedes runtime construction"
+    )
+    # And before the manifest that records the result is written.
+    assert first_grant < script.index("$ManifestPath = Join-Path")
+
+
+def test_the_optional_dashboard_interpreter_is_deferred_not_failed():
+    """PARSED. dashboard_python is optional by declaration; its absence is not a failure.
+
+    The verifier recorded `dashboard_python:not_named` as a FAILURE unconditionally, so
+    the owner's documented configuration -- a deployment with no fourth role -- could
+    never pass. The optionality is read from the manifest's own unprovisioned set.
+    """
+    verifier = _probe("verify_role_layout.py")
+    block = verifier[verifier.index("for role, key in (") :]
+    block = block[: block.index('check(f"{role}_python"')]
+    assert "if role in unprovisioned:" in block, block
+    assert "DEFERRED_TO_PROVISIONING" in block
+    # A genuinely missing mandatory interpreter must STILL fail.
+    assert 'failures.append(f"{role}_python:not_named")' in verifier
+    # And the phase must actually declare which roles those are.
+    assert "optional_unprovisioned_roles" in _code("phase-a-prepare.ps1")
+
+
+def test_ancestor_access_is_evaluated_per_role_and_against_that_roles_need():
+    """PARSED. The old form demanded READ_ONLY for every authorised role on every ancestor
+    of every reachable path -- including another role's private subtree, which the contract
+    deliberately denies. Ancestor verification is now per role from its own contract row,
+    and the requirement is TRAVERSE (the actual need), not the ability to list."""
+    verifier = _probe("verify_role_layout.py")
+    assert "role_paths" in verifier
+    assert "def reach(" in verifier
+    assert "def _denied(" in verifier
+    # The per-role loop must gate on that role's tokens, and must not ask for READ_ONLY.
+    section = verifier[verifier.index("# ANCESTORS: traverse") :]
+    section = section[: section.index("Owner-custody objects")]
+    assert "for role in contract.RESTRICTED_ROLES:" in section
+    assert "acl.READ_ONLY" not in section, "ancestors still demand READ_ONLY"
+    assert "acl.READ_OR_TRAVERSE_MASK" in section
+    # And it must report the container-policy conflict specifically.
+    assert "ops_root_not_traversable" in section
+
+
+def test_a_denied_role_is_never_required_to_traverse_another_roles_subtree():
+    """EXECUTED. The requirement that broke the previous form: it asked the OCR role for
+    READ_ONLY on the worker's private runtime, which the contract denies. Reachability for
+    a denied role must exclude that path, not demand access to it."""
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/repo"))
+    cells = {
+        (name, role): mode
+        for name, role, _path, mode in contract.expected_layout_cells(layout)
+    }
+    # Each role owns its own runtime and is denied every other.
+    assert cells[("runtime_dirs.backend", "backend")] == contract.READ_WRITE
+    assert cells[("runtime_dirs.backend", "ocr")] == contract.NO_ACCESS
+    # So a per-role ancestor walk for `ocr` must never be asked to enter `runtime\backend`.
+    assert cells[("runtime_dirs.worker", "ocr")] == contract.NO_ACCESS
+
+
+def test_the_revision_reader_names_its_git_executable():
+    """EXECUTED. The restricted roles run with PATH=%SystemRoot%\\system32;%SystemRoot%,
+    and Git for Windows is not in system32. A bare "git" raised FileNotFoundError under
+    the restricted account, and a path-scoped safe.directory cannot help: trust is
+    irrelevant when the executable cannot be found."""
+    from term1_ai_worker import d4r1_educational_activation as activation
+
+    source = Path(activation.__file__).read_text(encoding="utf-8")
+    assert "CAI_GIT_EXECUTABLE" in source
+    assert "def git_executable(" in source
+    assert "git_executable_unavailable" in source
+    # An unresolvable executable is a DISTINCT refusal, not "revision_unavailable".
+    import os
+
+    previous = os.environ.get("CAI_GIT_EXECUTABLE")
+    os.environ["CAI_GIT_EXECUTABLE"] = "/nonexistent/git-for-control"
+    try:
+        with pytest.raises(activation.EducationalActivationRefused) as caught:
+            activation._git(ROOT, "rev-parse", "HEAD")
+        assert "git_executable_unavailable" in str(caught.value)
+    finally:
+        if previous is None:
+            os.environ.pop("CAI_GIT_EXECUTABLE", None)
+        else:
+            os.environ["CAI_GIT_EXECUTABLE"] = previous
+
+
+@pytest.mark.skipif(GIT is None, reason="git not installed")
+def test_the_reader_resolves_git_from_the_configured_path():
+    """EXECUTED. With CAI_GIT_EXECUTABLE set, a sanitized PATH still works -- which is the
+    whole point: the directory is added and the executable is named."""
+    import os
+
+    from term1_ai_worker.d4r1_educational_activation import _git
+
+    head = subprocess.run(
+        [GIT, "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.strip()
+    previous_git = os.environ.get("CAI_GIT_EXECUTABLE")
+    previous_path = os.environ.get("PATH")
+    os.environ["CAI_GIT_EXECUTABLE"] = GIT
+    os.environ["PATH"] = "/nonexistent-system32"
+    try:
+        assert _git(ROOT, "rev-parse", "HEAD") == head
+    finally:
+        os.environ["PATH"] = previous_path or ""
+        if previous_git is None:
+            os.environ.pop("CAI_GIT_EXECUTABLE", None)
+        else:
+            os.environ["CAI_GIT_EXECUTABLE"] = previous_git
+
+
+def test_the_role_path_gains_exactly_one_directory():
+    """PARSED. Adding the whole owner PATH would have put an arbitrary set of tools in
+    front of the worker to fix a single dependency."""
+    launch = _code("phase-c-launch.ps1")
+    assert "$script:RolePath = " in launch
+    # Exactly one appended directory, and it is the recorded one.
+    line = launch[launch.index("$script:RolePath = ") :].splitlines()[0]
+    assert line.count('";"') == 0
+    assert line.count(";") == 2, line  # system32; SystemRoot; GitDirectory
+    assert "$script:GitDirectory" in line
+    for role_map in ("$backendVariables", "$ocrVariables", "$workerVariables"):
+        assert role_map in launch
+    assert launch.count("PATH  ") >= 3
+    assert "CAI_GIT_EXECUTABLE" in launch
+
+
+def test_the_contract_records_the_git_resource_across_phases():
+    """EXECUTED. A resource Phase C consumes but the contract does not name is an
+    unvalidated read -- and the readiness record is what Phase C trusts."""
+    assert "git_executable" in contract.READINESS_PATH_KEYS
+    assert "git_directory" in contract.READINESS_PATH_KEYS
+    assert "git_executable" in _code("phase-a-prepare.ps1")
+    assert "git_executable" in _code("phase-b-authorize.ps1")

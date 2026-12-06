@@ -134,14 +134,47 @@ def restricted_git_environment() -> dict[str, str]:
     return environment
 
 
+def git_executable() -> str:
+    """The Git to invoke for a revision read.
+
+    ``CAI_GIT_EXECUTABLE`` names it explicitly. The restricted roles run with a SANITIZED
+    ``PATH`` -- ``%SystemRoot%\\system32;%SystemRoot%`` -- and Git is not in it: Git for
+    Windows installs ``git.exe`` under its own tree (``cmd\\`` or ``mingw64\\bin``), not
+    into system32. A bare ``"git"`` therefore raised ``FileNotFoundError`` under the
+    restricted account, and a path-scoped ``safe.directory`` cannot help with that: trust
+    is irrelevant when the executable cannot be found.
+
+    Phase A resolves the real path as the OWNER and records it; Phase C puts that one
+    directory on the role's ``PATH`` and sets this variable. A ``PATH`` entry alone would
+    suffice for ``subprocess``, but naming the executable makes the dependency explicit and
+    keeps it out of whatever else ends up on that ``PATH``.
+    """
+    import os
+
+    configured = os.environ.get("CAI_GIT_EXECUTABLE", "").strip()
+    if configured:
+        return configured
+    return "git"
+
+
 def _git(repo_root: Path, *args: str) -> str:
     import subprocess
 
     root = Path(repo_root)
-    completed = subprocess.run(
-        ["git", "-c", f"safe.directory={root}", *args], cwd=root, capture_output=True,
-        text=True, check=False, env=restricted_git_environment(),
-    )
+    executable = git_executable()
+    try:
+        completed = subprocess.run(
+            [executable, "-c", f"safe.directory={root}", *args], cwd=root,
+            capture_output=True, text=True, check=False,
+            env=restricted_git_environment(),
+        )
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as error:
+        # A DISTINCT refusal. "Git is not runnable here" is an environment defect, and
+        # reporting it as ``revision_unavailable`` sent the operator to inspect the
+        # checkout instead of the PATH.
+        raise EducationalActivationRefused(
+            "git_executable_unavailable:" + executable + ":" + type(error).__name__
+        ) from error
     if completed.returncode != 0:
         raise EducationalActivationRefused("revision_unavailable")
     return completed.stdout.strip()

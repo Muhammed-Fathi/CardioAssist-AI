@@ -846,6 +846,12 @@ READINESS_PATH_KEYS: tuple[str, ...] = (
     # phase had created or permissioned.
     "role_temp_dirs",
     "runtime_root",
+    # R2C-2: the Git the restricted roles must be able to invoke. Phase A resolves it as
+    # the owner -- the roles' sanitized PATH cannot see Git -- and Phase C hands it on.
+    # Named in the record because it is a RESOURCE the launch depends on, not a detail of
+    # how a command happens to be spelled.
+    "git_executable",
+    "git_directory",
 )
 
 #: R2B item 3: every key the preparation verdict must carry as the single authoritative

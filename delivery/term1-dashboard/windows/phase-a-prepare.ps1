@@ -181,6 +181,40 @@ $ProbeRoot = $Canonical.probe_root
 Write-Fact "LAYOUT_CONTRACT" "resolved from deployment_contract.py (one derivation for the phase)"
 Write-Fact "PROBE_ROOT" $ProbeRoot
 
+# --------------------------------------------------------------------------- #
+# Git for the RESTRICTED roles: resolved here, as the owner, and recorded.
+# --------------------------------------------------------------------------- #
+# The three restricted roles run with a SANITIZED PATH -- %SystemRoot%\system32;%SystemRoot%
+# -- and Git for Windows installs git.exe under its own tree, not into system32. The
+# revision readers shell out to Git, so under the restricted account every revision read
+# would fail with FileNotFoundError, and a path-scoped safe.directory cannot help: trust is
+# irrelevant when the executable cannot be found.
+#
+# It is resolved ONCE, here, by an account that can see it, and then RECORDED. Phase C
+# puts this one directory on each role's PATH and names the executable explicitly. The
+# alternative -- widening the restricted PATH -- would have put an arbitrary set of tools
+# in front of the worker to fix a single dependency.
+$GitCommand = Get-Command git -CommandType Application -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if ($null -eq $GitCommand) {
+    Add-Blocker "git_unavailable" "git is not on this machine's PATH; the revision readers cannot run under any role"
+    $GitExecutable = ""
+    $GitDirectory  = ""
+} else {
+    $GitExecutable = $GitCommand.Source
+    $GitDirectory  = Split-Path -Parent $GitExecutable
+    Write-Fact "GIT_EXECUTABLE" $GitExecutable
+    Write-Fact "GIT_DIRECTORY" $GitDirectory
+    # The restricted roles must be able to EXECUTE it. Recorded as a fact so a reviewer can
+    # see which binary the later phases will run rather than inferring it from a PATH.
+    try {
+        $gitAcl = Get-Acl -LiteralPath $GitExecutable
+        Write-Fact "GIT_ACL_OWNER" $gitAcl.Owner
+    } catch {
+        Write-Fact "GIT_ACL_OWNER" "UNREADABLE"
+    }
+}
+
 Write-Host "=== Phase A: secure preparation ==="
 Write-Host "Repository : $RepoRoot"
 Write-Host "Work root  : $WorkRoot"
@@ -931,44 +965,16 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     }
 }
 
-# --- protected RUNTIME COPIES: execute-and-read for the owning role, mutation for nobody
+# --- protected RUNTIME COPIES: applied AFTER construction ---------------------------
 #
-# R2C item 2. These trees are the interpreters the roles actually run, and they had NO
-# ACEs at all: the grants above cover `runtime\<role>`, which is the WRITABLE directory,
-# not `runtimes\<role>`, which is the executable one. So the role could not execute the
-# interpreter it was told to launch, while the layout check reported a protected runtime.
+# R2C-2 F02. This block used to run HERE, before the trees existed. Every branch of it
+# tested for the destination first, so on a first run each one hit
+# ``runtime_copy_missing`` and provisioned nothing -- and the phase then continued, built
+# the trees, and reported on a layout whose executable ACLs had never been written.
 #
-# The two trees are deliberately separate and must stay separate:
-#   runtime\<role>   WRITABLE   logs, temp, anything the role writes
-#   runtimes\<role>  EXECUTE    the interpreter and package closure, writable by nobody
-# One directory cannot be both -- a role that can write the interpreter it runs can change
-# what it executes, which is the whole thing PROTECTED_EXECUTABLE exists to prevent.
-foreach ($role in @("backend", "ocr", "worker")) {
-    $copy = $Canonical.runtime_copies.$role
-    if (-not $copy -or -not (Test-Path -LiteralPath $copy)) {
-        Add-Blocker "runtime_copy_missing" "$role protected runtime tree is absent: $copy"
-        continue
-    }
-    Grant-RoleAccess -Path $copy -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper())
-    foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
-        if ($other -eq $role) { continue }
-        Grant-RoleAccess -Path $copy -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
-    }
-    # The interpreter file itself is checked separately from its directory: a directory
-    # that denies mutation does not imply its children do.
-    $copyPython = $Canonical.runtime_copy_python.$role
-    if ($copyPython -and (Test-Path -LiteralPath $copyPython)) {
-        Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper())
-        # The TREES contain other roles' entries; every non-owner is denied.
-        foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
-            if ($other -eq $role) { continue }
-            Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
-        }
-    } else {
-        Add-Blocker "runtime_copy_python_missing" "$role interpreter is not inside its protected tree: $copyPython"
-    }
-}
-
+# An ACE can only be applied to an object that exists, so the grants now sit after
+# section A6c-2, which builds and executes each protected runtime. They are still
+# applied before the manifest is written and before the kernel probe reads the result.
 # --- launchers: executable by the roles that run them, mutable by nobody else --------
 # NOT owner-only: a launcher the worker cannot execute cannot start the worker, and
 # requiring both would be unsatisfiable.
@@ -1224,6 +1230,69 @@ foreach ($plan in $RuntimePlan) {
     Write-Fact ("PROTECTED_PYTHON_" + $role.ToUpper()) $ProtectedPython[$role]
 }
 
+# --- the GIT directory the restricted roles run ---------------------------------------
+#
+# R2C-2. The roles' sanitized PATH cannot see Git, so Phase C adds exactly one directory
+# to it. That only works if the role can EXECUTE there, and Git for Windows installs under
+# "C:\Program Files", whose default DACL gives BUILTIN\Users read-and-execute -- but
+# relying on an inherited default is the same mistake as assuming the interpreter was
+# executable. The grant is made explicitly and is ADDITIVE: it does not modify the
+# historical Git install's own ACL, it adds one ACE for one account.
+if ($GitDirectory) {
+    foreach ($role in @("backend", "ocr", "worker")) {
+        Grant-RoleAccess -Path $GitDirectory -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("GIT_DIR_" + $role.ToUpper())
+    }
+    # The Git executable itself, because a directory that grants execute does not grant it
+    # to every file inside, and this is the file that will actually be invoked.
+    if (Test-Path -LiteralPath $GitExecutable) {
+        foreach ($role in @("backend", "ocr", "worker")) {
+            Grant-RoleAccess -Path $GitExecutable -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("GIT_EXE_" + $role.ToUpper())
+        }
+    }
+}
+
+# --- protected RUNTIME COPIES: execute-and-read for the owning role, mutation for nobody
+#
+# Applied HERE, after A6c-2 built and executed each tree below. Order is the point:
+# a grant on a tree the builder has not created is a grant on nothing.
+#
+# R2C item 2. These trees are the interpreters the roles actually run, and they had NO
+# ACEs at all: the grants above cover `runtime\<role>`, which is the WRITABLE directory,
+# not `runtimes\<role>`, which is the executable one. So the role could not execute the
+# interpreter it was told to launch, while the layout check reported a protected runtime.
+#
+# The two trees are deliberately separate and must stay separate:
+#   runtime\<role>   WRITABLE   logs, temp, anything the role writes
+#   runtimes\<role>  EXECUTE    the interpreter and package closure, writable by nobody
+# One directory cannot be both -- a role that can write the interpreter it runs can change
+# what it executes, which is the whole thing PROTECTED_EXECUTABLE exists to prevent.
+foreach ($role in @("backend", "ocr", "worker")) {
+    $copy = $Canonical.runtime_copies.$role
+    if (-not $copy -or -not (Test-Path -LiteralPath $copy)) {
+        Add-Blocker "runtime_copy_missing" "$role protected runtime tree is absent: $copy"
+        continue
+    }
+    Grant-RoleAccess -Path $copy -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper())
+    foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
+        if ($other -eq $role) { continue }
+        Grant-RoleAccess -Path $copy -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+    }
+    # The interpreter file itself is checked separately from its directory: a directory
+    # that denies mutation does not imply its children do.
+    $copyPython = $Canonical.runtime_copy_python.$role
+    if ($copyPython -and (Test-Path -LiteralPath $copyPython)) {
+        Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper())
+        # The TREES contain other roles' entries; every non-owner is denied.
+        foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
+            if ($other -eq $role) { continue }
+            Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+        }
+    } else {
+        Add-Blocker "runtime_copy_python_missing" "$role interpreter is not inside its protected tree: $copyPython"
+    }
+}
+
+
 # --- DELIBERATELY ABSENT: the original artifact, the original key, the deployment key
 # Every restricted role is denied these. A DENY ACE is written rather than relying on
 # absence, because absence inherits. The original artifact's own ACLs are NOT modified:
@@ -1272,8 +1341,14 @@ $LayoutManifest = [ordered]@{
     launcher_root       = $Canonical.launcher_root
     runtime_dirs        = $RuntimeDirs
     role_temp_dirs      = $RoleTempDirs
-    # R2C item 2: the EXECUTABLE trees, distinct from the writable ones above. The
-    # verifier must evaluate these, because they are what the roles launch.
+    # R2C item 2 / R2C-2 F01: the EXECUTABLE trees, distinct from the writable ones
+    # above. The verifier must evaluate these, because they are what the roles launch.
+    #
+    # This is a DIRECTORY map: one protected interpreter tree per role. It deliberately
+    # does NOT also carry the interpreter FILE paths -- those are `protected_python`
+    # below. The previous revision put both under this one name, which made the same
+    # hashtable literal declare `runtime_copies` twice; in PowerShell a duplicate key in
+    # a hashtable literal is a PARSE-TIME error, so the phase could not run at all.
     runtime_copies      = $(if ($ProtectedPython.Count) {
         $t = [ordered]@{}
         foreach ($r in @("backend", "ocr", "worker")) { $t[$r] = $Canonical.runtime_copies.$r }
@@ -1294,6 +1369,10 @@ $LayoutManifest = [ordered]@{
     historical_worker_python  = $WorkerPython
     # The protected source identity, so the later phases compare against a RECORDED value
     # rather than re-deriving one from a working tree that may have changed.
+    # R2C-2: the Git the restricted roles will invoke. Resolved by the owner, recorded, and
+    # consumed by Phase C -- never re-derived under an account that cannot see it.
+    git_executable            = $(if ($GitExecutable) { $GitExecutable } else { $null })
+    git_directory             = $(if ($GitDirectory) { $GitDirectory } else { $null })
     protected_source          = $SourceCheckout
     protected_source_head     = $CopyHead
     protected_source_tree     = $CopyTree
@@ -1307,7 +1386,11 @@ $LayoutManifest = [ordered]@{
     backend_python      = $ProtectedPython["backend"]
     ocr_python          = $ProtectedPython["ocr"]
     worker_python       = $ProtectedPython["worker"]
-    runtime_copies      = $(if ($ProtectedPython.Count) { @{} + $ProtectedPython } else { $null })
+    # R2C-2 F01: the interpreter PATHS, as their own key. `runtime_copies` above is the
+    # TREE each interpreter lives in; this is the file inside it. Two different objects,
+    # two different permissions (the tree must be traversable, the file executable), and
+    # therefore two different names -- never one literal declaring the same key twice.
+    protected_python    = $(if ($ProtectedPython.Count) { @{} + $ProtectedPython } else { $null })
     # The dashboard interpreter is OPTIONAL, exactly like the dashboard account: on the
     # owner's machine there is no fourth role, so there is no fourth python. Emitting a
     # null here is correct and the verifier reports it as NOT_NAMED rather than failing --
@@ -1449,6 +1532,8 @@ $Report = [ordered]@{
     database_unchanged         = $null
     activation_state           = $Db.activation_state
     ops_root                   = $OpsRoot
+    git_executable             = $(if ($GitExecutable) { $GitExecutable } else { $null })
+    git_directory              = $(if ($GitDirectory) { $GitDirectory } else { $null })
     bundle_acl                 = $BundleClass
     bundle_parent_acl          = $BundleParent
     work_root_acl              = $WorkRootAcl

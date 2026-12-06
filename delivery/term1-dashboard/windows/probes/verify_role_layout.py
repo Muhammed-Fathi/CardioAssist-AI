@@ -299,6 +299,22 @@ def main(argv: list[str]) -> int:
     }
 
     role_reachable: list[Path] = []
+    # R2C-2 F03: WHICH role must reach WHICH path, and with what need.
+    #
+    # The flat list above cannot answer this, and asking every role for READ_ONLY on every
+    # path was wrong twice over: it demanded access no role holds on another role's private
+    # subtree, and it ignored the fact that a resource a role is DENIED entirely is one it
+    # must never descend into. Ancestor verification is therefore per role, from that
+    # role's own contract row.
+    role_paths: dict[str, list[tuple[Path, str]]] = {
+        role: [] for role in contract.RESTRICTED_ROLES
+    }
+
+    def reach(role: str, path: Path, need: str) -> None:
+        """Record that ``role`` must be able to use ``path`` under access mode ``need``."""
+        if role in unprovisioned:
+            return
+        role_paths[role].append((path, need))
 
     for entry in contract.ACCESS_MATRIX:
         if entry.name == "runtime_dirs":
@@ -318,8 +334,9 @@ def main(argv: list[str]) -> int:
                 for role in contract.RESTRICTED_ROLES:
                     mode = contract.READ_WRITE if role == owner else contract.NO_ACCESS
                     check(f"runtime_dirs.{owner}", role, str(raw_dir), mode)
-            for raw_dir in manifest["runtime_dirs"].values():
+            for owner, raw_dir in manifest["runtime_dirs"].items():
                 role_reachable.append(Path(str(raw_dir)))
+                reach(owner, Path(str(raw_dir)), contract.READ_WRITE)
             continue
 
         if entry.name == "runtime_copies":
@@ -335,6 +352,7 @@ def main(argv: list[str]) -> int:
                     )
                     check(f"runtime_copies.{owner}", role, str(raw_copy), mode)
                 role_reachable.append(Path(str(raw_copy)))
+                reach(owner, Path(str(raw_copy)), contract.PROTECTED_EXECUTABLE)
             continue
 
         if entry.name == "role_temp_dirs":
@@ -349,6 +367,7 @@ def main(argv: list[str]) -> int:
                         continue
                     check(f"role_temp_dirs.{owner}", role, str(raw_tmp), mode)
                 role_reachable.append(Path(str(raw_tmp)))
+                reach(owner, Path(str(raw_tmp)), contract.READ_WRITE)
             continue
 
         raw = resolve.get(entry.path_key, "")
@@ -381,6 +400,12 @@ def main(argv: list[str]) -> int:
             for role in contract.RESTRICTED_ROLES
         ):
             role_reachable.append(Path(str(raw)))
+        # R2C-2 F03: record the CONTRACT's mode per role. A role the contract denies this
+        # resource receives nothing here, so its ancestors are never walked on its behalf.
+        for role in contract.RESTRICTED_ROLES:
+            mode = contract.mode_for(entry.name, role)
+            if mode != contract.NO_ACCESS:
+                reach(role, Path(str(raw)), mode)
 
     # ------------------------------------------------------------------ #
     # F02: BROAD-GROUP ALLOWANCES on protected copies.
@@ -449,6 +474,28 @@ def main(argv: list[str]) -> int:
     ):
         raw = manifest.get(key)
         if not raw:
+            # R2C-2 F03. The dashboard identity is EXPLICITLY OPTIONAL: `phase-a-prepare.ps1`
+            # declares `-DashboardAccount` and `-DashboardPython` as omittable, records the
+            # role in `optional_unprovisioned_roles`, and cannot provision an interpreter
+            # for an identity that does not exist. Treating its absence as a failure made
+            # the owner's documented, correct configuration unpassable -- a verifier
+            # demanding more than the policy does.
+            #
+            # The optionality is read from the MANIFEST, not assumed here: a role that
+            # Phase A did not mark unprovisioned still fails when its interpreter is
+            # missing, because that would be a real gap rather than an absent role.
+            if role in unprovisioned:
+                print(
+                    f"VERDICT={role}_python:PROTECTED_EXECUTABLE=DEFERRED_TO_PROVISIONING"
+                )
+                record(
+                    key,
+                    role,
+                    contract.PROTECTED_EXECUTABLE,
+                    "DEFERRED",
+                    "role_not_provisioned",
+                )
+                continue
             print(f"VERDICT={role}_python:PROTECTED_EXECUTABLE=NOT_NAMED")
             failures.append(f"{role}_python:not_named")
             continue
@@ -460,36 +507,122 @@ def main(argv: list[str]) -> int:
     # This is not one of the four modes and is not reported as one. A directory an
     # ancestor denies cannot be opened even when its own DACL allows it, so a matrix that
     # passes without this is a matrix about paths nobody can reach.
+    #
+    # R2C-2 F03. Two corrections over the previous form, which asked every authorised role
+    # for READ_ONLY on every ancestor of every reachable path:
+    #
+    #   * PER ROLE. The question is "can THIS role descend to what it needs", not "can
+    #     every role read this directory". The old form demanded access on another role's
+    #     private subtree, which the contract deliberately denies -- so it could only pass
+    #     by the isolation policy being wrong.
+    #
+    #   * NEED-DRIVEN, NOT READ_ONLY. An ancestor needs only to be DESCENDED. Requiring
+    #     READ_ONLY on an ancestor means requiring the ability to LIST it, which a role
+    #     needs only where the parent grants it the same or more -- and in that case it
+    #     already holds a row of its own. Traverse is the actual requirement, and it adds
+    #     no mutation, so requiring it neither weakens a NO_ACCESS row nor invents one.
+    #
+    # Directories a role is DENIED are skipped entirely: a role that must not read a
+    # subtree does not need to descend into it, and demanding traverse would contradict
+    # the denial the same manifest states.
     # ------------------------------------------------------------------ #
     ops_root = Path(manifest["ops_root"])
-    seen: dict[str, None] = {}
-    for target in role_reachable:
-        for ancestor in _anchors(target, stop_at=ops_root):
-            seen[str(ancestor)] = None
-    for ancestor in sorted(seen):
-        path = Path(ancestor)
-        if not path.exists():
-            print(f"ANCESTORS={ancestor}=MISSING")
-            failures.append(f"ancestor_missing:{ancestor}")
+    denied_for: dict[str, set[str]] = {
+        role: set() for role in contract.RESTRICTED_ROLES
+    }
+    for role, entries in role_paths.items():
+        for path, _need in entries:
+            denied_for[role].add(str(path))
+    for role in contract.RESTRICTED_ROLES:
+        for name, mode in (
+            (entry.name, contract.mode_for(entry.name, role))
+            for entry in contract.ACCESS_MATRIX
+        ):
+            if mode != contract.NO_ACCESS:
+                continue
+            if name in ("runtime_dirs", "role_temp_dirs", "runtime_copies"):
+                for owner, raw in (manifest.get(name) or {}).items():
+                    if owner != role:
+                        denied_for[role].add(str(Path(str(raw))))
+                    continue
+            raw = resolve.get(name) or ""
+            if raw:
+                denied_for[role].add(str(Path(str(raw))))
+
+    def _denied(role: str, path: Path) -> bool:
+        """Is ``path`` (or an ancestor of it) a subtree this role is denied?"""
+        candidate = str(path)
+        for denied in denied_for[role]:
+            if candidate == denied or candidate.startswith(denied + "\\"):
+                return True
+        return False
+
+    ancestor_checks = 0
+    ancestor_failures = 0
+    for role in contract.RESTRICTED_ROLES:
+        if role in unprovisioned:
             continue
-        blocked: list[str] = []
-        for role in contract.RESTRICTED_ROLES:
-            if role in unprovisioned:
+        seen: dict[str, None] = {}
+        for target, _need in role_paths[role]:
+            if _denied(role, target):
+                # The role's own row says it must not reach this; it needs no descent.
+                continue
+            for ancestor in _anchors(target, stop_at=ops_root):
+                if _denied(role, ancestor):
+                    continue
+                seen[str(ancestor)] = None
+        for ancestor in sorted(seen):
+            path = Path(ancestor)
+            ancestor_checks += 1
+            if not path.exists():
+                print(f"ANCESTORS={role}:{ancestor}=MISSING")
+                failures.append(f"ancestor_missing:{role}:{ancestor}")
+                ancestor_failures += 1
                 continue
             try:
                 aces = windows_account.read_path_aces(path)
                 verdict = acl.evaluate_access(aces, tokens[role])
-                outcome = acl.evaluate_access_mode(verdict, acl.READ_ONLY)
+                # Traverse, read attributes, synchronise. Not READ_ONLY: listing an
+                # ancestor is not required to descend through it, and demanding it would
+                # be a requirement the contract never made.
+                descend = bool(verdict.granted_mask & acl.READ_OR_TRAVERSE_MASK)
+                mutation = verdict.granted_mask & acl.MUTATION_MASK
             except Exception as error:  # noqa: BLE001
-                blocked.append(f"{role}=UNKNOWN({type(error).__name__})")
+                print(f"ANCESTORS={role}:{ancestor}=UNKNOWN({type(error).__name__})")
+                failures.append(f"ancestor_unreachable:{role}:{ancestor}:unknown")
+                ancestor_failures += 1
                 continue
-            if not outcome.ok:
-                blocked.append(f"{role}={outcome.describe()}")
-        if blocked:
-            print(f"ANCESTORS={ancestor}=BLOCKED ({' '.join(blocked)})")
-            failures.append(f"ancestor_unreachable:{ancestor}:{' '.join(blocked)}")
-        else:
-            print(f"ANCESTORS={ancestor}=TRAVERSABLE")
+            if not descend:
+                if path == ops_root:
+                    # A SPECIFIC, actionable message. The ops root is verified separately
+                    # as strict_private, which admits only the owner, SYSTEM and
+                    # Administrators -- while every role-readable object lives beneath it.
+                    # A role cannot open anything under the ops root without traverse on
+                    # it, so those two requirements cannot both hold. Reported as the
+                    # contradiction it is, rather than as a generic missing right.
+                    print(
+                        f"ANCESTORS={role}:{ancestor}=NO_TRAVERSE "
+                        "(ops root is strict_private: owner/SYSTEM/Administrators only, "
+                        "but every role object is beneath it)"
+                    )
+                    failures.append(
+                        f"ops_root_not_traversable:{role}:container_policy_conflict"
+                    )
+                else:
+                    print(f"ANCESTORS={role}:{ancestor}=NO_TRAVERSE")
+                    failures.append(
+                        f"ancestor_unreachable:{role}:{ancestor}:no_traverse"
+                    )
+                ancestor_failures += 1
+            elif mutation:
+                # Traverse is a GRANT the contract does not make on shared parents, and an
+                # ancestor that is writable is one a role can retarget. Report it rather
+                # than pass silently.
+                print(f"ANCESTORS={role}:{ancestor}=TRAVERSABLE_MUTABLE")
+                failures.append(f"ancestor_mutable:{role}:{ancestor}:0x{mutation:08x}")
+                ancestor_failures += 1
+            else:
+                print(f"ANCESTORS={role}:{ancestor}=TRAVERSABLE")
 
     # ------------------------------------------------------------------ #
     # Owner-custody objects: strict-private, unchanged, and NOT applied to anything a

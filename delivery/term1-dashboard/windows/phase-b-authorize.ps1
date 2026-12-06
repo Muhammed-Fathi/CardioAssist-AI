@@ -738,6 +738,11 @@ switch ($Decision) {
             launcher_root             = $PhaseA.launcher_root
             runtime_root              = $PhaseA.runtime_dirs
             runtime_copies            = $PhaseA.runtime_copies
+            # R2C-2: the Git the restricted roles must be able to RUN. Phase A resolved it
+            # as the owner; it is carried through rather than re-derived, because the
+            # account that re-derived it might be one that cannot see Git at all.
+            git_executable            = $PhaseA.git_executable
+            git_directory             = $PhaseA.git_directory
             asserts_authorization     = $true
             issued_at_utc             = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         }

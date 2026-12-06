@@ -238,6 +238,27 @@ function Assert-ExecutionReadiness {
         }
     }
 
+    # R2C-2: the Git the restricted roles will run. Phase A resolved it as the owner and
+    # recorded it, because the roles' sanitized PATH cannot see Git -- Git for Windows is
+    # not in system32. Consumed from the record, never re-derived: a re-derivation here
+    # would run under an account that may not be able to see it.
+    $script:GitExecutable = $readiness.git_executable
+    $script:GitDirectory = $readiness.git_directory
+    if (-not $script:GitExecutable -or -not (Test-Path -LiteralPath $script:GitExecutable)) {
+        Fail ("readiness_record_names_no_usable_git: the record names '{0}'" -f $script:GitExecutable)
+    }
+    if (-not $script:GitDirectory -or -not (Test-Path -LiteralPath $script:GitDirectory)) {
+        Fail ("git_directory_unusable: the record names '{0}'" -f $script:GitDirectory)
+    }
+    # The role PATH stays SANITIZED. The single Git directory is appended, and nothing
+    # else from this shell's PATH is inherited -- a worker that can run an arbitrary
+    # toolbox is a worker whose isolation is a comment. `system32` is kept first so the
+    # Windows binaries resolve before anything else.
+    $script:RolePath = "$env:SystemRoot\system32;$env:SystemRoot;$script:GitDirectory"
+    Write-Host "LAUNCH_GIT_EXECUTABLE=$script:GitExecutable"
+    Write-Host "LAUNCH_GIT_DIRECTORY=$script:GitDirectory"
+    Write-Host "LAUNCH_ROLE_PATH=$script:RolePath"
+
     # Every role is launched through ITS OWN protected interpreter, and the historical
     # ones are not consulted at all.
     # R2C item 3: these MUST be script scope. PowerShell creates a FUNCTION-LOCAL
@@ -634,7 +655,8 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         $backendVariables = @{
             SystemRoot                         = $env:SystemRoot
             SystemDrive                        = $env:SystemDrive
-            PATH                               = "$env:SystemRoot\system32;$env:SystemRoot"
+            PATH                               = $script:RolePath
+            CAI_GIT_EXECUTABLE                 = $script:GitExecutable
             TEMP                               = $script:RoleTempDirs.backend
             TMP                                = $script:RoleTempDirs.backend
             PYTHONPATH                         = $RepoRoot
@@ -710,7 +732,10 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         $ocrVariables = @{
             SystemRoot             = $env:SystemRoot
             SystemDrive            = $env:SystemDrive
-            PATH                   = "$env:SystemRoot\system32;$env:SystemRoot"
+            # R2C-2: same sanitized PATH plus the one recorded Git directory. The OCR role
+            # reads its running revision too, so it hits the same not-found without it.
+            PATH                   = $script:RolePath
+            CAI_GIT_EXECUTABLE     = $script:GitExecutable
             TEMP                   = $script:RoleTempDirs.ocr
             TMP                    = $script:RoleTempDirs.ocr
             PYTHONPATH             = $RepoRoot
@@ -757,7 +782,8 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         $workerVariables = @{
             SystemRoot                              = $env:SystemRoot
             SystemDrive                             = $env:SystemDrive
-            PATH                                    = "$env:SystemRoot\system32;$env:SystemRoot"
+            PATH                                    = $script:RolePath
+            CAI_GIT_EXECUTABLE                      = $script:GitExecutable
             TEMP                                    = $script:RoleTempDirs.worker
             TMP                                     = $script:RoleTempDirs.worker
             PYTHONPATH                              = $RepoRoot
