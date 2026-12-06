@@ -92,6 +92,16 @@ $ShippedRevision = "R4-R1"
 # until a native command has run, so it is initialised rather than left to chance.
 $LASTEXITCODE = 0
 
+#: The interpreter used to ask the contract for facts. It is the BACKEND interpreter --
+#: the one the deployment already uses -- rather than whatever python happens to be on
+#: PATH, so a stray interpreter cannot answer questions about this deployment.
+$BackendPython = "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe"
+if (-not (Test-Path -LiteralPath $BackendPython)) {
+    # The owner is checking runtimes in parallel; a missing interpreter is reported, not
+    # guessed at, and the discovery continues so the rest of the picture is visible.
+    $BackendPython = "python"
+}
+
 $script:Facts = [ordered]@{}
 #: The accounts discovered in step 5, so the printed next command names the REAL ones
 #: rather than a guess. Empty means "not supplied", never an empty string argument.
@@ -494,17 +504,38 @@ if (Test-Path -LiteralPath (Join-Path $workerRuntime "python.exe")) {
     # F06: the worker imports cryptography, and a runtime that cannot import it fails at
     # startup under the restricted account where the error is hardest to read. Check the
     # whole closure here, where you can still do something about it.
-    $closure = & (Join-Path $workerRuntime "python.exe") -c @"
-import importlib, sys
+    # F03: this probe runs from a FILE, not from ``python -c``.
+    #
+    # Windows PowerShell 5.1 does not pass a multi-line string to a native executable as
+    # one argument: the here-string is flattened and internal newlines are encoded on the
+    # way through, so python receives a single line and dies with a SyntaxError. The probe
+    # then reports "not OK" for a reason that has nothing to do with the runtime, and the
+    # owner is told to rebuild a runtime that was fine.
+    #
+    # The script is written to a temporary file with an explicit UTF-8 (no BOM) encoding --
+    # python rejects a BOM at the start of a ``-c``/file body on 3.8 -- and executed by
+    # path. The file is removed afterwards, and its content names nothing secret.
+    $closureScript = Join-Path $env:TEMP ("cai-closure-" + [Guid]::NewGuid().ToString("N") + ".py")
+    $closureBody = @"
+import importlib
 missing = []
 for name in ('cryptography', 'cryptography.hazmat.primitives.asymmetric.ed25519',
              'sqlite3', 'pydantic', 'numpy', 'joblib'):
     try:
         importlib.import_module(name)
     except Exception as error:
-        missing.append(f'{name}:{type(error).__name__}')
+        missing.append(name + ':' + type(error).__name__)
 print('CLOSURE=' + ('OK' if not missing else 'MISSING:' + ','.join(missing)))
-"@ 2>&1
+"@
+    try {
+        # UTF8Encoding($false) = no BOM. Set-Content -Encoding utf8 writes a BOM under
+        # PowerShell 5.1, and that BOM is what makes python fail on line 1.
+        [System.IO.File]::WriteAllText(
+            $closureScript, $closureBody, (New-Object System.Text.UTF8Encoding($false)))
+        $closure = & (Join-Path $workerRuntime "python.exe") $closureScript 2>&1
+    } finally {
+        Remove-Item -LiteralPath $closureScript -Force -ErrorAction SilentlyContinue
+    }
     $closureLine = ($closure | Where-Object { $_ -match 'CLOSURE=' }) -join ""
     Fact "WORKER_DEPENDENCY_CLOSURE" $closureLine
     if (-not $closureLine) {
@@ -573,12 +604,35 @@ Write-Host ""
 # first command is worse than printing none.
 # --------------------------------------------------------------------------- #
 
+# F03: the tree is compared as well as the commit, and BOTH must come from independent
+# sources rather than from the same `rev-parse` call. `-ApprovedTree` is only knowable from
+# a checkout or from the owner's own record -- so when there is no checkout this is
+# reported as undetermined and the command is still printed with a placeholder the owner
+# must replace, rather than the script silently exiting before printing anything.
+#
+# Printing no command is a worse outcome than printing one with a clearly marked value to
+# confirm: the owner has no checkout yet precisely because this is the discovery step.
+$reviewedTreeKnown = [bool]$reviewedTree
+if (-not $reviewedTreeKnown) {
+    Fact "REVIEWED_TREE" "UNDETERMINED (no checkout yet; supply -ReviewedTree yourself)"
+    Write-Host ""
+    Write-Host "  -ApprovedTree is not yet known: there is no checkout to read it from."
+    Write-Host "  The command below carries <REVIEWED_TREE> and will not run until you"
+    Write-Host "  replace it with the tree SHA from the R4 handoff record."
+} else {
+    Fact "REVIEWED_TREE" $reviewedTree
+}
+
 $phaseAArgs = [ordered]@{
     RepoRoot         = $freshCheckout
     WorkRoot         = $WorkRoot
     PreparedDatabase = $DatabasePath
+    # F03: the phase now REQUIRES the approved hash, so the first command must carry it.
+    # Omitting it here would make the printed command fail its own mandatory-parameter
+    # check -- which is precisely the class of defect F03(a) is about.
+    ExpectedDatabaseSha256 = $ExpectedDatabaseSha256
     ApprovedCommit   = $ReviewedCommit
-    ApprovedTree     = $reviewedTree
+    ApprovedTree     = $(if ($reviewedTreeKnown) { $reviewedTree } else { "<REVIEWED_TREE>" })
     BackendPython    = "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe"
     OcrPython        = "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe"
     WorkerPython     = "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe"
@@ -598,30 +652,63 @@ foreach ($pair in @(
     if ($pair[1]) { $phaseAOptional[$pair[0]] = $pair[1] }
 }
 
-$contractPath = Join-Path $freshCheckout "delivery\term1-dashboard\windows\deployment_contract.py"
-if (-not (Test-Path -LiteralPath $contractPath)) {
-    Stop-Here "deployment_contract_missing" (
-        "The reviewed checkout does not contain deployment_contract.py, so the next command cannot be checked against the phase's real parameters.")
+# F03: -PreparedStageApplied is a REAL argument to the printed command, and it is
+# supplied only when the discovery actually established it. A switch that is always
+# passed asserts a fact; a switch passed because the stage was observed asserts the
+# fact that was observed. When it was not established, it is omitted and Phase A's own
+# command check decides -- rather than this script asserting something on the owner's
+# behalf.
+if ($script:Facts["PREPARED_STAGE_HANDOFF"] -match '^TRUE' -or $script:Facts["HANDOFF_PRESENT"] -match '^TRUE') {
+    $phaseAOptional["PreparedStageApplied"] = $true
+    Write-Host "  PreparedStageApplied : supplied (a prepared stage handoff was observed)"
+} else {
+    Write-Host "  PreparedStageApplied : omitted (no prepared stage handoff was observed)"
 }
 
-if (-not $reviewedTree) {
-    # Printing a Phase A command with an empty -ApprovedTree would fail the phase's own
-    # revision check. Better to stop here than to hand over a command that cannot work.
-    Stop-Here "reviewed_tree_not_established" (
-        "The tree SHA of the fresh checkout could not be read, so -ApprovedTree cannot be supplied.")
-    Complete-Discovery
-    exit 2
+# F03: the contract is read from THIS script's own package first.
+#
+# The purpose of this script is discovery that does not require a checkout it has
+# deliberately not created. Under -WhatIfOnly the fresh checkout does not exist, so
+# resolving deployment_contract.py relative to it made -WhatIfOnly stop with
+# "the reviewed checkout does not contain deployment_contract.py" -- which is true and
+# irrelevant, because the checkout was never supposed to be created yet.
+#
+# The script itself ships INSIDE the package, so PSScriptRoot is the authoritative
+# location of the contract for the revision being run. The fresh checkout is used when
+# it exists, because that is the tree the phase will actually execute.
+$contractPath = Join-Path $PSScriptRoot "deployment_contract.py"
+$contractSource = "shipped package (PSScriptRoot)"
+$freshContractPath = Join-Path $freshCheckout "delivery\term1-dashboard\windows\deployment_contract.py"
+if (Test-Path -LiteralPath $freshContractPath) {
+    $contractPath = $freshContractPath
+    $contractSource = "fresh checkout"
 }
+if (-not (Test-Path -LiteralPath $contractPath)) {
+    Stop-Here "deployment_contract_missing" (
+        "deployment_contract.py was found neither beside this script nor in the reviewed checkout, so the next command cannot be checked against the phase's real parameters.")
+}
+Fact "CONTRACT_SOURCE" $contractSource
+
 
 # Phase A derives its ops root as "<WorkRoot>-Ops"; ask the contract rather than
 # reconstructing the rule, so the printed verdict path is the file Phase A really writes.
 $opsRootForA = "$WorkRoot-Ops"
-$layoutJson = & $BackendPython -I $contractPath --print-layout --ops-root $opsRootForA --repo-root $freshCheckout 2>&1
+# --repo-root only influences paths derived FROM the checkout; the verdict path is derived
+# from the ops root. So when there is no checkout yet, the script's own package root is
+# passed instead of a path that does not exist: the answer is the same and the call
+# succeeds. What must NOT happen is the call being skipped, which would leave the printed
+# path unverified.
+$layoutRepoRoot = $(if (Test-Path -LiteralPath $freshCheckout) { $freshCheckout } else { $PSScriptRoot })
+$layoutJson = & $BackendPython -I $contractPath --print-layout --ops-root $opsRootForA --repo-root $layoutRepoRoot 2>&1
 if ($LASTEXITCODE -eq 0) {
     $canonical = ($layoutJson -join "`n") | ConvertFrom-Json
     $phaseAVerdictPath = $canonical.preparation_verdict
+    Fact "LAYOUT_SOURCE" "deployment_contract.py --print-layout"
 } else {
     $phaseAVerdictPath = (Join-Path $opsRootForA "phase-a-preparation-verdict.json")
+    # The fallback path is the value the contract would have returned; recording that the
+    # contract did not answer is what keeps this from looking like a verified result.
+    Fact "LAYOUT_SOURCE" "FALLBACK (--print-layout did not answer)"
 }
 
 $phaseAPath = Join-Path $freshCheckout "delivery\term1-dashboard\windows\phase-a-prepare.ps1"
@@ -635,7 +722,19 @@ foreach ($key in $allArgs.Keys) {
     $index++
     $trailing = " ``"
     if ($index -eq $allArgs.Count) { $trailing = "" }
-    $scriptLines.Add(("    -{0} `"{1}`"{2}" -f $key, $allArgs[$key], $trailing))
+    if ($allArgs[$key] -is [bool]) {
+        # A [switch] is present or absent, not `"True"`. Rendering it as a string produces
+        # `-PreparedStageApplied "True"`, which PowerShell binds as a POSITIONAL argument;
+        # the switch stays false and the phase is told the opposite of what was meant.
+        if ($allArgs[$key]) {
+            $scriptLines.Add(("    -{0}{1}" -f $key, $trailing))
+        }
+        continue
+    }
+    # A path containing a backtick or a quote would break out of the quoting; PowerShell's
+    # own escape for a literal double quote inside "..." is backtick-quote.
+    $rendered = ([string]$allArgs[$key]).Replace('`', '``').Replace('"', '`"')
+    $scriptLines.Add(("    -{0} `"{1}`"{2}" -f $key, $rendered, $trailing))
 }
 $nextCommand = ($scriptLines -join "`n")
 

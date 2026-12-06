@@ -56,6 +56,54 @@ PROTECTED_EXECUTABLE = "PROTECTED_EXECUTABLE"
 
 MODES = (NO_ACCESS, READ_ONLY, READ_WRITE, PROTECTED_EXECUTABLE)
 
+#: The rights a DENY ACE must carry for a genuine ``NO_ACCESS``.
+#:
+#: F02: the previous provisioning wrote ``/deny <sid>:(RX)``. Denying only read and
+#: traverse does NOT deny mutation -- an inherited ``M`` or a pre-existing grant still
+#: lets the holder create, replace and delete inside the tree, and the classifier would
+#: still report the row as denied because it asked only about read. The deny mask below
+#: is the union of every right that can read, write, append, delete, replace or
+#: re-permission the object, so "denied" means denied.
+#:
+#: ``0x10000000`` is GENERIC_ALL and ``0x40000000`` GENERIC_WRITE; the specific bits are
+#: listed too because a specific-bit DENY is what the kernel evaluates against a specific
+#: ACCESS_MASK, and SDDL expands generics on the way in.
+DENY_MUTATION_AND_READ_MASK = (
+    "0x00000001"  # FILE_READ_DATA / FILE_LIST_DIRECTORY
+    "|0x00000002"  # FILE_WRITE_DATA / FILE_ADD_FILE
+    "|0x00000004"  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    "|0x00000008"  # FILE_READ_EA
+    "|0x00000010"  # FILE_WRITE_EA
+    "|0x00000020"  # FILE_EXECUTE / FILE_TRAVERSE
+    "|0x00000040"  # FILE_DELETE_CHILD
+    "|0x00000080"  # FILE_READ_ATTRIBUTES
+    "|0x00000100"  # FILE_WRITE_ATTRIBUTES
+    "|0x00010000"  # DELETE
+    "|0x00040000"  # WRITE_DAC
+    "|0x00080000"  # WRITE_OWNER
+    "|0x00100000"  # SYNCHRONIZE
+    "|0x10000000"  # GENERIC_ALL
+    "|0x40000000"  # GENERIC_WRITE
+    "|0x80000000"  # GENERIC_READ
+)
+
+#: The icacls right string for the same denial. ``icacls`` accepts a hex mask, which is
+#: used rather than a mnemonic because ``(RX)`` is exactly the mistake being corrected and
+#: a mnemonic invites its return.
+#: Written WITHOUT its own parentheses: icacls takes ``SID:(RIGHTS)``, so the phase
+#: supplies the grouping and this is only the mask. Wrapping it here produced
+#: ``((0x001F01FF))``, which icacls rejects.
+DENY_ICACLS_RIGHTS = "0x001F01FF"  # STANDARD_RIGHTS_ALL | FILE_ALL_ACCESS
+
+#: Broad groups that must never hold a write right on a protected resource. Named so the
+#: verifier reports ``BROAD_GROUP_WRITE:<sid>`` instead of an anonymous failure.
+BROAD_GROUP_SIDS = (
+    "S-1-1-0",  # Everyone
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-32-545",  # Users
+    "S-1-5-32-546",  # Guests
+)
+
 #: The restricted identities. ``owner`` is not restricted; it is the custodian.
 RESTRICTED_ROLES = ("backend", "ocr", "worker", "dashboard")
 ROLES = ("owner",) + RESTRICTED_ROLES
@@ -182,6 +230,78 @@ class Layout:
     def sqlite_dir(self) -> Path:
         """The database's own directory: sidecars are created here, not beside it."""
         return self.ops_root / "database"
+
+    # --- F02: protected COPIES, never in-place ACL edits ------------------- #
+    #
+    # The historical requirement is that this deployment must not rewrite the ACLs of
+    # existing runtime/bundle/key/deployment objects. But a runtime directory under a
+    # share carrying an inherited write ACE for a broad group cannot be made
+    # role-restricted in place. The resolution is to PROTECT A COPY: each role gets a
+    # fresh runtime root, and the checkout gets a fresh deployment-owned copy, both
+    # created under the (already private) ops root. The originals keep their ACLs.
+    @property
+    def runtime_live_root(self) -> Path:
+        """The parent of the per-role protected runtime copies.
+
+        Each role's own directory is ``runtime_root[role]``; this property is the common
+        parent, present so provisioning and verification agree on one path rather than
+        deriving ``ops_root / "runtime"`` independently in each.
+        """
+        return self.ops_root / "runtime"
+
+    @property
+    def source_checkout(self) -> Path:
+        """A deployment-owned copy of the reviewed checkout.
+
+        F02 requires a PROTECTED checkout rather than lowering the ACL of the owner's
+        clone. The copy is made from a verified commit into the ops root, so its DACL is
+        inherited from a private parent and holds no broad-group write allowance.
+        """
+        return self.ops_root / "code"
+
+    @property
+    def deployment_db_dir(self) -> Path:
+        """The deployment's OWN database directory: the prepared DB is COPIED here.
+
+        ``E:\\CAI-URC-Final-01\\urc.sqlite3`` is the owner's accepted artifact and is not
+        modified, moved or re-created. The deployment works on a copy whose directory the
+        deployment owns, because the SQLite sidecars (``-wal``/``-shm``/``-journal``)
+        are created beside the database with names unknown in advance and the copied
+        file's directory is the only place those can be restricted.
+        """
+        return self.ops_root / "database"
+
+    @property
+    def deployment_database(self) -> Path:
+        """The database file the deployment actually opens."""
+        return self.deployment_db_dir / "urc.sqlite3"
+
+    def role_temp_dir(self, role: str) -> Path:
+        """A role's own TMPDIR.
+
+        A role whose process inherits a machine-wide ``TEMP`` writes outside its
+        protected runtime, so the runtime restriction would be decorative. Phase A sets
+        ``TEMP``/``TMP`` to this path in the launcher environment.
+        """
+        return self.runtime_root[role] / "tmp"
+
+    @property
+    def role_temp_dirs(self) -> Mapping[str, Path]:
+        """Per-role TMPDIR, expanded the same way ``runtime_root`` is."""
+        return {role: self.role_temp_dir(role) for role in RESTRICTED_ROLES}
+
+    def all_protected_copies(self) -> tuple[Path, ...]:
+        """Every object this deployment provisions as a NEW protected copy.
+
+        None of these is an in-place edit of an existing resource: each is created under
+        the private ops root, so it inherits a DACL with no broad-group write allowance.
+        """
+        return (
+            self.runtime_live_root,
+            *(self.role_temp_dir(role) for role in RESTRICTED_ROLES),
+            self.source_checkout,
+            self.deployment_db_dir,
+        )
 
     def staged_bundle(self, bundle_name: str) -> Path:
         return self.staged_root / bundle_name
@@ -311,10 +431,18 @@ def _matrix() -> tuple[Resource, ...]:
             path_key="code_root",
             modes={role: PROTECTED_EXECUTABLE for role in RESTRICTED_ROLES},
             note=(
-                "The reviewed checkout. Every restricted role executes it and none may "
-                "modify it -- a role that can write the code it runs is not restricted."
+                "The reviewed checkout, as a DEPLOYMENT-OWNED COPY. Every restricted role "
+                "executes it and none may modify it -- a role that can write the code it "
+                "runs is not restricted. F02: the copy exists because the owner's clone "
+                "sits under a parent whose inherited ACEs this deployment must not "
+                "rewrite. A copy made into the private ops root inherits a DACL with no "
+                "broad-group write allowance, so PROTECTED_EXECUTABLE is achievable "
+                "without touching the original tree."
             ),
-            provisioning="existing checkout; ownership/ACL checked, not rewritten",
+            provisioning=(
+                "copied from the reviewed commit into <ops>/code in Phase A; the original "
+                "checkout's ACLs are NOT modified"
+            ),
         ),
         Resource(
             name="launcher_root",
@@ -375,7 +503,12 @@ def _matrix() -> tuple[Resource, ...]:
                 "through the API."
             ),
             kind="file",
-            provisioning="preserved in place; ACLs checked, contents untouched",
+            provisioning=(
+                "COPIED byte-for-byte from the owner's prepared database into the "
+                "deployment database directory in Phase A. The original file at its "
+                "owner path is never written, moved, migrated or activated; the copy's "
+                "SHA256 is compared to the original's so 'unchanged' is measured."
+            ),
         ),
         Resource(
             name="sqlite_dir",
@@ -391,7 +524,24 @@ def _matrix() -> tuple[Resource, ...]:
                 "in advance, so the DIRECTORY carries the requirement. A role with write "
                 "on the file but not the directory cannot commit."
             ),
-            provisioning="created in Phase A when the database moves into the ops root",
+            provisioning=(
+                "created in Phase A inside the private ops root, so the sidecars SQLite "
+                "creates there are covered by a DACL this deployment owns"
+            ),
+        ),
+        # ---- F02: per-role temporary directories --------------------------- #
+        Resource(
+            name="role_temp_dirs",
+            path_key="role_temp_dirs",
+            modes={role: READ_WRITE for role in RESTRICTED_ROLES},
+            note=(
+                "'Its runtime is protected' is decorative if the process still writes "
+                "TEMP to a machine-wide directory: a role that can create files in a "
+                "shared temp can plant one another role trusts. Each role therefore gets "
+                "its own temp under its protected runtime, and Phase A/C point TEMP and "
+                "TMP at it."
+            ),
+            provisioning="created in Phase A, one per role; owner FULL + that role RW",
         ),
         # ---- Phase B objects ----------------------------------------------- #
         Resource(
@@ -490,17 +640,37 @@ def expected_layout_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
             continue
         for role in RESTRICTED_ROLES:
             cells.append((entry.name, role, str(path), mode_for(entry.name, role)))
+    cells.extend(runtime_cells(layout))
+    cells.extend(temp_cells(layout))
     return cells
 
 
 def _resolver(layout: Layout) -> Callable[[Resource], Path | None]:
     def resolve(entry: Resource) -> Path | None:
-        if entry.name == "runtime_dirs" or entry.path_key == "runtime_dirs":
+        if entry.name in ("runtime_dirs", "role_temp_dirs"):
             return None  # expanded per role by the caller
+        if entry.name == "code_root":
+            # The protected COPY, not layout.repo_root: the owner's clone keeps its
+            # own ACLs and is not what a restricted role executes.
+            return layout.source_checkout
+        if entry.name == "database_path":
+            # The deployment's COPY. The row describes what the DEPLOYMENT opens; the
+            # owner's prepared database keeps its own ACLs and is never modified.
+            return layout.deployment_database
         value = getattr(layout, entry.path_key, None)
         return Path(value) if value is not None else None
 
     return resolve
+
+
+def temp_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
+    """Per-role temp directories: each role RW on its own, NO_ACCESS on the others."""
+    cells = []
+    for owner, path in layout.role_temp_dirs.items():
+        for role in RESTRICTED_ROLES:
+            mode = READ_WRITE if role == owner else NO_ACCESS
+            cells.append((f"role_temp_dirs.{owner}", role, str(path), mode))
+    return cells
 
 
 def runtime_cells(layout: Layout) -> list[tuple[str, str, str, str]]:
@@ -936,6 +1106,10 @@ PHASE_A_CONTRACT = ScriptContract(
         ("RepoRoot", "the reviewed candidate checkout"),
         ("WorkRoot", "the owner's work root, outside the R2 checkout"),
         ("PreparedDatabase", "the preserved accepted database; never recreated"),
+        (
+            "ExpectedDatabaseSha256",
+            "the approved SHA256 of the prepared database; PRISTINE IS MANDATORY",
+        ),
         ("ApprovedCommit", "the reviewed commit SHA"),
         ("ApprovedTree", "the reviewed tree SHA"),
         ("BackendPython", "the backend interpreter"),
@@ -951,6 +1125,10 @@ PHASE_A_CONTRACT = ScriptContract(
         ("OcrAccount", r"e.g. .\cai-ocr"),
         ("WorkerAccount", r"e.g. .\cai-a1-stage-worker"),
         ("DashboardAccount", "optional fourth identity; absent is not a blocker"),
+        (
+            "DashboardPython",
+            "optional fourth interpreter; absent with the account, not a blocker",
+        ),
         ("PreparedStageApplied", "records that the prepared stage was already applied"),
     ),
 )
@@ -1024,7 +1202,11 @@ PHASE_C_CONTRACT = ScriptContract(
         ("BundleRoot", "the OWNER path's bundle; unused by the restricted launch"),
         ("DeploymentKeyId", "the public deployment key id"),
         ("ProducerKeyId", "the pinned producer HMAC key id"),
-        ("RestrictedWorker", "use the attested restricted launcher rather than the owner path"),
+        (
+            "RestrictedWorker",
+            "use the attested restricted launcher rather than the owner path",
+        ),
+        ("DashboardAccount", "optional fourth identity; absent is not a blocker"),
         ("AllowOwnerDashboard", "explicit choice when no fourth identity exists"),
     ),
 )
@@ -1098,30 +1280,50 @@ def _main(argv: list[str]) -> int:
     import argparse
     import json
 
-    parser = argparse.ArgumentParser(description="the deployment contract, for PowerShell")
-    parser.add_argument("--print-layout", action="store_true",
-                        help="emit the canonical layout as JSON")
+    parser = argparse.ArgumentParser(
+        description="the deployment contract, for PowerShell"
+    )
+    parser.add_argument(
+        "--print-layout", action="store_true", help="emit the canonical layout as JSON"
+    )
     parser.add_argument("--ops-root", required=True)
     parser.add_argument("--repo-root", required=True)
-    parser.add_argument("--check-launcher", default="",
-                        help="verify a generated launcher satisfies the real signature")
-    parser.add_argument("--readiness", default="",
-                        help="verify a readiness record names everything Phase C needs")
-    parser.add_argument("--readiness-claim", action="store_true",
-                        help="judge whether an observed listener is the worker's readiness")
+    parser.add_argument(
+        "--check-launcher",
+        default="",
+        help="verify a generated launcher satisfies the real signature",
+    )
+    parser.add_argument(
+        "--readiness",
+        default="",
+        help="verify a readiness record names everything Phase C needs",
+    )
+    parser.add_argument(
+        "--readiness-claim",
+        action="store_true",
+        help="judge whether an observed listener is the worker's readiness",
+    )
     parser.add_argument("--supervisor-pid", type=int, default=0)
     parser.add_argument("--listener-pid", type=int, default=0)
     parser.add_argument("--listener-sid", default="")
     parser.add_argument("--supervisor-sid", default="")
     parser.add_argument("--worker-sid", default="")
     parser.add_argument("--child-pids", default="")
-    parser.add_argument("--check-command", default="",
-                        help="verify a proposed invocation against a phase's real parameters")
-    parser.add_argument("--supplied", default="",
-                        help="comma-separated parameter names the proposed command passes")
+    parser.add_argument(
+        "--check-command",
+        default="",
+        help="verify a proposed invocation against a phase's real parameters",
+    )
+    parser.add_argument(
+        "--supplied",
+        default="",
+        help="comma-separated parameter names the proposed command passes",
+    )
     arguments = parser.parse_args(argv)
 
-    layout = Layout(ops_root=Path(arguments.ops_root), repo_root=Path(arguments.repo_root))
+    layout = Layout(
+        ops_root=Path(arguments.ops_root), repo_root=Path(arguments.repo_root)
+    )
 
     if arguments.print_layout:
         print(json.dumps(layout_document(layout), indent=2))
@@ -1156,12 +1358,16 @@ def _main(argv: list[str]) -> int:
         if missing or unknown:
             print("COMMAND_CONTRACT=FAIL")
             return 4
-        print(f"COMMAND_CONTRACT=PASS supplied={len(supplied)} mandatory={len(contract.mandatory)}")
+        print(
+            f"COMMAND_CONTRACT=PASS supplied={len(supplied)} mandatory={len(contract.mandatory)}"
+        )
         return 0
 
     if arguments.readiness_claim:
         children = tuple(
-            int(value) for value in arguments.child_pids.split(",") if value.strip().isdigit()
+            int(value)
+            for value in arguments.child_pids.split(",")
+            if value.strip().isdigit()
         )
         defects = readiness_defects(
             supervisor_pid=arguments.supervisor_pid,

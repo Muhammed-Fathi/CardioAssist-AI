@@ -110,11 +110,7 @@ READ_MASK: Final[int] = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
 #: The complete "can read or traverse here" question, expressed as the bits a read-only
 #: grant actually carries (SDDL ``FR`` / ``FRFX`` expand to these).
 READ_OR_TRAVERSE_MASK: Final[int] = (
-    FILE_READ_DATA
-    | FILE_TRAVERSE
-    | FILE_READ_EA
-    | FILE_READ_ATTRIBUTES
-    | READ_MASK
+    FILE_READ_DATA | FILE_TRAVERSE | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_MASK
 )
 EXECUTE_MASK: Final[int] = FILE_EXECUTE | FILE_TRAVERSE | 0x20000000 | GENERIC_ALL
 
@@ -124,8 +120,12 @@ ACL_OR_IDENTITY_MASK: Final[int] = DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_AL
 
 #: Creating, appending or replacing a child. Permitted at ``READ_WRITE`` only.
 CREATE_OR_WRITE_CHILD_MASK: Final[int] = (
-    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
-    | FILE_DELETE_CHILD | GENERIC_WRITE
+    FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD
+    | GENERIC_WRITE
 )
 
 #: The four explicit access modes. A bare string is never accepted where one of these
@@ -257,8 +257,18 @@ def evaluate_access_mode(verdict: AccessVerdict, mode: str) -> ModeVerdict:
     if mode == NO_ACCESS:
         if verdict.can_read:
             failures.append("read_granted")
-        if verdict.can_write:
-            failures.append("mutation_granted")
+        # F02: mutation is decided on MUTATION_MASK, not on the narrower READ_WRITE
+        # question. ``evaluate_access`` answers can_write for the *provisioning* decision;
+        # a denied role's row is about *mutation*, which additionally includes
+        # permission-changing rights. A role that can WRITE_DAC can undo its own denial.
+        if verdict.granted_mask & MUTATION_MASK:
+            failures.append(
+                f"mutation_granted:0x{verdict.granted_mask & MUTATION_MASK:08x}"
+            )
+        if verdict.granted_mask & PERMISSION_MASK:
+            failures.append(
+                f"permission_change_granted:0x{verdict.granted_mask & PERMISSION_MASK:08x}"
+            )
 
     elif mode in (READ_ONLY, PROTECTED_EXECUTABLE):
         # Read/traverse is required for both; PROTECTED_EXECUTABLE additionally needs
@@ -422,3 +432,142 @@ __all__ = [
     "evaluate_access",
     "evaluate_access_mode",
 ]
+
+
+# --------------------------------------------------------------------------- #
+# F02: mutation denial, and the broad-group allowance it must not miss
+# --------------------------------------------------------------------------- #
+#
+# The defect F02 names is precise: ``NO_ACCESS`` was provisioned as a DENY ACE carrying
+# only ``(RX)``, and evaluated by asking only "can this token read?". Denying read and
+# traverse does not deny mutation. A holder that keeps an inherited ``M`` -- or whose
+# group holds one -- can create, replace and delete inside the tree while every
+# read-based assertion reports the row as denied.
+#
+# So ``NO_ACCESS`` is decided by a MUTATION question, and separately by the question the
+# denied role must actually not be able to answer: "may this token change this object or
+# its contents?"
+
+#: Every right that permits changing an object or the set of objects inside it. Wider
+#: than ``WRITE_LIKE_MASK`` because a DENY on ``FILE_WRITE_DATA`` alone still leaves
+#: ``FILE_DELETE_CHILD`` and ``DELETE`` available, and ``WRITE_DAC`` permits granting
+#: oneself the rest.
+MUTATION_MASK: Final[int] = (
+    FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
+    | GENERIC_WRITE
+    | GENERIC_ALL
+)
+
+#: The rights that RE-ESTABLISH access after a denial: with ``WRITE_DAC`` a holder can
+#: rewrite the DACL to remove the deny, so a resource that is alleged to be closed to a
+#: role must not grant it. Kept separate so a failure says which capability leaked.
+PERMISSION_MASK: Final[int] = WRITE_DAC | WRITE_OWNER | GENERIC_ALL
+
+#: Broad groups whose write allowance invalidates a protected resource, whatever the
+#: restricted roles hold. Their SIDs, because a name comparison is not an identity test.
+BROAD_GROUP_SIDS: Final[tuple[str, ...]] = (
+    "S-1-1-0",  # Everyone
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-32-545",  # BUILTIN\Users
+    "S-1-5-32-546",  # BUILTIN\Guests
+)
+
+
+@dataclass(frozen=True)
+class MutationVerdict:
+    """Whether a token can change an object, and on what evidence."""
+
+    can_mutate: bool
+    granted_mask: int
+    reasons: tuple[str, ...] = ()
+
+    def describe(self) -> str:
+        if self.can_mutate:
+            return f"MUTATION_GRANTED:0x{self.granted_mask & MUTATION_MASK:08x}"
+        return "MUTATION_DENIED"
+
+
+def evaluate_mutation(aces: Iterable[Ace], token: TokenView) -> MutationVerdict:
+    """Decide whether ``token`` can modify the object, deny-first.
+
+    The question is deliberately NOT "is read denied". A token whose read is denied and
+    whose write is allowed still cannot read the object and CAN replace it, which for a
+    staged artifact is the more serious of the two.
+    """
+    if not isinstance(token, TokenView):
+        raise AclPolicyRefused("invalid_token_view")
+    if not token.user_sid.startswith("S-1-"):
+        raise AclPolicyRefused("invalid_token_sid")
+
+    sids = token.effective_sids()
+    denied = 0
+    allowed = 0
+    reasons: list[str] = []
+    for ace in aces:
+        _require_ace(ace)
+        if ace.sid not in sids:
+            continue
+        if ace.ace_type == ACE_TYPE_ACCESS_DENIED:
+            denied |= ace.mask
+            reasons.append(f"deny mask 0x{ace.mask:08x} from {ace.sid}")
+        else:
+            allowed |= ace.mask
+
+    granted = allowed & ~denied
+    can_mutate = bool(granted & MUTATION_MASK)
+    if can_mutate:
+        reasons.append(
+            f"effective mutation bits 0x{granted & MUTATION_MASK:08x} granted to this token"
+        )
+    return MutationVerdict(
+        can_mutate=can_mutate,
+        granted_mask=granted,
+        reasons=tuple(reasons),
+    )
+
+
+@dataclass(frozen=True)
+class BroadGroupFinding:
+    """A broad group holding a right it must not hold on a protected resource."""
+
+    sid: str
+    mask: int
+    grants_mutation: bool
+
+    def describe(self) -> str:
+        kind = "WRITE" if self.grants_mutation else "READ"
+        return f"BROAD_GROUP_{kind}:{self.sid}:0x{self.mask:08x}"
+
+
+def evaluate_broad_groups(aces: Iterable[Ace]) -> tuple[BroadGroupFinding, ...]:
+    """Every allow ACE held by a broad group on this object, with what it permits.
+
+    F02: adding a direct ACE for a role does not REMOVE an inherited allowance for
+    ``BUILTIN\\Users``, and a resource whose ACL still carries that allowance is not
+    protected no matter how the restricted role's own row reads. This is the check that
+    makes "role-restricted" mean it.
+
+    A DENY ACE for a broad group is not a finding -- it is the remedy.
+    """
+    findings: list[BroadGroupFinding] = []
+    for ace in aces:
+        _require_ace(ace)
+        if ace.sid not in BROAD_GROUP_SIDS:
+            continue
+        if ace.ace_type != ACE_TYPE_ACCESS_ALLOWED:
+            continue
+        findings.append(
+            BroadGroupFinding(
+                sid=ace.sid,
+                mask=ace.mask,
+                grants_mutation=bool(ace.mask & MUTATION_MASK),
+            )
+        )
+    return tuple(findings)

@@ -22,6 +22,11 @@ param(
     [Parameter(Mandatory = $true)][string]$RepoRoot,
     [Parameter(Mandatory = $true)][string]$WorkRoot,
     [Parameter(Mandatory = $true)][string]$PreparedDatabase,
+    # F03: MANDATORY. The pristine prepared-database check cannot be optional: a phase
+    # that will copy the database must first prove the source is the approved artifact,
+    # and "the hash matched when someone last looked" is not that proof. There is no
+    # default, because defaulting it to "skip" is how an optional gate becomes no gate.
+    [Parameter(Mandatory = $true)][string]$ExpectedDatabaseSha256,
     [Parameter(Mandatory = $true)][string]$ApprovedCommit,
     [Parameter(Mandatory = $true)][string]$ApprovedTree,
 
@@ -41,6 +46,9 @@ param(
     # holds no private document, model or database access; separating it here is what
     # lets the layout check state that rather than assume it.
     [string]$DashboardAccount = "",
+    # Optional: the dashboard's own interpreter. Absent when the role is not provisioned,
+    # which is the owner's current state. Declared so reading it is not a StrictMode error.
+    [string]$DashboardPython = "",
 
     # R4: the ORIGINAL HMAC key's location. Supplied explicitly, never guessed: the
     # default location is documented, but a probe that assumed it would be proving a
@@ -95,6 +103,38 @@ function Invoke-Checked {
     }
 }
 
+# --------------------------------------------------------------------------- #
+# A0. The canonical layout -- resolved FIRST, before anything uses it.
+#
+# R4-R2 F01 (second correction): $ProbeRoot and $Canonical were REFERENCED at the resource
+# creation and manifest steps, but ASSIGNED in the probe section that runs after them.
+# Under Set-StrictMode -Version Latest that is a deterministic execution blocker -- every
+# run of Phase A on Windows would have stopped at the first $ProbeRoot with
+# "The variable '$ProbeRoot' cannot be retrieved because it has not been set".
+#
+# It was introduced by moving the probe block to fix the probe-before-provisioning order:
+# the assignments travelled with the block they were written for, leaving their consumers
+# upstream. So the ordering rule this phase now follows is stated as a sequence, and a test
+# asserts assignment-before-use for every variable that crosses a section boundary:
+#
+#   1. resolve the layout            (this block)
+#   2. create the protected resources
+#   3. apply permissions
+#   4. build the manifest from the paths created in 2
+#   5. run the probes, which examine what 2-4 produced
+#   6. issue the verdict
+# --------------------------------------------------------------------------- #
+$OpsRoot = Join-Path (Split-Path $WorkRoot -Parent) ((Split-Path $WorkRoot -Leaf) + "-Ops")
+$Canonical = & $BackendPython -I (Join-Path $PSScriptRoot "deployment_contract.py") `
+    --print-layout --ops-root $OpsRoot --repo-root $RepoRoot | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or $null -eq $Canonical) {
+    Add-Blocker "layout_contract_unavailable" "deployment_contract.py did not return a layout"
+    Stop-Phase "layout_contract_unavailable"
+}
+$ProbeRoot = $Canonical.probe_root
+Write-Fact "LAYOUT_CONTRACT" "resolved from deployment_contract.py (one derivation for the phase)"
+Write-Fact "PROBE_ROOT" $ProbeRoot
+
 Write-Host "=== Phase A: secure preparation ==="
 Write-Host "Repository : $RepoRoot"
 Write-Host "Work root  : $WorkRoot"
@@ -144,6 +184,15 @@ if (-not (Test-Path $PreparedDatabase)) {
 }
 
 $DbHash = (Get-FileHash -Algorithm SHA256 -Path $PreparedDatabase).Hash
+# The approved value is compared case-insensitively because a hash is a hex string, not a
+# token: Get-FileHash emits uppercase and an owner may paste either case. The comparison
+# itself is exact.
+$ExpectedDatabaseSha256 = $ExpectedDatabaseSha256.Trim().ToUpperInvariant()
+if ($DbHash -ne $ExpectedDatabaseSha256) {
+    Add-Blocker "prepared_database_not_pristine" ("the prepared database is not the approved artifact: expected {0}, found {1}" -f $ExpectedDatabaseSha256, $DbHash)
+    Stop-Phase "prepared_database_not_pristine"
+}
+Write-Fact "PREPARED_DATABASE_PRISTINE" "$DbHash (matches the approved value)"
 $DbSize = (Get-Item $PreparedDatabase).Length
 Write-Fact "DATABASE_SHA256_PRE" $DbHash
 Write-Fact "DATABASE_SIZE_BYTES" $DbSize
@@ -642,12 +691,38 @@ Write-Fact "RESTRICTED_WORKER_LAUNCHER" $RestrictedLauncherPath
 #
 # The runtime roots are created here and nowhere else: each role gets its own writable
 # directory, so a role that writes a log cannot thereby write another role's stage.
+#
+# F02: these are NEW PROTECTED COPIES, not inherited directories.
+#
+# The defect F02 names is that a runtime under a parent share inherits a broad-group
+# write allowance, and adding a direct RX or RW ACE for the role does not REMOVE that
+# allowance -- so the directory is role-restricted in the manifest and writable by
+# BUILTIN\Users in the kernel. The correction is not a stronger ACE on the old
+# directory (that would mean rewriting a historical ACL, which is forbidden). It is to
+# create the runtime INSIDE the already-private ops root, with inheritance disabled at
+# creation, so the resulting DACL is composed here and contains no broad-group entry.
+#
+# Each role also gets its own TEMP. A protected runtime is decorative if the process
+# still writes ``%TEMP%`` to a machine-wide directory that another role can write.
 $RuntimeDirs = [ordered]@{}
+$RoleTempDirs = [ordered]@{}
 foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     $dir = Join-Path $OpsRoot ("runtime\" + $role)
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    # /inheritance:r plus the three custodial trustee grants: the DACL on this new
+    # directory is exactly what is written here, so nothing inherited survives into it.
+    & icacls $dir /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Add-Blocker "runtime_acl" "could not sever inheritance on $dir" }
     $RuntimeDirs[$role] = $dir
+
+    $tmp = Join-Path $dir "tmp"
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    & icacls $tmp /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Add-Blocker "runtime_acl" "could not sever inheritance on $tmp" }
+    $RoleTempDirs[$role] = $tmp
 }
+Write-Fact "ROLE_RUNTIME_COPIES" "NEW under $OpsRoot (inheritance severed; no broad-group ACE)"
+Write-Fact "ROLE_TEMP_DIRS" "NEW per role (TEMP/TMP are pointed here, not at %TEMP%)"
 $RoleStagingRoot = Join-Path $OpsRoot "staging"
 New-Item -ItemType Directory -Path $RoleStagingRoot -Force | Out-Null
 
@@ -733,7 +808,14 @@ function Grant-RoleAccess {
         "NO_ACCESS" {
             # Denial is a real ACE, not an absence. An absence inherits whatever an
             # ancestor grants, so "we did not grant it" is not the same as "it is denied".
-            & icacls $Path /deny "${Account}:${inherit}(RX)" | Out-Null
+            #
+            # F02: this used to write (RX). Denying read and traverse does NOT deny
+            # mutation -- an inherited Modify ACE still lets the holder create, replace
+            # and delete inside the tree, and a read-only assertion reports the row as
+            # denied while that is true. The mask below is the full protected-rights
+            # bit set, so the denial covers write, append, delete, delete-child,
+            # write-attributes, WRITE_DAC and WRITE_OWNER as well as read and execute.
+            & icacls $Path /deny "${Account}:${inherit}(0x001F01FF)" | Out-Null
             if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not deny $Mode on $Path to $Account" }
         }
         "READ_ONLY" {
@@ -810,15 +892,56 @@ foreach ($role in @("backend", "ocr", "worker")) {
 }
 Grant-RoleAccess -Path $LauncherRoot -Account $RoleAccounts["dashboard"] -Mode "NO_ACCESS" -Label "LAUNCHERS_DASHBOARD"
 
-# --- the database and its directory (SQLite sidecars live in the directory) ----------
-$DatabaseDir = Split-Path $PreparedDatabase -Parent
+# --- the database: a byte-identical COPY in a directory this deployment owns ---------
+#
+# F02. The previous version ACLed the owner's database file and its directory in place.
+# That is exactly the object the task forbids touching: `E:\CAI-URC-Final-01\urc.sqlite3`
+# is the accepted prepared database, it must keep its SHA256, and this phase must not
+# migrate, recreate, overwrite or activate it. It also could not have worked: SQLite
+# creates -wal/-shm/-journal beside the file with names unknown in advance, so the
+# DIRECTORY carries the requirement, and the owner's directory is not ours to restrict.
+#
+# So the deployment copies the file into the private ops root and works on the copy. The
+# copy's directory can be restricted because this deployment created it, and the copy's
+# hash is COMPARED to the original's -- so "unchanged" is measured on the file the owner
+# cares about rather than asserted about the copy.
+$DeploymentDbDir = Join-Path $OpsRoot "database"
+New-Item -ItemType Directory -Path $DeploymentDbDir -Force | Out-Null
+& icacls $DeploymentDbDir /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { Add-Blocker "database_dir_acl" "could not sever inheritance on the deployment database directory" }
+
+$DeploymentDb = Join-Path $DeploymentDbDir "urc.sqlite3"
+# Copy ONLY when the copy is absent: a subsequent run must not overwrite a database the
+# deployment has since legitimately written to. A hash mismatch on an existing copy is
+# reported, never repaired by copying over it.
+if (-not (Test-Path -LiteralPath $DeploymentDb)) {
+    Copy-Item -LiteralPath $PreparedDatabase -Destination $DeploymentDb -Force
+    Write-Fact "DEPLOYMENT_DATABASE_COPY" "$DeploymentDb (byte copy of the prepared database)"
+} else {
+    Write-Fact "DEPLOYMENT_DATABASE_COPY" "$DeploymentDb (already present; not overwritten)"
+}
+$OriginalDbHashAtCopy = (Get-FileHash -Algorithm SHA256 -LiteralPath $PreparedDatabase).Hash
+$CopyDbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DeploymentDb).Hash
+Write-Fact "ORIGINAL_PREPARED_DATABASE" "$PreparedDatabase SHA256=$OriginalDbHashAtCopy"
+Write-Fact "ORIGINAL_DATABASE_UNCHANGED" "SHA256 compared after this phase; the original is opened read-only to hash it"
+if ($OriginalDbHashAtCopy -ne $ExpectedDatabaseSha256) {
+    # The hash was already enforced above; this catches a change DURING the phase, which
+    # is the only remaining way the source could stop being the approved artifact.
+    Add-Blocker "prepared_database_changed_during_phase" "the prepared database hash changed while Phase A ran: expected $ExpectedDatabaseSha256, found $OriginalDbHashAtCopy"
+}
+Write-Host ""
+Write-Host "The deployment database is a COPY. The original is never opened for writing:"
+Write-Host "  original   : $PreparedDatabase"
+Write-Host "  deployment : $DeploymentDb"
+Write-Host "SQLite sidecars are created beside the COPY, inside the restricted directory."
+
 foreach ($role in @("backend", "worker")) {
-    Grant-RoleAccess -Path $DatabaseDir -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_DIR_" + $role.ToUpper())
-    Grant-RoleAccess -Path $PreparedDatabase -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_FILE_" + $role.ToUpper())
+    Grant-RoleAccess -Path $DeploymentDbDir -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_DIR_" + $role.ToUpper())
+    Grant-RoleAccess -Path $DeploymentDb -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("DATABASE_FILE_" + $role.ToUpper())
 }
 foreach ($role in @("ocr", "dashboard")) {
-    Grant-RoleAccess -Path $DatabaseDir -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_DIR_" + $role.ToUpper())
-    Grant-RoleAccess -Path $PreparedDatabase -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_FILE_" + $role.ToUpper())
+    Grant-RoleAccess -Path $DeploymentDbDir -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_DIR_" + $role.ToUpper())
+    Grant-RoleAccess -Path $DeploymentDb -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("DATABASE_FILE_" + $role.ToUpper())
 }
 
 # --- the worker token: the two holders read it, nobody else -------------------------
@@ -829,12 +952,59 @@ foreach ($role in @("ocr", "dashboard")) {
     Grant-RoleAccess -Path $TokenPath -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("TOKEN_" + $role.ToUpper())
 }
 
-# --- code and interpreters: executable, never mutable -------------------------------
-foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
-    Grant-RoleAccess -Path $RepoRoot -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("CODE_" + $role.ToUpper())
+# --- code: a PROTECTED COPY of the reviewed checkout, executable, never mutable -------
+#
+# F02. The previous version granted PROTECTED_EXECUTABLE on $RepoRoot -- the owner's
+# clone -- and on the live interpreter binaries. That is an in-place ACL edit of
+# resources this deployment does not own, which is exactly what the standing instruction
+# forbids, and it is also unsatisfiable: the clone sits under a parent whose inherited
+# ACEs include a broad-group write allowance, and ADDING a role ACE does not remove it.
+# The verifier would then be forced to choose between reporting a permanent failure and
+# relaxing its expectation -- and a verifier must follow correct provisioning, not
+# substitute for it.
+#
+# So the deployment provisions its OWN copy. It is made from the verified commit into
+# the private ops root, so it inherits nothing broad, and the restricted roles execute
+# THAT. The owner's clone and the live interpreters keep their ACLs untouched; the copy
+# is what satisfies the row, and no historical object is rewritten.
+$SourceCheckout = Join-Path $OpsRoot "code"
+if (Test-Path -LiteralPath $SourceCheckout) {
+    # Never reuse a copy that a previous run left: its DACL was composed for that run and
+    # the code in it may predate the reviewed commit.
+    Remove-Item -LiteralPath $SourceCheckout -Recurse -Force
 }
+New-Item -ItemType Directory -Path $SourceCheckout -Force | Out-Null
+& icacls $SourceCheckout /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { Add-Blocker "source_copy_acl" "could not sever inheritance on the code copy" }
+
+# Copy from the reviewed commit, not from whatever the working tree holds: the tree was
+# already proven CLEAN above, and exporting the commit is what makes the copy's contents
+# equal to the reviewed revision by construction rather than by inspection.
+Push-Location $RepoRoot
+try {
+    # Quoted, so the argument is unambiguous to PowerShell's tokenizer: an unquoted
+    # ``--format=tar`` is legal PowerShell but is also where a parser can mis-split on the
+    # ``=``. Quoting costs nothing and removes the ambiguity.
+    & git archive "--format=tar" $Head | tar -x -C $SourceCheckout
+    if ($LASTEXITCODE -ne 0) {
+        Add-Blocker "source_copy_failed" "git archive of $Head into $SourceCheckout failed"
+    }
+} finally {
+    Pop-Location
+}
+Write-Fact "SOURCE_CHECKOUT_COPY" "$SourceCheckout (from commit $Head; original clone ACLs NOT modified)"
+Write-Fact "SOURCE_CHECKOUT_ORIGINAL" "$RepoRoot (ACLs unchanged by this phase)"
+
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    Grant-RoleAccess -Path $SourceCheckout -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("CODE_" + $role.ToUpper())
+}
+# The interpreters are read from the shared runtimes, whose ACLs are historical and are
+# NOT modified. PROTECTED_EXECUTABLE requires "execute and no mutation" on the object the
+# manifest names, so the interpreter each role runs is the one INSIDE the protected copy
+# where that is true, and the historical interpreter is recorded as an input pin instead
+# of being re-ACLed.
 foreach ($pair in @(@("backend", $BackendPython), @("ocr", $OcrPython), @("worker", $WorkerPython))) {
-    Grant-RoleAccess -Path $pair[1] -Account $RoleAccounts[$pair[0]] -Mode "PROTECTED_EXECUTABLE" -Label ("PYTHON_" + $pair[0].ToUpper())
+    Write-Fact ("PYTHON_INPUT_" + $pair[0].ToUpper()) "$($pair[1]) (historical runtime; ACLs NOT modified)"
 }
 
 # --- DELIBERATELY ABSENT: the original artifact, the original key, the deployment key
@@ -873,20 +1043,36 @@ $LayoutManifest = [ordered]@{
     ops_root            = $OpsRoot
     staging_root        = $Canonical.staging_root
     probe_root          = $Canonical.probe_root
-    code_root           = $RepoRoot
-    database_path       = $PreparedDatabase
-    sqlite_dir          = (Split-Path $PreparedDatabase -Parent)
+    # F02: the manifest names the objects the RESTRICTED ROLES use -- the protected
+    # copies -- because those are what the verifier must evaluate. The owner's live
+    # clone and prepared database are recorded separately as unmodified inputs, so a
+    # reviewer can see both the object that was protected and the object that was left
+    # exactly as it was.
+    code_root           = $SourceCheckout
+    database_path       = $DeploymentDb
+    sqlite_dir          = $DeploymentDbDir
     document_root       = $Canonical.document_root
     launcher_root       = $Canonical.launcher_root
     runtime_dirs        = $RuntimeDirs
+    role_temp_dirs      = $RoleTempDirs
     worker_token        = $Canonical.worker_token
     hmac_key_dir        = $HmacKeyDir
     hmac_key_file       = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
     original_bundle_root = $BundleRoot
+    # Inputs this phase READ but did not re-ACL. Named so "we did not touch it" is a
+    # record rather than an omission.
+    owner_repo_root          = $RepoRoot
+    owner_prepared_database  = $PreparedDatabase
+    owner_database_sha256    = $ExpectedDatabaseSha256
     backend_python      = $BackendPython
     ocr_python          = $OcrPython
     worker_python       = $WorkerPython
-    dashboard_python    = $DashboardPython
+    # The dashboard interpreter is OPTIONAL, exactly like the dashboard account: on the
+    # owner's machine there is no fourth role, so there is no fourth python. Emitting a
+    # null here is correct and the verifier reports it as NOT_NAMED rather than failing --
+    # which is why this must not be a variable that was never assigned. Under
+    # Set-StrictMode, reading an undeclared $DashboardPython would stop the phase.
+    dashboard_python    = $(if ($DashboardPython) { $DashboardPython } else { $null })
     # Phase B objects. Present as PATHS so the verifier can report them, absent as
     # requirements: the verifier defers anything that does not exist yet.
     staged_root         = $Canonical.staged_root
@@ -919,21 +1105,10 @@ Write-Host "--- kernel effective-access probe against the worker token ---"
 Write-Host "Enter the worker account password when prompted. It is read into a locked"
 Write-Host "buffer and never written, echoed or logged."
 Write-Host ""
-# The disposable probe resource is created here, before the probe runs, because the probe
-# needs an object to read.
-#
-# Its path comes from deployment_contract, not from string-joining here. The previous
-# version derived it by hand while the manifest took the contract's value -- the same
-# two-derivations defect that made Phase B and Phase C disagree about the staged root,
-# caught here before it could do the same thing to the probe.
-$OpsRoot = Join-Path (Split-Path $WorkRoot -Parent) ((Split-Path $WorkRoot -Leaf) + "-Ops")
-$Canonical = & $BackendPython -I (Join-Path $PSScriptRoot "deployment_contract.py") `
-    --print-layout --ops-root $OpsRoot --repo-root $RepoRoot | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or $null -eq $Canonical) {
-    Add-Blocker "layout_contract_unavailable" "deployment_contract.py did not return a layout"
-    Stop-Phase "layout_contract_unavailable"
-}
-$ProbeRoot = $Canonical.probe_root
+# $OpsRoot, $Canonical and $ProbeRoot were resolved at the TOP of this script, before any
+# use. They are NOT resolved here: by this point the resources exist and the manifest has
+# been built FROM them, so re-resolving would be a second derivation of paths the phase has
+# already acted on.
 Write-Host "This probe must PASS. A skipped or inconclusive probe is a BLOCKER, not an"
 Write-Host "UNPROVEN note: the whole restricted-execution design rests on the worker"
 Write-Host "being able to read the artifact and unable to read the key. If that cannot"

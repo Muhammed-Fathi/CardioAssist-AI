@@ -103,7 +103,9 @@ def test_phase_a_creates_the_staging_directories_it_grants_on():
     assert "grant_target_missing" in text[grant_index:], (
         "the grant helper must refuse a target that does not exist"
     )
-    creation = text.index('foreach ($role in @("backend", "ocr", "worker", "dashboard")) {')
+    creation = text.index(
+        'foreach ($role in @("backend", "ocr", "worker", "dashboard")) {'
+    )
     grant_call = text.index("Grant-RoleAccess -Path")
     assert creation < grant_call, "directories must be created before they are granted"
 
@@ -133,7 +135,7 @@ def test_the_preparation_verdict_and_the_readiness_verdict_are_different_records
     assert "readiness_record" in phase_b
     assert "phase-b-execution-readiness.json" in contract
     assert 'record_kind" = "preparation_verdict"' in phase_a.replace(" ", "") or (
-        'preparation_verdict' in phase_a
+        "preparation_verdict" in phase_a
     )
     assert "execution_readiness" in phase_b
     # Phase A must SAY it authorizes nothing, and must not issue readiness.
@@ -170,7 +172,9 @@ def test_phase_c_checks_readiness_before_it_can_launch_anything():
     """
     lines = _read("phase-c-launch.ps1").splitlines()
     calls = [
-        index for index, line in enumerate(lines) if line.strip() == "Assert-ExecutionReadiness"
+        index
+        for index, line in enumerate(lines)
+        if line.strip() == "Assert-ExecutionReadiness"
     ]
     assert calls, "phase C never calls Assert-ExecutionReadiness"
     readiness = calls[0]
@@ -179,7 +183,7 @@ def test_phase_c_checks_readiness_before_it_can_launch_anything():
     )
     assert readiness < switch, "readiness must be established before any role body runs"
     # Unconditional: a gate inside an `if` is a bypass waiting to be taken.
-    for line in (lines[max(0, readiness - 3) : readiness]):
+    for line in lines[max(0, readiness - 3) : readiness]:
         assert not line.strip().startswith("if ("), (
             f"Assert-ExecutionReadiness is guarded by a condition: {line.strip()}"
         )
@@ -722,14 +726,35 @@ def test_the_entry_script_stops_and_prints_the_next_command_with_its_privilege()
 
 
 def test_the_entry_script_uses_51_compatible_syntax():
-    """Windows 11 ships Windows PowerShell 5.1: an inline `if` expression is a parse error."""
+    r"""Windows 11 ships Windows PowerShell 5.1: `if` is a STATEMENT, not an expression.
+
+    What must not appear is a bare ``(if (...) {...})`` used as a value -- that is a parse
+    error. What is entirely valid, and what this script uses, is the subexpression form
+    ``$(if (...) {...} else {...})``: ``$( )`` evaluates a statement list, so a statement
+    inside it is legal. The previous regex ``\(if\s*\(`` also matched the ``(`` inside
+    ``$(if (``, so it flagged correct code.
+
+    The distinction is the character before the ``(``: a ``$`` makes it a subexpression,
+    and anything else makes it a parenthesised expression, which cannot hold ``if``.
+    """
     text = _read("owner-entry.ps1")
     import re
 
-    inline_if = re.findall(r"\(if\s*\(", text)
-    assert not inline_if, (
-        "an inline if() expression does not parse under PowerShell 5.1"
+    # A '(' directly before `if` that is NOT preceded by '$' -- i.e. not a subexpression.
+    bad = re.findall(r"(?<!\$)\(\s*if\s*\(", text)
+    assert not bad, (
+        f"a bare (if ...) expression does not parse under PowerShell 5.1: {bad}"
     )
+    # And the subexpression form the script relies on must be present, so this test is not
+    # passing merely because the pattern was never used.
+    assert re.search(r"\$\(\s*if\s*\(", text)
+
+    # NOTE on what this test is not: the tree-sitter PowerShell grammar used elsewhere in
+    # this suite ACCEPTS `(if ...)` without error, so `parse_all.py` cannot detect this
+    # class of defect. The assertion above rests on documented PowerShell 5.1 behaviour
+    # (a parenthesised expression holds a pipeline, and `if` is a statement, so `$(...)`
+    # is required), not on a parser available here. Native confirmation is
+    # OWNER_LOCAL_REQUIRED.
 
 
 def test_the_entry_script_records_the_revision_it_shipped_with():

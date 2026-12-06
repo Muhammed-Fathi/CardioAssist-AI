@@ -54,6 +54,7 @@ param(
     # owner's own account (that would silently remove the isolation).
     [string]$BackendAccount = "",
     [string]$OcrAccount = "",
+    [string]$DashboardAccount = "",
     [string]$WorkerAccount = "",
 
     # R4: launch the RESTRICTED worker (no HMAC key), and the two public pins it needs.

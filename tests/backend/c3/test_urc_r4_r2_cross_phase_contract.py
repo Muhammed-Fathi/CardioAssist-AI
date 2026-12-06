@@ -48,6 +48,7 @@ PROBES = PACKAGE / "probes"
 sys.path.insert(0, str(PACKAGE))
 
 import deployment_contract as contract
+import ntfs_effective_access as acl
 
 
 def _read(name: str) -> str:
@@ -813,7 +814,12 @@ def test_owner_entry_supplies_every_mandatory_phase_a_argument():
     source = _read("owner-entry.ps1")
     block = source[source.index("$phaseAArgs = [ordered]@{") :]
     block = block[: block.index("}\n")]
-    supplied = set(re.findall(r"^\s{4}([A-Za-z]+)\s*=", block, re.MULTILINE))
+    # [A-Za-z0-9]*, not [A-Za-z]+: `ExpectedDatabaseSha256` truncates to "Sha" and is
+    # dropped from the set, so this assertion passed while the parameter -- the one whose
+    # absence was the defect -- was not in the table at all.
+    supplied = set(
+        re.findall(r"^\s{4,}([A-Za-z][A-Za-z0-9]*)\s*=", block, re.MULTILINE)
+    )
     mandatory = {name for name, _ in contract.PHASE_A_CONTRACT.mandatory}
     assert mandatory <= supplied, sorted(mandatory - supplied)
     missing, unknown = contract.command_gaps(contract.PHASE_A_CONTRACT, supplied)
@@ -1033,3 +1039,712 @@ def test_phase_a_resolves_the_layout_exactly_once():
     )
     # The ops root is computed once and reused.
     assert source.count("$OpsRoot = Join-Path") == 1
+
+
+# --------------------------------------------------------------------------- #
+# F01: assignment BEFORE use, across section boundaries
+# --------------------------------------------------------------------------- #
+#
+# R4-R2 moved the probe section after provisioning -- correctly, because the probe
+# resource must exist before it is probed. But the move also carried the three layout
+# assignments ($OpsRoot, $Canonical, $ProbeRoot) downstream of the sections that read
+# them, at lines 764/874-894, while the assignments landed at 929-936. Under
+# ``Set-StrictMode -Version Latest`` that is not a scheduling preference: reading an
+# unassigned variable TERMINATES the phase, deterministically, on every Windows run.
+#
+# The lesson is about the shape of the test, not the fix. A "resource before probe"
+# assertion passed happily while the phase could not start, because the property that
+# broke is not an ordering of RESOURCES -- it is an ordering of ASSIGNMENTS. So the test
+# below is an assignment-before-use analysis, and its falsifying control is a synthetic
+# script with exactly the defect shape, so the test can be seen to fail on the defect it
+# claims to catch.
+
+_PS_ASSIGN = re.compile(r"(?:^|[\s;(])\$([A-Za-z_][A-Za-z0-9_]*)\s*(?:,|\+=|-=|=)")
+_PS_TYPED = re.compile(r"\[[A-Za-z.\[\]]+\]\s*\$([A-Za-z_][A-Za-z0-9_]*)\s*=")
+_PS_FOREACH = re.compile(r"foreach\s*\(\s*\$([A-Za-z_][A-Za-z0-9_]*)\s+in\b")
+_PS_TEEVAR = re.compile(r"-Variable\s+([A-Za-z_][A-Za-z0-9_]*)")
+_PS_PARAMNAME = re.compile(r"\]\s*\$([A-Za-z_][A-Za-z0-9_]*)")
+_PS_READ = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
+_PS_PARAM_OPEN = re.compile(r"^\s*param\s*\(")
+
+# Variables PowerShell assigns itself. A false positive here would make the test lie.
+_PS_BUILTIN = frozenset(
+    {
+        "true",
+        "false",
+        "null",
+        "_",
+        "env",
+        "error",
+        "lastexitcode",
+        "psitem",
+        "args",
+        "input",
+        "pwd",
+        "home",
+        "host",
+        "psboundparameters",
+        "mypinvocation",
+        "psscriptroot",
+        "pscommandpath",
+        "script",
+        "this",
+        "ofs",
+        "psculture",
+        "psuiculture",
+        "psversiontable",
+        "executioncontext",
+        "sender",
+        "eventargs",
+        "event",
+        # Set by the -match / -replace operators themselves, not by the script.
+        "matches",
+    }
+)
+
+
+def _ps_strip_block_comments(text: str) -> str:
+    """Blank out ``<# ... #>`` comments, preserving line numbers.
+
+    Documentation in this package is prose about variables -- "the ``$expectedLeaf``
+    check was wrong" -- and prose is not a read.
+    """
+    out: list[str] = []
+    in_block = False
+    for line in text.splitlines():
+        if in_block:
+            if "#>" in line:
+                in_block = False
+            out.append("")
+            continue
+        if line.lstrip().startswith("<#"):
+            if "#>" not in line:
+                in_block = True
+            out.append("")
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def _ps_use_before_assignment(text: str) -> list[tuple[int, str]]:
+    """Every variable READ while no assignment to it has been seen yet.
+
+    A line-oriented analysis, not a parser: there is no PowerShell here. It is used as a
+    check, and it is calibrated by the falsifying control below rather than by assertion.
+    """
+    lines = _ps_strip_block_comments(text).splitlines()
+    assigned: set[str] = set(_PS_BUILTIN)
+    findings: list[tuple[int, str]] = []
+    in_param = False
+    depth = 0
+
+    for number, line in enumerate(lines, start=1):
+        if in_param:
+            assigned.update(n.lower() for n in _PS_PARAMNAME.findall(line))
+            depth += line.count("(") - line.count(")")
+            if depth <= 0:
+                in_param = False
+            continue
+        if _PS_PARAM_OPEN.match(line):
+            in_param = True
+            depth = line.count("(") - line.count(")")
+            assigned.update(n.lower() for n in _PS_PARAMNAME.findall(line))
+            if depth <= 0:
+                in_param = False
+            continue
+
+        assigned.update(n.lower() for n in _PS_ASSIGN.findall(line))
+        assigned.update(n.lower() for n in _PS_TYPED.findall(line))
+        assigned.update(n.lower() for n in _PS_FOREACH.findall(line))
+        assigned.update(n.lower() for n in _PS_TEEVAR.findall(line))
+
+        if line.strip().startswith("#"):
+            continue
+        for name in _PS_READ.findall(line):
+            low = name.lower()
+            if low in assigned:
+                continue
+            findings.append((number, name))
+            assigned.add(low)
+    return findings
+
+
+def test_the_assignment_analyser_reports_a_deferred_assignment() -> None:
+    """FALSIFYING CONTROL for the test below.
+
+    This is the exact shape of the defect: a read in an early section, the assignment in a
+    later one, and a *correct-looking* dependency order between the resources. If the
+    analyser below cannot see this, the test that uses it proves nothing.
+    """
+    defective = """
+param([string]$WorkRoot, [string]$Python, [string]$Contract)
+
+# --- section 1: create the probe resource (reads $ProbeRoot) ---
+New-Item -ItemType Directory -Path $ProbeRoot -Force | Out-Null
+Write-Host "PROBE_ROOT=$ProbeRoot"
+
+# --- section 2: describe the layout (reads $Canonical) ---
+$payload = @{ staging_root = $Canonical.staging_root }
+
+# --- section 3: resolve everything, AFTER section 1 already needed it ---
+$OpsRoot = "$WorkRoot-Ops"
+$Canonical = & $Python -I $Contract --print-layout
+$ProbeRoot = $Canonical.probe_root
+"""
+    found = _ps_use_before_assignment(defective)
+    names = {name for _, name in found}
+
+    assert "ProbeRoot" in names, "the analyser missed a read before its assignment"
+    assert "Canonical" in names, "the analyser missed a read before its assignment"
+    assert [n for n, name in found if name == "ProbeRoot"] == [5], (
+        "the first read of $ProbeRoot must be reported at its own line"
+    )
+
+
+def test_the_assignment_analyser_accepts_a_correctly_ordered_script() -> None:
+    """The other half of the control: the analyser must not simply flag everything."""
+    correct = """
+param([string]$WorkRoot, [string]$Python, [string]$Contract)
+
+# layout resolved FIRST, before any section reads it
+$OpsRoot = "$WorkRoot-Ops"
+$Canonical = & $Python -I $Contract --print-layout
+$ProbeRoot = $Canonical.probe_root
+
+New-Item -ItemType Directory -Path $ProbeRoot -Force | Out-Null
+$payload = @{ staging_root = $Canonical.staging_root }
+Write-Host "PROBE_ROOT=$ProbeRoot OPS_ROOT=$OpsRoot"
+"""
+    assert _ps_use_before_assignment(correct) == []
+
+
+@pytest.mark.parametrize(
+    "script",
+    sorted(p.name for p in PACKAGE.glob("*.ps1")),
+)
+def test_no_deployment_script_reads_a_variable_before_assigning_it(script: str) -> None:
+    """Every variable in every shipped script is assigned before its first read.
+
+    ``Set-StrictMode -Version Latest`` turns such a read into a terminating error, so this
+    property is not style: it is whether the script runs at all on the owner's machine.
+    """
+    found = _ps_use_before_assignment(_read(script))
+    detail = ", ".join(f"line {n}: ${name}" for n, name in found)
+    assert not found, f"{script} reads variables before assigning them: {detail}"
+
+
+def test_phase_a_resolves_the_layout_before_it_creates_protected_resources() -> None:
+    """F01's requirement, stated as the ORDER the phase actually executes.
+
+    resolve layout -> create protected resources -> apply permissions -> construct the
+    manifest -> run probes -> verdict.
+
+    Asserted on the FIRST read of each layout variable and the FIRST creation, so that a
+    later refactor cannot satisfy it by moving a duplicate call.
+    """
+    script = _read("phase-a-prepare.ps1")
+    lines = script.splitlines()
+
+    def first_index(predicate, description: str) -> int:
+        for index, line in enumerate(lines):
+            if predicate(line):
+                return index
+        raise AssertionError(f"phase A never does: {description}")
+
+    layout_resolved = first_index(
+        lambda line: "--print-layout" in line and not line.strip().startswith("#"),
+        "resolve the layout via the contract (--print-layout)",
+    )
+    probe_created = first_index(
+        lambda line: "New-Item" in line and "$ProbeRoot" in line,
+        "create the probe resource",
+    )
+    # An INVOCATION, not the `function Grant-RoleAccess {` definition: the definition sits
+    # above the whole section and would satisfy the ordering by accident.
+    permissions = first_index(
+        lambda line: re.match(r"^\s*Grant-RoleAccess\s+-Path\b", line) is not None,
+        "apply role permissions (a Grant-RoleAccess call)",
+    )
+    # The manifest is the ordered hashtable that is actually serialised, not the prose
+    # that mentions it.
+    manifest = first_index(
+        lambda line: (
+            re.match(r"^\s*\$LayoutManifest\s*=\s*\[ordered\]@\{", line) is not None
+        ),
+        "construct the layout manifest",
+    )
+    probes = first_index(
+        lambda line: (
+            line.lstrip().startswith("& $BackendPython") and "$LayoutProbe" in line
+        ),
+        "run the layout probe",
+    )
+    verdict = first_index(
+        lambda line: (
+            re.match(
+                r"^\s*\$ReportPath\s*=\s*Join-Path.*preparation-verdict\.json", line
+            )
+            is not None
+        ),
+        "write the verdict",
+    )
+
+    order = {
+        "resolve layout": layout_resolved,
+        "create probe resource": probe_created,
+        "apply permissions": permissions,
+        "construct manifest": manifest,
+        "run probes": probes,
+        "verdict": verdict,
+    }
+    positions = list(order.values())
+    assert positions == sorted(positions), f"Phase A executes out of order: {order}"
+
+
+# --------------------------------------------------------------------------- #
+# F02: actual protected provisioning
+# --------------------------------------------------------------------------- #
+#
+# The defect was not "an ACE was missing". It was that three separate things were treated
+# as equivalent when they are not:
+#
+#   1. DENYING READ  !=  denying mutation. A row provisioned as `/deny <sid>:(RX)` leaves
+#      every write right in place, and an evaluator that asks only "can it read?" reports
+#      the row as denied while the role can replace the artifact it verifies.
+#   2. ADDING an ACE  !=  REMOVING an inherited one. A role ACE on a directory under a
+#      parent that grants BUILTIN\\Users Modify does not make the directory role-restricted.
+#   3. "Its own runtime" != "a protected runtime", if TEMP still points at a shared dir.
+#
+# The tests below are about those three distinctions, plus the preservation rule: none of
+# this may be achieved by rewriting a historical ACL.
+
+
+def _mt_ace(ace_type: int, mask: int, sid: str, flags: int = 1):
+    """An ACE for the mutation/broad-group tests.
+
+    Named distinctly because an earlier ``_ace(mask, sid)`` already exists in this file and
+    a second definition of the same name would silently win for both callers -- which is
+    what happened first, and what the two TypeErrors above were.
+    """
+    return acl.Ace(ace_type=ace_type, flags=flags, mask=mask, sid=sid)
+
+
+_ALLOW = acl.ACE_TYPE_ACCESS_ALLOWED
+_DENY = acl.ACE_TYPE_ACCESS_DENIED
+_WORKER = "S-1-5-21-1-2-3-1001"
+
+
+def _worker_token():
+    return acl.TokenView(user_sid=_WORKER, group_sids=("S-1-5-11", "S-1-1-0"))
+
+
+def test_a_read_only_denial_does_not_deny_mutation() -> None:
+    """FALSIFYING CONTROL: the exact defect, reproduced.
+
+    The role is denied read and execute -- the old ``(RX)`` mask -- while an inherited
+    Modify ACE still applies. The resource is unreadable to the role and completely
+    rewritable by it. Any check that asks only about read calls this "denied".
+    """
+    aces = [
+        _mt_ace(_DENY, acl.FILE_READ_DATA | acl.FILE_EXECUTE, _WORKER),
+        _mt_ace(_ALLOW, acl.GENERIC_WRITE, _WORKER),
+    ]
+    verdict = acl.evaluate_access(aces, _worker_token())
+    assert verdict.can_read is False, "the fixture must deny read, or it tests nothing"
+    outcome = acl.evaluate_access_mode(verdict, contract.NO_ACCESS)
+    assert not outcome.ok
+    assert any("mutation" in failure for failure in outcome.failures), outcome.failures
+
+
+def test_the_full_deny_mask_denies_read_and_mutation_and_permission_change() -> None:
+    """The correction: one DENY carrying the whole protected-rights set."""
+    aces = [_mt_ace(_DENY, 0x001F01FF, _WORKER)]
+    outcome = acl.evaluate_access_mode(
+        acl.evaluate_access(aces, _worker_token()), contract.NO_ACCESS
+    )
+    assert outcome.ok, outcome.failures
+
+    mutation = acl.evaluate_mutation(aces, _worker_token())
+    assert mutation.can_mutate is False
+    assert mutation.describe() == "MUTATION_DENIED"
+
+
+def test_write_dac_alone_still_permits_escaping_the_denial() -> None:
+    """A denial that leaves WRITE_DAC is a denial the holder can remove.
+
+    This is why PERMISSION_MASK is checked separately: the rights that re-establish access
+    are not all "write" rights, and a mask that omits them passes a mutation-only test.
+    """
+    aces = [
+        _mt_ace(_DENY, acl.MUTATION_MASK & ~acl.WRITE_DAC, _WORKER),
+        _mt_ace(_ALLOW, acl.WRITE_DAC, _WORKER),
+    ]
+    outcome = acl.evaluate_access_mode(
+        acl.evaluate_access(aces, _worker_token()), contract.NO_ACCESS
+    )
+    assert not outcome.ok
+    assert any("permission_change" in failure for failure in outcome.failures)
+
+
+def test_the_provisioned_deny_mask_is_the_one_the_evaluator_requires() -> None:
+    """Provisioning and verification must agree on the SAME mask.
+
+    The constant is derived in the contract and consumed by the phase script; asserting
+    that the script's literal equals the contract's constant is what stops the two
+    drifting apart again.
+    """
+    script = _read("phase-a-prepare.ps1")
+    assert f"${{inherit}}({contract.DENY_ICACLS_RIGHTS})" in script, (
+        "the NO_ACCESS branch must write the contract's deny mask, not a mnemonic"
+    )
+    # And the mnemonic that caused the defect must be gone from the denial branch.
+    denial_branch = script[
+        script.index('"NO_ACCESS" {') : script.index('"READ_ONLY" {')
+    ]
+    assert ":(RX)" not in denial_branch
+
+
+def test_a_broad_group_write_allowance_invalidates_a_protected_copy() -> None:
+    """FALSIFYING CONTROL for the inherited-allowance rule.
+
+    The restricted role's own row can be perfect while an inherited ACE grants
+    BUILTIN\\Users Modify. Adding the role ACE does not remove that, so the object is not
+    protected -- and a check that only evaluates the role's token cannot see it.
+    """
+    aces = [
+        _mt_ace(_DENY, 0x001F01FF, _WORKER),
+        _mt_ace(_ALLOW, acl.GENERIC_WRITE, "S-1-5-32-545"),  # BUILTIN\Users
+    ]
+    # Note what happens for free, and why the finding is worth reporting separately: every
+    # token carries EVERYONE (S-1-1-0), so an inherited BUILTIN\Users grant is visible to
+    # the role's OWN evaluation as well. The role's row therefore fails too -- but a
+    # verifier that only reported "role token has write" would say "$role is over-granted"
+    # when the truth is "the object is world-writable", which is a different repair.
+    outcome = acl.evaluate_access_mode(
+        acl.evaluate_access(aces, _worker_token()), contract.NO_ACCESS
+    )
+    assert not outcome.ok
+
+    findings = acl.evaluate_broad_groups(aces)
+    assert [f.sid for f in findings] == ["S-1-5-32-545"], (
+        "the finding must name the BROAD GROUP, which is the principal that has to be fixed"
+    )
+    assert findings[0].grants_mutation
+    assert findings[0].describe().startswith("BROAD_GROUP_WRITE:")
+
+
+def test_a_broad_group_grant_reaches_the_role_through_everyone() -> None:
+    """Why an inherited allowance cannot be dismissed as "not the role's ACE".
+
+    ``S-1-1-0`` (Everyone) is in every token by construction, so it is not possible to
+    argue that a world-writable object is harmless to a restricted role. The evaluator
+    models this because ``access_check`` on Windows does.
+    """
+    token = _worker_token()
+    assert "S-1-1-0" in token.effective_sids()
+    aces = [_mt_ace(_ALLOW, acl.GENERIC_WRITE, "S-1-1-0")]
+    assert acl.evaluate_mutation(aces, token).can_mutate is True
+
+
+def test_a_broad_group_deny_is_the_remedy_and_is_not_a_finding() -> None:
+    """A DENY for a broad group is what makes the object protected; it is not a leak."""
+    aces = [
+        _mt_ace(_DENY, acl.GENERIC_WRITE, "S-1-5-32-545"),
+        _mt_ace(_ALLOW, acl.FILE_READ_DATA, "S-1-5-32-545"),
+    ]
+    findings = acl.evaluate_broad_groups(aces)
+    assert [f.grants_mutation for f in findings] == [False]
+
+
+def test_the_verifier_reports_broad_group_writes_on_protected_copies() -> None:
+    """The broad-group check must run in the verifier, on the copies, not in a comment."""
+    source = (PROBES / "verify_role_layout.py").read_text(encoding="utf-8")
+    assert "evaluate_broad_groups" in source
+    # It must cover the objects F02 names: runtime, temp, code, staging, probe, database.
+    for name in (
+        "runtime_dirs",
+        "role_temp_dirs",
+        "code_root",
+        "staging_root",
+        "probe_root",
+    ):
+        assert f'"{name}"' in source, f"the broad-group check does not cover {name}"
+
+
+def test_the_protected_copies_are_new_objects_inside_the_ops_root() -> None:
+    """F02's central requirement: protect a COPY, never edit a historical ACL.
+
+    Each of these must be beneath the ops root -- which this deployment creates and
+    therefore owns -- and must not be the owner's clone or the owner's database.
+    """
+    layout = contract.Layout(ops_root=Path("E:/ops"), repo_root=Path("E:/owner-clone"))
+    copies = layout.all_protected_copies()
+    assert copies, "the contract must name the objects it provisions as copies"
+
+    for path in copies:
+        assert path.is_relative_to(layout.ops_root), (
+            f"{path} is not inside the ops root, so it cannot be a NEW protected copy"
+        )
+        assert path != layout.repo_root
+        assert path.name != "urc.sqlite3" or path.parent == layout.deployment_db_dir
+
+    # and the live objects are still addressable, untouched, where the owner left them
+    assert layout.repo_root == Path("E:/owner-clone")
+    assert layout.deployment_database != layout.repo_root
+
+
+def test_the_manifest_names_the_copies_and_records_the_untouched_originals() -> None:
+    """The manifest is what the verifier evaluates, so it must name the copies.
+
+    And it must ALSO record the originals, so "we did not modify it" is evidence rather
+    than an omission a reader has to infer.
+    """
+    script = _read("phase-a-prepare.ps1")
+    manifest = script[script.index("$LayoutManifest = [ordered]@{") :]
+    manifest = manifest[: manifest.index("\n$ManifestPath")]
+
+    assert "code_root           = $SourceCheckout" in manifest
+    assert "database_path       = $DeploymentDb" in manifest
+    assert "sqlite_dir          = $DeploymentDbDir" in manifest
+    assert "role_temp_dirs      = $RoleTempDirs" in manifest
+    # The originals, recorded as inputs rather than as ACL targets.
+    assert "owner_repo_root" in manifest
+    assert "owner_prepared_database" in manifest
+
+
+def test_no_phase_script_acl_edits_the_owner_database_or_clone() -> None:
+    """The preservation rule, enforced against the code rather than promised.
+
+    The owner's database and clone may be READ (hashed, archived) but must never be the
+    target of an icacls call or a Grant-RoleAccess call.
+    """
+    for script_name in (
+        "phase-a-prepare.ps1",
+        "phase-b-authorize.ps1",
+        "phase-c-launch.ps1",
+        "phase-d-accept.ps1",
+    ):
+        for line in _read(script_name).splitlines():
+            if line.strip().startswith("#"):
+                continue
+            acl_call = "icacls " in line or "Grant-RoleAccess -Path" in line
+            if not acl_call:
+                continue
+            assert "$PreparedDatabase" not in line, (
+                f"{script_name}: ACL applied to the owner's database: {line.strip()}"
+            )
+            assert "$RepoRoot" not in line, (
+                f"{script_name}: ACL applied to the owner's clone: {line.strip()}"
+            )
+
+
+def test_the_owner_database_is_copied_before_it_is_used() -> None:
+    """The deployment works on a copy, and the copy is hashed against the original."""
+    script = _read("phase-a-prepare.ps1")
+    assert (
+        "Copy-Item -LiteralPath $PreparedDatabase -Destination $DeploymentDb" in script
+    )
+    assert "ORIGINAL_PREPARED_DATABASE" in script
+    # The copy must never overwrite an existing deployment database: after the deployment
+    # has legitimately written to it, copying over it would destroy that state.
+    assert "already present; not overwritten" in script
+
+
+def test_the_live_database_is_verified_pristine_at_the_approved_hash() -> None:
+    """F03: pristine checks are MANDATORY, not a convenience flag."""
+    contract_a = contract.PHASE_A_CONTRACT
+    mandatory = dict(contract_a.mandatory)
+    assert "ExpectedDatabaseSha256" in mandatory
+
+    script = _read("phase-a-prepare.ps1")
+    # It is mandatory in the real param block, not merely in the Python declaration.
+    assert (
+        "Mandatory = $true"
+        in script[
+            script.index("[string]$ExpectedDatabaseSha256") - 200 : script.index(
+                "[string]$ExpectedDatabaseSha256"
+            )
+        ]
+    )
+    # And a mismatch STOPS the phase rather than warning.
+    assert 'Stop-Phase "prepared_database_not_pristine"' in script
+
+
+def test_the_approved_database_hash_is_the_preserved_artifact() -> None:
+    """The pin in the script must be the accepted artifact's hash, not a placeholder."""
+    script = _read("owner-entry.ps1")
+    assert "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C" in script
+    assert r"E:\CAI-URC-Final-01\urc.sqlite3" in script
+
+
+# --------------------------------------------------------------------------- #
+# F03: owner entry — no `-c`, usable -WhatIfOnly, both SHAs, real stage switch
+# --------------------------------------------------------------------------- #
+#
+# Four separate defects, all in the same script and all invisible to a test that greps
+# for a parameter name:
+#
+#   (a) a multi-line Python program passed via ``-c``. Windows PowerShell 5.1 does not
+#       deliver a here-string to a native executable as one argument, so the probe fails
+#       for a reason unrelated to the runtime it is probing;
+#   (b) ``-WhatIfOnly`` required a checkout it had deliberately not created, so "discovery
+#       without a checkout" stopped on the absence of the checkout;
+#   (c) the tree was read from the same ``rev-parse`` as the commit, so "both SHAs agree"
+#       was one command agreeing with itself;
+#   (d) ``-PreparedStageApplied`` was declared and printed in prose but never passed.
+
+_OWNER_ENTRY = _read("owner-entry.ps1")
+
+
+def _uncommented(script: str) -> str:
+    return "\n".join(
+        line for line in script.splitlines() if not line.strip().startswith("#")
+    )
+
+
+def test_owner_entry_never_passes_a_multiline_program_via_dash_c() -> None:
+    """(a) The F03 defect itself: ``python -c <here-string>`` is not 5.1-compatible."""
+    live = _uncommented(_OWNER_ENTRY)
+    # No `-c @"` style invocation may remain.
+    assert not re.search(r"-c\s+@[\"']", live), (
+        "a here-string is still passed to a native executable via -c"
+    )
+    # Every python invocation that runs a PROGRAM must run a file.
+    for match in re.finditer(r"python\.exe\"\)\s*(.*)", live):
+        tail = match.group(1).strip()
+        assert not tail.startswith("-c"), f"python -c still used: {tail[:60]}"
+
+
+def test_the_closure_probe_writes_a_bom_free_file_and_removes_it() -> None:
+    """(a) The replacement must be correct for the reason it exists.
+
+    PowerShell 5.1's ``Set-Content -Encoding utf8`` writes a BOM, and python rejects a BOM
+    at the start of a script body. So the file is written with ``UTF8Encoding($false)``.
+    """
+    assert "[System.IO.File]::WriteAllText(" in _OWNER_ENTRY
+    assert "New-Object System.Text.UTF8Encoding($false)" in _OWNER_ENTRY
+    assert "Remove-Item -LiteralPath $closureScript" in _OWNER_ENTRY
+
+
+def test_what_if_only_does_not_require_a_checkout() -> None:
+    """(b) Discovery must work BEFORE the checkout it declines to create.
+
+    The contract is resolved from the script's own package first, because that is the
+    only copy that is certain to exist during a dry run.
+    """
+    assert 'Join-Path $PSScriptRoot "deployment_contract.py"' in _OWNER_ENTRY
+    # The fresh-checkout copy is preferred WHEN IT EXISTS, and only then.
+    assert "if (Test-Path -LiteralPath $freshContractPath)" in _OWNER_ENTRY
+    # The old unconditional stop must be gone.
+    assert 'Stop-Here "deployment_contract_missing"' in _OWNER_ENTRY
+    assert (
+        "The reviewed checkout does not contain deployment_contract.py"
+        not in _OWNER_ENTRY
+    )
+
+
+def test_what_if_only_still_prints_a_command_when_the_tree_is_unknown() -> None:
+    """(b) Printing no command is worse than printing one that names what to confirm."""
+    assert 'Fact "REVIEWED_TREE" "UNDETERMINED' in _OWNER_ENTRY
+    assert '"<REVIEWED_TREE>"' in _OWNER_ENTRY
+    # And it says so rather than silently emitting an empty -ApprovedTree.
+    assert "will not run until you" in _OWNER_ENTRY
+
+
+def test_the_two_shas_come_from_independent_sources() -> None:
+    """(c) A commit compared to itself is not a revision check.
+
+    The failure mode: read HEAD and HEAD^{tree} from one command and present the pair as
+    confirmation. They must be separate reads, and the pair must be compared against
+    values the script did not derive.
+    """
+    committed = _OWNER_ENTRY.count('"rev-parse"')
+    tree = _OWNER_ENTRY.count('"rev-parse", "HEAD^{tree}"') + _OWNER_ENTRY.count(
+        "HEAD^{tree}"
+    )
+    assert tree >= 2, "the tree must be read at least twice (create + reuse paths)"
+    assert committed >= 1
+
+    # The comparison itself: the checkout's pair against the independently supplied pair.
+    assert 'Stop-Here "fresh_checkout_head_mismatch"' in _OWNER_ENTRY
+    # and the tree from the checkout is reported next to the reviewed value
+    assert "FRESH_CHECKOUT_TREE" in _OWNER_ENTRY
+    assert "REVIEWED_TREE" in _OWNER_ENTRY
+
+
+def test_prepared_stage_applied_is_actually_passed_when_established() -> None:
+    """(d) Declared in the contract, printed in prose, and absent from the command.
+
+    The switch must be supplied to Phase A only when the discovery observed a handoff --
+    so it asserts a fact rather than a default.
+    """
+    assert 'Fact "HANDOFF_PRESENT" "FALSE"' in _OWNER_ENTRY
+    assert '$phaseAOptional["PreparedStageApplied"] = $true' in _OWNER_ENTRY
+
+    # And the switch renders as a switch. `-PreparedStageApplied "True"` binds as a
+    # positional string; the switch stays false and the phase is told the opposite.
+    assert "if ($allArgs[$key] -is [bool]) {" in _OWNER_ENTRY
+    assert '-PreparedStageApplied \\"True\\"' not in _OWNER_ENTRY
+
+
+def test_the_printed_phase_a_command_is_complete_against_the_contract() -> None:
+    """The command owner-entry builds must satisfy `command_gaps` in both directions.
+
+    This is the test that would have caught the printed `-OpsRoot`: it derives the supplied
+    names from the script's own argument table and asks the contract about them.
+    """
+    table = _OWNER_ENTRY[
+        _OWNER_ENTRY.index("$phaseAArgs = [ordered]@{") : _OWNER_ENTRY.index(
+            "$phaseAOptional = [ordered]@{}"
+        )
+    ]
+    # Four spaces of indentation, then the name. Two traps, both hit while writing this:
+    #   * a long name ABUTS the '=' (no space before it), and
+    #   * a name may contain DIGITS -- `ExpectedDatabaseSha256` stops a [A-Za-z]+ match
+    #     at "Sha", so the very parameter whose absence is the defect was silently
+    #     skipped and the test passed on a table that did not contain it.
+    supplied = re.findall(r"^\s{4,}([A-Za-z][A-Za-z0-9]*)\s*=", table, re.MULTILINE)
+    optional = re.findall(r'@\("([A-Za-z]+)",', _OWNER_ENTRY)
+    all_supplied = supplied + optional + ["PreparedStageApplied"]
+
+    missing, unknown = contract.command_gaps(contract.PHASE_A_CONTRACT, all_supplied)
+    assert not missing, f"the printed command omits mandatory parameters: {missing}"
+    assert not unknown, f"the printed command invents parameters: {unknown}"
+
+    # The hash gate is mandatory, so it must be in the table, not merely declarable.
+    assert "ExpectedDatabaseSha256" in supplied
+
+
+def test_a_command_without_the_database_hash_is_refused() -> None:
+    """FALSIFYING CONTROL for the gate above: the check must be able to fail."""
+    supplied = [
+        "RepoRoot",
+        "WorkRoot",
+        "PreparedDatabase",
+        "ApprovedCommit",
+        "ApprovedTree",
+        "BackendPython",
+        "OcrPython",
+        "WorkerPython",
+        "BundleRoot",
+        "HmacKeyDir",
+        "Tesseract",
+    ]
+    missing, _ = contract.command_gaps(contract.PHASE_A_CONTRACT, supplied)
+    assert missing == ["ExpectedDatabaseSha256"]
+
+
+def test_the_printed_command_lists_parameters_in_the_contract_order() -> None:
+    """Positional habits aside, the ORDER is a usability guarantee.
+
+    The owner reads this command and compares it to the record by eye. If the script
+    reorders the parameters, a reader comparing two lists sees a difference that is not
+    one -- and the more likely error is that a reader stops comparing.
+    """
+    table = _OWNER_ENTRY[
+        _OWNER_ENTRY.index("$phaseAArgs = [ordered]@{") :
+        _OWNER_ENTRY.index("$phaseAOptional = [ordered]@{}")
+    ]
+    emitted = re.findall(r"^\s{4,}([A-Za-z][A-Za-z0-9]*)\s*=", table, re.MULTILINE)
+    expected = [name for name, _ in contract.PHASE_A_CONTRACT.mandatory]
+    assert emitted == expected

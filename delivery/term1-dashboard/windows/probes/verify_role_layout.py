@@ -322,6 +322,20 @@ def main(argv: list[str]) -> int:
                 role_reachable.append(Path(str(raw_dir)))
             continue
 
+        if entry.name == "role_temp_dirs":
+            # Expanded per role, exactly as runtime_dirs is: each role owns its own temp
+            # and is denied every other role's, because a shared temp is a place to plant
+            # a file another role trusts.
+            for owner, raw_tmp in (manifest.get("role_temp_dirs") or {}).items():
+                for role in contract.RESTRICTED_ROLES:
+                    mode = contract.READ_WRITE if role == owner else contract.NO_ACCESS
+                    if owner in unprovisioned:
+                        check(f"role_temp_dirs.{owner}", role, str(raw_tmp), mode)
+                        continue
+                    check(f"role_temp_dirs.{owner}", role, str(raw_tmp), mode)
+                role_reachable.append(Path(str(raw_tmp)))
+            continue
+
         raw = resolve.get(entry.path_key, "")
         if not raw:
             if entry.name == "hmac_key_file":
@@ -352,6 +366,58 @@ def main(argv: list[str]) -> int:
             for role in contract.RESTRICTED_ROLES
         ):
             role_reachable.append(Path(str(raw)))
+
+    # ------------------------------------------------------------------ #
+    # F02: BROAD-GROUP ALLOWANCES on protected copies.
+    #
+    # A role-restricted resource whose DACL still carries an inherited allowance for
+    # BUILTIN\Users is not role-restricted. This is the check that distinguishes "we added
+    # an ACE for the role" from "the only principals with write are the role and the
+    # custodians". It is reported per object so the message names the principal and the
+    # mask rather than saying "acl wrong".
+    #
+    # Restricted role ACEs are deliberately excluded: those are the grant under test.
+    # ------------------------------------------------------------------ #
+    protected_copies: list[tuple[str, str]] = [
+        ("runtime_dirs", str(path))
+        for path in (manifest.get("runtime_dirs") or {}).values()
+    ]
+    protected_copies += [
+        ("role_temp_dirs", str(path))
+        for path in (manifest.get("role_temp_dirs") or {}).values()
+    ]
+    for name in (
+        "code_root",
+        "staging_root",
+        "probe_root",
+        "sqlite_dir",
+        "launcher_root",
+    ):
+        raw = resolve.get(name) or ""
+        if raw:
+            protected_copies.append((name, str(raw)))
+
+    for name, raw in protected_copies:
+        path = Path(raw)
+        if not path.exists():
+            continue
+        try:
+            aces = windows_account.read_path_aces(path)
+        except Exception as error:  # noqa: BLE001
+            print(f"BROAD_GROUP={name}:UNKNOWN({type(error).__name__})")
+            failures.append(f"broad_group_unknown:{name}")
+            continue
+        findings = [
+            finding
+            for finding in acl.evaluate_broad_groups(aces)
+            if finding.grants_mutation
+        ]
+        if findings:
+            detail = " ".join(finding.describe() for finding in findings)
+            print(f"BROAD_GROUP={name}:WRITE_ALLOWED ({detail})")
+            failures.append(f"broad_group_write:{name}:{detail}")
+        else:
+            print(f"BROAD_GROUP={name}:NONE")
 
     # ------------------------------------------------------------------ #
     # Interpreters: each role executes its own python.
