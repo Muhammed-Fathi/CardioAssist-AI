@@ -157,13 +157,48 @@ git status --porcelain
 `working_tree_not_clean`, by design: a run from an uncommitted tree cannot be
 reproduced from a commit.
 
+Checking out the **branch** is not enough: a branch moves, so "I tested
+arena/4cda2423-cardioassist-ai" does not name a revision. The acceptance record must
+name the exact commit and tree, and the checkout must be held to them.
+
+Set the approved pair, from the publication record Central issued:
+
 ```powershell
-git checkout arena/4cda2423-cardioassist-ai
-git rev-parse HEAD
-git rev-parse HEAD^{tree}
+$ApprovedCommit = "<the remote HEAD Central published>"
+$ApprovedTree   = "<the tree Central published>"
 ```
 
-Record both hashes in the report. They are the identity of what you tested.
+Then check out that **exact commit** and assert it:
+
+```powershell
+git fetch origin
+git checkout --detach $ApprovedCommit
+
+$ActualCommit = (git rev-parse HEAD).Trim()
+$ActualTree   = (git rev-parse ("HEAD" + "^{tree}")).Trim()
+if ($ActualCommit -ne $ApprovedCommit) { throw "COMMIT MISMATCH: $ActualCommit" }
+if ($ActualTree   -ne $ApprovedTree)   { throw "TREE MISMATCH: $ActualTree" }
+
+$Dirty = git status --porcelain
+if ($Dirty) { throw "WORKING TREE NOT CLEAN: $Dirty" }
+
+Write-Host "Verified commit $ActualCommit tree $ActualTree"
+```
+
+The three assertions are the point: a detached checkout at the approved commit
+cannot silently drift, and the tree check catches a modified checkout whose commit
+hash was preserved some other way.
+
+The same identity is then re-verified by the tooling itself, which resolves it with
+the identical function the activation decision uses:
+
+```powershell
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py verify-identity
+```
+
+That command prints `REVIEWED_COMMIT` / `REVIEWED_TREE` and refuses a dirty tree.
+Both must equal the values above. Record all of it in the report — this is the
+revision identity of what you tested, and it must be a commit, not a branch name.
 
 ---
 
@@ -272,7 +307,63 @@ If you did **not** type the phrase, skip §6a and §7 and record
 `EDUCATIONAL_ACTIVATION=NOT_AUTHORIZED`. That is a complete, honest outcome; the
 rest of the procedure still works and still proves the workflow.
 
-### 6a. Only if activated
+### 6a. Only if activated — the durable activation, through the reviewed function
+
+An earlier version of this section set environment variables and stopped there.
+That establishes nothing durable: the activation row is what the completion and
+every read gate actually check, and no environment variable writes it. The real
+mechanism is `apply_activation`, which this command calls unchanged.
+
+**First choose the deployment identity.** It must be a **canonical UUID**. This is
+not a style preference: `_activation_pinned_row` accepts the row only when
+`deployment_id` parses as a canonical UUID, and the resolver's *default* produces a
+descriptive string instead. An operator who accepts the default writes
+`state='ACTIVE'` and then finds every read gate rejecting it — the completion
+refuses with `actual_integration_disabled` and the grant commands report "no
+activation". The backend runbook §3c says "a canonical UUID `grant_id` and
+`deployment_id`" for exactly this reason. `scripts/term1_operate.py` enforces it.
+
+```powershell
+$env:CAI_ROOT              = $RepoRoot
+$env:CARDIOASSIST_DATABASE_URL = "sqlite:///$($NewDb -replace '\\','/')"
+$env:CAI_DEPLOYMENT_ID     = [guid]::NewGuid().ToString()
+Write-Host "Deployment identity: $env:CAI_DEPLOYMENT_ID   (record this)"
+```
+
+**Then read the decision without writing anything**, and check it names the
+revision you verified in §3:
+
+```powershell
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py activation-plan
+```
+
+Expect `REVIEWED_COMMIT` / `REVIEWED_TREE` to equal the pair §3 printed. If they
+differ, the checkout moved — stop and re-verify rather than proceeding.
+
+**Then write it**, with the exact confirmation phrase:
+
+```powershell
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py activate `
+    --confirm "I authorize educational result admission on this local deployment only." `
+    --audit "$WorkRoot\audit.jsonl"
+```
+
+The confirmation is the phrase in `d4r1_educational_admission.py`; it is required,
+not a default. Success looks like:
+
+```
+ACTIVATION_STATE=ACTIVE
+ACTIVATION_DEPLOYMENT=<the UUID from above>
+PUBLICATION_STATUS=GRANT_BOUND
+RESULT=DONE
+```
+
+`PUBLICATION_STATUS` is the important line: it is the **read gate's** verdict, not
+the writer's. If it does not say `GRANT_BOUND`, the activation is not usable and
+the rest of the procedure will refuse — do not continue.
+
+**Then the worker dispatch variables.** These are separate from the activation and
+are still required:
 
 ```powershell
 $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL  = "http://127.0.0.1:8099"
@@ -285,6 +376,28 @@ and if you see a refusal here, fix the token rather than the check.
 
 The URL must be loopback. A non-loopback URL is refused.
 
+The signed admission and the worker context come next, in §6b, because the worker
+refuses to start without them.
+
+### 6b. The signed admission, and the admitted worker context
+
+The worker does not start without a signed admission naming **this** revision and
+deployment. This is the same reviewed function the D4-R4 procedure uses.
+
+```powershell
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py admission `
+    --confirm "I authorize one local educational execution of the approved Cleveland D-047 artifact on synthetic inputs only." `
+    --path "$WorkRoot\admission.json"
+```
+
+Two different phrases are required — activation and admission are deliberately
+separate authorities and neither implies the other.
+
+The admitted context is then built by the `run_worker.py` launcher the backend
+runbook §4b generates, which performs revision → admission → activation → artifact
+in that order and refuses **before opening any bundle bytes** if they disagree. The
+supervisor in §11 runs that launcher; do not write a second one.
+
 ---
 
 ## 7. Decision 2 — bounded OCR (separate explicit confirmation)
@@ -296,19 +409,33 @@ rendered page and the native binary were actually used, which §1c told you.
 ```powershell
 $OcrGrant = Read-Host "Type GRANT-OCR-SCOPE to grant the bounded OCR scope, or press Enter to leave it ungranted"
 if ($OcrGrant -eq "GRANT-OCR-SCOPE") {
-    & "$BackendVenv\Scripts\python.exe" -m backend.app.term1.ocr_scope_grant apply-grant
+    & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py ocr-scope --audit "$WorkRoot\audit.jsonl"
 }
 ```
 
-Verify the grant took, and record the state:
+> **Do not use `python -m backend.app.term1.ocr_scope_grant apply-grant`.** That
+> module has no `__main__`, so the command imports it, ignores the argument and
+> exits **0 having written nothing**. It reports success and grants nothing, which
+> is why it was removed from this procedure.
 
-```powershell
-& "$BackendVenv\Scripts\python.exe" -c @"
-import sqlite3
-c = sqlite3.connect(r'$NewDb')
-print(c.execute('SELECT scope_id, state FROM a3_ocr_scope_grant').fetchall())
-"@
+The writer itself re-checks all five binding conditions, including that the
+reviewed revision in the grant is the revision actually checked out. It **requires
+the activation from §6a** — granting OCR before activation refuses. That dependency
+is real, not a formality: the scope row cross-binds to the activation on every pin.
+
+Success looks like:
+
 ```
+READINESS=READY
+SCOPE_STATE=GRANTED
+SCOPE_ID=EXC-TERM1-OCR-DEMO-V1
+SCOPE_TEMPLATE=CAI-DEMO-RESTING-CARDIAC-REPORT-V1
+SCOPE_PANEL=da_a2_resting_v1/1.0.0
+RESULT=DONE
+```
+
+Record the `SCOPE_*` lines verbatim; they are the evidence that the bounded scope
+names exactly one template, panel and version.
 
 If you did not grant it, record `OCR_OPERATIONAL_AUTHORIZATION=NOT_GRANTED`. The
 connected dashboard will render the backend's real `403
@@ -325,10 +452,46 @@ cleanly against the pinned schema. That is a correct, complete answer.
 
 ```powershell
 $BGrant = Read-Host "Type GRANT-PATIENT-B to grant Patient Display B, or press Enter to leave it ungranted"
+```
+
+> **Do not use `python -m backend.app.term1.patient_b_scope apply-grant`.** Same
+> defect as the OCR module: no `__main__`, so it exits 0 having written nothing.
+
+**This grant must be aimed at one specific assessment.** The scope is bound to the
+exact `(assessment_id, snapshot_id, result_id)` triple — that is the whole point of
+it. A pre-assessment command that invented those identities would violate the
+binding, so the command takes only the assessment and reads the other two from the
+database.
+
+Complete an assessment first (§9 runs the manual path), then:
+
+```powershell
+$Eligible = Read-Host "Paste the assessment_id of the COMPLETED assessment you are granting"
+
+# Read-only: confirms eligibility and shows the exact triple, grants nothing.
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py patient-b-status --assessment-id $Eligible
+
 if ($BGrant -eq "GRANT-PATIENT-B") {
-    & "$BackendVenv\Scripts\python.exe" -m backend.app.term1.patient_b_scope apply-grant
+    & "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py patient-b `
+        --assessment-id $Eligible --audit "$WorkRoot\audit.jsonl"
 }
 ```
+
+It refuses with `assessment_has_no_result` for an assessment that has not completed:
+there is nothing to disclose yet, and the grant names a result id.
+
+Success looks like:
+
+```
+BOUND_ASSESSMENT=<the assessment you named>
+BOUND_SNAPSHOT=<read from the database>
+BOUND_RESULT=<read from the database>
+GRANT_STATE=GRANTED
+RESULT=DONE
+```
+
+Re-run `patient-b-status` afterwards: `CAPABILITY_LIVE=True` is the confirmation.
+Record all three ids — they are what makes the grant verifiable later.
 
 ### 8a. Verify the status-only arm is what an ordinary deployment serves
 
@@ -474,11 +637,21 @@ You will see, per assessment:
 
 ```
 [1/50] worker pid 12345 up
-[1/50] worker pid 12345 exited 0
+    worker listening on ('127.0.0.1', 8099)
+[1/50] worker pid 12345 exited 0 LISTENED
 ```
 
-`exited 0` is success, not a crash. Leave the supervisor running for the whole
-session, and stop it with Ctrl-C when you are done.
+**Read the word after the exit code, not the code.** `exited 0 LISTENED` means a
+worker really bound the port and served. `exited 0 NEVER_LISTENED` means it exited
+cleanly having served **nothing** — the failure mode that made the old procedure
+look successful, because the original launcher invoked a module with no `__main__`,
+which exits 0 immediately. The supervisor prints a `FAILURE:` line to stderr in
+that case and exits non-zero if no generation ever listened.
+
+An ordinary serving worker exits 0 because it is one-shot: it finished its single
+execution and shut itself down. That is success — but only together with the
+banner. Leave the supervisor running for the whole session and stop it with
+Ctrl-C; it stops its current child in order, so no orphan is left holding the port.
 
 If you prefer to run the worker by hand instead, that is supported — just start a
 fresh `$WorkerVenv\Scripts\python.exe $WorkRoot\run_worker.py` before each
@@ -557,7 +730,8 @@ Record: assessment id, final status, reason code.
    the same `403`.
 
 ```powershell
-& "$BackendVenv\Scripts\python.exe" -m backend.app.term1.ocr_scope_grant revoke-grant
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind ocr-scope
+& "$BackendVenv\Scripts\python.exe" scripts\term1_operate.py revoke --kind patient-b
 ```
 
 Record `OCR_SCOPE_REVOCATION_EFFECTIVE=YES|NO`.
