@@ -85,6 +85,48 @@ def _assignments(name: str) -> dict[str, str]:
 
 
 # --------------------------------------------------------------------------- #
+# Argument expansion
+#
+# Every control below checks the COMPLETE argument a native call would receive,
+# not a fragment of the source that builds it. A fragment assertion is what let
+# "*S-1-5-18(OI)(CI)F" through: the template "${OwnerPrincipal}${Inherit}F" was
+# present and correct-looking, and the colon that separates principal from
+# permission was simply not in it.
+# --------------------------------------------------------------------------- #
+
+SAMPLE_PRINCIPALS = {
+    "${OwnerPrincipal}": "*S-1-5-21-1111111111-2222222222-3333333333-1001",
+    "${SystemPrincipal}": "*S-1-5-18",
+    "${AdminsPrincipal}": "*S-1-5-32-544",
+}
+
+# principal ':' optional-inheritance-flags permission
+ACL_ARGUMENT = re.compile(
+    r"^(?P<principal>\*?[^:]+):(?P<flags>\(OI\)\(CI\))?(?P<permission>0x[0-9A-Fa-f]{8}|RX|M|F)$"
+)
+
+
+def _expand_grant(template: str, inherit: str, account: str = "SAMPLEHOST\\cai-role") -> str:
+    """Expand an icacls argument template the way PowerShell would."""
+    expanded = template.replace("${Inherit}", inherit).replace("${inherit}", inherit)
+    expanded = expanded.replace("${Account}", account)
+    for token, value in SAMPLE_PRINCIPALS.items():
+        expanded = expanded.replace(token, value)
+    assert "${" not in expanded, f"placeholder left unexpanded in {template!r}"
+    return expanded
+
+
+def _grant_templates(name: str) -> list[str]:
+    """The quoted arguments following /grant:r in every icacls call in the script."""
+    templates: list[str] = []
+    for _line_number, command in _icacls_calls(name):
+        if "/grant:r" not in command:
+            continue
+        templates.extend(re.findall(r'"([^"]*)"', command.split("/grant:r", 1)[1]))
+    return templates
+
+
+# --------------------------------------------------------------------------- #
 # 1. Numeric SID formatting
 # --------------------------------------------------------------------------- #
 
@@ -175,15 +217,87 @@ def test_the_preflight_reproduces_the_defect_so_the_prefix_is_proven_load_bearin
 # --------------------------------------------------------------------------- #
 
 
-def test_inheritance_flags_are_emitted_only_for_a_directory():
+def test_the_library_expands_to_exactly_three_valid_grant_arguments():
+    """The complete argument, both ways: directory form and file form.
+
+    This replaces a control that asserted the presence of
+    ``"${OwnerPrincipal}${Inherit}F"`` in the source. That template is missing the colon
+    between principal and permission, so the control certified the defect it existed to
+    prevent. The assertion is now on the expanded value icacls would receive.
+    """
+    templates = _grant_templates("acl-provisioning.ps1")
+    assert len(templates) == 3, f"expected three grant arguments, found {templates}"
+
+    expected_owner = SAMPLE_PRINCIPALS["${OwnerPrincipal}"]
+    assert [_expand_grant(t, "(OI)(CI)") for t in templates] == [
+        f"{expected_owner}:(OI)(CI)F",
+        "*S-1-5-18:(OI)(CI)F",
+        "*S-1-5-32-544:(OI)(CI)F",
+    ]
+    assert [_expand_grant(t, "") for t in templates] == [
+        f"{expected_owner}:F",
+        "*S-1-5-18:F",
+        "*S-1-5-32-544:F",
+    ]
+
+
+def test_inheritance_flags_are_selected_by_the_container_switch_alone():
     """``(OI)(CI)`` is a directory argument; on a file icacls rejects it."""
     library = _code_only(_read("acl-provisioning.ps1"))
     assert '$Inherit = ""' in library, "the default must be the file form"
     assert library.count('"(OI)(CI)"') == 1, "the flags must be decided in exactly one place"
     inherit_block = library.split('$Inherit = ""', 1)[1].split("}", 1)[0]
     assert "$Container" in inherit_block
-    # And the grant uses the selected form rather than a literal.
-    assert '"${OwnerPrincipal}${Inherit}F"' in library
+    # No call site may pass the flags itself: the switch is the only input.
+    for line_number, command in _icacls_calls("acl-provisioning.ps1"):
+        assert "(OI)(CI)" not in command, (
+            f"acl-provisioning.ps1:{line_number + 1}: the inheritance flags are written "
+            f"directly into a call instead of coming from -Container: {command.strip()}"
+        )
+
+
+def test_every_grant_argument_in_every_production_script_splits_into_principal_and_permission():
+    """A sweep, so a new call site cannot reintroduce the missing colon quietly."""
+    checked = 0
+    for name in ("acl-provisioning.ps1", "phase-a-prepare.ps1", "phase-c-launch.ps1"):
+        for template in _grant_templates(name):
+            for inherit in ("(OI)(CI)", ""):
+                expanded = _expand_grant(template, inherit)
+                match = ACL_ARGUMENT.match(expanded)
+                assert match, (
+                    f"{name}: the argument {expanded!r} does not split into a principal and "
+                    f"a permission at a colon; icacls would treat the whole token as a name"
+                )
+                principal = match.group("principal")
+                if principal.startswith("*"):
+                    assert principal.startswith("*S-1-"), (
+                        f"{name}: {principal!r} is starred but is not a SID"
+                    )
+                checked += 1
+    assert checked >= 8, f"only {checked} arguments were expanded; the sweep is vacuous"
+
+
+def test_the_argument_check_rejects_the_missing_colon_revision():
+    """The published 1a5d6e6 templates, fed to the check that now guards them.
+
+    Without this, "the arguments expand correctly" would be an assertion about code that
+    happens to be correct rather than a check that can fail.
+    """
+    published = [
+        "${OwnerPrincipal}${Inherit}F",
+        "${SystemPrincipal}${Inherit}F",
+        "${AdminsPrincipal}${Inherit}F",
+    ]
+    for template in published:
+        for inherit in ("(OI)(CI)", ""):
+            expanded = _expand_grant(template, inherit)
+            assert not ACL_ARGUMENT.match(expanded), (
+                f"the check accepts {expanded!r}, which icacls cannot parse as a principal "
+                "and a permission"
+            )
+    # The two concrete strings that revision emitted, as reported by Central.
+    assert _expand_grant(published[1], "(OI)(CI)") == "*S-1-5-18(OI)(CI)F"
+    assert _expand_grant(published[1], "") == "*S-1-5-18F"
 
 
 def test_the_two_file_targets_are_not_provisioned_as_directories():
@@ -222,6 +336,30 @@ def test_the_directory_targets_all_pass_the_container_switch():
 # --------------------------------------------------------------------------- #
 
 
+OWNER_SID_READBACK = re.compile(
+    r"\.GetOwner\(\s*\[System\.Security\.Principal\.SecurityIdentifier\]\s*\)\.Value"
+)
+OWNER_NAME_COMPARISON = re.compile(r"\)\.Owner\s*(?:-ne|-eq)\s*\$")
+
+
+def test_ownership_is_read_back_as_a_numeric_sid_not_a_display_name():
+    """``.GetOwner([SecurityIdentifier]).Value``, never the ``.Owner`` property.
+
+    ``.Owner`` may hand back a RESOLVED ACCOUNT NAME. A name compared against a SID is
+    false on every machine, including a correct one -- so the read-back would refuse a
+    resource that is exactly right, and the refusal would look like a custody failure.
+    """
+    for name in ("acl-provisioning.ps1", "acl-preflight.ps1", "phase-c-launch.ps1"):
+        code = _code_only(_read(name))
+        assert OWNER_SID_READBACK.search(code), (
+            f"{name} reads the owner back as a SID through GetOwner([SecurityIdentifier])"
+        )
+        assert not OWNER_NAME_COMPARISON.search(code), (
+            f"{name} compares the resolved .Owner property to a SID; the comparison must "
+            "be between two SIDs"
+        )
+
+
 def test_ownership_is_set_before_the_dacl_is_written_and_then_read_back():
     """/setowner, then the grants, then a read-back that can fail.
 
@@ -232,10 +370,25 @@ def test_ownership_is_set_before_the_dacl_is_written_and_then_read_back():
     library = _code_only(_read("acl-provisioning.ps1"))
     setowner = library.index("/setowner")
     grants = library.index("/inheritance:r")
-    readback = library.index("(Get-Acl -LiteralPath $Path).Owner")
+    readback = OWNER_SID_READBACK.search(library).start()
     assert setowner < grants < readback, "owner, then DACL, then verification"
     assert 'throw "acl_owner_not_custodian' in library
     assert "$ActualOwner -ne $CustodianSid" in library
+
+
+def test_the_owner_readback_check_rejects_a_name_comparison():
+    """The published 1a5d6e6 read-back, fed to the check that now guards it."""
+    published = """
+        $ActualOwner = (Get-Acl -LiteralPath $Path).Owner
+        if ($ActualOwner -ne $CustodianSid) { throw "acl_owner_not_custodian" }
+        if ((Get-Acl -LiteralPath $path).Owner -ne $OwnerSid) { Fail "x" }
+    """
+    assert not OWNER_SID_READBACK.search(published), (
+        "the check accepts a .Owner read-back, which may be an account name"
+    )
+    assert OWNER_NAME_COMPARISON.search(published), (
+        "the check does not recognise the defective direct comparison it exists to catch"
+    )
 
 
 def test_a_failed_provisioning_step_names_the_resource_it_failed_on():
@@ -255,13 +408,63 @@ def test_a_failed_provisioning_step_names_the_resource_it_failed_on():
         assert "${Label}" in line, f"refusal without the resource label: {line}"
 
 
-def test_the_phase_c_environment_file_validates_its_owner():
-    """The helper the owner had not reached yet also asserted ownership it never checked."""
+def test_the_phase_c_environment_file_validates_ownership_without_taking_it():
+    """Phase C runs at STANDARD privilege: it checks the owner, it does not seize it.
+
+    The narrative for the previous revision said exactly this and the code did the
+    opposite -- it called ``/setowner``, which needs SeRestorePrivilege for an object owned
+    by anyone else. Requiring elevation to protect a file this process just created would
+    turn a routine privilege level into a launch failure.
+    """
     phase_c = _code_only(_read("phase-c-launch.ps1"))
-    assert "/setowner $OwnerPrincipal" in phase_c
-    assert "(Get-Acl -LiteralPath $path).Owner -ne $OwnerSid" in phase_c
-    assert "${RoleName}_env_file_owner_not_custodian" in phase_c
-    assert "${RoleName}_env_file_owner_failed" in phase_c
+    assert "/setowner" not in phase_c, (
+        "phase C runs at standard privilege; taking ownership is an escalation it neither "
+        "has nor needs"
+    )
+    assert OWNER_SID_READBACK.search(phase_c), "the owner must still be read back as a SID"
+    assert "$EnvFileOwner -ne $OwnerSid" in phase_c, (
+        "an unexpected owner must be refused, not recorded"
+    )
+    for code in (
+        "${RoleName}_env_file_acl_failed",
+        "${RoleName}_env_file_owner_failed",
+        "${RoleName}_env_file_owner_not_custodian",
+    ):
+        assert code in phase_c, f"missing refusal code {code}"
+
+
+def test_the_negative_control_softens_the_error_preference_only_around_itself():
+    """Windows PowerShell 5.1 can terminate on the stderr of the call meant to fail.
+
+    icacls writes its refusal to stderr; merged with 2>&1 under
+    ErrorActionPreference="Stop" that record can end the run, so the probe would die
+    instead of reporting the exit code and the diagnostic the owner needs. The softening is
+    therefore one statement around one call, restored before anything else runs -- real
+    provisioning keeps its Stop semantics.
+    """
+    text = _code_only(_read("acl-preflight.ps1"))
+    saved = text.index("$PreferenceBeforeControl = $ErrorActionPreference")
+    softened = text.index('$ErrorActionPreference = "Continue"')
+    restored = text.index("$ErrorActionPreference = $PreferenceBeforeControl")
+    assert saved < softened < restored
+    assert text.count('$ErrorActionPreference = "Continue"') == 1, (
+        "the preference is softened in more than one place"
+    )
+    block = text[softened:restored]
+    assert '"S-1-5-18:(OI)(CI)R"' in block, (
+        "the softened scope does not contain the deliberately failing control"
+    )
+    assert "$BareExit = $LASTEXITCODE" in block, (
+        "the native exit code must still be captured inside the softened scope"
+    )
+    assert "finally" in block, "the previous preference must be restored even on an error"
+    # Restored before anything real happens.
+    assert restored < text.index("Set-PrivateResourceAcl -Path $ProbeDir")
+    # And the strict preference is what the script starts with.
+    assert text.index('$ErrorActionPreference = "Stop"') < softened
+    assert "bare_numeric_sid_not_executed" in text, (
+        "the control must distinguish 'icacls refused' from 'icacls never ran'"
+    )
 
 
 def test_no_protected_resource_in_phase_a_is_provisioned_by_a_raw_icacls_call():

@@ -82,19 +82,27 @@ function Set-PrivateResourceAcl {
         throw "acl_setowner_failed: ${Label}: icacls /setowner $OwnerPrincipal returned $LASTEXITCODE on $Path"
     }
 
+    # The colon is not decoration: icacls splits the argument at it into PRINCIPAL
+    # and PERMISSION. Without it the whole token is one principal name --
+    # "*S-1-5-18(OI)(CI)F" -- which is not a SID icacls can resolve.
     & icacls $Path /inheritance:r /grant:r `
-        "${OwnerPrincipal}${Inherit}F" `
-        "${SystemPrincipal}${Inherit}F" `
-        "${AdminsPrincipal}${Inherit}F" | Out-Null
+        "${OwnerPrincipal}:${Inherit}F" `
+        "${SystemPrincipal}:${Inherit}F" `
+        "${AdminsPrincipal}:${Inherit}F" | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "acl_grant_failed: ${Label}: icacls /grant:r returned $LASTEXITCODE on $Path"
     }
 
-    # (Get-Acl).Owner is a SID string, so this comparison involves no name lookup and cannot
-    # be defeated by a localized display name.
-    $ActualOwner = (Get-Acl -LiteralPath $Path).Owner
+    # GetOwner([SecurityIdentifier]).Value, not .Owner. The Owner property may hand back a
+    # RESOLVED ACCOUNT NAME -- "COMPUTER\cai-backend" rather than "S-1-5-21-..." -- and a
+    # name compared against a SID is false on every machine, including a correct one. Asking
+    # for the SecurityIdentifier forces the conversion and gives a value that can be compared
+    # to another SID.
+    $ActualOwner = (Get-Acl -LiteralPath $Path).GetOwner(
+        [System.Security.Principal.SecurityIdentifier]
+    ).Value
     if ($ActualOwner -ne $CustodianSid) {
-        throw "acl_owner_not_custodian: ${Label}: owner is $ActualOwner, expected $CustodianSid"
+        throw "acl_owner_not_custodian: ${Label}: owner SID is $ActualOwner, expected $CustodianSid"
     }
 
     return "${Label}: owner $CustodianSid; DACL owner/SYSTEM/Administrators${Inherit}F"

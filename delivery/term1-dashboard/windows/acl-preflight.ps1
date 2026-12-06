@@ -136,16 +136,49 @@ Write-Host "ACL_PREFLIGHT_CUSTODIAN_SID=$CustodianSid"
 # The negative control is the whole reason this preflight exists: a bare numeric SID must
 # FAIL, and the failure must be visible in the exit code. If this "passes", icacls is not
 # resolving principals the way the correction assumes and the rest of the run means nothing.
-$BareOutput = (& icacls $ProbeDir /grant:r "S-1-5-18:(OI)(CI)R" 2>&1 | Out-String).Trim()
-$BareExit = $LASTEXITCODE
-if ($BareExit -eq 0) {
+#
+# This is the ONE place where a failure is expected, so it is the one place where the
+# error preference is softened -- and it is softened around the call, not for the script.
+# icacls writes its diagnostic to STDERR. In Windows PowerShell 5.1 a native command's
+# stderr becomes a non-terminating ErrorRecord once it is merged with 2>&1, and under
+# ErrorActionPreference = "Stop" that record can terminate the run: the probe would die
+# instead of reporting, and the diagnostic the owner needs would be lost in a stack trace.
+# "Continue" here records the output and the exit code; the "finally" restores the strict
+# preference before anything else runs, so real provisioning keeps its Stop semantics.
+$BareOutput = ""
+$BareExit = -1
+$PreferenceBeforeControl = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $BareOutput = (& icacls $ProbeDir /grant:r "S-1-5-18:(OI)(CI)R" 2>&1 | Out-String).Trim()
+    $BareExit = $LASTEXITCODE
+}
+finally {
+    $ErrorActionPreference = $PreferenceBeforeControl
+}
+if ($BareExit -lt 0) {
+    Add-ProbeFailure "bare_numeric_sid_not_executed" ("icacls could not be run at all: " + $BareOutput)
+}
+elseif ($BareExit -eq 0) {
     Add-ProbeFailure "bare_numeric_sid_accepted" ("icacls accepted an unprefixed SID and exited 0: " + $BareOutput)
-} else {
+}
+else {
     Add-ProbePass "bare_numeric_sid_rejected" ("exit " + $BareExit + " :: " + $BareOutput)
 }
 
-$StarOutput = (& icacls $ProbeDir /grant:r "*S-1-5-18:(OI)(CI)R" 2>&1 | Out-String).Trim()
-$StarExit = $LASTEXITCODE
+# The positive control stays under the script's Stop preference -- a provisioning failure
+# here is a real failure and must not be softened. It is still wrapped, because a probe that
+# crashes instead of reporting is worth nothing: a terminating error becomes a recorded
+# FAIL with the message that caused it, and no error preference is changed to achieve that.
+$StarOutput = ""
+$StarExit = -1
+try {
+    $StarOutput = (& icacls $ProbeDir /grant:r "*S-1-5-18:(OI)(CI)R" 2>&1 | Out-String).Trim()
+    $StarExit = $LASTEXITCODE
+}
+catch {
+    $StarOutput = "terminating error: $_"
+}
 if ($StarExit -ne 0) {
     Add-ProbeFailure "asterisk_numeric_sid_rejected" ("icacls rejected '*S-1-5-18' and exited " + $StarExit + ": " + $StarOutput)
 } else {
@@ -163,7 +196,11 @@ catch {
     Add-ProbeFailure "provision_directory_failed" "$_"
 }
 
-$DirOwner = (Get-Acl -LiteralPath $ProbeDir).Owner
+# GetOwner([SecurityIdentifier]).Value, not .Owner: the Owner property may return a
+# RESOLVED ACCOUNT NAME, and comparing a name to a SID is false on a correct machine.
+$DirOwner = (Get-Acl -LiteralPath $ProbeDir).GetOwner(
+    [System.Security.Principal.SecurityIdentifier]
+).Value
 if ($DirOwner -eq $CustodianSid) {
     Add-ProbePass "directory_owner_is_custodian" ("owner " + $DirOwner)
 } else {
@@ -189,7 +226,9 @@ catch {
     Add-ProbeFailure "provision_file_failed" "$_"
 }
 
-$FileOwner = (Get-Acl -LiteralPath $ProbeFile).Owner
+$FileOwner = (Get-Acl -LiteralPath $ProbeFile).GetOwner(
+    [System.Security.Principal.SecurityIdentifier]
+).Value
 if ($FileOwner -eq $CustodianSid) {
     Add-ProbePass "file_owner_is_custodian" ("owner " + $FileOwner)
 } else {

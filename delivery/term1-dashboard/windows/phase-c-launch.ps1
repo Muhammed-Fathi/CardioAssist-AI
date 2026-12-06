@@ -368,18 +368,39 @@ function Write-RoleEnvironmentFile {
     $path = Join-Path $OpsRoot "secrets\$RoleName-env.json"
     $Variables | ConvertTo-Json -Depth 3 | Set-Content -Path $path -Encoding utf8
     # R2C-4: a numeric SID needs an explicit '*' or icacls performs a NAME lookup for the
-    # literal text "S-1-5-18" and fails. Account names must not carry it.
-    # Ownership is set and read back for the same reason as in Phase A: an elevated
-    # process does not necessarily leave itself as the owner of what it creates.
+    # literal text "S-1-5-18" and fails. Account names must not carry it, and the colon is
+    # what separates the principal from the permission.
     $OwnerPrincipal  = "*" + $OwnerSid
     $SystemPrincipal = "*S-1-5-18"
     $AdminsPrincipal = "*S-1-5-32-544"
-    & icacls $path /setowner $OwnerPrincipal | Out-Null
-    if ($LASTEXITCODE -ne 0) { Fail "${RoleName}_env_file_owner_failed" }
     & icacls $path /inheritance:r /grant:r `
         "${OwnerPrincipal}:F" "${SystemPrincipal}:F" "${AdminsPrincipal}:F" | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "${RoleName}_env_file_acl_failed" }
-    if ((Get-Acl -LiteralPath $path).Owner -ne $OwnerSid) {
+
+    # R2C-5 F04. Phase C runs at STANDARD privilege and does NOT take ownership.
+    #
+    # /setowner needs SeRestorePrivilege to hand an object to anyone else, so requiring it
+    # here would turn a missing elevation into a launch failure -- for a file this very
+    # process just created, and therefore already owns. The narrative said Phase C
+    # validates ownership without escalating; the code now does exactly that.
+    #
+    # What matters is not that the owner is SET but that it is CHECKED. A file created
+    # under this token must be owned by this SID. If it is not -- an environment file left
+    # by an earlier elevated attempt, say -- this refuses rather than writing role secrets
+    # into an object someone else controls.
+    #
+    # GetOwner([SecurityIdentifier]).Value, not .Owner: the Owner property may hand back a
+    # RESOLVED ACCOUNT NAME, and a name compared against a SID is false everywhere.
+    $EnvFileOwner = ""
+    try {
+        $EnvFileOwner = (Get-Acl -LiteralPath $path).GetOwner(
+            [System.Security.Principal.SecurityIdentifier]
+        ).Value
+    }
+    catch {
+        Fail "${RoleName}_env_file_owner_failed"
+    }
+    if ($EnvFileOwner -ne $OwnerSid) {
         Fail "${RoleName}_env_file_owner_not_custodian"
     }
     Write-Host ("{0,-34} {1}" -f ("ENV_FILE_" + $RoleName.ToUpper()), $path)
