@@ -350,9 +350,26 @@ def _eligible_assessment(url: str) -> str:
 
 
 def test_patient_b_refuses_when_no_assessment_is_named(disposable):
-    completed = _run(["patient-b"], url=disposable["url"])
+    """Ordering matters: the confirmation is checked first, so pass the real phrase
+    to reach the check this test is actually about (the missing assessment id)."""
+    completed = _run(
+        ["patient-b", "--confirm", PATIENT_B_PHRASE], url=disposable["url"]
+    )
     assert completed.returncode != 0
     assert "assessment_id_required" in completed.stderr
+
+
+def test_patient_b_refuses_without_the_exact_confirmation(disposable):
+    """A grant with no operator decision must not be written, whatever else is right."""
+    url = disposable["url"]
+    assessment_id = _eligible_assessment(url)
+    for attempt in (
+        ["patient-b", "--assessment-id", assessment_id],
+        ["patient-b", "--assessment-id", assessment_id, "--confirm", "yes"],
+    ):
+        refused = _run(attempt, url=url)
+        assert refused.returncode != 0
+        assert "patient_b_confirmation_required" in refused.stderr
 
 
 def test_patient_b_refuses_an_assessment_that_does_not_exist(disposable):
