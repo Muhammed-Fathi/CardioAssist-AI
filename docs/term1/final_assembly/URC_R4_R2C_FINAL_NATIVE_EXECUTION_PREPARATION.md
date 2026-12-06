@@ -1,5 +1,10 @@
 # URC R4-R2C — Final Native Execution Preparation
 
+> **SUPERSEDED for the owner command.** The revision and key path in the command near the
+> end of this document are wrong: it names `514208a` and `hmac.key`. The corrected handoff
+> is `URC_R4_R2C_MINIMAL_OPERATIONAL_DEFECT_CORRECTION.md`. The four corrections described
+> below stand; only the invocation changed.
+
 **Checkpoint** R4-R2C · **Branch** `arena/4cda2423-cardioassist-ai`
 **Entry** `514208a432866ff4bf361a7601f9553adc8a59f3` / tree `469c5dece4fe9bbd6af46e9b260459aa57568f1b`
 **Prerequisite** R4-R2B, published history, not reopened.
@@ -200,7 +205,7 @@ $C = "E:\CardioAssist-URC-514208a\delivery\term1-dashboard\windows\phase-a-prepa
     -OcrAccount              ".\cai-ocr" `
     -WorkerAccount           ".\cai-a1-stage-worker" `
     -HmacKeyDir              "$env:LOCALAPPDATA\CardioAssistAI" `
-    -HmacKeyFile             "$env:LOCALAPPDATA\CardioAssistAI\hmac.key" `
+    -HmacKeyFile             "$env:LOCALAPPDATA\CardioAssistAI\local_bundle_hmac_v1.key" `
     -PreparedStageApplied
 ```
 
