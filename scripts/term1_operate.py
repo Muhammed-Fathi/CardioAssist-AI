@@ -226,6 +226,12 @@ def cmd_activate(arguments) -> int:
 
     # Re-read durably: the report must describe what is PERSISTED, not what we
     # asked for. A mismatch here would mean the write did not land.
+    #
+    # ``dispose()`` first: the write transaction used a different pooled
+    # connection, and SQLite readers on an already-open connection would otherwise
+    # report the pre-write snapshot. This is a reporting bug, not an activation
+    # one — the rows below are read fresh from disk.
+    database.engine.dispose()
     from backend.app.term1 import actual_integration
 
     with database.engine.connect() as connection:
@@ -318,6 +324,7 @@ def cmd_ocr_scope(arguments) -> int:
     except Exception as error:  # noqa: BLE001
         return _fail(getattr(error, "code", type(error).__name__))
 
+    database.engine.dispose()
     with database.engine.connect() as connection:
         from sqlalchemy import text
 
