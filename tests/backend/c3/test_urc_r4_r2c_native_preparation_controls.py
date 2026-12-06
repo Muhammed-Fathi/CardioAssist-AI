@@ -865,22 +865,173 @@ def test_the_evidence_names_the_role_it_tested():
     assert "NATIVE_ISOLATION_ACCEPTANCE=NOT_CLAIMED" in output
 
 
-def test_phase_a_tests_an_existing_disposable_negative_control():
-    """PARSED. --denied was $Canonical.deployment_key_dir, a PHASE B artifact that does not
-    exist during Phase A, so the probe refused with resource_absent before testing
-    anything. The negative control must be a resource this phase created and owns."""
-    script = _code("phase-a-prepare.ps1")
-    section = script[script.index("$TraversalArgs = @(") :]
+def _traversal_args(script: str) -> dict[str, str]:
+    """The literal arguments Phase A passes to the traversal probe.
+
+    Returns the ``--flag`` -> value pairs, so a control asks what the probe will actually be
+    TOLD rather than what a comment says about it.
+    """
+    section = script[script.index("$TraversalArgs = @("):]
     section = section[: section.index("switch ($LASTEXITCODE)")]
-    assert '"--denied", $ProbePayload' in section
-    assert "deployment_key_dir" not in section, (
-        "the negative control is still a Phase B artifact"
+    return {
+        flag: value.strip()
+        for flag, value in re.findall(r'"(--[a-z-]+)",\s*([^\n,]+)', section)
+    }
+
+
+def _is_within(path: Path, ancestor: Path) -> bool:
+    """True when ``path`` is ``ancestor`` or lies beneath it."""
+    try:
+        path.relative_to(ancestor)
+    except ValueError:
+        return False
+    return True
+
+
+READ_MODES = {"READ_ONLY", "READ_WRITE", "PROTECTED_EXECUTABLE"}
+
+
+def _layout() -> "contract.Layout":
+    return contract.Layout(
+        ops_root=Path(r"E:\CAI-URC-Final-01-Ops"), repo_root=Path(r"E:\Repo")
     )
-    # The control must be the disposable probe payload, created and ACLed by this phase.
-    assert "probe-payload.txt" in script
-    assert 'Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts["worker"]' in script
-    # And the role must be named, so the verdict is scoped.
-    assert '"--role", "worker"' in section
+
+
+def _effective_access(statements, target: Path) -> str:
+    """Model the ACL evaluation the probe performs under the worker's token.
+
+    ``statements`` are the (path, mode) pairs Phase A writes for the worker, with ``DENIED``
+    standing in for a NO_ACCESS ACE. A deny wins outright; otherwise the nearest granting
+    ancestor-or-self applies, which is how inheritance resolves. Deliberately simple,
+    because the property under test is simple: can this account open this object?
+    """
+    best: tuple[int, str] | None = None
+    for path, mode in statements:
+        if not _is_within(target, path):
+            continue
+        if mode == "DENIED":
+            return "DENIED"
+        depth = len(path.parts)
+        if best is None or depth > best[0]:
+            best = (depth, mode)
+    return best[1] if best else "NONE"
+
+
+def test_the_negative_control_is_a_separate_resource_from_the_probe_payload():
+    """PARSED. --denied was $ProbePayload, which lives INSIDE $ProbeRoot -- the resource the
+    worker is granted READ_ONLY so the worker-access probe can read it.
+
+    So the traversal probe was told to require TARGET_READ denial on the one file this phase
+    exists to prove the worker CAN read. Two probes were pointed at each other's resources,
+    and no correct deployment could satisfy both.
+    """
+    script = _code("phase-a-prepare.ps1")
+    arguments = _traversal_args(script)
+
+    assert arguments["--denied"] == "$NegativeControl", arguments["--denied"]
+    assert arguments["--denied"] != "$ProbePayload", (
+        "the negative control is still the payload the worker is granted READ_ONLY"
+    )
+
+    # The payload is PRESERVED exactly as it was: the worker-access probe still reads it.
+    assert '$ProbePayload = Join-Path $ProbeRoot "probe-payload.txt"' in script
+    assert (
+        'Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts["worker"] -Mode "READ_ONLY"'
+        in script
+    )
+
+
+def test_the_negative_control_is_denied_and_sits_under_no_grant_to_the_worker():
+    """PARSED + LAYOUT. Independence, which is the whole of the correction.
+
+    A negative control under $ProbeRoot inherits the worker's READ_ONLY ACE and the denial it
+    is supposed to demonstrate never happens. So it must be a different object in a
+    different subtree, and its denial must be a WRITTEN ACE rather than an absence --
+    absence inherits whatever an ancestor grants.
+    """
+    layout = _layout()
+    script = _code("phase-a-prepare.ps1")
+
+    # A new child of the private ops root, not a leaf of the probe payload's tree.
+    assert '$NegativeControlRoot = Join-Path $OpsRoot "negative-control"' in script
+    control = layout.ops_root / "negative-control" / "denied-control.txt"
+
+    # Nothing the worker is granted is an ancestor of it.
+    worker_readable = {
+        "probe_root": layout.probe_root,
+        "runtime_copy_python": layout.runtime_copy_python("worker"),
+        "role_staging_root": layout.role_staging_root["worker"],
+        "runtime_root": layout.runtime_root["worker"],
+    }
+    for name, granted in worker_readable.items():
+        assert not _is_within(control, granted), (
+            f"the negative control lies under {name} ({granted}), which the worker is granted"
+        )
+
+    # The denial is written for every restricted role, not only the account under test.
+    deny = re.search(
+        r'foreach \(\$role in @\("backend", "ocr", "worker", "dashboard"\)\) \{\s*'
+        r'Grant-RoleAccess -Path \$NegativeControlRoot -Account \$RoleAccounts\[\$role\]'
+        r' -Mode "NO_ACCESS"',
+        script,
+    )
+    assert deny, (
+        "the negative control has no explicit NO_ACCESS ACE for the restricted roles"
+    )
+
+
+def test_the_same_worker_can_read_the_reachable_target_and_not_the_control():
+    """EXECUTED. The producer-consumer relationship Phase A and the probe actually share.
+
+    Phase A writes DACLs; the probe reads effective access under the worker's token. This
+    control models BOTH targets for the SAME account, so the pair the phase hands to the
+    probe is shown to be satisfiable -- and then replays the previous binding to show the
+    contradiction was real rather than a misreading of it.
+    """
+    layout = _layout()
+    script = _code("phase-a-prepare.ps1")
+
+    # The grants are read from the script, not invented here: these are what Phase A writes.
+    arguments = _traversal_args(script)
+    assert arguments["--reachable"] == '$Canonical.runtime_copy_python["worker"]'
+    assert (
+        '$copyPython = $Canonical.runtime_copy_python.$role' in script
+        and 'Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$role]'
+        ' -Mode "PROTECTED_EXECUTABLE"' in script
+    ), "the reachable target is not the resource the worker is granted execute on"
+
+    # What Phase A writes for the worker, read from the deployment contract's own layout.
+    statements = [
+        (layout.probe_root, "READ_ONLY"),
+        (layout.runtime_copy_python("worker"), "PROTECTED_EXECUTABLE"),
+        (layout.ops_root / "negative-control", "DENIED"),
+    ]
+
+    # Half one: the reachable target must be readable, or DESCENDANT_READ fails.
+    reachable = layout.runtime_copy_python("worker")
+    assert _effective_access(statements, reachable) in READ_MODES
+
+    # Half two: resolve the ACTUAL --denied expression to a path and require it to be
+    # denied. This is the producer-consumer binding -- the probe's requirement is checked
+    # against the resource Phase A really passes it.
+    resolved = {
+        "$NegativeControl": layout.ops_root / "negative-control" / "denied-control.txt",
+        "$ProbePayload": layout.probe_root / "probe-payload.txt",
+    }
+    denied_expression = arguments["--denied"]
+    assert denied_expression in resolved, (
+        f"unrecognised --denied expression: {denied_expression}"
+    )
+    assert _effective_access(statements, resolved[denied_expression]) == "DENIED", (
+        "the probe requires TARGET_READ to be denied on --denied, but this account can "
+        "still reach the resource Phase A passes it"
+    )
+
+    # And the payload the worker-access probe reads stays readable -- which is precisely
+    # why it could not serve as the negative control.
+    assert (
+        _effective_access(statements, layout.probe_root / "probe-payload.txt") in READ_MODES
+    )
 
 
 def test_phase_a_does_not_claim_all_role_isolation_from_one_run():

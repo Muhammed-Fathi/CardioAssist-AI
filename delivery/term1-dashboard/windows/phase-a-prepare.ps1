@@ -933,6 +933,34 @@ if (-not (Test-Path -LiteralPath $ProbePayload)) {
 }
 Write-Fact "PROBE_RESOURCE" "$ProbeRoot (disposable; not the owner's artifact)"
 
+# --------------------------------------------------------------------------- #
+# The TRAVERSAL probe's negative control: a SEPARATE resource, denied by construction
+# --------------------------------------------------------------------------- #
+# R2C-4 final binding. $ProbePayload above is INSIDE $ProbeRoot, and $ProbeRoot is granted
+# READ_ONLY to the worker -- deliberately, because the worker-access probe must read it.
+# So the worker can open that payload, and using it as --denied made the traversal probe
+# demand TARGET_READ denial on the one file this phase exists to prove the worker CAN
+# read. Deterministic contradiction: no correct deployment could satisfy it, and the
+# failure looked like a permission defect rather than a composition defect.
+#
+# A negative control must therefore be a DIFFERENT object in a DIFFERENT subtree, with no
+# ancestor that grants the worker anything. $ProbePayload is preserved exactly as it was:
+# nothing about the worker-access probe changes.
+#
+# The parent below is a new child of the private ops root, which was restricted to
+# owner / SYSTEM / Administrators with /inheritance:r. This phase does not rely on that
+# inheritance either: it writes an explicit NO_ACCESS ACE for every restricted role,
+# because -- as NO_ACCESS states elsewhere in this script -- "we did not grant it" is not
+# "it is denied".
+$NegativeControlRoot = Join-Path $OpsRoot "negative-control"
+New-Item -ItemType Directory -Path $NegativeControlRoot -Force | Out-Null
+$NegativeControl = Join-Path $NegativeControlRoot "denied-control.txt"
+if (-not (Test-Path -LiteralPath $NegativeControl)) {
+    # Content is irrelevant, and must not be derived from anything the deployment trusts.
+    Set-Content -LiteralPath $NegativeControl -Value "disposable negative-control resource" -Encoding ascii
+}
+Write-Fact "NEGATIVE_CONTROL_RESOURCE" "$NegativeControl (disposable; no restricted-role access)"
+
 # --- documents: backend READ_WRITE, OCR READ_ONLY, worker and dashboard denied -------
 # OCR reads the document store and never writes it: the reviewed OCR worker scans a
 # document and returns text. The previous verifier required READ_WRITE here, which the
@@ -953,6 +981,14 @@ foreach ($role in @("backend", "dashboard")) {
 Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts["worker"] -Mode "READ_ONLY" -Label "PROBE_WORKER"
 foreach ($role in @("backend", "ocr", "dashboard")) {
     Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("PROBE_" + $role.ToUpper())
+}
+
+# The negative control: NO restricted role may reach it, so the traversal probe's TARGET_*
+# assertions are asking about a resource whose denial is independent of the probe payload's
+# read-only grant. Every role is named, not just the one under test -- a control that only
+# denies the worker would be a control shaped around the caller.
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    Grant-RoleAccess -Path $NegativeControlRoot -Account $RoleAccounts[$role] -Mode "NO_ACCESS" -Label ("NEGATIVE_CONTROL_" + $role.ToUpper())
 }
 
 # --- per-role runtime: each role writes its OWN, denied every other ------------------
@@ -1554,10 +1590,17 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
     # resource_absent before it tested anything. A negative control must be a resource that
     # EXISTS and that this phase is entitled to test.
     #
-    # $ProbeRoot is exactly that: created here, disposable, populated with a synthetic
-    # payload, READ_ONLY to the worker and NO_ACCESS to every other role. Its own DACL is
-    # the denial under test, so the probe still asks a real question, and no signing key or
-    # authority artifact is created early to ask it.
+    # R2C-4 final binding: the first correction then used $ProbePayload, which was wrong
+    # for a subtler reason. That file lives inside $ProbeRoot, which grants the worker
+    # READ_ONLY so the worker-access probe can read it -- so the probe was told to require
+    # a denial on the one resource it must be able to read. The two probes were pointed at
+    # each other's resources.
+    #
+    # The negative control is now $NegativeControl: a separate disposable file under its own
+    # subtree of the private ops root, with an explicit NO_ACCESS ACE for every restricted
+    # role and no ancestor that grants the worker anything. The reachable target and the
+    # denied target are two objects, in two subtrees, with independently written DACLs --
+    # and the SAME worker account is the subject of both halves.
     $TraversalArgs = @(
         $TraversalProbe,
         "--role", "worker",
@@ -1565,7 +1608,7 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
         "--container", $OpsRoot,
         "--deny-listing", $OpsRoot,
         "--reachable", $Canonical.runtime_copy_python["worker"],
-        "--denied", $ProbePayload,
+        "--denied", $NegativeControl,
         "--json-out", (Join-Path $OpsRoot "container-traversal-verdict.json")
     )
     & $BackendPython -I @TraversalArgs
