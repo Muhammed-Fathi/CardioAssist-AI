@@ -10,6 +10,8 @@ protocol.
 Authorization is composed from things this process can actually verify:
 
 * the durable activation row + publication grant (the existing double gate);
+* for an OCR-sourced assessment, the applicable LIVE OCR scope, re-decided from
+  durable rows immediately before the worker is contacted (URC-R2 F01);
 * the per-attempt dispatch binding read from the PERSISTED assessment, snapshot
   and attempt rows (never from the request body);
 * the owner-local admission document and the artifact admission, which the
@@ -64,6 +66,65 @@ class DispatchOutcome:
     result_sha256: str
     execution_id: str
     projection: dict[str, Any]
+
+
+def _live_ocr_scope_permitted(database: Any, assessment_id: str) -> bool | None:
+    """Re-decide the OCR scope now, from durable rows only.
+
+    Returns ``True`` when the assessment is OCR-sourced and its live scope is
+    permitting, ``False`` when it is OCR-sourced and the scope no longer is, and
+    ``None`` when the provenance could not be established (no database handle, no
+    row, an unknown source kind). The caller refuses on anything but ``True``.
+
+    The decision reuses :func:`ocr_inference_authorization.ocr_inference_decision`
+    -- one authorization helper, not a second parallel policy. The document and
+    extraction identity it is given come from the PERSISTED ``assessment_document``
+    binding written by the intake transaction, never from the request, so a caller
+    cannot name a permissive binding at dispatch time.
+    """
+    if database is None:
+        return None
+    from . import constants
+
+    source_kind = _source_kind(database, assessment_id)
+    if source_kind == constants.SOURCE_KIND_MANUAL:
+        # Manual provenance is independent of the OCR scope by construction.
+        return True
+    if source_kind != constants.SOURCE_KIND_OCR_CONFIRMED:
+        return None
+    return _ocr_binding_is_live(database, assessment_id)
+
+
+def _ocr_binding_is_live(database: Any, assessment_id: str) -> bool:
+    """The persisted OCR binding still satisfies the live scope."""
+    from sqlalchemy import select
+
+    from ..term1_c2_documents.models import AssessmentDocument
+    from . import ocr_inference_authorization
+    from .tx import read_transaction
+
+    with read_transaction(database) as session:
+        binding = session.execute(
+            select(
+                AssessmentDocument.extraction_id,
+                AssessmentDocument.extraction_version,
+            ).where(
+                AssessmentDocument.assessment_id == assessment_id,
+                AssessmentDocument.attachment_role
+                == "OCR_SOURCE_REPORT",
+            )
+        ).first()
+        if binding is None:
+            # An OCR-sourced assessment with no OCR binding is not a manual
+            # assessment; it is unbound provenance, which fails closed.
+            return False
+        decision = ocr_inference_authorization.ocr_inference_decision(
+            session,
+            document_id=None,
+            extraction_id=binding[0],
+            extraction_version=binding[1],
+        )
+        return ocr_inference_authorization.is_permitted(decision)
 
 
 def worker_configuration() -> tuple[str, str] | None:
@@ -136,18 +197,55 @@ def _post(url: str, token: str, payload: bytes) -> tuple[int, bytes]:
         connection.close()
 
 
+def _source_kind(database: Any, assessment_id: str) -> str | None:
+    """The PERSISTED source kind of this assessment, read from the database.
+
+    Deliberately a fresh read rather than a value carried in from the request: the
+    dispatch pointer is three identifiers, and provenance must come from the row
+    the intake transaction committed. ``None`` means the assessment is gone, which
+    the caller treats as a refusal.
+    """
+    from sqlalchemy import select
+
+    from .models import Assessment
+    from .tx import read_transaction
+
+    with read_transaction(database) as session:
+        row = session.execute(
+            select(Assessment.source_kind).where(
+                Assessment.assessment_id == assessment_id
+            )
+        ).scalar_one_or_none()
+    return row
+
+
 def dispatch_educational_execution(
-    *, assessment: Any, attempt: Any
+    *, assessment: Any, attempt: Any, database: Any = None
 ) -> DispatchOutcome:
     """Ask the isolated worker to execute and persist this attempt.
 
     Raises :class:`EducationalDispatchUnavailable` with a stable code on every
     failure path. Never returns a partial or invented outcome.
+
+    **URC-R2 F01 — the live OCR scope is re-decided before any dispatch.** For an
+    OCR-sourced assessment the applicable OCR scope is consulted HERE, immediately
+    before the worker is contacted, from durable rows only. A scope revoked between
+    intake and dispatch therefore refuses with zero worker invocations. The
+    pre-intake decision does not carry: it is re-sampled, never remembered.
+
+    A manual assessment is never gated on the OCR scope — its admission is the
+    publication authority alone, as before. ``database`` is required to perform the
+    OCR re-check; when it is absent the provenance cannot be established and an
+    OCR-sourced dispatch refuses rather than assuming manual.
     """
     configuration = worker_configuration()
     if configuration is None:
         raise EducationalDispatchUnavailable("educational_worker_not_configured")
     url, token = configuration
+
+    # URC-R2 F01: the live OCR scope is part of dispatch authorization.
+    if _live_ocr_scope_permitted(database, assessment.assessment_id) is not True:
+        raise EducationalDispatchUnavailable("ocr_scope_not_authorized")
 
     pointer = build_dispatch_pointer(assessment=assessment, attempt=attempt)
     payload = json.dumps(pointer, sort_keys=True, separators=(",", ":")).encode("utf-8")

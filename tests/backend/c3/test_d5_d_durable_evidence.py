@@ -221,7 +221,7 @@ def _ids() -> SimpleNamespace:
     )
 
 
-def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace) -> SimpleNamespace:
+def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace, **provenance) -> SimpleNamespace:
     """Seed through the ACCEPTED helper, not a hand-rolled copy.
 
     D5-D deliberately reuses ``test_term1_actual_application_integration``'s
@@ -234,7 +234,10 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace) -> SimpleNamesp
         _seed_chain as accepted_seed_chain,
     )
 
-    return accepted_seed_chain(database, clock=clock, ids=ids)
+    # ``provenance`` carries the accepted seeder's optional source-kind selection.
+    # Passing it through (rather than restating the chain) keeps ONE canonical
+    # construction of the clinical chain for every caller.
+    return accepted_seed_chain(database, clock=clock, ids=ids, **provenance)
 
 
 def _fabricated_stored(ids: SimpleNamespace) -> tuple[dict, str]:

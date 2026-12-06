@@ -269,7 +269,8 @@ def _ids() -> SimpleNamespace:
 
 
 def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
-                corrupt_snapshot_sha: bool = False) -> SimpleNamespace:
+                corrupt_snapshot_sha: bool = False,
+                source_kind: str = constants.SOURCE_KIND_MANUAL) -> SimpleNamespace:
     """Seed the REAL clinical chain through the REAL service functions and
     the REAL lifecycle, ending in a genuine INFERENCE_RUNNING attempt.
     ACTUAL-APP + SYNTHETIC-FABRIC identities.
@@ -279,6 +280,15 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
     completion's digest-recomputation gate must refuse it (INSERT on
     assessment_snapshot is unguarded; UPDATE/DELETE are trigger-forbidden, so
     this is the only honest way to construct the mismatch on a disposable db).
+
+    ``source_kind`` selects the persisted provenance. It defaults to MANUAL, so
+    every existing caller is unchanged. An OCR-sourced chain must be seeded
+    rather than updated: ``tr_assessment_pointer_update_guard`` forbids an UPDATE
+    on ``assessment`` outside the admitted state transitions, which is exactly
+    the immutability property that makes a persisted source kind trustworthy.
+    The real HTTP intake path sets it inside its own INSERT
+    (``assessments.submit_assessment``); see
+    ``test_d5_c_ocr_intake_to_inference`` for that path over the real routes.
     """
     inputs, units, missing, stage = normalize_panel_fields(
         dict(ic.FABRICATED_INPUTS),
@@ -412,7 +422,7 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
             inputs=inputs,
             units=units,
             missing_reasons=missing,
-            source_kind=constants.SOURCE_KIND_MANUAL,
+            source_kind=source_kind,
             attached_documents=[],
         )
         sha = snapshot_digest(envelope)
@@ -427,7 +437,7 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
                 schema_version=constants.SNAPSHOT_SCHEMA_VERSION,
                 schema_sha256=envelope["schema_sha256"],
                 source_contract_version=constants.SOURCE_CONTRACT_VERSION,
-                source_kind=constants.SOURCE_KIND_MANUAL,
+                source_kind=source_kind,
                 snapshot_json=envelope,
                 snapshot_sha256=("0" * 64 if corrupt_snapshot_sha else sha),
                 created_at=now,
@@ -446,7 +456,7 @@ def _seed_chain(database, *, clock: Clock, ids: SimpleNamespace,
             panel_id=constants.PANEL_ID,
             panel_version=constants.PANEL_VERSION,
             source_contract_version=constants.SOURCE_CONTRACT_VERSION,
-            source_kind=constants.SOURCE_KIND_MANUAL,
+            source_kind=source_kind,
             stage_complete=stage,
             status=constants.ASSESSMENT_INPUT_VALIDATED,
             reason_code=None,

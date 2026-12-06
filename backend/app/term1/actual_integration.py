@@ -96,7 +96,8 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from . import constants
+from ..term1_c2_documents.models import AssessmentDocument
+from . import constants, ocr_inference_authorization
 from . import execution_evidence as execution_evidence_module
 from .assessments import snapshot_digest
 from .audit import record
@@ -125,6 +126,9 @@ REFUSAL_INTEGRATION_DISABLED = "actual_integration_disabled"
 REFUSAL_NOT_AVAILABLE = "actual_inference_not_available"
 REFUSAL_FENCED = "stale_attempt_fenced"
 REFUSAL_GRANT_NOT_BOUND = "publication_grant_not_bound"
+#: URC-R2 F01 — an OCR-sourced completion whose applicable live OCR scope is gone.
+#: Distinct from the publication code on purpose: they are different authorities.
+REFUSAL_OCR_SCOPE_NOT_BOUND = "ocr_scope_not_bound"
 REFUSAL_ARTIFACT_IDENTITY = "artifact_identity_not_bound"
 #: D5-D §2: the evidence table exists but this completion carried no verified
 #: execution provenance. Distinct from ``REFUSAL_NOT_AVAILABLE`` so an operator
@@ -700,6 +704,53 @@ def _stored_digest_view(result: InferenceResult) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _live_ocr_scope_bound(session: Session, assessment: Assessment) -> bool:
+    """URC-R2 F01 — the applicable LIVE OCR scope, re-sampled from durable rows.
+
+    Completion is the boundary where a result becomes durable, so an OCR-sourced
+    assessment must still satisfy its OCR scope HERE and not only at intake. A
+    scope revoked between dispatch and completion therefore refuses, and the whole
+    completion transaction rolls back: no result, no execution evidence, no
+    publication audit row.
+
+    The provenance is the PERSISTED ``assessment.source_kind`` and the PERSISTED
+    ``assessment_document`` binding written by intake -- never a request value. A
+    caller cannot relabel an OCR assessment as manual, and a manual assessment is
+    never made dependent on the OCR scope: for a manual source kind this returns
+    ``True`` without consulting the scope at all, so manual authorization remains
+    exactly the independent publication authority it was.
+
+    The decision reuses :func:`ocr_inference_authorization.ocr_inference_decision`,
+    the same helper intake uses. No second policy, no bypass, no cached verdict.
+    """
+    source_kind = getattr(assessment, "source_kind", None)
+    if source_kind == constants.SOURCE_KIND_MANUAL:
+        return True
+    if source_kind != constants.SOURCE_KIND_OCR_CONFIRMED:
+        # An unknown source kind is not manual. ``_snapshot_integrity`` refuses it
+        # before this point on a real row; this is the fail-closed default.
+        return False
+
+    binding = session.execute(
+        select(
+            AssessmentDocument.extraction_id,
+            AssessmentDocument.extraction_version,
+        ).where(
+            AssessmentDocument.assessment_id == assessment.assessment_id,
+            AssessmentDocument.attachment_role == "OCR_SOURCE_REPORT",
+        )
+    ).first()
+    if binding is None:
+        return False
+    decision = ocr_inference_authorization.ocr_inference_decision(
+        session,
+        document_id=None,
+        extraction_id=binding[0],
+        extraction_version=binding[1],
+    )
+    return ocr_inference_authorization.is_permitted(decision)
+
+
 def complete_success(
     session: Session,
     *,
@@ -823,6 +874,7 @@ def complete_success(
     if _publication_grant_bound(session, activation) is False:
         raise ActualIntegrationRefusal(REFUSAL_GRANT_NOT_BOUND, 403)
 
+
     # -- gate 2: the actual lifecycle fence (zero writes on refusal) ---------
     try:
         attempt, assessment = _fenced(
@@ -834,6 +886,14 @@ def complete_success(
         )
     except ApiError:
         raise ActualIntegrationRefusal(REFUSAL_FENCED, 409) from None
+
+    # -- gate 2b (URC-R2 F01): the applicable LIVE OCR scope ----------------
+    # Placed immediately after the fence, which is itself zero-writes, and well
+    # before any result row can be written. An OCR-sourced assessment whose scope
+    # was revoked after dispatch therefore refuses with no residue at all.
+    # Manual source kinds are never dependent on the OCR scope.
+    if not _live_ocr_scope_bound(session, assessment):
+        raise ActualIntegrationRefusal(REFUSAL_OCR_SCOPE_NOT_BOUND, 403)
 
     # -- gate 3: COMPLETE immutable snapshot binding + digest recomputation --
     snapshot = session.execute(
@@ -1212,6 +1272,11 @@ def complete_success(
             raise ActualIntegrationRefusal(REFUSAL_NOT_AVAILABLE, 503)
         if _publication_grant_bound(session, rechecked_activation) is False:
             raise ActualIntegrationRefusal(REFUSAL_NOT_AVAILABLE, 503)
+        # URC-R2 F01: the OCR scope is re-sampled here too, in the same precommit
+        # window as the activation and publication grants. A revocation that lands
+        # after the entry gate but before COMMIT still refuses.
+        if not _live_ocr_scope_bound(session, assessment):
+            raise ActualIntegrationRefusal(REFUSAL_OCR_SCOPE_NOT_BOUND, 403)
         session.flush()
     except ActualIntegrationRefusal:
         raise

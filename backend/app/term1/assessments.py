@@ -1353,8 +1353,13 @@ def finalize_educational_dispatch(
     outcome = None
     refusal_code = "educational_worker_not_configured"
     try:
+        # ``database`` is passed so the dispatch boundary can re-decide the LIVE
+        # OCR scope from durable rows (URC-R2 F01). It is a handle, not authority:
+        # every value the decision uses is read back from the committed rows.
         outcome = educational_dispatch.dispatch_educational_execution(
-            assessment=_DispatchView(pointer), attempt=_DispatchView(pointer)
+            assessment=_DispatchView(pointer),
+            attempt=_DispatchView(pointer),
+            database=database,
         )
     except educational_dispatch.EducationalDispatchUnavailable as error:
         refusal_code = error.code
