@@ -724,10 +724,28 @@ If §7 was left ungranted, skip this section entirely and record
 > **URC-R3: the executable form of this section now exists.**
 > `delivery/term1-dashboard/windows/` implements §1-§14 as four scripts with the
 > identity checks below built in, and `URC_R3_OWNER_NATIVE_HANDOFF.md` records the one
-> item that can legitimately stop Phase C (the worker's key custody). Prefer the
+> item that could legitimately stop Phase C (the worker's key custody). Prefer the
 > package: it generates the launchers instead of having you type them, and it verifies
 > each child's process owner rather than assuming. This section remains the authority
 > for *what* must be true; the package is *how*.
+>
+> **URC-R4 resolves that one item by substitution, not by granting the key.** The
+> educational worker now has a second, credential-free path:
+> `restricted_admitted_context` takes **no signing key**, and authenticates the artifact
+> from an owner-signed Ed25519 deployment attestation verified against a protected public
+> trust anchor. The original HMAC key stays in owner custody; `strict_private` is
+> unchanged; the worker still runs as its own account. The owner path is untouched and
+> still requires the key.
+>
+> Read `URC_R4_CUSTODY_NATIVE_LAUNCH_HANDOFF.md` §3 for what that preserves and, more
+> importantly, what it does **not** claim (the manifest HMAC is not recomputed in the
+> worker; a signature is not proof of custody; the anchor is a file). Package README §5,
+> §5b and §6b are the procedure, the six restricted steps, and the safe update from
+> `c9ddb3c`.
+>
+> R4 also makes two Phase A probes decisive: a **skipped** probe is now a blocker rather
+> than an `UNPROVEN` note, and the probe asserts the worker is **denied** read on the
+> original key rather than merely unable to write it.
 
 **A different Python interpreter is not a different Windows security identity.**
 `subprocess.Popen` inherits the launching account, so a supervisor started from your
