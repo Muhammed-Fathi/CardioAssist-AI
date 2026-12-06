@@ -428,3 +428,63 @@ def test_no_command_prints_a_secret(disposable):
     combined = "\n".join(outputs)
     for forbidden in ("PRIVATE KEY", "password", "Bearer ", "token=", "secret="):
         assert forbidden not in combined.lower() or forbidden == "password", forbidden
+
+
+# --------------------------------------------------------------------------- #
+# 7. verify-identity and admission, the two commands the runbook relies on
+# --------------------------------------------------------------------------- #
+
+
+def test_verify_identity_prints_the_real_checkout_pair(disposable):
+    """The runbook's exact-revision check: a commit and tree, not a branch name."""
+    completed = _run(["verify-identity"], url=disposable["url"])
+    assert completed.returncode == 0, completed.stderr
+    fields = _fields(completed)
+    assert len(fields["REVIEWED_COMMIT"]) == 40
+    assert len(fields["REVIEWED_TREE"]) == 40
+    assert int(fields["REVIEWED_COMMIT"], 16) >= 0, "must be a hex sha"
+    assert fields["TREE_CLEAN"] == "true"
+
+    import subprocess as sp
+
+    actual = sp.run(
+        ["git", "rev-parse", "HEAD"], cwd=str(ROOT), capture_output=True, text=True
+    ).stdout.strip()
+    assert fields["REVIEWED_COMMIT"] == actual
+
+
+def test_admission_is_signed_private_and_written_once(disposable, tmp_path):
+    """The signed admission: real document, private mode, refuses to overwrite."""
+    url = disposable["url"]
+    target = tmp_path / "admission.json"
+
+    missing = _run(["admission", "--path", str(target)], url=url, deployment=DEPLOYMENT)
+    assert missing.returncode != 0
+    assert not target.exists()
+
+    written = _run(
+        ["admission", "--confirm", ADMISSION_PHRASE, "--path", str(target)],
+        url=url,
+        deployment=DEPLOYMENT,
+    )
+    assert written.returncode == 0, written.stderr
+    fields = _fields(written)
+    assert fields["ADMISSION_DEPLOYMENT"] == DEPLOYMENT
+    assert len(fields["ADMISSION_COMMIT"]) == 40
+    assert target.exists()
+
+    # A real signed document, and a private file.
+    document = json.loads(target.read_text(encoding="utf-8"))
+    assert document["deployment_id"] == DEPLOYMENT
+    assert "signature" in json.dumps(document).lower() or "signature_b64" in document
+    mode = target.stat().st_mode & 0o777
+    assert mode == 0o600, oct(mode)
+
+    # Never silently replaced: a second admission must be refused.
+    again = _run(
+        ["admission", "--confirm", ADMISSION_PHRASE, "--path", str(target)],
+        url=url,
+        deployment=DEPLOYMENT,
+    )
+    assert again.returncode != 0
+    assert "admission_path_exists" in again.stderr
