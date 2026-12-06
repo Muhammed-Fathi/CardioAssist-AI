@@ -360,8 +360,20 @@ def test_patient_b_refuses_when_no_assessment_is_named(disposable):
 
 
 def test_patient_b_refuses_without_the_exact_confirmation(disposable):
-    """A grant with no operator decision must not be written, whatever else is right."""
+    """A grant with no operator decision must not be written, whatever else is right.
+
+    The deployment is activated and the assessment really is eligible, so the ONLY
+    thing wrong with each attempt below is the missing or wrong phrase.
+    """
     url = disposable["url"]
+    assert (
+        _run(
+            ["activate", "--confirm", ACTIVATION_PHRASE],
+            url=url,
+            deployment=DEPLOYMENT,
+        ).returncode
+        == 0
+    )
     assessment_id = _eligible_assessment(url)
     for attempt in (
         ["patient-b", "--assessment-id", assessment_id],
@@ -626,10 +638,14 @@ def test_every_documented_write_command_carries_its_EXACT_confirmation_phrase():
     phrases the implementation actually enforces.
     """
     text = RUNBOOK.read_text(encoding="utf-8")
+    # ``activate`` and ``admission`` take their phrases from their own reviewed
+    # modules rather than defining new ones, so they are read from there.
+    from term1_ai_worker.d4r1_educational_activation import ACTIVATION_CONFIRMATION
+    from term1_ai_worker.d4r1_educational_admission import ADMISSION_CONFIRMATION
+
     expected = {
-        "activate": _script_constant("ACTIVATION_PHRASE")
-        if "ACTIVATION_PHRASE" in (ROOT / "scripts" / "term1_operate.py").read_text()
-        else None,
+        "activate": ACTIVATION_CONFIRMATION,
+        "admission": ADMISSION_CONFIRMATION,
         "ocr-scope": _script_constant("OCR_SCOPE_CONFIRMATION"),
         "patient-b": _script_constant("PATIENT_B_CONFIRMATION"),
         "revoke": _script_constant("REVOKE_CONFIRMATIONS"),
@@ -744,11 +760,17 @@ def test_confirmation_is_required_by_WRITE_commands_and_only_by_them():
 
     source = (ROOT / "scripts" / "term1_operate.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
+    def _enforces(node) -> bool:
+        segment = ast.get_source_segment(source, node) or ""
+        return (
+            "_require_phrase(arguments" in segment
+            or "operator_confirmation=arguments.confirm" in segment
+        )
+
     gated = {
         node.name
         for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef)
-        and "confirmation" in ast.get_source_segment(source, node)
+        if isinstance(node, ast.FunctionDef) and _enforces(node)
     }
     for writer in (
         "cmd_activate",
@@ -770,6 +792,9 @@ def test_confirmation_is_required_by_WRITE_commands_and_only_by_them():
 def test_a_read_only_command_runs_without_any_confirmation(disposable):
     """The practical form of the rule above, through the real subprocess."""
     for command in (["verify-identity"], ["discovery"], ["activation-plan"]):
-        completed = _run(command, url=disposable["url"])
+        # ``activation-plan`` additionally needs the deployment identity — that is a
+        # data requirement, not consent, and it is supplied here so the assertion is
+        # about the confirmation gate and nothing else.
+        completed = _run(command, url=disposable["url"], deployment=DEPLOYMENT)
         assert completed.returncode == 0, (command, completed.stderr)
         assert "confirmation_required" not in (completed.stderr + completed.stdout)
