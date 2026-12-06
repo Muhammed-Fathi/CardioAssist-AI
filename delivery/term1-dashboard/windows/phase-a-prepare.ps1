@@ -714,18 +714,48 @@ foreach ($historical in @("E:\CAI-A2-D4R4-Pass-01", "E:\CAI-A2-D4R4-Integration"
 }
 
 $OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-New-Item -ItemType Directory -Path $OpsRoot | Out-Null
-foreach ($sub in @("logs", "secrets", "launchers", "probes")) {
-    New-Item -ItemType Directory -Path (Join-Path $OpsRoot $sub) | Out-Null
+
+# --------------------------------------------------------------------------- #
+# A3. Provisioning a private resource: owner first, then an explicit DACL
+# --------------------------------------------------------------------------- #
+# The commands live in acl-provisioning.ps1 so that acl-preflight.ps1 exercises THE SAME
+# ones rather than a copy. That file documents the three native details -- the asterisk on
+# a numeric SID, elevated creation defaulting the owner to BUILTIN\Administrators, and the
+# file/directory argument difference.
+$AclLibrary = Join-Path $PSScriptRoot "acl-provisioning.ps1"
+if (-not (Test-Path -LiteralPath $AclLibrary)) {
+    Add-Blocker "acl_library_missing" "acl-provisioning.ps1 is not in the package"
+    Stop-Phase "acl_library_missing"
 }
+. $AclLibrary
+
+New-Item -ItemType Directory -Path $OpsRoot | Out-Null
 Write-Fact "OPS_ROOT" $OpsRoot
 
-# Restrict the new tree to this owner, SYSTEM and Administrators only. This is the
-# one ACL change phase A performs, and it is on a directory it just created.
-& icacls $OpsRoot /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) {
+# Restrict the new root BEFORE anything is created beneath it, so the children are born
+# with the private DACL instead of inheriting a broad one and relying on a later
+# propagation pass to clean them up.
+try {
+    Set-PrivateResourceAcl -Path $OpsRoot -Label "OPS_ROOT" -CustodianSid $OwnerSid -Container | Out-Null
+}
+catch {
+    Add-Blocker "acl_provisioning_failed" "$_"
     Add-Blocker "ops_root_acl" "could not restrict the new ops root"
     Stop-Phase "ops_root_acl"
+}
+foreach ($sub in @("logs", "secrets", "launchers", "probes")) {
+    $SubPath = Join-Path $OpsRoot $sub
+    New-Item -ItemType Directory -Path $SubPath | Out-Null
+    # These are protected resources: an elevated process creates them owned by
+    # BUILTIN\Administrators unless the owner is set. The DACL would inherit correctly;
+    # the OWNER would not.
+    try {
+        Set-PrivateResourceAcl -Path $SubPath -Label ("OPS_" + $sub.ToUpper()) -CustodianSid $OwnerSid -Container | Out-Null
+    }
+    catch {
+        Add-Blocker "acl_provisioning_failed" "$_"
+        Add-Blocker "ops_subdir_acl" "could not secure $SubPath"
+    }
 }
 # The ops root must satisfy the ACCEPTED private policy, so it is verified with the
 # accepted verifier rather than with this package's classifier. Two different
@@ -920,14 +950,24 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
     # /inheritance:r plus the three custodial trustee grants: the DACL on this new
     # directory is exactly what is written here, so nothing inherited survives into it.
-    & icacls $dir /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Add-Blocker "runtime_acl" "could not sever inheritance on $dir" }
+    try {
+        Set-PrivateResourceAcl -Path $dir -Label ("RUNTIME_" + $role.ToUpper()) -CustodianSid $OwnerSid -Container | Out-Null
+    }
+    catch {
+        Add-Blocker "acl_provisioning_failed" "$_"
+        Add-Blocker "runtime_acl" "could not sever inheritance on $dir"
+    }
     $RuntimeDirs[$role] = $dir
 
     $tmp = Join-Path $dir "tmp"
     New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    & icacls $tmp /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Add-Blocker "runtime_acl" "could not sever inheritance on $tmp" }
+    try {
+        Set-PrivateResourceAcl -Path $tmp -Label ("RUNTIME_TMP_" + $role.ToUpper()) -CustodianSid $OwnerSid -Container | Out-Null
+    }
+    catch {
+        Add-Blocker "acl_provisioning_failed" "$_"
+        Add-Blocker "runtime_acl" "could not sever inheritance on $tmp"
+    }
     $RoleTempDirs[$role] = $tmp
 }
 Write-Fact "ROLE_RUNTIME_COPIES" "NEW under $OpsRoot (inheritance severed; no broad-group ACE)"
@@ -963,8 +1003,15 @@ if (-not (Test-Path -LiteralPath $TokenPath)) {
         "0123456789abcdef"[(Get-Random -Maximum 16)]
     })
     Set-Content -Path $TokenPath -Value $token -NoNewline -Encoding ascii
-    & icacls $TokenPath /inheritance:r /grant:r "${OwnerSid}:F" "S-1-5-18:F" "S-1-5-32-544:F" | Out-Null
-    if ($LASTEXITCODE -ne 0) { Add-Blocker "token_acl" "could not restrict the worker token file" }
+    # A FILE: no (OI)(CI) -- icacls rejects inheritance flags on a file, and the
+    # previous revision correctly omitted them. Ownership is set and read back here too.
+    try {
+        Set-PrivateResourceAcl -Path $TokenPath -Label "WORKER_TOKEN" -CustodianSid $OwnerSid | Out-Null
+    }
+    catch {
+        Add-Blocker "acl_provisioning_failed" "$_"
+        Add-Blocker "token_acl" "could not restrict the worker token file"
+    }
 }
 $existingToken = (Get-Content $TokenPath -Raw).Trim()
 if ($existingToken.Length -ne 64 -or $existingToken -notmatch '^[0-9a-f]{64}$') {
@@ -1162,8 +1209,13 @@ Grant-RoleAccess -Path $LauncherRoot -Account $RoleAccounts["dashboard"] -Mode "
 # cares about rather than asserted about the copy.
 $DeploymentDbDir = Join-Path $OpsRoot "database"
 New-Item -ItemType Directory -Path $DeploymentDbDir -Force | Out-Null
-& icacls $DeploymentDbDir /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) { Add-Blocker "database_dir_acl" "could not sever inheritance on the deployment database directory" }
+try {
+    Set-PrivateResourceAcl -Path $DeploymentDbDir -Label "DEPLOYMENT_DATABASE_DIR" -CustodianSid $OwnerSid -Container | Out-Null
+}
+catch {
+    Add-Blocker "acl_provisioning_failed" "$_"
+    Add-Blocker "database_dir_acl" "could not sever inheritance on the deployment database directory"
+}
 
 $DeploymentDb = Join-Path $DeploymentDbDir "urc.sqlite3"
 # Copy ONLY when the copy is absent: a subsequent run must not overwrite a database the
@@ -1229,8 +1281,13 @@ if (Test-Path -LiteralPath $SourceCheckout) {
     Remove-Item -LiteralPath $SourceCheckout -Recurse -Force
 }
 New-Item -ItemType Directory -Path $SourceCheckout -Force | Out-Null
-& icacls $SourceCheckout /inheritance:r /grant:r "${OwnerSid}:(OI)(CI)F" "S-1-5-18:(OI)(CI)F" "S-1-5-32-544:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) { Add-Blocker "source_copy_acl" "could not sever inheritance on the code copy" }
+try {
+    Set-PrivateResourceAcl -Path $SourceCheckout -Label "PROTECTED_SOURCE_CHECKOUT" -CustodianSid $OwnerSid -Container | Out-Null
+}
+catch {
+    Add-Blocker "acl_provisioning_failed" "$_"
+    Add-Blocker "source_copy_acl" "could not sever inheritance on the code copy"
+}
 
 # R2B item 1: a REAL Git checkout, not an archive.
 #

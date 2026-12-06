@@ -113,8 +113,13 @@ def test_the_historical_deployments_are_never_targeted_by_an_acl_change():
     text = _read("phase-a-prepare.ps1")
     for historical in ("E:\\CAI-A2-D4R4-Pass-01", "E:\\CAI-A2-D4R4-Integration"):
         assert historical in text, "the historical-deployment guard is missing"
-    # The guard must run BEFORE the first icacls call, or it protects nothing.
-    assert text.index("E:\\CAI-A2-D4R4-Pass-01") < text.index("icacls $OpsRoot")
+    # The guard must run BEFORE the first ACL change, or it protects nothing. The
+    # provisioning commands moved into acl-provisioning.ps1 so the preflight can run the
+    # same ones; dot-sourcing that library is the point at which an ACL change becomes
+    # reachable, so that is what the guard has to precede.
+    assert text.index("E:\\CAI-A2-D4R4-Pass-01") < text.index(". $AclLibrary")
+    # And nothing before the guard may call the library either.
+    assert text.index("E:\\CAI-A2-D4R4-Integration") < text.index(". $AclLibrary")
 
 
 # --------------------------------------------------------------------------- #

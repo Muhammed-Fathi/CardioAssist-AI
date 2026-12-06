@@ -354,7 +354,17 @@ def test_every_script_refuses_to_continue_after_a_failure():
         # function that ENDS the phase, and must call it.
         # Stop-Here is the discovery script's guard: it records the stop, writes the
         # evidence file, and returns 2. A guard is any function that ENDS the run.
-        stops = ("Stop-Phase", "Stop-Decision", "Stop-Acceptance", "Stop-Here", "Fail ")
+        # Stop-Preflight is acl-preflight.ps1's guard: a probe that failed leaves the
+        # result on stdout and ends the run with a non-zero code, so it cannot be
+        # summarised as a pass further down.
+        stops = (
+            "Stop-Phase",
+            "Stop-Decision",
+            "Stop-Acceptance",
+            "Stop-Here",
+            "Stop-Preflight",
+            "Fail ",
+        )
         assert any(stop in text for stop in stops), (
             f"{path.name} has no terminating guard"
         )

@@ -982,6 +982,9 @@ def test_every_helper_a_phase_calls_is_defined_somewhere_it_loads():
         "Invoke-WebRequest",
         "Get-ItemProperty",
         "Set-ItemProperty",
+        # Phase C reads the owner back off the environment file it just created. The
+        # read-back is what makes an ownership claim checkable instead of assumed.
+        "Get-Acl",
     }
     unresolved = [name for name in unresolved if name not in framework]
     assert not unresolved, f"phase C calls helpers nothing defines: {unresolved}"

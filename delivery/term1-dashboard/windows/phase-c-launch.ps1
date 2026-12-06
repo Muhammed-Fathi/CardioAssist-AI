@@ -82,6 +82,12 @@ Set-StrictMode -Version Latest
 $script:StdoutTasks = @{}
 $script:StderrTasks = @{}
 
+# R2C-4: the owner identity was USED by Write-RoleEnvironmentFile and never DEFINED.
+# Under StrictMode -Version Latest that is a hard error on the first environment file, and
+# without StrictMode it is an empty string silently producing an ACE for "nobody". Defined
+# here, at script scope, so the helper sees it.
+$OwnerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+
 # The credential helpers are a dot-sourced LIBRARY, not a phase. Without this line
 # Start-RoleProcess would call Read-RoleCredential and Write-CredentialToProcessStdin and
 # fail at the first launch -- which is precisely the class of defect this checkpoint is
@@ -361,8 +367,21 @@ function Write-RoleEnvironmentFile {
     param([string]$RoleName, [hashtable]$Variables)
     $path = Join-Path $OpsRoot "secrets\$RoleName-env.json"
     $Variables | ConvertTo-Json -Depth 3 | Set-Content -Path $path -Encoding utf8
-    & icacls $path /inheritance:r /grant:r "${OwnerSid}:(F)" "S-1-5-18:(F)" "S-1-5-32-544:(F)" | Out-Null
+    # R2C-4: a numeric SID needs an explicit '*' or icacls performs a NAME lookup for the
+    # literal text "S-1-5-18" and fails. Account names must not carry it.
+    # Ownership is set and read back for the same reason as in Phase A: an elevated
+    # process does not necessarily leave itself as the owner of what it creates.
+    $OwnerPrincipal  = "*" + $OwnerSid
+    $SystemPrincipal = "*S-1-5-18"
+    $AdminsPrincipal = "*S-1-5-32-544"
+    & icacls $path /setowner $OwnerPrincipal | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "${RoleName}_env_file_owner_failed" }
+    & icacls $path /inheritance:r /grant:r `
+        "${OwnerPrincipal}:F" "${SystemPrincipal}:F" "${AdminsPrincipal}:F" | Out-Null
     if ($LASTEXITCODE -ne 0) { Fail "${RoleName}_env_file_acl_failed" }
+    if ((Get-Acl -LiteralPath $path).Owner -ne $OwnerSid) {
+        Fail "${RoleName}_env_file_owner_not_custodian"
+    }
     Write-Host ("{0,-34} {1}" -f ("ENV_FILE_" + $RoleName.ToUpper()), $path)
     return $path
 }

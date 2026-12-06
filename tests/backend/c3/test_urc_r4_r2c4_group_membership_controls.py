@@ -215,7 +215,9 @@ def test_membership_is_established_before_the_phase_decides():
     helper = code.index("function Get-GroupMemberSids")
     membership = code.index("Get-GroupMemberSids -GroupName")
     stop = code.index('Stop-Phase "identity_membership"')
-    ops_root_acl = code.index("icacls $OpsRoot /inheritance:r")
+    # The provisioning commands moved into acl-provisioning.ps1 so the preflight can run
+    # the same ones; the first ops-root provision is still the point that must come last.
+    ops_root_acl = code.index("Set-PrivateResourceAcl -Path $OpsRoot")
     assert helper < membership < stop < ops_root_acl, (
         "membership must be decided before the ops root is provisioned"
     )
