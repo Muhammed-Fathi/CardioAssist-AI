@@ -686,31 +686,35 @@ def test_the_privilege_lookup_reports_undeterminable_rather_than_false():
     assert "role_bypasses_traverse[role] = None" in verifier
 
 
-def test_the_native_control_requires_mutation_to_be_DENIED():
-    """EXECUTED. Traversal is not authority. A control that only demonstrated "can open"
-    would be evidence for the opposite proposition, so every mutation is a denial check."""
+def _probe_module():
     import importlib.util
 
     spec = importlib.util.spec_from_file_location(
-        "probe_container_traversal",
-        PACKAGE / "probe_container_traversal.py",
+        "probe_container_traversal", PACKAGE / "probe_container_traversal.py"
     )
-    probe = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
+
+def test_the_native_control_requires_mutation_to_be_DENIED():
+    """EXECUTED. Traversal is not authority. A control that only demonstrated "can open"
+    would be evidence for the opposite proposition, so every mutation is a denial check."""
+    probe = _probe_module()
     reachable = Path("C:/ops/runtime/worker/tmp/x")
-    target = Path("C:/ops/deployment-keys/private.key")
+    target = Path("C:/ops/probes/probe-payload.txt")
     container = Path("C:/ops")
 
     def correct(path, access):
-        if path == reachable:
-            return access == probe.GENERIC_READ, 0
-        return False, 5
+        if path == reachable and access == probe.GENERIC_READ:
+            return "OPENED", 0
+        return "DENIED", 5
 
     probe._create_file = correct
-    probe._list_directory = lambda _p: (False, 5)
+    probe._list_directory = lambda _p: ("DENIED", 5)
     assert (
         probe._checks(
+            role="worker",
             containers=[container],
             reachable=[reachable],
             denied=[target],
@@ -719,10 +723,11 @@ def test_the_native_control_requires_mutation_to_be_DENIED():
         == 0
     )
 
-    # Falsifier: if a mutation is ALLOWED the control must refuse.
-    probe._create_file = lambda p, a: (True, 0)
+    # Falsifier: a mutation that is ALLOWED must make the control refuse.
+    probe._create_file = lambda _p, _a: ("OPENED", 0)
     assert (
         probe._checks(
+            role="worker",
             containers=[container],
             reachable=[reachable],
             denied=[target],
@@ -732,50 +737,161 @@ def test_the_native_control_requires_mutation_to_be_DENIED():
     )
 
 
-def test_the_native_control_refuses_when_the_descendant_is_unreachable():
-    """EXECUTED. The finding must be able to fail: if a role cannot open the descendant,
-    the control refuses instead of assuming the privilege made it work."""
-    import importlib.util
+def test_mutation_denial_is_checked_on_the_authorized_descendant_too():
+    """EXECUTED. The descendant is the resource the role can actually reach; checking
+    mutation only on the fully-denied target leaves the reachable one unexamined."""
+    probe = _probe_module()
+    reachable = Path("C:/ops/runtime/worker/tmp/x")
+    target = Path("C:/ops/probes/probe-payload.txt")
 
-    spec = importlib.util.spec_from_file_location(
-        "probe_container_traversal2", PACKAGE / "probe_container_traversal.py"
-    )
-    probe = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
-    probe._create_file = lambda p, a: (False, 5)
-    probe._list_directory = lambda _p: (False, 5)
+    seen: list[tuple[Path, int]] = []
+
+    def read_ok_write_allowed(path, access):
+        seen.append((path, access))
+        if path == reachable and access == probe.GENERIC_READ:
+            return "OPENED", 0
+        if path == reachable:
+            return "OPENED", 0  # mutation on the DESCENDANT is wrongly permitted
+        return "DENIED", 5
+
+    probe._create_file = read_ok_write_allowed
+    probe._list_directory = lambda _p: ("DENIED", 5)
     assert (
         probe._checks(
+            role="worker",
+            containers=[Path("C:/ops")],
+            reachable=[reachable],
+            denied=[target],
+            deny_listing=[Path("C:/ops")],
+        )
+        == 2
+    )
+    # The descendant WAS probed for mutation, not only for read.
+    descendant_mutation = [
+        access for path, access in seen
+        if path == reachable and access != probe.GENERIC_READ
+    ]
+    assert descendant_mutation, "mutation was never tested on the authorized descendant"
+    for access in (probe.GENERIC_WRITE, probe.FILE_APPEND_DATA, probe.DELETE, probe.WRITE_DAC):
+        assert access in descendant_mutation, hex(access)
+
+
+def test_only_a_real_denial_counts_as_denial():
+    """EXECUTED. The previous form treated every failed open as proof of denial, so a
+    missing resource or a bad argument "proved" isolation."""
+    probe = _probe_module()
+    assert probe.classify(5) == "DENIED"          # ERROR_ACCESS_DENIED
+    assert probe.classify(1314) == "DENIED"       # ERROR_PRIVILEGE_NOT_HELD
+    # None of these is a denial, and none may be counted as one.
+    for error, marker in (
+        (2, "resource_absent"),
+        (3, "path_absent"),
+        (32, "sharing_violation"),
+        (87, "invalid_argument"),
+        (6, "invalid_handle"),
+    ):
+        outcome = probe.classify(error)
+        assert outcome != "DENIED", (error, outcome)
+        assert marker in outcome, (error, outcome)
+    # And an unrecognised error is not silently a denial either.
+    assert probe.classify(123).startswith("UNEXPECTED")
+
+
+def test_an_inconclusive_result_is_not_a_pass():
+    """EXECUTED. If every open fails with FILE_NOT_FOUND the probe must refuse -- not
+    report that isolation was established."""
+    probe = _probe_module()
+    probe._create_file = lambda _p, _a: ("INCONCLUSIVE:resource_absent", 2)
+    probe._list_directory = lambda _p: ("INCONCLUSIVE:resource_absent", 2)
+    assert (
+        probe._checks(
+            role="worker",
             containers=[Path("C:/ops")],
             reachable=[Path("C:/ops/runtime/worker/tmp/x")],
-            denied=[Path("C:/ops/deployment-keys/private.key")],
+            denied=[Path("C:/ops/probes/probe-payload.txt")],
             deny_listing=[Path("C:/ops")],
         )
         == 2
     )
 
 
-def test_the_native_control_denies_listing_even_when_traversal_works():
-    """EXECUTED. Microsoft states the right "doesn't allow the user to list the contents
-    of a folder". A control that let listing pass would not be testing that."""
-    import importlib.util
+def test_directory_handles_use_backup_semantics():
+    """PARSED. CreateFileW cannot open a DIRECTORY without FILE_FLAG_BACKUP_SEMANTICS; it
+    fails with ERROR_ACCESS_DENIED, which is indistinguishable from a real denial. Omitting
+    the flag made the probe measure its own argument list on every container."""
+    probe = _probe_module()
+    import inspect
 
-    spec = importlib.util.spec_from_file_location(
-        "probe_container_traversal3", PACKAGE / "probe_container_traversal.py"
+    assert probe.FILE_FLAG_BACKUP_SEMANTICS == 0x02000000
+    source = inspect.getsource(probe._create_file)
+    assert "is_dir()" in source, "the flag must be selected from the target's type"
+    assert "FILE_FLAG_BACKUP_SEMANTICS if is_directory" in source
+    # The flags argument must be the variable, not a literal 0.
+    assert "OPEN_EXISTING, flags, None" in source
+
+
+def test_the_evidence_names_the_role_it_tested():
+    """EXECUTED. A worker-only native result must not be readable as all-role isolation."""
+    probe = _probe_module()
+    import contextlib
+    import io
+
+    probe._create_file = lambda p, a: (
+        ("OPENED", 0) if p == Path("C:/r") and a == probe.GENERIC_READ else ("DENIED", 5)
     )
-    probe = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(probe)
-    probe._create_file = lambda p, a: (False, 5)
-    probe._list_directory = lambda _p: (True, 0)
-    assert (
+    probe._list_directory = lambda _p: ("DENIED", 5)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
         probe._checks(
+            role="worker",
             containers=[Path("C:/ops")],
-            reachable=[Path("C:/ops/runtime/worker/tmp/x")],
-            denied=[Path("C:/ops/deployment-keys/private.key")],
+            reachable=[Path("C:/r")],
+            denied=[Path("C:/t")],
             deny_listing=[Path("C:/ops")],
         )
-        == 2
+    output = buffer.getvalue()
+    assert "PROBE_SUBJECT_ROLE=worker" in output
+    assert "PROBE_SCOPE=single_account" in output
+    # Every observation line carries the role.
+    observations = [
+        line for line in output.splitlines()
+        if line.startswith(("DESCENDANT_", "TARGET_", "CONTAINER_"))
+        and "=" in line
+    ]
+    assert observations
+    for line in observations:
+        assert "role=worker" in line, line
+    # And it must explicitly refuse to generalise.
+    assert "NATIVE_ISOLATION_ACCEPTANCE=NOT_CLAIMED" in output
+
+
+def test_phase_a_tests_an_existing_disposable_negative_control():
+    """PARSED. --denied was $Canonical.deployment_key_dir, a PHASE B artifact that does not
+    exist during Phase A, so the probe refused with resource_absent before testing
+    anything. The negative control must be a resource this phase created and owns."""
+    script = _code("phase-a-prepare.ps1")
+    section = script[script.index("$TraversalArgs = @(") :]
+    section = section[: section.index("switch ($LASTEXITCODE)")]
+    assert '"--denied", $ProbePayload' in section
+    assert "deployment_key_dir" not in section, (
+        "the negative control is still a Phase B artifact"
     )
+    # The control must be the disposable probe payload, created and ACLed by this phase.
+    assert "probe-payload.txt" in script
+    assert 'Grant-RoleAccess -Path $ProbeRoot -Account $RoleAccounts["worker"]' in script
+    # And the role must be named, so the verdict is scoped.
+    assert '"--role", "worker"' in section
+
+
+def test_phase_a_does_not_claim_all_role_isolation_from_one_run():
+    """PARSED. The probe runs against ONE account. Recording that as role isolation for
+    four accounts is the exact over-claim the checkpoint names."""
+    script = _code("phase-a-prepare.ps1")
+    section = script[script.index("$TraversalArgs = @(") :]
+    section = section[: section.index("# A7. Report") if "# A7. Report" in section else len(section)]
+    assert "WORKER account only" in section
+    assert "NATIVE_ISOLATION_ACCEPTANCE" in section
+    assert "NOT_CLAIMED" in section
 
 
 def test_the_native_control_is_not_run_on_a_non_windows_host():
@@ -787,15 +903,15 @@ def test_the_native_control_is_not_run_on_a_non_windows_host():
         [
             sys.executable,
             str(PACKAGE / "probe_container_traversal.py"),
+            "--role", "worker",
             "--account", ".\\nobody",
             "--reachable", str(ROOT),
         ],
         capture_output=True, text=True, check=False,
     )
     if sys.platform != "win32":
-        assert completed.returncode == 3, completed.stdout
+        assert completed.returncode == 3, completed.stdout + completed.stderr
         assert "NOT_RUN" in completed.stdout
-        # And the phase must not treat a skip as authority.
         assert "container_traversal_skipped" in _code("phase-a-prepare.ps1")
 
 

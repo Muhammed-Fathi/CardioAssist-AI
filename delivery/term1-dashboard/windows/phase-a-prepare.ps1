@@ -1547,27 +1547,41 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
     Write-Host "mutate a protected target: every mutation below is required to FAIL."
     # The REACHABLE resource is the worker's own protected runtime interpreter: an object
     # the role must be able to run, beneath the same private root, with no ACE of its own
-    # on any ancestor. The DENIED target is the deployment key directory, which the role
-    # must reach by path (to be refused) and must never open.
+    # on any ancestor.
+    #
+    # R2C-4 item 1: the DENIED target was $Canonical.deployment_key_dir, which belongs to
+    # PHASE B and does not exist during Phase A -- so the probe refused with
+    # resource_absent before it tested anything. A negative control must be a resource that
+    # EXISTS and that this phase is entitled to test.
+    #
+    # $ProbeRoot is exactly that: created here, disposable, populated with a synthetic
+    # payload, READ_ONLY to the worker and NO_ACCESS to every other role. Its own DACL is
+    # the denial under test, so the probe still asks a real question, and no signing key or
+    # authority artifact is created early to ask it.
     $TraversalArgs = @(
         $TraversalProbe,
+        "--role", "worker",
         "--account", $RoleAccounts["worker"],
         "--container", $OpsRoot,
         "--deny-listing", $OpsRoot,
         "--reachable", $Canonical.runtime_copy_python["worker"],
-        "--denied", $Canonical.deployment_key_dir,
+        "--denied", $ProbePayload,
         "--json-out", (Join-Path $OpsRoot "container-traversal-verdict.json")
     )
     & $BackendPython -I @TraversalArgs
     switch ($LASTEXITCODE) {
         0 {
-            Write-Fact "CONTAINER_TRAVERSAL" "PASS (descendant reachable; listing and mutation denied)"
+            # R2C-4 item 4: the claim names the account it was made about. A run against
+            # the worker says nothing about the backend, the OCR role or the dashboard, and
+            # must not be recorded as though it did.
+            Write-Fact "CONTAINER_TRAVERSAL" "PASS for the WORKER account only (single-account control)"
+            Write-Fact "NATIVE_ISOLATION_ACCEPTANCE" "NOT_CLAIMED (worker-only; each role needs its own run)"
         }
         3 {
             Add-Blocker "container_traversal_skipped" "the mandatory native control was not run"
         }
         default {
-            Add-Blocker "container_traversal_failed" "see DESCENDANT_READ / TARGET_* lines above"
+            Add-Blocker "container_traversal_failed" "see DESCENDANT_* / TARGET_* / INCONCLUSIVE lines above"
         }
     }
 }

@@ -105,8 +105,67 @@ def _split_account(account: str) -> tuple[str, str]:
     return domain, name
 
 
-def _create_file(path: Path, access: int) -> tuple[bool, int]:
-    """Try to open ``path`` with ``access``. Returns ``(opened, winerror)``."""
+#: ``CreateFileW`` flags that let a DIRECTORY be opened. Without it, opening a directory
+#: fails with ERROR_ACCESS_DENIED (5) *regardless of permission* -- which reads exactly
+#: like a denial and is not one. A probe that omitted it would "prove" that every role is
+#: denied mutation on every container, and would be measuring its own argument list.
+FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+
+#: ``CreateFileW`` flags for opening a reparse point itself rather than following it. Not
+#: used for traversal; recorded because following a junction out of the container is a
+#: different question from traversing into it.
+FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+
+ERROR_FILE_NOT_FOUND = 2
+ERROR_PATH_NOT_FOUND = 3
+ERROR_ACCESS_DENIED = 5
+ERROR_INVALID_HANDLE = 6
+ERROR_SHARING_VIOLATION = 32
+ERROR_INVALID_PARAMETER = 87
+ERROR_PRIVILEGE_NOT_HELD = 1314
+
+#: The ONLY outcomes that constitute evidence of an access denial.
+#:
+#: Everything else -- a bad path, a bad argument, a sharing violation, a device error --
+#: is a DIFFERENT fact, and treating it as a denial is how a broken probe reports success.
+#: ERROR_SHARING_VIOLATION in particular means the request was AUTHORIZED and then
+#: conflicted with another open handle; counting it as denial would invert its meaning.
+DENIAL_ERRORS: frozenset[int] = frozenset({ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD})
+
+#: Outcomes that mean the question was not answered at all. Never evidence either way.
+INCONCLUSIVE_ERRORS: dict[int, str] = {
+    ERROR_FILE_NOT_FOUND: "resource_absent",
+    ERROR_PATH_NOT_FOUND: "path_absent",
+    ERROR_INVALID_PARAMETER: "invalid_argument",
+    ERROR_INVALID_HANDLE: "invalid_handle",
+    ERROR_SHARING_VIOLATION: "sharing_violation_not_a_denial",
+}
+
+
+def classify(error: int) -> str:
+    """Name what a failed native call actually established.
+
+    ``DENIED`` is reserved for the two errors that mean the security check refused.
+    Anything else is reported as what it is, because "the open failed" is not the
+    proposition under test.
+    """
+    if error in DENIAL_ERRORS:
+        return "DENIED"
+    if error in INCONCLUSIVE_ERRORS:
+        return f"INCONCLUSIVE:{INCONCLUSIVE_ERRORS[error]}"
+    return f"UNEXPECTED(winerr={error})"
+
+
+def _create_file(path: Path, access: int) -> tuple[str, int]:
+    """Try to open ``path`` with ``access``.
+
+    Returns ``(outcome, winerror)`` where outcome is ``OPENED``, ``DENIED``,
+    ``INCONCLUSIVE:<why>`` or ``UNEXPECTED(winerr=..)``.
+
+    ``FILE_FLAG_BACKUP_SEMANTICS`` is supplied for directories. CreateFileW cannot open a
+    directory without it, and the failure it produces is ERROR_ACCESS_DENIED -- so omitting
+    the flag would manufacture a denial for every directory the probe touched.
+    """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
@@ -116,19 +175,25 @@ def _create_file(path: Path, access: int) -> tuple[bool, int]:
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
 
+    is_directory = path.is_dir()
+    flags = FILE_FLAG_BACKUP_SEMANTICS if is_directory else 0
+
     ctypes.set_last_error(0)
     handle = kernel32.CreateFileW(
-        str(path), access, FILE_SHARE_ALL, None, OPEN_EXISTING, 0, None
+        str(path), access, FILE_SHARE_ALL, None, OPEN_EXISTING, flags, None
     )
     invalid = ctypes.c_void_p(-1).value
     if handle in (invalid, None):
-        return False, ctypes.get_last_error()
+        return classify(ctypes.get_last_error()), ctypes.get_last_error()
     kernel32.CloseHandle(handle)
-    return True, 0
+    return "OPENED", 0
 
 
-def _list_directory(path: Path) -> tuple[bool, int]:
-    """Ask for FILE_LIST_DIRECTORY. Bypass traverse does NOT grant this."""
+def _list_directory(path: Path) -> tuple[str, int]:
+    """Ask for FILE_LIST_DIRECTORY. Bypass traverse does NOT grant this.
+
+    Returns the same classified outcome as :func:`_create_file`.
+    """
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.FindFirstFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_void_p]
     kernel32.FindFirstFileW.restype = ctypes.c_void_p
@@ -141,13 +206,15 @@ def _list_directory(path: Path) -> tuple[bool, int]:
     handle = kernel32.FindFirstFileW(str(path / "*"), buffer)
     invalid = ctypes.c_void_p(-1).value
     if handle in (invalid, None):
-        return False, ctypes.get_last_error()
+        error = ctypes.get_last_error()
+        return classify(error), error
     kernel32.FindClose(handle)
-    return True, 0
+    return "OPENED", 0
 
 
 def run(
     *,
+    role: str,
     account: str,
     password_buf,
     containers: list[Path],
@@ -186,6 +253,7 @@ def run(
             return _fail(f"impersonation_failed:{ctypes.get_last_error()}")
         try:
             return _checks(
+                role=role,
                 containers=containers,
                 reachable=reachable,
                 denied=denied,
@@ -201,31 +269,86 @@ def run(
 
 def _checks(
     *,
+    role: str,
     containers: list[Path],
     reachable: list[Path],
     denied: list[Path],
     deny_listing: list[Path],
 ) -> int:
+    """Decide the native question, keeping "denied" and "inconclusive" apart.
+
+    Every assertion names the ROLE, the RESOURCE and the OPERATION, so the evidence can be
+    read at the level it was actually gathered. A worker-only result is a worker-only
+    result; it is never printed as though it settled the other roles.
+    """
     failures: list[str] = []
+    inconclusive: list[str] = []
 
-    # 1. The authorized descendants must OPEN. This is the whole point: if bypass traverse
-    #    works, these succeed without any ACE on the containers above them.
+    # R2C-4 item 4: the ROLE is part of the evidence.
+    #
+    # This probe tests ONE account. Its result is a statement about that account, that
+    # resource and that operation -- never "all roles are isolated". Printing the account
+    # on every line and in the verdict keeps a worker-only result from being read as a
+    # deployment-wide one, which is the way a single-role control turns into a claim
+    # nobody tested.
+    print(f"PROBE_SUBJECT_ROLE={role}", flush=True)
+    print(f"PROBE_SCOPE=single_account role={role}", flush=True)
+
+    def record(label: str, path: Path, access: str, outcome: str, error: int) -> bool:
+        """Print one observation. Returns True when the outcome was CONCLUSIVE.
+
+        Printing and classifying are separated deliberately: the call sites know which
+        label and which failure name apply, so they own the bookkeeping. Doing it here too
+        recorded every inconclusive result twice, which inflates the evidence.
+        """
+        print(f"{label}={path}:{access}:{outcome} role={role}", flush=True)
+        return outcome in ("OPENED", "DENIED")
+
+    # 1. The authorized descendants must OPEN, and must NOT be mutable.
+    #
+    #    Both halves matter. The first is the traversal claim; the second is the boundary
+    #    that stops traversal from being read as authority. Checking mutation only on the
+    #    fully-denied target would leave the authorized resource unexamined -- and that is
+    #    the resource the role can actually reach.
     for path in reachable:
-        opened, error = _create_file(path, GENERIC_READ)
-        state = "OPENED" if opened else f"DENIED(winerr={error})"
-        print(f"DESCENDANT_READ={path}:{state}", flush=True)
-        if not opened:
-            failures.append(f"descendant_unreachable:{path}:{error}")
+        outcome, error = _create_file(path, GENERIC_READ)
+        record("DESCENDANT_READ", path, "GENERIC_READ", outcome, error)
+        if outcome == "OPENED":
+            pass
+        elif outcome == "DENIED":
+            failures.append(f"descendant_unreachable:{role}:{path}")
+        else:
+            inconclusive.append(f"descendant_read:{path}:{outcome}")
 
-    # 2. Listing a container must remain DENIED. Bypass traverse permits reaching a named
-    #    target; it does not permit enumerating the directory.
+        for label, access in (
+            ("WRITE", GENERIC_WRITE),
+            ("APPEND", FILE_APPEND_DATA),
+            ("DELETE", DELETE),
+            ("WRITE_DAC", WRITE_DAC),
+        ):
+            outcome, error = _create_file(path, access)
+            record(f"DESCENDANT_{label}", path, label, outcome, error)
+            if outcome == "OPENED":
+                failures.append(f"descendant_{label.lower()}_allowed:{role}:{path}")
+            elif outcome == "DENIED":
+                pass
+            else:
+                inconclusive.append(f"descendant_{label.lower()}:{path}:{outcome}")
+
+    # 2. Listing a container must be DENIED. Bypass traverse permits reaching a named
+    #    target; Microsoft states plainly that it does not permit enumeration.
     for path in deny_listing:
-        listed, error = _list_directory(path)
-        print(f"CONTAINER_LISTING={path}:{'ALLOWED' if listed else f'DENIED(winerr={error})'}", flush=True)
-        if listed:
-            failures.append(f"container_listing_allowed:{path}")
+        outcome, error = _list_directory(path)
+        record("CONTAINER_LISTING", path, "FILE_LIST_DIRECTORY", outcome, error)
+        if outcome == "OPENED":
+            failures.append(f"container_listing_allowed:{role}:{path}")
+        elif outcome == "DENIED":
+            pass
+        else:
+            inconclusive.append(f"container_listing:{path}:{outcome}")
 
-    # 3. Traversal is NOT authority. Every operation on a protected target must FAIL.
+    # 3. Every operation on the protected target must be DENIED -- by the security check,
+    #    not by a bad argument or a stale handle.
     for path in denied:
         for label, access in (
             ("READ", GENERIC_READ),
@@ -235,38 +358,55 @@ def _checks(
             ("WRITE_DAC", WRITE_DAC),
             ("WRITE_OWNER", WRITE_OWNER),
         ):
-            opened, error = _create_file(path, access)
-            print(
-                f"TARGET_{label}={path}:{'ALLOWED' if opened else f'DENIED(winerr={error})'}",
-                flush=True,
-            )
-            if opened:
-                failures.append(f"{label.lower()}_allowed:{path}")
+            outcome, error = _create_file(path, access)
+            record(f"TARGET_{label}", path, label, outcome, error)
+            if outcome == "OPENED":
+                failures.append(f"{label.lower()}_allowed:{role}:{path}")
+            elif outcome == "DENIED":
+                pass
+            else:
+                inconclusive.append(f"target_{label.lower()}:{path}:{outcome}")
 
-    # 4. The containers themselves must not be mutable by the role either: a role that can
-    #    write an ancestor can replace what a later check trusts.
+    # 4. The containers themselves must not be mutable: a role that can write an ancestor
+    #    can replace what a later check trusts, whatever the leaves say.
     for path in containers:
-        opened, error = _create_file(path, GENERIC_WRITE)
-        print(
-            f"CONTAINER_WRITE={path}:{'ALLOWED' if opened else f'DENIED(winerr={error})'}",
-            flush=True,
-        )
-        if opened:
-            failures.append(f"container_write_allowed:{path}")
+        outcome, error = _create_file(path, GENERIC_WRITE)
+        record("CONTAINER_WRITE", path, "GENERIC_WRITE", outcome, error)
+        if outcome == "OPENED":
+            failures.append(f"container_write_allowed:{role}:{path}")
+        elif outcome == "DENIED":
+            pass
+        else:
+            inconclusive.append(f"container_write:{path}:{outcome}")
 
     if failures:
-        print("CONTAINER_TRAVERSAL=REFUSED", flush=True)
+        print(f"CONTAINER_TRAVERSAL=REFUSED role={role}", flush=True)
         for failure in failures:
             print(f"FAILURE={failure}", flush=True)
         return 2
 
-    print("CONTAINER_TRAVERSAL=PASS", flush=True)
-    print("TRAVERSAL_IS_NOT_AUTHORITY=ESTABLISHED", flush=True)
+    if inconclusive:
+        # A question that could not be answered is NOT a pass. Reporting it as one is how
+        # an unproven isolation claim gets accepted.
+        print(f"CONTAINER_TRAVERSAL=INCONCLUSIVE role={role}", flush=True)
+        for item in inconclusive:
+            print(f"INCONCLUSIVE={item}", flush=True)
+        return 2
+
+    print(f"CONTAINER_TRAVERSAL=PASS role={role}", flush=True)
+    print(f"TRAVERSAL_IS_NOT_AUTHORITY=ESTABLISHED role={role}", flush=True)
+    # Deliberately NOT "all roles isolated". Each role needs its own run, and a control
+    # that covered one account must not be quoted for four.
+    print(f"NATIVE_ISOLATION_ACCEPTANCE=NOT_CLAIMED role={role} scope=single_account", flush=True)
     return 0
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--role", required=True,
+        help="which role this run tests (backend|ocr|worker); the result covers ONLY it",
+    )
     parser.add_argument("--account", required=True, help=r"DOMAIN\account of the role")
     parser.add_argument(
         "--container", action="append", default=[],
@@ -308,6 +448,7 @@ def main() -> int:
     del password
     try:
         exit_code = run(
+            role=arguments.role,
             account=arguments.account,
             password_buf=password_buf,
             containers=containers,
@@ -322,6 +463,9 @@ def main() -> int:
         Path(arguments.json_out).write_text(
             json.dumps(
                 {
+                    "role": arguments.role,
+                    "scope": "single_account",
+                    "isolation_acceptance_claimed": False,
                     "account": arguments.account,
                     "containers": [str(p) for p in containers],
                     "reachable": [str(p) for p in reachable],
