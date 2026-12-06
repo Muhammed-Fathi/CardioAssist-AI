@@ -1,30 +1,44 @@
 #!/usr/bin/env python3
-"""Verify the per-role protected staging layout, ancestor by ancestor.
+"""Verify the per-role protected layout, with an explicit access MODE per object.
 
-R4-F02(C). The question is not "does this one directory look private" but "can each of
-these five accounts do exactly what its role needs and nothing else, here and in every
-ancestor it must traverse". A directory whose own DACL is perfect is still reachable
-through a parent that grants the restricted account write.
+R4-R1 F03. The earlier version asked ``expectation="read"`` for runtime directories
+that the procedure itself intends each role to *write*, and "read" was implemented as
+``can_read and not can_write``. No writable directory can satisfy that, so those rules
+could never prove what they claimed to prove. The vocabulary is now four explicit modes
+(``NO_ACCESS`` / ``READ_ONLY`` / ``READ_WRITE`` / ``PROTECTED_EXECUTABLE``), each a
+conjunction of required *and* forbidden rights -- see ``ntfs_effective_access``.
 
-This tool answers with the accepted primitives, never with a new policy:
+Two levels of answer, and they are not interchangeable
+------------------------------------------------------
+1. **Supplemental (this process, pure Python).** ``evaluate_access`` classifies the ACEs
+   the native reader produced, against each role's resolved SIDs. It is deny-first and
+   conservative, and it is what runs on any platform, including the POSIX CI this file
+   is tested on.
+2. **Decisive (the kernel).** ``probe_role_matrix.py`` spawns one child per role, each
+   running under that role's *real* logon token, and calls Win32 ``AccessCheck`` against
+   the object's real security descriptor. That is the mandatory native acceptance, and
+   ``phase-a-prepare.ps1`` runs it. Where the two disagree the kernel wins.
 
-* ``verify_access_control(...)`` for the private-object questions;
-* ``ntfs_effective_access.py`` (this package) for the per-account effective-access
-  questions, which is a deny-first evaluator over the real DACL.
+This file never claims to be (2). It prints ``KERNEL_EQUIVALENT=NO`` so that no reader
+can mistake one for the other.
 
-It runs with the OWNER's identity only for descriptor *inspection*; every per-account
-answer is computed from each named account's own SID, not from the caller's token, so a
-running-as-Administrator session cannot make a restricted role look permitted.
+The matrix
+----------
+Every restricted role against every object, with the mode that object requires of that
+role. There is no object outside the matrix "because it is obvious". An object that does
+not exist yet in this phase is reported ``DEFERRED`` with the phase that establishes it;
+deferral is allowed only because the manifest names the owning phase (F02's acyclic
+sequencing, enforced here rather than described).
 
-Output is one ``VERDICT=<code>`` line per rule plus a final ``LAYOUT=`` summary. Exit 0
-when every rule holds, 4 when one does not, 2 on a usage or inspection error.
+Output is one ``VERDICT=<label>:<MODE>=<result>`` line per cell, then ``LAYOUT=``.
+Exit 0 when every non-deferred cell holds, 4 when one does not, 2 on a usage error.
 
 Usage
 -----
-    verify_role_layout.py --manifest layout.json [--sqlite-dir DIR]
+    verify_role_layout.py --manifest role-layout.json [--json-out FILE]
 
 The manifest is written by Phase A from the owner's own inputs; it names every path and
-every account. Nothing is guessed, and no drive-wide enumeration is performed.
+every account. Nothing is guessed and no drive-wide enumeration is performed.
 """
 
 from __future__ import annotations
@@ -36,33 +50,79 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+#: Every role a layout must name. ``owner`` is not a restricted role; it is named because
+#: a layout that cannot say who the owner is cannot say what "private" means.
+ROLES: tuple[str, ...] = ("owner", "backend", "ocr", "worker", "dashboard")
+
+#: The identities a process actually RUNS as -- the only ones whose effective access is a
+#: security claim rather than a statement about the owner's own token.
+RESTRICTED_ROLES: tuple[str, ...] = ("backend", "ocr", "worker", "dashboard")
+
+PHASE_A = "A"
+PHASE_B = "B"
+
+#: Which phase establishes each object. Anything a later phase creates is DEFERRED here
+#: rather than required to exist early (F02), and nothing may stand in for it.
+OBJECT_PHASES: dict[str, str] = {
+    "ops_root": PHASE_A,
+    "staging_root": PHASE_A,
+    "code_root": PHASE_A,
+    "database_path": PHASE_A,
+    "document_root": PHASE_A,
+    "runtime_dirs": PHASE_A,
+    "launcher_root": PHASE_A,
+    "worker_python": PHASE_A,
+    "backend_python": PHASE_A,
+    "ocr_python": PHASE_A,
+    "dashboard_python": PHASE_A,
+    "hmac_key_dir": PHASE_A,
+    "hmac_key_file": PHASE_A,
+    "original_bundle_root": PHASE_A,
+    "deployment_key_dir": PHASE_B,
+    "anchor_path": PHASE_B,
+    "staged_root": PHASE_B,
+}
+
+_REQUIRED = (
+    "accounts",
+    "ops_root",
+    "staging_root",
+    "code_root",
+    "database_path",
+    "document_root",
+    "runtime_dirs",
+    "launcher_root",
+    "hmac_key_dir",
+    "original_bundle_root",
+)
+
 
 def _load_manifest(path: Path) -> dict:
     document = json.loads(path.read_text(encoding="utf-8"))
-    required = {
-        "accounts",
-        "staging_root",
-        "code_root",
-        "database_path",
-        "document_root",
-        "runtime_dirs",
-        "model_root",
-        "anchor_path",
-        "launcher_root",
-    }
-    missing = required - set(document)
+    missing = [name for name in _REQUIRED if name not in document]
     if missing:
         raise SystemExit(f"LAYOUT_ERROR=manifest_missing:{sorted(missing)}")
+    accounts = document.get("accounts") or {}
+    absent = [role for role in ROLES if not accounts.get(role)]
+    if absent:
+        raise SystemExit(f"LAYOUT_ERROR=account_missing:{absent}")
     return document
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", required=True)
+    parser.add_argument(
+        "--json-out",
+        default="",
+        help="write the machine-readable cell matrix here as well as printing it",
+    )
     arguments = parser.parse_args(argv)
 
     try:
         manifest = _load_manifest(Path(arguments.manifest))
+    except SystemExit:
+        raise
     except (OSError, ValueError, KeyError) as error:
         print(
             f"LAYOUT_ERROR=manifest_unreadable:{type(error).__name__}", file=sys.stderr
@@ -70,203 +130,282 @@ def main(argv: list[str]) -> int:
         return 2
 
     accounts = manifest["accounts"]
-    for role in ("owner", "backend", "ocr", "worker", "dashboard"):
-        if not accounts.get(role):
-            print(f"LAYOUT_ERROR=account_missing:{role}", file=sys.stderr)
-            return 2
 
-    import ntfs_effective_access
+    import ntfs_effective_access as acl
     import windows_account
 
     from ai.filesystem_security import verify_access_control
 
-    # Resolve every account to a SID ONCE, and refuse if any cannot be resolved: a role
-    # whose SID is unknown cannot be reasoned about, and "probably not granted" is not an
-    # answer this tool is allowed to give.
+    print("KERNEL_EQUIVALENT=NO")
+    print("SUPPLEMENTAL=ACL_CLASSIFIER (decisive check is probe_role_matrix.py)")
+    print("ACCESS_MODES=" + ",".join(sorted(acl.ACCESS_MODES)))
+
     tokens: dict[str, object] = {}
-    for role, account in accounts.items():
+    for role in RESTRICTED_ROLES:
         try:
-            user_sid, group_sids = windows_account.resolve_account_token(account)
+            user_sid, group_sids = windows_account.resolve_account_token(accounts[role])
         except Exception as error:  # noqa: BLE001
             print(
                 f"LAYOUT_ERROR=account_unresolvable:{role}:{type(error).__name__}",
                 file=sys.stderr,
             )
             return 2
-        tokens[role] = ntfs_effective_access.TokenView(
-            user_sid=user_sid, group_sids=tuple(group_sids)
-        )
+        tokens[role] = acl.TokenView(user_sid=user_sid, group_sids=tuple(group_sids))
 
+    cells: list[dict[str, object]] = []
     failures: list[str] = []
 
-    def check_private(label: str, raw: str) -> None:
+    def check(object_name: str, role: str, raw: str, mode: str) -> None:
+        label = f"{object_name}:{role}"
         path = Path(raw)
         if not path.exists():
-            print(f"VERDICT={label}:MISSING")
-            failures.append(f"{label}:missing")
-            return
-        result = verify_access_control(
-            path,
-            expect_directory=path.is_dir(),
-            strict_private=True,
-        )
-        verdict = "PRIVATE" if result.ok else f"NOT_PRIVATE({result.reason_category})"
-        print(f"VERDICT={label}:{verdict}")
-        if not result.ok:
-            failures.append(f"{label}:{result.reason_category}")
-
-    def check_account(label: str, account: str, raw: str, *, expectation: str) -> None:
-        """Ask the deny-first evaluator what this ACCOUNT may do to this OBJECT."""
-        path = Path(raw)
-        if not path.exists():
-            print(f"VERDICT={label}:MISSING")
-            failures.append(f"{label}:missing")
-            return
-        role = next((key for key, value in accounts.items() if value == account), None)
-        token = tokens.get(role)
-        if token is None:
-            print(f"VERDICT={label}:NO_TOKEN_FOR_ACCOUNT")
-            failures.append(f"{label}:no_token")
+            # A missing object is never a pass, even at NO_ACCESS: "cannot reach what is
+            # not there" is not a security property, it is a sequencing bug or an
+            # unproven claim.
+            print(f"VERDICT={label}:{mode}=MISSING")
+            failures.append(f"{label}:{mode}=missing")
+            cells.append(
+                {
+                    "object": object_name,
+                    "role": role,
+                    "mode": mode,
+                    "result": "MISSING",
+                    "reason": "path_absent",
+                }
+            )
             return
         try:
             aces = windows_account.read_path_aces(path)
-            verdict = ntfs_effective_access.evaluate_access(aces, token)
-        except Exception as error:  # noqa: BLE001 - an unanswerable question fails closed
-            print(f"VERDICT={label}:UNKNOWN({type(error).__name__})")
-            failures.append(f"{label}:unknown")
+            verdict = acl.evaluate_access(aces, tokens[role])
+            outcome = acl.evaluate_access_mode(verdict, mode)
+        except Exception as error:  # noqa: BLE001 - unanswerable fails closed
+            print(f"VERDICT={label}:{mode}=UNKNOWN({type(error).__name__})")
+            failures.append(f"{label}:{mode}=unknown")
+            cells.append(
+                {
+                    "object": object_name,
+                    "role": role,
+                    "mode": mode,
+                    "result": "UNKNOWN",
+                    "reason": type(error).__name__,
+                }
+            )
             return
-        can_read = bool(verdict.can_read)
-        can_write = bool(verdict.can_write)
-        if expectation == "read":
-            ok = can_read and not can_write
-            verdict = f"READ_ONLY(read={can_read},write={can_write})"
-        elif expectation == "denied":
-            ok = not can_read
-            verdict = f"DENIED(read={can_read},write={can_write})"
-        else:
-            ok = can_read
-            verdict = f"READABLE(read={can_read},write={can_write})"
-        print(f"VERDICT={label}:{verdict}")
-        if not ok:
-            failures.append(f"{label}:{verdict}")
+        print(f"VERDICT={label}:{mode}={outcome.describe()}")
+        cells.append(
+            {
+                "object": object_name,
+                "role": role,
+                "mode": mode,
+                "result": "PASS" if outcome.ok else "FAIL",
+                "reason": "" if outcome.ok else ";".join(outcome.failures),
+                "granted_mask": verdict.granted_mask,
+            }
+        )
+        if not outcome.ok:
+            failures.append(f"{label}:{mode}:{';'.join(outcome.failures)}")
 
-    backend = accounts["backend"]
-    ocr = accounts["ocr"]
-    worker = accounts["worker"]
-    dashboard = accounts["dashboard"]
-    staging = manifest["staging_root"]
-    code = manifest["code_root"]
-    database = manifest["database_path"]
-    documents = manifest["document_root"]
-    model_root = manifest["model_root"]
-    anchor = manifest["anchor_path"]
-    launchers = manifest["launcher_root"]
+    def check_private(object_name: str, raw: str) -> None:
+        """The strict-private question, unchanged: owner/SYSTEM/Administrators only."""
+        path = Path(raw)
+        label = f"{object_name}:owner"
+        if not path.exists():
+            print(f"VERDICT={label}:PROTECTED=MISSING")
+            failures.append(f"{label}:missing")
+            return
+        result = verify_access_control(
+            path, expect_directory=path.is_dir(), strict_private=True
+        )
+        outcome = "PROTECTED" if result.ok else f"NOT_PRIVATE({result.reason_category})"
+        print(f"VERDICT={label}:PROTECTED={outcome}")
+        cells.append(
+            {
+                "object": object_name,
+                "role": "owner",
+                "mode": "PROTECTED",
+                "result": "PASS" if result.ok else "FAIL",
+                "reason": "" if result.ok else result.reason_category,
+            }
+        )
+        if not result.ok:
+            failures.append(f"{label}:{result.reason_category}")
 
-    # --- the objects that must be private to the owner alone ---------------------
-    for label, raw in (
-        ("model_root_private", model_root),
-        ("anchor_private", anchor),
-        ("launcher_root_private", launchers),
-    ):
-        check_private(label, raw)
+    def defer(object_name: str, phase: str, why: str) -> None:
+        print(f"VERDICT={object_name}:DEFERRED_TO_PHASE_{phase} ({why})")
+        cells.append(
+            {
+                "object": object_name,
+                "role": "*",
+                "mode": "DEFERRED",
+                "result": "DEFERRED",
+                "reason": f"phase_{phase}: {why}",
+            }
+        )
 
-    # --- the artifact: the worker reads, nobody but the owner writes -------------
-    check_account("worker_reads_model", worker, model_root, expectation="read")
-    check_account("backend_denied_model", backend, model_root, expectation="denied")
-    check_account("ocr_denied_model", ocr, model_root, expectation="denied")
-    check_account("dashboard_denied_model", dashboard, model_root, expectation="denied")
+    # ------------------------------------------------------------------ #
+    # A. objects that must be private to the owner alone
+    # ------------------------------------------------------------------ #
+    # The ORIGINAL artifact and the ORIGINAL key are owner custody. Nothing here grants
+    # the worker anything on them: the worker consumes the attested STAGED copy, so its
+    # read access belongs to staged_root below, not to the original bundle. That
+    # asymmetry is the point of the R4 staging step, and its absence was F02's defect.
+    check_private("ops_root", manifest["ops_root"])
+    check_private("launcher_root", manifest["launcher_root"])
+    check_private("original_bundle_root", manifest["original_bundle_root"])
 
-    # --- R4: the original HMAC key is not reachable by ANY restricted role -------
-    hmac_key_dir = manifest.get("hmac_key_dir")
-    hmac_key_file = manifest.get("hmac_key_file")
-    if hmac_key_dir:
-        for role, account in (
-            ("worker", worker),
-            ("backend", backend),
-            ("ocr", ocr),
-            ("dashboard", dashboard),
-        ):
-            check_account(
-                f"{role}_denied_hmac_key_dir",
-                account,
-                hmac_key_dir,
-                expectation="denied",
-            )
-    if hmac_key_file:
-        for role, account in (
-            ("worker", worker),
-            ("backend", backend),
-            ("ocr", ocr),
-        ):
-            check_account(
-                f"{role}_denied_hmac_key_file",
-                account,
-                hmac_key_file,
-                expectation="denied",
-            )
+    # ------------------------------------------------------------------ #
+    # B. original private materials: NO restricted role may reach them
+    # ------------------------------------------------------------------ #
+    for object_name in ("original_bundle_root", "hmac_key_dir", "hmac_key_file"):
+        raw = manifest.get(object_name)
+        if not raw:
+            if object_name == "hmac_key_file":
+                print("VERDICT=hmac_key_file:DEFERRED (no key file named)")
+                continue
+            raise SystemExit(f"LAYOUT_ERROR=manifest_value_missing:{object_name}")
+        for role in RESTRICTED_ROLES:
+            check(object_name, role, str(raw), acl.NO_ACCESS)
 
-    # --- the staging tree: the worker reads it, only the owner writes it ---------
-    check_account("worker_reads_staging", worker, staging, expectation="read")
-    check_account("ocr_denied_staging", ocr, staging, expectation="denied")
-    for role, account in (("worker", worker), ("ocr", ocr), ("dashboard", dashboard)):
-        check_account(f"{role}_cannot_mutate_code", account, code, expectation="read")
+    deployment_key_dir = manifest.get("deployment_key_dir")
+    if deployment_key_dir and Path(str(deployment_key_dir)).exists():
+        for role in RESTRICTED_ROLES:
+            check("deployment_key_dir", role, str(deployment_key_dir), acl.NO_ACCESS)
+    else:
+        defer(
+            "deployment_key_dir",
+            PHASE_B,
+            "created by key init, which has not been authorized",
+        )
 
-    # --- separate writable runtime roots, one per role --------------------------
+    # ------------------------------------------------------------------ #
+    # C. the staged artifact and its public anchor
+    # ------------------------------------------------------------------ #
+    staged_root = manifest.get("staged_root")
+    if staged_root and Path(str(staged_root)).exists():
+        check("staged_root", "worker", str(staged_root), acl.READ_ONLY)
+        for role in ("backend", "ocr", "dashboard"):
+            check("staged_root", role, str(staged_root), acl.NO_ACCESS)
+    else:
+        defer("staged_root", PHASE_B, "populated by stage, after attestation")
+
+    # The anchor is a PUBLIC key file the worker MUST read: a worker that cannot read its
+    # own authority cannot verify anything. It is not private; it is read-only, and the
+    # worker is the only restricted role that reads it.
+    anchor_path = manifest.get("anchor_path")
+    if anchor_path and Path(str(anchor_path)).exists():
+        check("anchor_path", "worker", str(anchor_path), acl.READ_ONLY)
+        for role in ("backend", "ocr", "dashboard"):
+            check("anchor_path", role, str(anchor_path), acl.NO_ACCESS)
+    else:
+        defer("anchor_path", PHASE_B, "rendered by key anchor, which is not authorized")
+
+    # ------------------------------------------------------------------ #
+    # D. code and launchers: executable, never mutable by a restricted role
+    # ------------------------------------------------------------------ #
+    for role in RESTRICTED_ROLES:
+        check("code_root", role, manifest["code_root"], acl.PROTECTED_EXECUTABLE)
+    for role in ("backend", "ocr", "worker"):
+        check(
+            "launcher_root", role, manifest["launcher_root"], acl.PROTECTED_EXECUTABLE
+        )
+
+    # ------------------------------------------------------------------ #
+    # E. interpreters: each role executes its OWN python
+    # ------------------------------------------------------------------ #
+    python_by_role = {
+        "backend": manifest.get("backend_python"),
+        "ocr": manifest.get("ocr_python"),
+        "worker": manifest.get("worker_python"),
+        "dashboard": manifest.get("dashboard_python"),
+    }
+    for role, raw in python_by_role.items():
+        if not raw:
+            print(f"VERDICT={target(role)}:PROTECTED_EXECUTABLE=NOT_NAMED")
+            failures.append(f"{role}_python:not_named")
+            continue
+        check(f"{role}_python", role, str(raw), acl.PROTECTED_EXECUTABLE)
+
+    # ------------------------------------------------------------------ #
+    # F. runtime directories: each role WRITES its own, is denied the others
+    # ------------------------------------------------------------------ #
     runtime_dirs = manifest["runtime_dirs"]
-    for role in ("backend", "ocr", "worker", "dashboard"):
+    for role in RESTRICTED_ROLES:
         raw = runtime_dirs.get(role)
         if not raw:
-            print(f"VERDICT=runtime_dir_{role}:MISSING")
-            failures.append(f"runtime_dir_{role}:missing")
+            print(f"VERDICT=runtime_dirs.{role}:READ_WRITE=NOT_NAMED")
+            failures.append(f"runtime_dirs.{role}:not_named")
             continue
-        # Each role writes ONLY its own runtime root.
-        check_account(
-            f"{role}_writes_own_runtime",
-            accounts[role],
-            raw,
-            expectation="read",
-        )
-        for other in ("backend", "ocr", "worker", "dashboard"):
+        check(f"runtime_dirs.{role}", role, str(raw), acl.READ_WRITE)
+        for other in RESTRICTED_ROLES:
             if other == role:
                 continue
-            check_account(
-                f"{role}_denied_{other}_runtime",
-                accounts[role],
-                runtime_dirs[other],
-                expectation="denied",
+            check(
+                f"runtime_dirs.{other}", role, str(runtime_dirs[other]), acl.NO_ACCESS
             )
 
-    # --- the application database -------------------------------------------------
-    # The backend owns it; the worker is an EXISTING TRUSTED COMPLETION WRITER and must
-    # be able to write it (this is acknowledged, not claimed away: the database is not
-    # protected against arbitrary behaviour by that trusted writer). The OCR role must
-    # not reach it at all.
-    sqlite_dir = manifest.get("sqlite_dir") or str(Path(database).parent)
-    check_account("backend_reads_sqlite_dir", backend, sqlite_dir, expectation="read")
-    check_account("worker_reads_sqlite_dir", worker, sqlite_dir, expectation="read")
-    check_account("ocr_denied_sqlite_dir", ocr, sqlite_dir, expectation="denied")
-    # Sidecars live in the same directory and must be writable by the writer role.
+    # ------------------------------------------------------------------ #
+    # G. the database and its SQLite sidecars
+    # ------------------------------------------------------------------ #
+    # The backend owns the database. The educational worker is an EXISTING, ACCEPTED
+    # TRUSTED COMPLETION WRITER: it writes completion evidence and durable results, and
+    # this tool RECORDS that grant rather than claiming it away. The database is not
+    # protected against arbitrary behaviour by that trusted writer. OCR and the dashboard
+    # reach it only through the API, so they hold nothing here.
+    check("database_path", "backend", manifest["database_path"], acl.READ_WRITE)
+    check("database_path", "worker", manifest["database_path"], acl.READ_WRITE)
+    for role in ("ocr", "dashboard"):
+        check("database_path", role, manifest["database_path"], acl.NO_ACCESS)
+
+    # Sidecars (-wal/-shm/-journal) are created beside the database, in the DIRECTORY,
+    # with names not knowable in advance. So the directory carries the requirement.
+    sqlite_dir = manifest.get("sqlite_dir") or str(
+        Path(manifest["database_path"]).parent
+    )
+    check("sqlite_dir", "backend", str(sqlite_dir), acl.READ_WRITE)
+    check("sqlite_dir", "worker", str(sqlite_dir), acl.READ_WRITE)
+    for role in ("ocr", "dashboard"):
+        check("sqlite_dir", role, str(sqlite_dir), acl.NO_ACCESS)
     print(
-        "NOTE=sqlite_sidecars: -wal/-shm/-journal are created beside the database; the "
-        "directory rights above are what govern them, so the directory is checked, not "
-        "just the file."
+        "NOTE=sqlite_sidecars: -wal/-shm/-journal are created in the directory above; the "
+        "directory mode governs them, which is why it is checked separately."
     )
 
-    # --- the private document root ------------------------------------------------
-    check_account("backend_reads_documents", backend, documents, expectation="read")
-    check_account("ocr_reads_documents", ocr, documents, expectation="read")
-    check_account("worker_denied_documents", worker, documents, expectation="denied")
-    check_account(
-        "dashboard_denied_documents", dashboard, documents, expectation="denied"
-    )
+    # ------------------------------------------------------------------ #
+    # H. private documents: backend and OCR write, the worker does not read
+    # ------------------------------------------------------------------ #
+    check("document_root", "backend", manifest["document_root"], acl.READ_WRITE)
+    check("document_root", "ocr", manifest["document_root"], acl.READ_WRITE)
+    check("document_root", "worker", manifest["document_root"], acl.NO_ACCESS)
+    check("document_root", "dashboard", manifest["document_root"], acl.NO_ACCESS)
 
+    # ------------------------------------------------------------------ #
+    if arguments.json_out:
+        Path(arguments.json_out).write_text(
+            json.dumps(
+                {
+                    "kernel_equivalent": False,
+                    "supplemental": "acl_classifier",
+                    "cells": cells,
+                    "failures": failures,
+                },
+                indent=2,
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+
+    deferred = [cell for cell in cells if cell["result"] == "DEFERRED"]
     if failures:
         print("LAYOUT=FAIL")
         for failure in failures:
             print(f"LAYOUT_FAILURE={failure}")
         return 4
-    print("LAYOUT=PASS")
+    print(f"LAYOUT=PASS cells={len(cells)} deferred={len(deferred)}")
     return 0
+
+
+def target(role: str) -> str:
+    return f"{role}_python"
 
 
 if __name__ == "__main__":

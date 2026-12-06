@@ -36,6 +36,11 @@ from term1_ai_worker.d4r1_restricted_admission import (
 COMMIT = "a" * 40
 TREE = "b" * 40
 
+#: The owner account's SID as this test states it. On POSIX the restricted-stage custody
+#: policy degrades to an explicit "not group- or world-writable" check, so this value is
+#: recorded rather than evaluated; its use on Windows is covered by the custody suite.
+CUSTODIAN_SID = "S-1-5-21-0-0-0-1001"
+
 
 @pytest.fixture(scope="module")
 def artifact(tmp_path_factory):
@@ -256,6 +261,7 @@ def test_the_owner_path_and_the_restricted_path_agree(
         deployment_id=FABRICATED_DEPLOYMENT_ID,
         expected_deployment_key_id=anchor["public_key_id"],
         expected_producer_key_id=signed["producer_key_id"],
+        custodian_sid=CUSTODIAN_SID,
         repo_root=tmp_path,
     )
     restricted_admitted = context["admitted"]
@@ -464,6 +470,7 @@ def test_a_substituted_identity_field_is_refused_even_with_the_right_manifest(
             deployment_id=FABRICATED_DEPLOYMENT_ID,
             expected_producer_key_id=signed["producer_key_id"],
             expected_deployment_key_id=anchor["public_key_id"],
+            custodian_sid=CUSTODIAN_SID,
         )
     assert refused.value.code == "attested_identity_pin_mismatch:dataset_id"
 

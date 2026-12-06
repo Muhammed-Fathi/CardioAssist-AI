@@ -38,6 +38,10 @@ EXIT_OK = 0
 EXIT_REFUSED = 2
 EXIT_NOT_RUN = 3
 
+#: The same per-file ceiling the restricted loader enforces, so that staging cannot move
+#: a file the loader would then refuse on size.
+_MAX_ARTIFACT_FILE_BYTES = 64 * 1024 * 1024
+
 
 def _out(key: str, value: object) -> None:
     """One machine-readable line. Never key material, never a token."""
@@ -208,23 +212,50 @@ def cmd_attest(arguments: argparse.Namespace) -> int:
     signing_key = Path(arguments.hmac_key_path).read_bytes()
     try:
         # Loading the admission re-authenticates it with the ORIGINAL HMAC key and binds
-        # it to this exact commit and tree. That assertion is the existing one.
-        admission = _load_admission(
+        # it to this exact commit and tree. That assertion is the existing one, and it is
+        # kept separate from ``issue_attestation`` so a refusal here names the admission
+        # as the problem rather than surfacing as a generic attestation failure.
+        loaded = _load_admission(
             admission_path,
             signing_key=signing_key,
             expected_commit_sha=commit,
             expected_tree_sha=tree,
         )
+        if loaded.deployment_id != deployment_id:
+            return _fail("admission_deployment_mismatch")
     except Exception as error:  # noqa: BLE001 - every refusal is a code
         return _fail(getattr(error, "code", type(error).__name__))
 
+    # R4-R1: the LIVE, revision-bound activation gate -- not the admission document.
+    #
+    # This was a real defect: ``attest`` passed the loaded admission as ``activation``.
+    # An admission document has no ``assert_active`` and no revision binding, so
+    # ``_require_authorized`` refused with ``activation_invalid`` and the command could
+    # NEVER produce an attestation. It is worth being precise about why that survived
+    # review: the R4 suites exercised ``issue_attestation`` in-process with a genuine
+    # gate, and the CLI suite asserted only that ``attest`` REQUIRES THE PHRASE. Nothing
+    # ran a successful ``attest`` end to end, so nothing could notice it was unreachable.
+    #
+    # The gate is built from the deployment this attestation is FOR and the revision that
+    # was just resolved from the checkout, which is what makes it evidence rather than a
+    # formality.
+    from backend.app.storage.database import Database
+    from term1_ai_worker.d4r1_educational_activation import ActivationGate
+
+    database = Database(arguments.database_url)
     try:
+        gate = ActivationGate(
+            database=database,
+            deployment_id=deployment_id,
+            reviewed_commit_sha=commit,
+            reviewed_tree_sha=tree,
+        )
         document, captured = issue_attestation(
             admission_path=admission_path,
             bundle_dir=Path(arguments.bundle_dir),
             trusted_local_root=Path(arguments.trusted_local_root),
             signing_key=signing_key,
-            activation=admission,
+            activation=gate,
             reviewed_commit_sha=commit,
             reviewed_tree_sha=tree,
             deployment_id=deployment_id,
@@ -235,6 +266,8 @@ def cmd_attest(arguments: argparse.Namespace) -> int:
         )
     except Exception as error:  # noqa: BLE001 - every refusal is a code
         return _fail(getattr(error, "code", type(error).__name__))
+    finally:
+        database.dispose()
 
     target = Path(arguments.attestation_path)
     if target.exists() and not arguments.replace:
@@ -251,52 +284,132 @@ def cmd_attest(arguments: argparse.Namespace) -> int:
 
 
 def cmd_stage(arguments: argparse.Namespace) -> int:
-    """Copy the attested bundle bytes into the worker's read-only staging directory.
+    """Copy the attested artifact bytes into the worker's read-only staging directory.
 
-    Only bytes whose digests appear in a *verified* attestation are copied — so the
-    staging tree cannot contain anything the owner did not authenticate, even if the
-    source bundle changed between ``attest`` and ``stage``.
+    R4-R1 F04. The first version copied only ``MANIFEST_FILENAME`` and
+    ``REQUIRED_SIBLING_FILES``. The restricted loader also requires
+    ``POST_RUN_ACCEPTANCE.json``, so the tree this command produced could not be admitted
+    by the documented procedure -- a staging command that prepares an unusable stage.
+
+    Four rules the implementation now follows:
+
+    1. **Capture once, then write those buffers.** Each source file is opened, read and
+       hashed from a single ``read_bytes()``; the digest is compared to the attestation
+       and then *the same bytes* are written. A hash-then-reopen pattern has a window in
+       which the path changes to different content, and the staged tree would then hold
+       bytes nobody attested.
+    2. **The acceptance marker is bound, not just copied.** ``ai.packaging`` validates
+       that the marker names its own bundle directory and the manifest's
+       ``expected_source_sha256``. Copying a marker without that check would stage a
+       marker that the loader refuses, and the failure would surface in the worker.
+    3. **Quarantine refuses at both ends**, before any read and after any write.
+    4. **Reverify the destination** from the staged bytes, rather than trusting the copy.
     """
     document = attestation.read_attestation(Path(arguments.attestation_path))
-    verified = attestation.verify_attestation(
-        document,
-        trust_anchor=attestation.load_trust_anchor(Path(arguments.anchor_path)),
-    )
-    attested = verified["artifact_file_sha256"]
+    anchor = attestation.load_trust_anchor(Path(arguments.anchor_path))
+    # An independent pin: the caller's own record of the key, never the anchor's claim
+    # about itself. A replaced anchor cannot establish its own authority this way.
+    if arguments.expected_key_id and anchor.key_id != arguments.expected_key_id:
+        return _fail("trust_anchor_pin_mismatch")
+    try:
+        verified = attestation.verify_attestation(document, trust_anchor=anchor)
+    except attestation.DeploymentAttestationRefused as error:
+        return _fail(error.code)
 
     source = Path(arguments.bundle_dir)
-    from ai.packaging import MANIFEST_FILENAME, REQUIRED_SIBLING_FILES
+    from ai.filesystem_security import is_reparse_or_symlink
+    from ai.packaging import (
+        BUNDLE_ACCEPTANCE_MARKER_FILENAME,
+        BUNDLE_QUARANTINE_MARKER_FILENAME,
+        MANIFEST_FILENAME,
+        REQUIRED_SIBLING_FILES,
+        _authenticated_json,
+        _verify_post_run_acceptance,
+    )
 
+    # --- refuse a quarantined source before reading anything --------------------
+    if is_reparse_or_symlink(source) or not source.is_dir():
+        return _fail("source_bundle_not_a_directory")
+    if (source / BUNDLE_QUARANTINE_MARKER_FILENAME).exists():
+        return _fail("source_bundle_quarantined_not_accepted")
+
+    # --- capture every required file exactly once -------------------------------
+    attested: dict[str, str] = verified["artifact_file_sha256"]
     names = (MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES)
-    staged: list[str] = []
+    captured: dict[str, bytes] = {}
     for name in names:
         path = source / name
-        if not path.is_file():
+        if is_reparse_or_symlink(path) or not path.is_file():
             return _fail(f"attested_file_missing:{name}")
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        if digest != attested.get(name):
+        data = path.read_bytes()
+        if name not in attested:
+            return _fail(f"attested_inventory_mismatch:{name}")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != attested[name]:
             return _fail(f"source_changed_since_attestation:{name}")
-        staged.append(f"{name}:{digest}")
+        # Bounded, and identical to the limit the loader applies: staging must not be a
+        # way to move a file the loader would refuse on size.
+        if len(data) > _MAX_ARTIFACT_FILE_BYTES:
+            return _fail(f"artifact_file_too_large:{name}")
+        captured[name] = data
 
+    # --- the acceptance marker, captured and BOUND ------------------------------
+    marker_path = source / BUNDLE_ACCEPTANCE_MARKER_FILENAME
+    if is_reparse_or_symlink(marker_path) or not marker_path.is_file():
+        return _fail("artifact_acceptance_marker_missing")
+    marker_bytes = marker_path.read_bytes()
+    if len(marker_bytes) > _MAX_ARTIFACT_FILE_BYTES:
+        return _fail("acceptance_marker_too_large")
+    manifest = _authenticated_json(captured[MANIFEST_FILENAME])
+    # Ask the accepted implementation whether this marker binds THIS directory and THIS
+    # manifest's source digest -- rather than re-implementing the rule here.
+    try:
+        _verify_post_run_acceptance(source, manifest)
+    except Exception as error:  # noqa: BLE001 - every refusal is a code
+        return _fail(getattr(error, "code", type(error).__name__))
+
+    # --- the destination --------------------------------------------------------
     target_root = Path(arguments.staging_root)
     target = target_root / verified["artifact_identity"]["bundle_dir_name"]
     if target.exists():
+        # Never overwrite a populated stage. A partial or stale stage is removed
+        # deliberately by the owner, not silently replaced here.
         return _fail("staging_already_populated")
     target.mkdir(parents=True)
-    for name in names:
-        shutil.copyfile(source / name, target / name)
+    written: dict[str, str] = {}
+    for name, data in captured.items():
+        (target / name).write_bytes(data)
+        written[name] = hashlib.sha256(data).hexdigest()
+    (target / BUNDLE_ACCEPTANCE_MARKER_FILENAME).write_bytes(marker_bytes)
     shutil.copyfile(
         Path(arguments.attestation_path), target_root / attestation.ATTESTATION_FILENAME
     )
 
+    # --- quarantine must not have appeared on the staged copy -------------------
+    if (target / BUNDLE_QUARANTINE_MARKER_FILENAME).exists():
+        return _fail("staged_bundle_quarantined_not_accepted")
+
+    # --- reverify the DESTINATION from the bytes now on disk --------------------
+    for name, digest in written.items():
+        if hashlib.sha256((target / name).read_bytes()).hexdigest() != digest:
+            return _fail(f"staged_byte_mismatch:{name}")
+        if digest != attested[name]:
+            return _fail(f"staged_digest_is_not_the_attested_one:{name}")
+    if (target / BUNDLE_ACCEPTANCE_MARKER_FILENAME).read_bytes() != marker_bytes:
+        return _fail("staged_acceptance_marker_mismatch")
+
     _out("STAGED_TO", target)
-    _out("STAGED_FILE_COUNT", len(staged))
+    _out("STAGED_FILE_COUNT", len(written) + 1)
+    _out("STAGED_ACCEPTANCE_MARKER", "PRESENT_AND_BOUND")
+    _out("ATTESTED_FILE_COUNT", len(written))
+    _out("STAGED_MANIFEST_SHA256", written[MANIFEST_FILENAME])
     _out(
         "REQUIRED_ACL",
-        "restricted worker role: READ on this tree; owner: FULL; no write for worker",
+        "owner: FULL; restricted worker role: READ on this tree; no write for worker",
     )
     _out(
-        "NEXT", "grant the worker read access, then run with the worker account: verify"
+        "NEXT",
+        "apply the restricted-stage ACL, then run verify as the worker account",
     )
     return EXIT_OK
 
@@ -422,6 +535,12 @@ def build_parser() -> argparse.ArgumentParser:
     attest.add_argument("--hmac-key-path", required=True)
     attest.add_argument("--key-dir", required=True)
     attest.add_argument("--deployment-id", required=True)
+    attest.add_argument(
+        "--database-url",
+        required=True,
+        help="the deployment database holding the activation row this attestation is "
+        "bound to; the gate is read from it, never inferred",
+    )
     attest.add_argument("--attestation-path", required=True)
     attest.add_argument("--phrase", default=None)
     attest.add_argument("--replace", action="store_true")
@@ -432,6 +551,12 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("--anchor-path", required=True)
     stage.add_argument("--bundle-dir", required=True)
     stage.add_argument("--staging-root", required=True)
+    stage.add_argument(
+        "--expected-key-id",
+        default=None,
+        help="the deployment key id the OWNER recorded; a replaced anchor is refused "
+        "here rather than in the worker",
+    )
     stage.set_defaults(handler=cmd_stage)
 
     verify = subparsers.add_parser("verify", help="worker: verify offline, no key")

@@ -391,6 +391,10 @@ def restricted_admitted_context(
     deployment_id: str | None,
     expected_deployment_key_id: str,
     expected_producer_key_id: str,
+    # The OWNER account's SID, so the staging boundary can be evaluated as "custodian:
+    # this account; reader: me". It is not an identity claim about the bytes and cannot
+    # widen what is admitted -- a wrong value simply fails the custody policy.
+    custodian_sid: str,
     bundle_name: str | None = None,
     expected_identity: dict[str, Any] | None = None,
     repo_root: Path | None = None,
@@ -462,6 +466,7 @@ def restricted_admitted_context(
         deployment_id=deployment_id,
         expected_producer_key_id=expected_producer_key_id,
         expected_deployment_key_id=expected_deployment_key_id,
+        custodian_sid=custodian_sid,
     )
     return {
         "database": database,

@@ -570,6 +570,7 @@ def test_the_production_pins_refuse_a_synthetic_identity(
             deployment_id=DEPLOYMENT,
             expected_producer_key_id=PRODUCER_KEY_ID,
             expected_deployment_key_id=paths["key_id"],
+            custodian_sid="S-1-5-21-0-0-0-1001",
         )
     # The pinned manifest digest is not this fixture's, and that is checked before the
     # identity projection: the attestation claims the approved manifest, the bytes are

@@ -19,6 +19,30 @@ deliberately conservative:
   account holds whether or not they are listed in the token's group list;
 * it treats any unknown or unsupported ACE type as **denied**, not allowed.
 
+Access modes, stated as closed questions
+---------------------------------------
+R4-R1 F03. An earlier version of the caller asked ``expectation="read"`` for
+directories the procedure itself intends the role to *write* -- and "read" was
+implemented as ``can_read and not can_write``, which no writable directory can ever
+satisfy. The expectation vocabulary is now four explicit modes, and each one is a
+conjunction of positive and negative requirements:
+
+=====================  ====================================  ========================
+mode                   requires                              forbids
+=====================  ====================================  ========================
+``NO_ACCESS``          nothing read                          every read and mutation
+``READ_ONLY``          read and traverse                     every mutation right
+``READ_WRITE``         read, and create/write/append         deleting or re-ACLing the
+                                                             object itself
+``PROTECTED_EXECUTABLE``  read and execute                   every mutation right
+=====================  ====================================  ========================
+
+``READ_WRITE`` deliberately permits ``FILE_DELETE_CHILD`` (replacing a temp file
+inside your own runtime directory is normal SQLite/log behaviour) but never ``DELETE``,
+``WRITE_DAC`` or ``WRITE_OWNER`` on the object being checked: a role that can re-ACL
+its own runtime root can grant itself anything, so that is refused even where the role
+is otherwise allowed to write.
+
 Scope and honesty
 -----------------
 This is not a Windows security API. It does not read a security descriptor, it does
@@ -61,9 +85,19 @@ GENERIC_READ: Final[int] = 0x80000000
 GENERIC_WRITE: Final[int] = 0x40000000
 GENERIC_ALL: Final[int] = 0x10000000
 
+FILE_EXECUTE: Final[int] = 0x00000020
+FILE_TRAVERSE: Final[int] = 0x00000020
+FILE_READ_ATTRIBUTES: Final[int] = 0x00000080
+FILE_READ_EA: Final[int] = 0x00000008
+SYNCHRONIZE: Final[int] = 0x00100000
+FILE_WRITE_EA: Final[int] = 0x00000010
+FILE_WRITE_ATTRIBUTES: Final[int] = 0x00000100
+
 WRITE_LIKE_MASK: Final[int] = (
     FILE_WRITE_DATA
     | FILE_APPEND_DATA
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
     | FILE_DELETE_CHILD
     | DELETE
     | WRITE_DAC
@@ -72,6 +106,38 @@ WRITE_LIKE_MASK: Final[int] = (
     | GENERIC_ALL
 )
 READ_MASK: Final[int] = FILE_READ_DATA | GENERIC_READ | GENERIC_ALL
+
+#: The complete "can read or traverse here" question, expressed as the bits a read-only
+#: grant actually carries (SDDL ``FR`` / ``FRFX`` expand to these).
+READ_OR_TRAVERSE_MASK: Final[int] = (
+    FILE_READ_DATA
+    | FILE_TRAVERSE
+    | FILE_READ_EA
+    | FILE_READ_ATTRIBUTES
+    | READ_MASK
+)
+EXECUTE_MASK: Final[int] = FILE_EXECUTE | FILE_TRAVERSE | 0x20000000 | GENERIC_ALL
+
+#: Mutating the *container's* own permissions or existence. Never permitted to a
+#: restricted role, at any mode, on any object.
+ACL_OR_IDENTITY_MASK: Final[int] = DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_ALL
+
+#: Creating, appending or replacing a child. Permitted at ``READ_WRITE`` only.
+CREATE_OR_WRITE_CHILD_MASK: Final[int] = (
+    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+    | FILE_DELETE_CHILD | GENERIC_WRITE
+)
+
+#: The four explicit access modes. A bare string is never accepted where one of these
+#: is meant -- that is how ``"read"`` came to mean "read and not write".
+NO_ACCESS: Final[str] = "NO_ACCESS"
+READ_ONLY: Final[str] = "READ_ONLY"
+READ_WRITE: Final[str] = "READ_WRITE"
+PROTECTED_EXECUTABLE: Final[str] = "PROTECTED_EXECUTABLE"
+
+ACCESS_MODES: Final[frozenset[str]] = frozenset(
+    {NO_ACCESS, READ_ONLY, READ_WRITE, PROTECTED_EXECUTABLE}
+)
 
 #: Token SIDs every local account effectively carries, listed or not. A DACL that
 #: grants these is granting the account, so they must be expanded before deciding.
@@ -127,15 +193,100 @@ class TokenView:
 
 @dataclass(frozen=True, slots=True)
 class AccessVerdict:
-    """The closed answer for one (token, target) pair, with its reasons."""
+    """The closed answer for one (token, target) pair, with its reasons.
+
+    ``can_write`` means "holds any write-like bit", which is the historical and still
+    useful summary. The mode evaluation below is the authoritative one: it distinguishes
+    "may create a child here" from "may delete or re-ACL this object", which
+    ``can_write`` deliberately does not.
+    """
 
     can_read: bool
     can_write: bool
     reasons: tuple[str, ...]
+    granted_mask: int = 0
+
+    @property
+    def can_create_child(self) -> bool:
+        return bool(self.granted_mask & CREATE_OR_WRITE_CHILD_MASK)
+
+    @property
+    def can_mutate_container(self) -> bool:
+        """Can delete the object itself or change its permissions."""
+        return bool(self.granted_mask & ACL_OR_IDENTITY_MASK)
+
+    @property
+    def can_execute(self) -> bool:
+        return bool(self.granted_mask & EXECUTE_MASK)
 
     @property
     def ok(self) -> bool:
         return True  # a verdict is always a success; the answers are the content
+
+
+@dataclass(frozen=True, slots=True)
+class ModeVerdict:
+    """One access mode, evaluated against one token and one object."""
+
+    mode: str
+    satisfied: bool
+    failures: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return self.satisfied
+
+    def describe(self) -> str:
+        if self.satisfied:
+            return self.mode
+        return f"{self.mode}_VIOLATED({';'.join(self.failures)})"
+
+
+def evaluate_access_mode(verdict: AccessVerdict, mode: str) -> ModeVerdict:
+    """Decide one explicit access MODE, as a conjunction of required and forbidden rights.
+
+    Every branch states what must hold *and* what must not. A mode that only listed
+    positives would let a role hold ``WRITE_DAC`` on a "read-only" resource and still
+    pass, which is the class of mistake F03 was raised for. An unknown mode raises
+    rather than falling back to the most permissive branch.
+    """
+    if mode not in ACCESS_MODES:
+        raise AclPolicyRefused(f"unknown_access_mode:{mode}")
+    failures: list[str] = []
+
+    if mode == NO_ACCESS:
+        if verdict.can_read:
+            failures.append("read_granted")
+        if verdict.can_write:
+            failures.append("mutation_granted")
+
+    elif mode in (READ_ONLY, PROTECTED_EXECUTABLE):
+        # Read/traverse is required for both; PROTECTED_EXECUTABLE additionally needs
+        # the execute bit, because a launcher or an interpreter binary that reads but
+        # cannot be executed is not usable by the role that owns it.
+        if not (verdict.granted_mask & READ_OR_TRAVERSE_MASK):
+            failures.append("read_or_traverse_missing")
+        if mode == PROTECTED_EXECUTABLE and not verdict.can_execute:
+            failures.append("execute_missing")
+        # And no mutation of any kind -- including replacing the object.
+        if verdict.granted_mask & WRITE_LIKE_MASK:
+            failures.append(
+                f"mutation_granted:0x{verdict.granted_mask & WRITE_LIKE_MASK:08x}"
+            )
+
+    elif mode == READ_WRITE:
+        if not (verdict.granted_mask & READ_OR_TRAVERSE_MASK):
+            failures.append("read_or_traverse_missing")
+        if not verdict.can_create_child:
+            failures.append("create_or_write_missing")
+        # Deliberately permitted: DELETE_CHILD (a role may replace its own temp files).
+        # Deliberately refused: DELETE / WRITE_DAC / WRITE_OWNER on the object itself.
+        if verdict.granted_mask & ACL_OR_IDENTITY_MASK:
+            failures.append(
+                f"acl_or_delete_granted:0x{verdict.granted_mask & ACL_OR_IDENTITY_MASK:08x}"
+            )
+
+    return ModeVerdict(mode=mode, satisfied=not failures, failures=tuple(failures))
 
 
 class AclPolicyRefused(ValueError):
@@ -192,7 +343,12 @@ def evaluate_access(aces: Iterable[Ace], token: TokenView) -> AccessVerdict:
         reasons.append("no effective read bit granted to this token")
     if can_write:
         reasons.append("effective write-like bit granted to this token")
-    return AccessVerdict(can_read=can_read, can_write=can_write, reasons=tuple(reasons))
+    return AccessVerdict(
+        can_read=can_read,
+        can_write=can_write,
+        reasons=tuple(reasons),
+        granted_mask=granted,
+    )
 
 
 def classify_protected_resource(aces: Iterable[Ace], *, owner_sid: str) -> str:
@@ -247,15 +403,22 @@ def custody_handoff_status(
 
 
 __all__ = [
+    "ACCESS_MODES",
     "ACE_FLAG_INHERIT_ONLY",
     "ACE_TYPE_ACCESS_ALLOWED",
     "ACE_TYPE_ACCESS_DENIED",
     "BROAD_PRINCIPAL_SIDS",
+    "NO_ACCESS",
+    "PROTECTED_EXECUTABLE",
+    "READ_ONLY",
+    "READ_WRITE",
     "AccessVerdict",
     "Ace",
     "AclPolicyRefused",
+    "ModeVerdict",
     "TokenView",
     "classify_protected_resource",
     "custody_handoff_status",
     "evaluate_access",
+    "evaluate_access_mode",
 ]

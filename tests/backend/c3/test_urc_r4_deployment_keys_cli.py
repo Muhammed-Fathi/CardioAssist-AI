@@ -166,6 +166,18 @@ def test_the_anchor_carries_only_the_public_key(tmp_path, capsys):
 # --------------------------------------------------------------------------- #
 
 
+def _write_acceptance_marker(bundle: Path, *, source_sha256: str | None = None) -> None:
+    """Write a marker that BINDS this directory, as the accepted writer does."""
+    from ai.packaging import write_bundle_acceptance_marker
+
+    write_bundle_acceptance_marker(
+        bundle,
+        expected_source_sha256=source_sha256 or "a" * 64,
+        accepted_by="test",
+        detail="synthetic fixture",
+    )
+
+
 def _write_staging(tmp_path: Path) -> dict:
     """A minimal staged bundle plus a signed attestation naming it."""
     staging = tmp_path / "staging"
@@ -174,9 +186,31 @@ def _write_staging(tmp_path: Path) -> dict:
     from ai.packaging import MANIFEST_FILENAME, REQUIRED_SIBLING_FILES
 
     names = (MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES)
+    # The manifest must carry ``research_authorization.expected_source_sha256``: the
+    # accepted marker validator binds the marker to THIS manifest's source digest, so a
+    # ``{}`` manifest cannot carry a marker at all. The fixture is shaped like a real one
+    # for exactly that reason.
+    source_sha = "a" * 64
+    manifest = json.dumps(
+        {
+            "research_authorization": {"expected_source_sha256": source_sha},
+            "eligibility": {"execution_mode": "INTERNAL_EXPLORATORY_RESEARCH"},
+        }
+    ).encode("utf-8")
     for name in names:
-        payload = b"synthetic-model" if name.endswith(".joblib") else b"{}"
+        payload = (
+            b"synthetic-model"
+            if name.endswith(".joblib")
+            else manifest
+            if name == MANIFEST_FILENAME
+            else b"{}"
+        )
         (bundle / name).write_bytes(payload)
+    # R4-R1 F04: a real-provenance bundle carries a post-run acceptance marker, and the
+    # restricted loader refuses without one. The stage command must therefore carry it,
+    # and this fixture must be shaped like a bundle that has one -- otherwise the test
+    # would be exercising a source tree the procedure can never produce.
+    _write_acceptance_marker(bundle)
     captured = {name: (bundle / name).read_bytes() for name in names}
 
     private_pem, public_pem = attest.generate_deployment_keypair()
@@ -304,6 +338,81 @@ def test_verify_never_prints_key_material(tmp_path, capsys):
     assert (tmp_path / "anchor.json").read_text() not in out
 
 
+def test_attest_builds_a_live_revision_bound_gate_not_the_admission_document():
+    """R4-R1: the CLI must hand ``attest`` a GATE, and the gate must be revision-bound.
+
+    This is the defect that the R4 suites could not see. ``cmd_attest`` passed the loaded
+    admission as ``activation``; ``EducationalAdmission`` has no ``assert_active``, so
+    ``_require_authorized`` refused ``activation_invalid`` and the command could never
+    produce an attestation. Every in-process test built a real gate instead, and the CLI
+    tests asserted only that the phrase was required -- so nothing ran a successful
+    ``attest``, and nothing could notice.
+
+    The assertion is structural on purpose: it is about which object the command
+    constructs and whether that object is revision-bound, not about argument parsing.
+    """
+    from term1_ai_worker import d4r1_educational_admission as admission_module
+
+    # An admission document is not a gate: it has no assert_active and no binding.
+    assert not hasattr(admission_module.EducationalAdmission, "assert_active")
+
+    source = (ROOT / "term1_ai_worker" / "d4r1_deployment_keys_cli.py").read_text()
+    attest_body = source.split("def cmd_attest", 1)[1].split("def cmd_stage", 1)[0]
+    assert "ActivationGate(" in attest_body
+    assert "reviewed_commit_sha=commit" in attest_body
+    assert "reviewed_tree_sha=tree" in attest_body
+    # And the old, always-refusing call is gone.
+    assert "activation=admission," not in attest_body
+
+
+def test_attest_requires_the_deployment_database_it_binds_the_gate_to():
+    """A gate needs a database. A command that cannot name one cannot be revision-bound."""
+    parser = cli.build_parser()
+    subparsers = next(
+        action
+        for action in parser._actions
+        if hasattr(action, "choices") and action.choices
+    )
+    attest = subparsers.choices["attest"]
+    named = set(attest._option_string_actions)
+    assert "--database-url" in named
+    required = {
+        action.dest for action in attest._actions if getattr(action, "required", False)
+    }
+    assert "database_url" in required
+
+
+def test_attest_still_refuses_without_the_exact_phrase(tmp_path, capsys):
+    """The phrase gate is unchanged by the fix above."""
+    code = cli.main(
+        [
+            "attest",
+            "--source-root",
+            str(ROOT),
+            "--admission-path",
+            str(tmp_path / "a.json"),
+            "--bundle-dir",
+            str(tmp_path),
+            "--trusted-local-root",
+            str(tmp_path),
+            "--hmac-key-path",
+            str(tmp_path / "k"),
+            "--key-dir",
+            str(tmp_path),
+            "--deployment-id",
+            DEPLOYMENT,
+            "--database-url",
+            "sqlite:///:memory:",
+            "--attestation-path",
+            str(tmp_path / "attestation.json"),
+            "--phrase",
+            "yes",
+        ]
+    )
+    assert code == cli.EXIT_REFUSED
+    assert "attestation_confirmation_required" in capsys.readouterr().err
+
+
 # --------------------------------------------------------------------------- #
 # stage
 # --------------------------------------------------------------------------- #
@@ -378,6 +487,197 @@ def test_stage_refuses_to_overwrite_a_populated_staging_tree(tmp_path, capsys):
     assert cli.main(args) == cli.EXIT_OK
     assert cli.main(args) == cli.EXIT_REFUSED
     assert "staging_already_populated" in capsys.readouterr().err
+
+
+def test_stage_carries_the_acceptance_marker_the_loader_requires(tmp_path, capsys):
+    """R4-R1 F04. The staged tree must be admissible, not merely digest-matching.
+
+    The first implementation copied the attested files only. The restricted loader also
+    requires ``POST_RUN_ACCEPTANCE.json``, so ``stage`` produced a tree that the
+    documented procedure then refused -- a staging command that prepares an unusable
+    stage. This asserts the marker is carried AND bound, not just present.
+    """
+    from ai.packaging import BUNDLE_ACCEPTANCE_MARKER_FILENAME
+
+    material = _write_staging(tmp_path)
+    staged_root = tmp_path / "worker_staging"
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(staged_root),
+            ]
+        )
+        == cli.EXIT_OK
+    )
+    marker = staged_root / "synthetic_bundle" / BUNDLE_ACCEPTANCE_MARKER_FILENAME
+    assert marker.is_file()
+    assert marker.read_bytes() == (
+        material["bundle"] / BUNDLE_ACCEPTANCE_MARKER_FILENAME
+    ).read_bytes()
+    assert "STAGED_ACCEPTANCE_MARKER=PRESENT_AND_BOUND" in capsys.readouterr().out
+
+
+def test_stage_refuses_a_source_without_the_acceptance_marker(tmp_path, capsys):
+    from ai.packaging import BUNDLE_ACCEPTANCE_MARKER_FILENAME
+
+    material = _write_staging(tmp_path)
+    (material["bundle"] / BUNDLE_ACCEPTANCE_MARKER_FILENAME).unlink()
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(tmp_path / "worker_staging"),
+            ]
+        )
+        == cli.EXIT_REFUSED
+    )
+    assert "artifact_acceptance_marker_missing" in capsys.readouterr().err
+
+
+def test_stage_refuses_a_marker_that_does_not_bind_the_manifest(tmp_path, capsys):
+    """A tampered acceptance material must refuse, not be copied through.
+
+    The marker names the bundle directory and the manifest's source digest. A marker
+    edited to claim a different source is exactly the substitution the binding exists to
+    catch, and copying it would push the refusal into the worker's process.
+    """
+    from ai.packaging import BUNDLE_ACCEPTANCE_MARKER_FILENAME
+
+    material = _write_staging(tmp_path)
+    marker_path = material["bundle"] / BUNDLE_ACCEPTANCE_MARKER_FILENAME
+    marker = json.loads(marker_path.read_text())
+    marker["expected_source_sha256"] = "b" * 64
+    marker_path.write_text(json.dumps(marker))
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(tmp_path / "worker_staging"),
+            ]
+        )
+        == cli.EXIT_REFUSED
+    )
+    assert "bundle_post_run_acceptance_mismatch" in capsys.readouterr().err
+    assert not (tmp_path / "worker_staging").exists()
+
+
+def test_stage_refuses_a_quarantined_source(tmp_path, capsys):
+    from ai.packaging import BUNDLE_QUARANTINE_MARKER_FILENAME
+
+    material = _write_staging(tmp_path)
+    (material["bundle"] / BUNDLE_QUARANTINE_MARKER_FILENAME).write_bytes(b"{}")
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(tmp_path / "worker_staging"),
+            ]
+        )
+        == cli.EXIT_REFUSED
+    )
+    assert "quarantined" in capsys.readouterr().err
+
+
+def test_stage_writes_the_captured_buffers_not_a_reread_path(tmp_path, monkeypatch):
+    """The bytes that were hashed are the bytes that are written.
+
+    A hash-then-reopen implementation passes every digest check and then copies whatever
+    is at the path a moment later. This replaces the source file between the hash and the
+    copy; if the command reopened the path, the staged bytes would differ from the
+    attested ones and the destination reverify would have to fail. It does not, because
+    the write never reopens the source.
+    """
+    from ai.packaging import MANIFEST_FILENAME
+
+    material = _write_staging(tmp_path)
+    staged_root = tmp_path / "worker_staging"
+    real_read_bytes = Path.read_bytes
+    poisoned = {"done": False}
+
+    def read_bytes(self):
+        data = real_read_bytes(self)
+        is_the_manifest = (
+            self.name == MANIFEST_FILENAME and self.parent == material["bundle"]
+        )
+        if is_the_manifest and not poisoned["done"]:
+            poisoned["done"] = True
+            self.write_bytes(b'{"substituted": true}')
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(staged_root),
+            ]
+        )
+        == cli.EXIT_OK
+    )
+    # The staged manifest is the attested content, not the substituted content.
+    assert (
+        staged_root / "synthetic_bundle" / MANIFEST_FILENAME
+    ).read_bytes() != b'{"substituted": true}'
+
+
+def test_stage_refuses_a_replaced_anchor_under_an_independent_pin(tmp_path, capsys):
+    """The pin is the owner's record, not the anchor's opinion of itself."""
+    material = _write_staging(tmp_path)
+    assert (
+        cli.main(
+            [
+                "stage",
+                "--attestation-path",
+                str(material["attestation"]),
+                "--anchor-path",
+                str(material["anchor"]),
+                "--bundle-dir",
+                str(material["bundle"]),
+                "--staging-root",
+                str(tmp_path / "worker_staging"),
+                "--expected-key-id",
+                "0" * 16,
+            ]
+        )
+        == cli.EXIT_REFUSED
+    )
+    assert "trust_anchor_pin_mismatch" in capsys.readouterr().err
 
 
 # --------------------------------------------------------------------------- #

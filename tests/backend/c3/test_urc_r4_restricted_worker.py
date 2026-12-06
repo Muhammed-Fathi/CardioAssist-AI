@@ -135,6 +135,7 @@ def test_a_mismatched_anchor_pin_refuses_before_touching_the_artifact(
             deployment_id="3f2a1b4c-5d6e-4f70-8a91-b2c3d4e5f601",
             expected_deployment_key_id="0" * 16,
             expected_producer_key_id="0123456789abcdef",
+            custodian_sid="S-1-5-21-0-0-0-1001",
         )
     assert getattr(refused.value, "code", "") == "trust_anchor_pin_mismatch"
 
@@ -150,6 +151,7 @@ def test_a_missing_anchor_refuses(tmp_path, resolved):
             deployment_id="3f2a1b4c-5d6e-4f70-8a91-b2c3d4e5f601",
             expected_deployment_key_id="0" * 16,
             expected_producer_key_id="0123456789abcdef",
+            custodian_sid="S-1-5-21-0-0-0-1001",
         )
     assert refused.value.code == "trust_anchor_unreadable"
 
@@ -196,6 +198,7 @@ def test_an_attested_bundle_name_cannot_escape_the_staging_root(tmp_path, resolv
             deployment_id="3f2a1b4c-5d6e-4f70-8a91-b2c3d4e5f601",
             expected_deployment_key_id=anchor["public_key_id"],
             expected_producer_key_id="0123456789abcdef",
+            custodian_sid="S-1-5-21-0-0-0-1001",
         )
     assert getattr(refused.value, "code", "") == "attested_bundle_name_invalid"
 
@@ -251,6 +254,7 @@ def test_a_dirty_checkout_refuses_on_the_restricted_path_too(tmp_path, monkeypat
             deployment_id="3f2a1b4c-5d6e-4f70-8a91-b2c3d4e5f601",
             expected_deployment_key_id="0" * 16,
             expected_producer_key_id="0123456789abcdef",
+            custodian_sid="S-1-5-21-0-0-0-1001",
             repo_root=tmp_path,
         )
 
@@ -516,6 +520,7 @@ def test_the_restricted_context_runs_the_whole_chain(
         deployment_id=FABRICATED_DEPLOYMENT_ID,
         expected_deployment_key_id=material["key_id"],
         expected_producer_key_id="0123456789abcdef",
+        custodian_sid="S-1-5-21-0-0-0-1001",
         repo_root=tmp_path,
     )
 

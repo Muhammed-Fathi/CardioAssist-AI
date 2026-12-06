@@ -109,6 +109,7 @@ def admit_from_attestation(
     deployment_id: str,
     expected_producer_key_id: str,
     expected_deployment_key_id: str,
+    custodian_sid: str,
 ) -> Any:
     """Admit the approved artifact from a verified attestation. Never touches the key.
 
@@ -136,6 +137,7 @@ def admit_from_attestation(
         expected_manifest_sha256=_expected_manifest_sha256(),
         expected_scope_id="CAI-D4R1-LOCAL-EDUCATIONAL-SYNTHETIC-ONLY",
         artifacts=None,
+        custodian_sid=custodian_sid,
     )
 
 
@@ -153,6 +155,7 @@ def _load_attested_artifact(
     expected_manifest_sha256: str,
     expected_scope_id: str,
     artifacts: Mapping[str, bytes] | None = None,
+    custodian_sid: str | None = None,
 ) -> Any:
     """The loader proper. ``expected_*`` are requirements, never defaults.
 
@@ -266,22 +269,31 @@ def _load_attested_artifact(
         "artifact_acceptance_marker_missing",
     )
 
-    # Access control that does NOT need the key: the trusted root, the bundle and every
-    # file must still satisfy strict_private. This is the check that refuses when an
-    # unprivileged account tries to run the historical path, and it is preserved here
-    # for the artifact — only the *key file* is out of this process's reach.
-    _require(
-        _is_strict_private(trusted_local_root, directory=True),
-        "insecure_trusted_root_permissions",
+    # --- 4b. custodian policy for the RESTRICTED staging boundary (R4-R1 F05) -----
+    #
+    # ``strict_private`` admits only the caller, SYSTEM and Administrators. Applied to the
+    # staging root it makes the staged tree unopenable by the restricted account, so this
+    # path then refused ``insecure_trusted_root_permissions`` on a tree the documented
+    # procedure had just produced: a contradiction, not a protection.
+    #
+    # The historical policy is NOT weakened. It is simply not the policy for this
+    # boundary, and every path that requires it (the original artifact, the original HMAC
+    # key) is untouched. The separately scoped policy below requires custodian ownership,
+    # a PROTECTED DACL, a closed set of positive principals, read/traverse for the worker
+    # and no mutation authority of any kind -- including no WRITE_DAC, which would let the
+    # worker grant itself the rest.
+    #
+    # The SIDs come from the operator's own account records. A caller that cannot say
+    # which account is the custodian cannot use this path to prove anything.
+    from .d4r1_restricted_stage_custody import evaluate_restricted_stage_policy
+
+    _apply_restricted_stage_custody(
+        trusted_local_root=trusted_local_root,
+        bundle_dir=bundle_dir,
+        file_names=(MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES),
+        custodian_sid=custodian_sid,
+        evaluate=evaluate_restricted_stage_policy,
     )
-    _require(
-        _is_strict_private(bundle_dir, directory=True), "insecure_bundle_permissions"
-    )
-    for name in (MANIFEST_FILENAME, *REQUIRED_SIBLING_FILES):
-        _require(
-            _is_strict_private(bundle_dir / name, directory=False),
-            f"insecure_bundle_file_permissions:{name}",
-        )
 
     captured = read_and_capture_bundle(bundle_dir, artifacts=artifacts)
 
@@ -424,12 +436,80 @@ def read_and_capture_bundle(
     return captured
 
 
-def _is_strict_private(path: Path, *, directory: bool) -> bool:
-    from ai.filesystem_security import verify_access_control
+def _apply_restricted_stage_custody(
+    *,
+    trusted_local_root: Path,
+    bundle_dir: Path,
+    file_names: Any,
+    custodian_sid: str | None,
+    evaluate: Any,
+) -> None:
+    """Apply the restricted-stage policy to the staged tree, or refuse.
 
-    return verify_access_control(
-        path, expect_directory=directory, strict_private=True
-    ).ok
+    Two platforms, two honest answers:
+
+    **Windows.** Read each object's real security descriptor and owner, then evaluate the
+    restricted-stage policy against the WORKER SID DERIVED FROM THIS PROCESS'S OWN TOKEN
+    -- not from an argument. A worker that could name its own SID could name the owner's.
+    The custodian SID is supplied because the worker has no legitimate way to discover
+    which account is the owner, and it is a fact about an account rather than a claim
+    about these bytes.
+
+    **POSIX.** There is no Windows DACL here, so the Windows question has no answer and
+    this says so instead of pretending. What POSIX can answer is the property that stands
+    in for it: the staged tree is not writable by anyone but its owner. The full policy is
+    exercised in pure Python by the test suite, against synthetic descriptors, which is a
+    claim about the decision procedure -- not about any machine.
+    """
+    from ai.filesystem_security import is_reparse_or_symlink, is_windows_runtime
+
+    objects: list[tuple[Path, bool]] = [(trusted_local_root, True), (bundle_dir, True)]
+    objects.extend((Path(bundle_dir) / name, False) for name in file_names)
+
+    for path, is_directory in objects:
+        _require(
+            not is_reparse_or_symlink(path) and path.exists(),
+            f"staged_object_unreadable:{path.name}",
+        )
+
+    if not is_windows_runtime():
+        import stat
+
+        for path, _is_directory in objects:
+            mode = path.stat().st_mode
+            _require(
+                (stat.S_IMODE(mode) & 0o022) == 0,
+                f"restricted_stage_group_or_world_writable:{path.name}",
+            )
+        return
+
+    if custodian_sid is None:
+        raise RestrictedAdmissionRefused("restricted_stage_custodian_sid_required")
+
+    from .d4r1_restricted_stage_custody import read_stage_descriptor
+
+    worker_sid = _current_process_sid()
+    for path, is_directory in objects:
+        descriptor = read_stage_descriptor(path)
+        verdict = evaluate(
+            descriptor["aces"],
+            owner_sid=descriptor["owner_sid"],
+            custodian_sid=custodian_sid,
+            worker_sid=worker_sid,
+            is_directory=is_directory,
+            dacl_present=descriptor["dacl_present"],
+            dacl_is_null=descriptor["dacl_is_null"],
+            dacl_protected=descriptor["dacl_protected"],
+        )
+        _require(verdict.ok, verdict.code)
+
+
+def _current_process_sid() -> str:
+    """The SID this process actually runs as. Never a caller-supplied identity."""
+    from term1_ai_worker.windows_stage_security import inspect_current_process_token
+
+    snapshot = inspect_current_process_token()
+    return str(snapshot.user_sid)
 
 
 def _identity_surface(identity: Mapping[str, Any]) -> Mapping[str, Any]:
