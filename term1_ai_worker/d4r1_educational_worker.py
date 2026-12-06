@@ -381,6 +381,104 @@ def admitted_context(
     }
 
 
+def restricted_admitted_context(
+    *,
+    database: Any,
+    clock: Any,
+    attestation_path: Path,
+    trust_anchor_path: Path,
+    staging_root: Path,
+    deployment_id: str | None,
+    expected_deployment_key_id: str,
+    expected_producer_key_id: str,
+    bundle_name: str | None = None,
+    expected_identity: dict[str, Any] | None = None,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Build the worker context WITHOUT the original HMAC key (R4-F01).
+
+    The sibling of :func:`admitted_context`. Same return shape, same downstream
+    consumers, same revision -> activation -> artifact ordering. The only difference is
+    where artifact authentication comes from: a signed deployment attestation verified
+    against a public key, instead of an HMAC recomputed with a key this account cannot
+    and must not have.
+
+    There is no ``signing_key`` parameter, and no argument through which a caller can
+    supply an identity, a digest, or a claim of prior verification. Every value is
+    either read from this process's own gates or recomputed from the bytes on disk.
+    """
+    from term1_ai_worker.d4r1_deployment_attestation import (
+        load_trust_anchor,
+        read_attestation,
+    )
+    from term1_ai_worker.d4r1_educational_activation import (
+        ActivationGate,
+        resolve_deployment_id,
+    )
+    from term1_ai_worker.d4r1_restricted_admission import (
+        RestrictedAdmissionRefused,
+        admit_from_attestation,
+    )
+
+    if deployment_id is None:
+        deployment_id = resolve_deployment_id()
+
+    running_commit, running_tree = resolve_running_revision(
+        Path(repo_root) if repo_root is not None else _repository_root()
+    )
+
+    # The anchor is a separate protected file. It is read here only to confirm that the
+    # key this process is willing to trust is the one the file carries; the loader reads
+    # it again and verifies against the CALLER's pin, not the file's own claim.
+    anchor = load_trust_anchor(Path(trust_anchor_path))
+    if anchor.key_id != expected_deployment_key_id:
+        raise RestrictedAdmissionRefused("trust_anchor_pin_mismatch")
+
+    if bundle_name is None:
+        # Used ONLY to locate the directory. The loader re-derives the identity from the
+        # verified attestation and refuses any disagreement, so a bad name here cannot
+        # widen what is admitted.
+        document = read_attestation(Path(attestation_path))
+        bundle_name = str(
+            (document.get("artifact_identity") or {}).get("bundle_dir_name", "")
+        )
+        if not bundle_name or "/" in bundle_name or "\\" in bundle_name:
+            raise RestrictedAdmissionRefused("attested_bundle_name_invalid")
+
+    gate = ActivationGate(
+        database=database,
+        deployment_id=deployment_id,
+        reviewed_commit_sha=running_commit,
+        reviewed_tree_sha=running_tree,
+    )
+    snapshot = gate.assert_active()
+
+    admitted = admit_from_attestation(
+        attestation_path=Path(attestation_path),
+        trust_anchor_path=Path(trust_anchor_path),
+        bundle_dir=Path(staging_root) / bundle_name,
+        trusted_local_root=Path(staging_root),
+        activation=gate,
+        deployment_id=deployment_id,
+        expected_producer_key_id=expected_producer_key_id,
+        expected_deployment_key_id=expected_deployment_key_id,
+    )
+    return {
+        "database": database,
+        "clock": clock,
+        "admitted": admitted,
+        "activation": gate,
+        "expected_identity": expected_identity,
+        "running_revision": {
+            "commit_sha": running_commit,
+            "tree_sha": running_tree,
+            "deployment_id": deployment_id,
+            "grant_id": snapshot["grant"]["grant_id"],
+        },
+        "authentication_path": "deployment_attestation",
+    }
+
+
 def _repository_root() -> Path:
     return Path(__file__).resolve().parents[1]
 
@@ -398,4 +496,5 @@ __all__ = [
     "admitted_context",
     "request_sha256",
     "resolve_running_revision",
+    "restricted_admitted_context",
 ]
