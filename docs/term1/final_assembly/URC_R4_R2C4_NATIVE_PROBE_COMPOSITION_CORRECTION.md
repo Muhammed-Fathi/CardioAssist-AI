@@ -1,8 +1,14 @@
 # URC R4-R2C-4 — Final Native Probe Composition Correction
 
 **Checkpoint** R4-R2C-4 · **Branch** `arena/4cda2423-cardioassist-ai`
-**Entry** `eaec654570183bf1b7e089f2ff00032fd3b09363` / tree `528907bead95f09ba91275033cd2ef54c7938bf8`
-**Code commit** `c1758600a5f782bc0cc3f58828ceab451625077a` / tree `30b0ec57159e2af7cb4d4ec8b2d6b740136d0fe7`
+
+| Pass | Entry | Code commit |
+| --- | --- | --- |
+| first — four composition defects | `eaec654` / tree `528907be` | `c175860` / tree `30b0ec57` |
+| **second — negative-control binding (this revision)** | `1692227b84419dc7fe3bd0cfd0630294c4746dc8` / tree `2914a18fd19a225254e2db25fcfb7d6943efe47f` | `c22052ad7e69720931c08ca007feb63deef38e76` / tree `0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` |
+
+The first pass corrected how the probe *asks* its question. The second corrects *what it
+was pointed at*, which the owner's native preflight exposed.
 
 The container-policy reconciliation is accepted within its implementation scope. This
 checkpoint does not reopen it. It corrects the composition of the one native control that
@@ -111,6 +117,54 @@ The refusal message now names `INCONCLUSIVE` so the owner is not sent looking fo
 
 ---
 
+## F05 — The negative control was a resource the worker is granted READ_ONLY
+
+**Defect.** The first pass replaced the non-existent Phase B key directory with
+`$ProbePayload` (`$ProbeRoot\probe-payload.txt`). That file lives *inside* `$ProbeRoot`, and
+`$ProbeRoot` is granted `READ_ONLY` to the worker — deliberately, because
+`probe_worker_access.py` is invoked with `--bundle $ProbeRoot` and must be able to read it.
+
+`Grant-RoleAccess` passes `(OI)(CI)` on directories, so the worker's `RX` on `$ProbeRoot` is
+inheritable and reaches the payload. The traversal probe was therefore told to require
+`TARGET_READ` **denial** on the one file this phase exists to prove the worker **can** read.
+
+Two probes were pointed at each other's resources. No correct deployment could satisfy both,
+and the failure would have read as a permissions defect rather than a composition defect —
+which is why it survived a review of the first pass.
+
+**Correction.** The negative control is now a **separate object in a separate subtree**:
+
+| | Resource | Written by Phase A | Worker's effective access |
+| --- | --- | --- | --- |
+| reachable | `$Canonical.runtime_copy_python["worker"]` | `PROTECTED_EXECUTABLE` (`RX`) on the interpreter file | read/execute |
+| denied | `$NegativeControl` = `$OpsRoot\negative-control\denied-control.txt` | explicit `NO_ACCESS` on `$NegativeControlRoot` | denied |
+
+`$NegativeControlRoot` is a new child of the private ops root, which Phase A already
+restricted to owner / SYSTEM / Administrators with `/inheritance:r`. The phase does **not**
+rely on that inheritance either: it writes an explicit `NO_ACCESS` ACE for **every**
+restricted role, because the script's own `NO_ACCESS` branch states the rule — "we did not
+grant it" is not "it is denied". Denying only the worker would have been a control shaped
+around its caller.
+
+`$ProbePayload` is **preserved unchanged**, including its `READ_ONLY` policy. The
+worker-access probe still reads `$ProbeRoot` exactly as before.
+
+**Why this is testable rather than merely re-asserted.** The controls no longer compare
+substrings. They resolve the `--reachable` and `--denied` expressions the script actually
+passes, read the worker's grants from the script and the paths from the deployment
+contract's own `Layout`, and model effective access — deny wins, otherwise the nearest
+granting ancestor-or-self — for the **same account** on both targets:
+
+| Target | Model result | Probe requirement |
+| --- | --- | --- |
+| `--reachable` (`runtime_copy_python("worker")`) | `PROTECTED_EXECUTABLE` | `DESCENDANT_READ` must OPEN |
+| `--denied`, new binding | `DENIED` | `TARGET_READ` must be denied |
+| `--denied`, previous binding (`$ProbePayload`) | **`READ_ONLY`** | **cannot be satisfied** |
+
+That third row is the defect, reproduced by the model rather than described in prose.
+
+---
+
 ## Evidence
 
 Two files changed, plus their controls. The probe's behaviour was executed, not inspected,
@@ -127,8 +181,20 @@ against stubbed `CreateFileW` / `FindFirstFileW`:
 `INCONCLUSIVE=` lines were counted against observations: 13 for 13. An earlier revision
 printed and appended from the same helper, which duplicated every inconclusive record.
 
-`test_urc_r4_r2c_native_preparation_controls.py` — **43 passed**. Seven controls are new or
-rewritten for these four defects.
+`test_urc_r4_r2c_native_preparation_controls.py` — **45 passed**. Seven controls are new or
+rewritten for the first four defects, and three more for F05.
+
+The three F05 controls fail on the entry revision with the same value:
+
+```
+test_the_negative_control_is_a_separate_resource_from_the_probe_payload
+test_the_negative_control_is_denied_and_sits_under_no_grant_to_the_worker
+test_the_same_worker_can_read_the_reachable_target_and_not_the_control
+  AssertionError: + READ_ONLY
+```
+
+`READ_ONLY` is the worker's access to the resource the probe was told to be denied. The
+falsifier is the defect, not an incidental difference.
 
 **Falsifier.** Against the entry revision `eaec654`'s probe and Phase A script, the same
 file gives **9 failed / 34 passed**. Every one of the nine names a defect corrected here:
@@ -147,7 +213,7 @@ test_the_native_control_is_not_run_on_a_non_windows_host
 
 The controls fail for the right reason: they fail on the old code and pass on the new one.
 
-**Directly affected suites only** — 253 passed: `test_urc_r4_r2c_native_preparation_controls`,
+**Directly affected suites only** — 255 passed: `test_urc_r4_r2c_native_preparation_controls`,
 `test_urc_r4_r2_cross_phase_contract`, `test_urc_r4_windows_scripts`,
 `test_urc_owner_native_deployment_scripts`, `test_urc_r4_restricted_worker`.
 
@@ -158,7 +224,8 @@ No full regression campaign was run.
 ## Preserved
 
 `ai/filesystem_security.py` and `probes/check_ops_root_policy.py` are byte-identical to the
-entry revision. The historical strict-private verifier, the original model, the original
+entry revision, and the traversal probe itself is unchanged by the second pass — only Phase A
+and its controls moved. The historical strict-private verifier, the original model, the original
 HMAC key, the installed Git ACLs, the protected runtime arrangement and the operational
 database separation are untouched. No Git ACE is granted; the only occurrence of
 `Grant-RoleAccess` near Git in Phase A is the R2C-3 comment recording that it was removed.
@@ -168,26 +235,54 @@ isolation control was disabled.
 
 ---
 
+## Owner-native evidence received
+
+Reported by the owner for the `eaec654` candidate. Recorded here as **received**; it was not
+re-executed in this environment, and `WINDOWS_NATIVE_ACCEPTANCE` stays
+`OWNER_LOCAL_REQUIRED`.
+
+| Check | Result |
+| --- | --- |
+| Windows PowerShell Desktop 5.1.22621.4249 | 8/8 scripts parsed |
+| Backend runtime relocation | PASS — Python 3.11.9 |
+| OCR runtime relocation | PASS — Python 3.11.9 |
+| Worker runtime relocation | PASS — Python 3.12.9 |
+| Requested dependency imports | PASS |
+| Destination prefix / base_prefix confinement | PASS |
+| Preserved database unchanged | PASS |
+| Both checkouts clean | PASS |
+| Native isolation acceptance | **not established** |
+
+That preflight is why no runtime-relocation work appears in this revision. The one thing it
+could not reach is the traversal control, because that control halts at a contradiction
+before it produces a verdict — which is the defect F05 corrects.
+
+---
+
 ## The owner's Phase A command
 
-Checkout this revision at `c1758600a5f782bc0cc3f58828ceab451625077a` / tree
-`30b0ec57159e2af7cb4d4ec8b2d6b740136d0fe7` — e.g.
-`E:\CardioAssist-URC-R2C4-c175860`. Elevated PowerShell. Phase A authorizes nothing.
+Checkout this revision at `c22052ad7e69720931c08ca007feb63deef38e76` / tree
+`0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` — e.g.
+`E:\CardioAssist-URC-R2C4-c22052a`. Elevated PowerShell. Phase A authorizes nothing.
+
+`-BundleRoot` is corrected here to the **actual previously authenticated original artifact**.
+The previous handoff pointed at a directory under the work root that was never the owner's
+artifact.
 
 ```
-$C = "E:\CardioAssist-URC-R2C4-c175860\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
+$C = "E:\CardioAssist-URC-R2C4-c22052a\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
 
 & $C `
-    -RepoRoot                "E:\CardioAssist-URC-R2C4-c175860" `
+    -RepoRoot                "E:\CardioAssist-URC-R2C4-c22052a" `
     -WorkRoot                "E:\CAI-URC-Final-01" `
     -PreparedDatabase        "E:\CAI-URC-Final-01\urc.sqlite3" `
     -ExpectedDatabaseSha256  "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C" `
-    -ApprovedCommit          "c1758600a5f782bc0cc3f58828ceab451625077a" `
-    -ApprovedTree            "30b0ec57159e2af7cb4d4ec8b2d6b740136d0fe7" `
+    -ApprovedCommit          "c22052ad7e69720931c08ca007feb63deef38e76" `
+    -ApprovedTree            "0b21fcf7cf8a07ce8b6307643957a71e0217a8b5" `
     -BackendPython           "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe" `
     -OcrPython               "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe" `
     -WorkerPython            "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" `
-    -BundleRoot              "E:\CAI-URC-Final-01\cai_real_cleveland_d047_20261027T070610Z_deffa577" `
+    -BundleRoot              "E:\CardioAssist_AI_GitHub_Starter\data\experiments\cai_real_cleveland_d047_20261027T070610Z_deffa577" `
     -Tesseract               "C:\Program Files\Tesseract-OCR\tesseract.exe" `
     -BackendAccount          ".\cai-backend" `
     -OcrAccount              ".\cai-ocr" `
@@ -203,7 +298,7 @@ Validated by the repository's own checker, not by inspection:
 $ python delivery/term1-dashboard/windows/deployment_contract.py `
     --check-command phase-a-prepare.ps1 `
     --supplied "RepoRoot,WorkRoot,PreparedDatabase,ExpectedDatabaseSha256,ApprovedCommit,ApprovedTree,BackendPython,OcrPython,WorkerPython,BundleRoot,Tesseract,BackendAccount,OcrAccount,WorkerAccount,HmacKeyDir,HmacKeyFile,PreparedStageApplied" `
-    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-c175860"
+    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-c22052a"
 COMMAND_CONTRACT=PASS supplied=17 mandatory=12
 ```
 
@@ -212,7 +307,12 @@ absence is recorded as deferred rather than failed (R2C-2 F03).
 
 **What to look for in the probe output.** `PROBE_SUBJECT_ROLE=worker`, 13 observation lines
 each ending `role=worker`, then `CONTAINER_TRAVERSAL=PASS role=worker` and
-`NATIVE_ISOLATION_ACCEPTANCE=NOT_CLAIMED`. Any line reading `INCONCLUSIVE:` is **not** a
+`NATIVE_ISOLATION_ACCEPTANCE=NOT_CLAIMED`.
+
+Two lines carry the F05 evidence specifically: `DESCENDANT_READ=` must read `OPENED` on the
+worker's interpreter, and the `TARGET_READ=` line must read `DENIED` on
+`<ops root>\negative-control\denied-control.txt` — not on `...\staging\worker\probe\`. If
+the denied target is still the probe payload, the wrong script is being run. Any line reading `INCONCLUSIVE:` is **not** a
 denial and is **not** a pass — it means the control did not establish its claim, and the
 phase will halt with `container_traversal_failed` rather than accept it.
 
@@ -224,6 +324,8 @@ phase will halt with `container_traversal_failed` rather than accept it.
 | --- | --- |
 | `WINDOWS_NATIVE_ACCEPTANCE` | `OWNER_LOCAL_REQUIRED` |
 | `NATIVE_ISOLATION_ACCEPTANCE` | `NOT_CLAIMED` (worker-only control) |
+| `NATIVE_NEGATIVE_CONTROL` | `INDEPENDENT` — separate subtree, explicit `NO_ACCESS` for every restricted role |
+| `WORKER_ACCESS_PROBE_RESOURCE` | `UNCHANGED` (`$ProbeRoot` / `$ProbePayload`) |
 | `ORIGINAL_MODEL_MODIFIED` | `NO` |
 | `ORIGINAL_KEY_REGENERATED` | `NO` |
 | `OWNER_DATABASE_MODIFIED` | `NO` |
@@ -231,6 +333,6 @@ phase will halt with `container_traversal_failed` rather than accept it.
 | `CLINICAL_USE` | `NOT_AUTHORIZED` |
 | `MERGE` | `HOLD` |
 
-Publication is ordinary fast-forward. No force, no amend, no rebase of published history.
-This checkpoint stops for Central review. The next step is native execution on the owner's
-host, not further engineering.
+Publication is ordinary fast-forward from `1692227`. No force, no amend, no rebase of
+published history. This checkpoint stops for Central review. The next step is native
+execution on the owner's host, not further engineering.
