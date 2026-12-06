@@ -70,22 +70,43 @@ Nothing outside the three roots was touched. No Arena 3 branch was modified. The
 frozen `delivery/term1-shell/openapi.json` and every accepted backend file are
 untouched by the transfer.
 
-### Integration-specific modifications — exactly 9 files
+### Integration-specific modifications — 6 modified, 2 added
 
-Inside the transferred dashboard tree, 7 files:
+Re-verified against the immutable Arena 3 source
+(`854b1c0ba716d2009b9c2a4f04ee835dfac1a0f7`) after the URC-R1 changes, because the
+earlier count in this section was stale: 142 transferred paths, of which **136 are
+still byte-for-byte identical** and 6 are modified. Two files have been added since
+the transfer, so the three roots now hold 144 paths.
+
+Modified inside the transferred dashboard tree — 4 files:
 
 | Path | Why |
 | --- | --- |
 | `term1_dashboard/transport/capabilities.py` | the inventory described the older D5-D surface, in which the patient scientific read was not served |
 | `term1_dashboard/transport/base.py` | the served route must be requested, not pre-emptively refused |
-| `scripts/worker_supervisor.py` | **new** — the worker lifecycle §7 required |
 | `tests/term1_dashboard/test_connected_ui.py` | the route inventory test treated the historical `da7c5ea4` pin as authoritative |
 | `tests/term1_dashboard/test_patient_b_consumer.py` | asserted `PENDING_D5_D` |
+
+Modified in `tests/term1_dashboard` — 2 files:
+
+| Path | Why |
+| --- | --- |
 | `tests/term1_dashboard/test_patient_science_ui.py` | asserted the default build sends nothing |
 | `tests/term1_dashboard/test_transport_contract.py` | asserted `PENDING_D5_D` |
 
-Six of those are the honest consequence of the route existing. The seventh
-builds something that did not exist and that §7 required.
+Five of those six are the honest consequence of the route existing. The sixth
+(`test_patient_science_ui.py`) is the same consequence on the UI side.
+
+Added — 2 files, neither of them a modification of transferred code:
+
+| Path | Why |
+| --- | --- |
+| `delivery/term1-dashboard/scripts/worker_supervisor.py` | **new** — the worker lifecycle §7 required; nothing transferred was edited to make it work |
+| `tests/term1_dashboard/test_worker_supervisor_lifecycle.py` | **new** — URC-R1 F05; pins that a zero exit is not evidence a worker served |
+
+The transfer count above (142) and the byte-identity count (136) are both
+reproducible with `git ls-tree` against the pinned revision; run them rather than
+trusting this table.
 
 Outside the dashboard tree, 2 files — both consequences of the §11a defect, and
 neither of them dashboard work:
@@ -217,9 +238,34 @@ find no worker and get `real_ai_not_authorized` — the undisclosed manual
 intervention §7 rules out.
 
 `scripts/worker_supervisor.py` runs the **existing, unmodified** worker module as a
-child process and starts a fresh one each time the previous exits. Verified against
-both the real module and a stub: three successive PIDs, each exiting 0. It grants
-nothing; the backend still requires its URL and 64-hex token.
+child process and starts a fresh one each time the previous exits. The worker's own
+source is untouched: the supervisor passes it the same interpreter and script the
+runbook already names, and adds nothing to the worker's environment except the
+inherited `CAI_WORKER_PORT`.
+
+#### 7a. A zero exit is not evidence that a worker served
+
+URC-R1 F05 found the supervisor treating exit status as the verdict. It is not one.
+The worker exits 0 both when it completed an execution **and** when it never bound
+at all — the original `python -m term1_ai_worker.d4r1_educational_worker` launcher
+did exactly that, because the module has no `__main__`: it imported, ignored the
+arguments and exited 0 having served nothing. An operator reading "exited 0" would
+record an assessment as served that never happened.
+
+The supervisor now requires the child's `worker listening on` banner before counting
+a generation as served, and prints `exited <code> LISTENED` or
+`exited <code> NEVER_LISTENED`, with a `FAILURE:` line to stderr in the second case.
+A session in which nothing listened exits non-zero.
+
+Two further properties are now pinned: the child gets its own process group, so
+Ctrl-C stops it in order rather than orphaning a process holding the port and the
+token; and the shutdown path is verified, not assumed.
+
+`tests/term1_dashboard/test_worker_supervisor_lifecycle.py` pins all of it — 4 tests
+against a stand-in launcher, because the supervisor's own contract is the subject.
+The real worker's port handover is separately pinned by
+`test_term1_d5a_worker_port_handover.py` against the real class. It grants nothing;
+the backend still requires its URL and 64-hex token.
 
 ---
 
@@ -371,8 +417,15 @@ against the real worker, four generations, each driven by a real request:
 
 | | supervisor outcome |
 | --- | --- |
-| with the fix | 4/4 workers `exited 0` |
-| without it | generation 1 `exited 0`, generations 2–4 `exited 1` (`Address already in use`) |
+| with the fix | 4/4 generations `exited 0 LISTENED` |
+| without it | generation 1 `exited 0 LISTENED`, generations 2–4 `exited 1` (`Address already in use`) |
+
+An earlier version of this table recorded `exited 0` alone as the success column.
+That was too weak a claim, and URC-R1 F05 corrected it: the worker also exits 0
+when it never bound at all, so the supervisor now requires the listening banner
+before counting a generation as served and reports `NEVER_LISTENED` otherwise
+(§7a). The two columns above now differ in the verb as well as the code, and the
+distinction is the one that matters.
 
 `test_term1_d5a_worker_port_handover.py` pins this. It is deliberately falsifying:
 it was first written with a fresh port per generation, which passed against the
