@@ -48,14 +48,18 @@ from sqlalchemy import text
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "scripts" / "term1_operate.py"
 
-ACTIVATION_PHRASE = "I authorize educational result admission on this local deployment only."
+ACTIVATION_PHRASE = (
+    "I authorize educational result admission on this local deployment only."
+)
 ADMISSION_PHRASE = (
     "I authorize one local educational execution of the approved Cleveland "
     "D-047 artifact on synthetic inputs only."
 )
 
 
-def _run(args: list[str], *, url: str, deployment: str | None = None) -> subprocess.CompletedProcess:
+def _run(
+    args: list[str], *, url: str, deployment: str | None = None
+) -> subprocess.CompletedProcess:
     environment = dict(os.environ)
     environment["CARDIOASSIST_DATABASE_URL"] = url
     environment["CAI_ROOT"] = str(ROOT)
@@ -271,9 +275,12 @@ def test_ocr_scope_requires_the_activation_and_then_writes_one_row(disposable):
     refused = _run(["ocr-scope"], url=url)
     assert refused.returncode != 0
 
-    assert _run(
-        ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
-    ).returncode == 0
+    assert (
+        _run(
+            ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
+        ).returncode
+        == 0
+    )
 
     granted = _run(["ocr-scope"], url=url)
     assert granted.returncode == 0, granted.stderr
@@ -337,9 +344,12 @@ def test_patient_b_derives_the_binding_from_the_database_not_the_caller(disposab
     rows, so a command cannot be aimed at a binding the deployment does not have.
     """
     url = disposable["url"]
-    assert _run(
-        ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
-    ).returncode == 0
+    assert (
+        _run(
+            ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
+        ).returncode
+        == 0
+    )
     assessment_id = _eligible_assessment(url)
 
     before = _run(["patient-b-status", "--assessment-id", assessment_id], url=url)
@@ -376,11 +386,16 @@ def test_patient_b_derives_the_binding_from_the_database_not_the_caller(disposab
 
 def test_patient_b_grant_is_revocable_and_the_status_reflects_it(disposable):
     url = disposable["url"]
-    assert _run(
-        ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
-    ).returncode == 0
+    assert (
+        _run(
+            ["activate", "--confirm", ACTIVATION_PHRASE], url=url, deployment=DEPLOYMENT
+        ).returncode
+        == 0
+    )
     assessment_id = _eligible_assessment(url)
-    assert _run(["patient-b", "--assessment-id", assessment_id], url=url).returncode == 0
+    assert (
+        _run(["patient-b", "--assessment-id", assessment_id], url=url).returncode == 0
+    )
 
     revoked = _run(["revoke", "--kind", "patient-b"], url=url)
     assert revoked.returncode == 0, revoked.stderr
@@ -396,11 +411,14 @@ def test_patient_b_grant_is_revocable_and_the_status_reflects_it(disposable):
 def test_grants_append_an_audit_line(disposable, tmp_path):
     audit = tmp_path / "audit.jsonl"
     url = disposable["url"]
-    assert _run(
-        ["activate", "--confirm", ACTIVATION_PHRASE, "--audit", str(audit)],
-        url=url,
-        deployment=DEPLOYMENT,
-    ).returncode == 0
+    assert (
+        _run(
+            ["activate", "--confirm", ACTIVATION_PHRASE, "--audit", str(audit)],
+            url=url,
+            deployment=DEPLOYMENT,
+        ).returncode
+        == 0
+    )
     assert _run(["ocr-scope", "--audit", str(audit)], url=url).returncode == 0
 
     # The activation writer emits its own schema-tagged record (``event``); the scope
@@ -448,7 +466,11 @@ def test_verify_identity_prints_the_real_checkout_pair(disposable):
     import subprocess as sp
 
     actual = sp.run(
-        ["git", "rev-parse", "HEAD"], cwd=str(ROOT), capture_output=True, text=True
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
     ).stdout.strip()
     assert fields["REVIEWED_COMMIT"] == actual
 
