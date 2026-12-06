@@ -6,12 +6,15 @@
 | --- | --- | --- |
 | first — four composition defects | `eaec654` / tree `528907be` | `c175860` / tree `30b0ec57` |
 | second — negative-control binding | `1692227b84419dc7fe3bd0cfd0630294c4746dc8` / tree `2914a18fd19a225254e2db25fcfb7d6943efe47f` | `c22052ad7e69720931c08ca007feb63deef38e76` / tree `0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` |
-| **third — probe metadata (this revision)** | `264c6b05f11bf574a07400a9bce08ef3be809e1c` / tree `d86da55182f75f0ee977431bc0e0629d89583d52` | `832d42b0f509796f27be99e5e2a515336e405f30` / tree `3dbfb08472bdbe3368add1adbd1a44c33341e99d` |
+| third — probe metadata | `264c6b05f11bf574a07400a9bce08ef3be809e1c` / tree `d86da55182f75f0ee977431bc0e0629d89583d52` | `832d42b0f509796f27be99e5e2a515336e405f30` / tree `3dbfb08472bdbe3368add1adbd1a44c33341e99d` |
+| **fourth — native group membership (this revision)** | `fc88abc73677a91da28455c86f6b56bb2e894738` / tree `f2b0b4529aaa05d491d0d00bd5d0fe013001d50b` | `a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b` / tree `f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac` |
 
 Each pass was forced by what the previous one could not do. The first corrected how the
 probe *asks* its question. The second corrected *what it was pointed at*. The third
 corrected *when it asks the operating system for the answer* — which the owner's native run
-exposed by crashing on the negative control itself.
+exposed by crashing on the negative control itself. The fourth is downstream of a probe that
+now survives: with `CONTAINER_TRAVERSAL=PASS role=worker` established, Phase A could run far
+enough to reach the identity section, and stopped there.
 
 The container-policy reconciliation is accepted within its implementation scope. This
 checkpoint does not reopen it. It corrects the composition of the one native control that
@@ -226,6 +229,83 @@ real kernel; nothing is stubbed outside a test.
 
 ---
 
+## F07 — Group membership was read through a `$null` in StrictMode
+
+**The owner's evidence — the probe is settled.** The corrected traversal probe completed:
+
+```
+CONTAINER_TRAVERSAL=PASS role=worker
+TRAVERSAL_IS_NOT_AUTHORITY=ESTABLISHED
+NATIVE_TRAVERSAL_RESUME=PASS
+```
+
+Scope: the worker account and disposable resources only. Three passes of probe correction
+produced a probe that answers its question; this checkpoint does not reopen it.
+
+**The new failure.** Phase A then ran on Windows PowerShell 5.1 and passed exact repository
+identity, native parsing of all eight scripts, database integrity and SHA256, all three
+runtime closures, Tesseract 5.4.0, elevation, and — importantly — resolution of all three
+mandatory local accounts by fully qualified computer-name identity. It stopped at line 479:
+
+```
+PropertyNotFoundStrict: The property 'SID' cannot be found on this object.
+```
+
+```powershell
+$members = Get-LocalGroupMember -Group $g.Name -ErrorAction SilentlyContinue
+if ($members.SID.Value -contains $RoleSids[$role]) { $g.Name }
+```
+
+**Defect.** Under `Set-StrictMode -Version Latest`, `Get-LocalGroupMember` on a group with no
+members outputs nothing, so `$members` is `$null` and `$null.SID` throws. Every stock Windows
+install has empty groups, so the crash was not an edge case — it was the first empty group in
+enumeration order.
+
+Two further defects of the same shape sat behind it, unobserved because the run never got
+past the first:
+
+| Defect | Consequence |
+| --- | --- |
+| `-ErrorAction SilentlyContinue` | a denied or failed query returned nothing, which the code read as "not a member" — silently clearing a role that *is* privileged |
+| `if ($memberOf -contains "Administrators")` | the display name is **localized**; on non-English Windows the blocker never fired |
+
+The second is the dangerous one: the first is a crash a maintainer must fix, the second is a
+silent false negative in a security check.
+
+**Correction.** Membership is read once, per group, through `Get-GroupMemberSids`, which keeps
+three outcomes distinct:
+
+| Outcome | Value | Meaning |
+| --- | --- | --- |
+| empty group | `Ok = $true`, `Sids = @()` | a real answer: nobody is in it |
+| members | `Ok = $true`, `Sids = @(...)` | every member's SID |
+| query could not run | `Ok = $false` | **unknown**, never "nobody" |
+
+`@(Get-LocalGroupMember … -ErrorAction Stop)` materializes the output, so an empty group is
+an empty array and never `$null`. Each member is extracted explicitly with `$member.SID.Value`
+under its own `try`, so singleton and multiple-member collections take the same path; a member
+whose SID cannot be read collapses the whole answer to unknown, because a partial list that
+happens to omit the role is exactly the false negative being removed.
+
+`Administrators` is identified by the group's stable SID `S-1-5-32-544`, never its name.
+
+**Fail-closed preserved.** An unreadable membership raises `group_membership_unreadable`; a
+failed `Get-LocalGroup` raises `local_group_enumeration_failed`; an empty group list raises
+`local_group_enumeration_empty`. All three stop the phase at `identity_membership`. None of
+them clears a role.
+
+**Also corrected: `provision-dashboard-account.ps1`.** Its `report` branch carried the same
+one-liner under the same `Set-StrictMode`. The owner will run that script next, and the same
+empty group would have stopped it identically. It now uses the same helper and the same SID
+test, and reports `DASHBOARD_IDENTITY=UNKNOWN` rather than accepting an identity whose
+membership it could not read. This is the same correction at a second call site, not a new
+capability.
+
+**Untouched.** No account is created, no password is set or changed, no ACL policy moves, and
+the effective-token privilege and access checks downstream are byte-identical.
+
+---
+
 ## Evidence
 
 Two files changed, plus their controls. The probe's behaviour was executed, not inspected,
@@ -285,9 +365,25 @@ test_the_native_control_is_not_run_on_a_non_windows_host
 
 The controls fail for the right reason: they fail on the old code and pass on the new one.
 
-**Directly affected suites only** — 259 passed: `test_urc_r4_r2c_native_preparation_controls`,
-`test_urc_r4_r2_cross_phase_contract`, `test_urc_r4_windows_scripts`,
-`test_urc_owner_native_deployment_scripts`, `test_urc_r4_restricted_worker`.
+F07 adds `test_urc_r4_r2c4_group_membership_controls.py` — **8 passed** — covering an empty
+group, a singleton, multiple members, administrator membership by SID, an unreadable member,
+an unreadable query, and the ordering that decides membership before the ops root is created.
+Against the entry revision `fc88abc` the same file gives **6 failed / 2 passed**: the two that
+pass there are the tri-state model and the "the blocker is still fatal" regression guard,
+neither of which is meant to falsify.
+
+The failures name the defect rather than a missing token:
+
+```
+AssertionError: phase-a-prepare.ps1 still reads .SID off a collection that is $null for an empty group
+AssertionError: phase-a-prepare.ps1 still silences a membership query
+```
+
+**Directly affected suites only** — **303 passed, 8 skipped**. The skips are Windows-only
+tests and are skipped at entry too. The suites: `test_urc_r4_r2c4_group_membership_controls`,
+`test_urc_r4_procedure_composition`, `test_urc_r4_windows_scripts`,
+`test_urc_owner_native_deployment_scripts`, `test_urc_r4_r2_cross_phase_contract`,
+`test_urc_r4_r2c_native_preparation_controls`, `test_urc_r4_restricted_worker`.
 
 No full regression campaign was run.
 
@@ -335,25 +431,24 @@ before it produces a verdict — which is the defect F05 corrects.
 
 ## The owner's Phase A command
 
-Checkout the code revision `832d42b0f509796f27be99e5e2a515336e405f30` / tree
-`3dbfb08472bdbe3368add1adbd1a44c33341e99d` — e.g.
-`E:\CardioAssist-URC-R2C4-832d42b`. Elevated PowerShell. Phase A authorizes nothing.
-`Phase A` itself is unchanged by this pass; only the probe it invokes moved.
+Checkout the code revision `a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b` / tree
+`f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac` — e.g.
+`E:\CardioAssist-URC-R2C4-a48bb22`. Elevated PowerShell. Phase A authorizes nothing.
 
 `-BundleRoot` is corrected here to the **actual previously authenticated original artifact**.
 The previous handoff pointed at a directory under the work root that was never the owner's
 artifact.
 
 ```
-$C = "E:\CardioAssist-URC-R2C4-832d42b\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
+$C = "E:\CardioAssist-URC-R2C4-a48bb22\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
 
 & $C `
-    -RepoRoot                "E:\CardioAssist-URC-R2C4-832d42b" `
+    -RepoRoot                "E:\CardioAssist-URC-R2C4-a48bb22" `
     -WorkRoot                "E:\CAI-URC-Final-01" `
     -PreparedDatabase        "E:\CAI-URC-Final-01\urc.sqlite3" `
     -ExpectedDatabaseSha256  "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C" `
-    -ApprovedCommit          "832d42b0f509796f27be99e5e2a515336e405f30" `
-    -ApprovedTree            "3dbfb08472bdbe3368add1adbd1a44c33341e99d" `
+    -ApprovedCommit          "a48bb22679f32d7e5c54d9183f3a3e37b8b8e92b" `
+    -ApprovedTree            "f119f72ced4b54c6a33bd988a3bb1abe9c0f66ac" `
     -BackendPython           "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe" `
     -OcrPython               "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe" `
     -WorkerPython            "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" `
@@ -373,7 +468,7 @@ Validated by the repository's own checker, not by inspection:
 $ python delivery/term1-dashboard/windows/deployment_contract.py `
     --check-command phase-a-prepare.ps1 `
     --supplied "RepoRoot,WorkRoot,PreparedDatabase,ExpectedDatabaseSha256,ApprovedCommit,ApprovedTree,BackendPython,OcrPython,WorkerPython,BundleRoot,Tesseract,BackendAccount,OcrAccount,WorkerAccount,HmacKeyDir,HmacKeyFile,PreparedStageApplied" `
-    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-832d42b"
+    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-a48bb22"
 COMMAND_CONTRACT=PASS supplied=17 mandatory=12
 ```
 
@@ -407,6 +502,9 @@ phase will halt with `container_traversal_failed` rather than accept it.
 | `NATIVE_NEGATIVE_CONTROL` | `INDEPENDENT` — separate subtree, explicit `NO_ACCESS` for every restricted role |
 | `PROBE_RESOURCE_TYPE_SOURCE` | `OWNER_BEFORE_IMPERSONATION` (`_resource_kinds`) |
 | `PROBE_METADATA_UNDER_RESTRICTED_TOKEN` | `NONE` |
+| `GROUP_MEMBERSHIP_EMPTY_VS_UNKNOWN` | `DISTINCT` |
+| `ADMINISTRATORS_IDENTITY` | `S-1-5-32-544` (never the localized name) |
+| `ACCOUNT_PASSWORDS_MODIFIED` | `NO` |
 | `WORKER_ACCESS_PROBE_RESOURCE` | `UNCHANGED` (`$ProbeRoot` / `$ProbePayload`) |
 | `ORIGINAL_MODEL_MODIFIED` | `NO` |
 | `ORIGINAL_KEY_REGENERATED` | `NO` |
