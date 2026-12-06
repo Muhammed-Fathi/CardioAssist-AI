@@ -308,28 +308,45 @@ def _publication_status(database, actual_integration) -> str:
 
 
 def cmd_admission(arguments) -> int:
-    """Build and write the signed admission for THIS revision and deployment."""
-    from ai.packaging import read_existing_local_signing_key
-    from term1_ai_worker.d4r1_educational_activation import plan_activation
-    from term1_ai_worker.d4r1_educational_admission import (
-        build_admission_document,
-        write_admission,
-    )
+    """Build and write the signed admission for THIS revision and deployment.
 
+    Matches the real mechanism the D4-R4 bootstrap uses: the document is signed
+    locally and written with ``write_new_private_file`` (mode 0600, refuse to
+    overwrite), never by a plain ``open``. The signing key is read through the
+    packaging helper and is never printed.
+    """
+    import json
+
+    from ai.packaging import read_existing_local_signing_key, write_new_private_file
+    from term1_ai_worker.d4r1_educational_activation import plan_activation
+    from term1_ai_worker.d4r1_educational_admission import build_admission_document
+
+    deployment = _canonical_deployment_id()
     try:
-        decision = plan_activation(repo_root=_require_source_root())
+        decision = plan_activation(
+            repo_root=_require_source_root(), deployment_id=deployment
+        )
         document = build_admission_document(
-            decision=decision,
             signing_key=read_existing_local_signing_key(),
+            reviewed_execution_commit_sha=decision.reviewed_commit_sha,
+            reviewed_execution_tree_sha=decision.reviewed_tree_sha,
+            deployment_id=decision.deployment_id,
             operator_confirmation=arguments.confirm,
         )
     except Exception as error:  # noqa: BLE001
         return _fail(getattr(error, "code", type(error).__name__))
 
     path = Path(arguments.path)
-    write_admission(path, document)
+    if path.exists():
+        # Refuse rather than overwrite: a previous admission may be the only record
+        # of an earlier authorized session.
+        return _fail("admission_path_exists")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_new_private_file(path, (json.dumps(document) + "\n").encode("utf-8"))
+
     _out("ADMISSION_PATH", path)
     _out("ADMISSION_COMMIT", decision.reviewed_commit_sha)
+    _out("ADMISSION_TREE", decision.reviewed_tree_sha)
     _out("ADMISSION_DEPLOYMENT", decision.deployment_id)
     _out("RESULT", DONE)
     return 0
