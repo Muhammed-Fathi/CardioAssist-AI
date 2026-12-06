@@ -185,6 +185,40 @@ covered "granted, intake happened, then revoked". `test_urc_ocr_scope_transition
 adds that one transition: live → revoke → refused with a **scope** refusal rather
 than "no grant at all", plus a re-grant to prove nothing is cached.
 
+### URC-R2 — the scope is enforced at three boundaries, not one
+
+URC-R1 published `test_urc_ocr_dispatch_completion_revocation.py`, which asserted the
+OCR scope was consulted **at intake only** and substituted revocation of the
+*publication* grant for revocation of the OCR-specific one. Central rejected the
+substitution, correctly. That file is **deleted**; its replacement is
+`test_urc_r2_ocr_boundaries.py`, and the behaviour it demanded now exists:
+
+| boundary | production entry point | enforcement |
+| --- | --- | --- |
+| intake | `submit_assessment` | unchanged |
+| dispatch | `finalize_educational_dispatch` → `dispatch_educational_execution` | **new**: live scope re-decided before the worker is contacted |
+| completion | `complete_success` gate 2b | **new**: live scope re-sampled after the zero-write fence |
+
+Eleven tests drive those production entry points, not helpers. Six map to Central's
+required controls A–H, plus a live-attempt isolation control, the fail-closed default
+when provenance cannot be read, and the manual-independence control.
+
+**Falsification, measured.** Removing the dispatch gate fails exactly control B, and
+nothing else. Removing gate 2b fails exactly control C2, and nothing else. Removing
+the precommit recheck fails **nothing** — under SQLite's single-writer model a
+revocation cannot land between gate 2b and `COMMIT` of the same transaction. That
+layer is defence-in-depth and is reported as such, not as a passing control.
+
+**The provenance cannot be fabricated.** `tr_assessment_document_insert_guard` refuses
+an `OCR_SOURCE_REPORT` binding without a genuinely confirmed extraction, and
+`tr_assessment_pointer_update_guard` refuses any later update of the persisted
+`source_kind`. So the tests build the assessment through the real intake service; the
+schema is what makes that the only honest option.
+
+**Manual independence is structural, not incidental.** A manual `source_kind` returns
+from the gate before the scope is consulted, so a manual assessment completes exactly
+as before even with the scope table dropped entirely.
+
 ---
 
 ## 6. §6 — actual backend/client integration, and what actually ran
