@@ -5,10 +5,13 @@
 | Pass | Entry | Code commit |
 | --- | --- | --- |
 | first — four composition defects | `eaec654` / tree `528907be` | `c175860` / tree `30b0ec57` |
-| **second — negative-control binding (this revision)** | `1692227b84419dc7fe3bd0cfd0630294c4746dc8` / tree `2914a18fd19a225254e2db25fcfb7d6943efe47f` | `c22052ad7e69720931c08ca007feb63deef38e76` / tree `0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` |
+| second — negative-control binding | `1692227b84419dc7fe3bd0cfd0630294c4746dc8` / tree `2914a18fd19a225254e2db25fcfb7d6943efe47f` | `c22052ad7e69720931c08ca007feb63deef38e76` / tree `0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` |
+| **third — probe metadata (this revision)** | `264c6b05f11bf574a07400a9bce08ef3be809e1c` / tree `d86da55182f75f0ee977431bc0e0629d89583d52` | `832d42b0f509796f27be99e5e2a515336e405f30` / tree `3dbfb08472bdbe3368add1adbd1a44c33341e99d` |
 
-The first pass corrected how the probe *asks* its question. The second corrects *what it
-was pointed at*, which the owner's native preflight exposed.
+Each pass was forced by what the previous one could not do. The first corrected how the
+probe *asks* its question. The second corrected *what it was pointed at*. The third
+corrected *when it asks the operating system for the answer* — which the owner's native run
+exposed by crashing on the negative control itself.
 
 The container-policy reconciliation is accepted within its implementation scope. This
 checkpoint does not reopen it. It corrects the composition of the one native control that
@@ -165,6 +168,64 @@ That third row is the defect, reproduced by the model rather than described in p
 
 ---
 
+## F06 — The probe classified the resource under the identity it was testing
+
+**The owner's evidence.** Seven of eight native observations succeeded: the restricted
+worker logon, `DESCENDANT_READ` OPENED, and WRITE / APPEND / DELETE / WRITE_DAC and
+container `FILE_LIST_DIRECTORY` all DENIED. That establishes the descendant access and
+container-listing separation for the real worker account.
+
+Then the probe stopped:
+
+```
+File "probe_container_traversal.py", line 178, in _create_file
+    is_directory = path.is_dir()
+PermissionError: [WinError 5] Access is denied
+```
+
+on `E:\CAI-URC-TraversalProbe-1692227-2481225ff669\owner-private.txt` — the negative
+control. Probe exit 1. Database unchanged; checkout clean; no authorization or startup.
+
+**Defect.** `_create_file` decided the `CreateFileW` flags by calling `path.is_dir()`.
+Reading an object's attributes **is itself an access check**, so for a resource the account
+may not touch, the metadata query raises `ERROR_ACCESS_DENIED` — the same code the probe
+exists to observe. The query ran under the restricted token, on a deliberately inaccessible
+object, *before* the operation under test. The probe was killed by the denial it was built
+to classify, and the failure surfaced as a crash rather than a verdict.
+
+It also silently narrowed the evidence: the crash happened on the first `TARGET_*` check, so
+the run produced no verdict at all.
+
+**Correction.** Types are resolved once, by the owner, before impersonation:
+
+| Stage | Who | What happens |
+| --- | --- | --- |
+| `_resource_kinds` | owner, before logon | `exists()` + `is_dir()` for every container, reachable, denied and deny-listing resource |
+| `main` | owner | prints `RESOURCE_KIND=<path>:<file\|directory>`; absent resource → `REFUSED=resource_absent` |
+| `run` → `_checks` | restricted token | receives `kinds: dict[str, bool]` |
+| `_create_file` | restricted token | `flags = FILE_FLAG_BACKUP_SEMANTICS if is_directory else 0` — **carried, never measured** |
+
+The flag describes the **object**, and the object does not change between the owner's look
+and the role's attempt, so the owner's answer is the truthful one as well as the permitted
+one.
+
+`_checks` resolves a missing type with a `RuntimeError`, not a fallback. Guessing "file"
+would silently drop `FILE_FLAG_BACKUP_SEMANTICS` from every directory check; re-querying
+would reinstate the crash; defaulting would let a composition defect look like a verdict.
+Only `_resource_kinds` stats anything, and it runs before the restricted logon.
+
+**What was deliberately not done.** `PermissionError` is not caught anywhere. The requested
+native operation is still performed and its `winerror` still classified, so `DENIED`,
+`INCONCLUSIVE:<why>` and `UNEXPECTED(winerr=N)` remain distinct. Swallowing the exception
+would have produced a passing control that tested nothing — the failure mode this checkpoint
+has been eliminating pass by pass.
+
+**Testability seam, not a simulation.** The `CreateFileW` call is now `_native_open`, so a
+control on this host can assert the exact flags the probe passes. Production still calls the
+real kernel; nothing is stubbed outside a test.
+
+---
+
 ## Evidence
 
 Two files changed, plus their controls. The probe's behaviour was executed, not inspected,
@@ -181,8 +242,19 @@ against stubbed `CreateFileW` / `FindFirstFileW`:
 `INCONCLUSIVE=` lines were counted against observations: 13 for 13. An earlier revision
 printed and appended from the same helper, which duplicated every inconclusive record.
 
-`test_urc_r4_r2c_native_preparation_controls.py` — **45 passed**. Seven controls are new or
-rewritten for the first four defects, and three more for F05.
+`test_urc_r4_r2c_native_preparation_controls.py` — **49 passed**. Seven controls are new or
+rewritten for the first four defects, three for F05, and five for F06.
+
+The F06 controls reproduce the owner's traceback rather than describing it: an
+`_InaccessibleResource` whose `is_dir()` raises `PermissionError`, an assertion that the
+corrected call touches **no** metadata and reaches `CreateFileW`, an assertion that the
+carried type — not a stat — selects `FILE_FLAG_BACKUP_SEMANTICS`, an assertion that
+`_resource_kinds` runs before `run(...)` in `main`, and an assertion that a resource whose
+type was never validated raises instead of being guessed.
+
+Against the entry revision `264c6b0` the same file gives **9 failed / 40 passed**: the five
+F06 controls plus four whose stubs predate the `kinds` contract. Every failure is a contract
+change this correction made deliberately; none is incidental.
 
 The three F05 controls fail on the entry revision with the same value:
 
@@ -213,7 +285,7 @@ test_the_native_control_is_not_run_on_a_non_windows_host
 
 The controls fail for the right reason: they fail on the old code and pass on the new one.
 
-**Directly affected suites only** — 255 passed: `test_urc_r4_r2c_native_preparation_controls`,
+**Directly affected suites only** — 259 passed: `test_urc_r4_r2c_native_preparation_controls`,
 `test_urc_r4_r2_cross_phase_contract`, `test_urc_r4_windows_scripts`,
 `test_urc_owner_native_deployment_scripts`, `test_urc_r4_restricted_worker`.
 
@@ -223,9 +295,11 @@ No full regression campaign was run.
 
 ## Preserved
 
-`ai/filesystem_security.py` and `probes/check_ops_root_policy.py` are byte-identical to the
-entry revision, and the traversal probe itself is unchanged by the second pass — only Phase A
-and its controls moved. The historical strict-private verifier, the original model, the original
+`ai/filesystem_security.py`, `probes/check_ops_root_policy.py` and
+`phase-a-prepare.ps1` are byte-identical to the second pass: the third pass moved only the
+probe's internals. The negative-control binding from the second pass is intact —
+`--denied $NegativeControl`, a resource the worker is explicitly denied — and the probe now
+reaches it. The historical strict-private verifier, the original model, the original
 HMAC key, the installed Git ACLs, the protected runtime arrangement and the operational
 database separation are untouched. No Git ACE is granted; the only occurrence of
 `Grant-RoleAccess` near Git in Phase A is the R2C-3 comment recording that it was removed.
@@ -261,24 +335,25 @@ before it produces a verdict — which is the defect F05 corrects.
 
 ## The owner's Phase A command
 
-Checkout this revision at `c22052ad7e69720931c08ca007feb63deef38e76` / tree
-`0b21fcf7cf8a07ce8b6307643957a71e0217a8b5` — e.g.
-`E:\CardioAssist-URC-R2C4-c22052a`. Elevated PowerShell. Phase A authorizes nothing.
+Checkout the code revision `832d42b0f509796f27be99e5e2a515336e405f30` / tree
+`3dbfb08472bdbe3368add1adbd1a44c33341e99d` — e.g.
+`E:\CardioAssist-URC-R2C4-832d42b`. Elevated PowerShell. Phase A authorizes nothing.
+`Phase A` itself is unchanged by this pass; only the probe it invokes moved.
 
 `-BundleRoot` is corrected here to the **actual previously authenticated original artifact**.
 The previous handoff pointed at a directory under the work root that was never the owner's
 artifact.
 
 ```
-$C = "E:\CardioAssist-URC-R2C4-c22052a\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
+$C = "E:\CardioAssist-URC-R2C4-832d42b\delivery\term1-dashboard\windows\phase-a-prepare.ps1"
 
 & $C `
-    -RepoRoot                "E:\CardioAssist-URC-R2C4-c22052a" `
+    -RepoRoot                "E:\CardioAssist-URC-R2C4-832d42b" `
     -WorkRoot                "E:\CAI-URC-Final-01" `
     -PreparedDatabase        "E:\CAI-URC-Final-01\urc.sqlite3" `
     -ExpectedDatabaseSha256  "355893F60960092DDCAA50388597E7714CE56A822A972608C1F690E280988C9C" `
-    -ApprovedCommit          "c22052ad7e69720931c08ca007feb63deef38e76" `
-    -ApprovedTree            "0b21fcf7cf8a07ce8b6307643957a71e0217a8b5" `
+    -ApprovedCommit          "832d42b0f509796f27be99e5e2a515336e405f30" `
+    -ApprovedTree            "3dbfb08472bdbe3368add1adbd1a44c33341e99d" `
     -BackendPython           "E:\CardioAssist-Term1-Shell\.venv\Scripts\python.exe" `
     -OcrPython               "E:\CardioAssist-Term1-Prototype\.venv\Scripts\python.exe" `
     -WorkerPython            "E:\CAI-A2-Standalone-Runtime-4d8710b54e78\python.exe" `
@@ -298,7 +373,7 @@ Validated by the repository's own checker, not by inspection:
 $ python delivery/term1-dashboard/windows/deployment_contract.py `
     --check-command phase-a-prepare.ps1 `
     --supplied "RepoRoot,WorkRoot,PreparedDatabase,ExpectedDatabaseSha256,ApprovedCommit,ApprovedTree,BackendPython,OcrPython,WorkerPython,BundleRoot,Tesseract,BackendAccount,OcrAccount,WorkerAccount,HmacKeyDir,HmacKeyFile,PreparedStageApplied" `
-    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-c22052a"
+    --ops-root "E:\CAI-URC-Final-01" --repo-root "E:\CardioAssist-URC-R2C4-832d42b"
 COMMAND_CONTRACT=PASS supplied=17 mandatory=12
 ```
 
@@ -312,7 +387,12 @@ each ending `role=worker`, then `CONTAINER_TRAVERSAL=PASS role=worker` and
 Two lines carry the F05 evidence specifically: `DESCENDANT_READ=` must read `OPENED` on the
 worker's interpreter, and the `TARGET_READ=` line must read `DENIED` on
 `<ops root>\negative-control\denied-control.txt` — not on `...\staging\worker\probe\`. If
-the denied target is still the probe payload, the wrong script is being run. Any line reading `INCONCLUSIVE:` is **not** a
+the denied target is still the probe payload, the wrong script is being run.
+
+The F06 evidence comes *before* the password prompt: one `RESOURCE_KIND=` line per distinct
+resource, each ending `:file` or `:directory`. Absence of those lines means the checked-out
+probe predates this correction. A `REFUSED=resource_absent:` line is a refusal, never a
+denial. Any line reading `INCONCLUSIVE:` is **not** a
 denial and is **not** a pass — it means the control did not establish its claim, and the
 phase will halt with `container_traversal_failed` rather than accept it.
 
@@ -325,6 +405,8 @@ phase will halt with `container_traversal_failed` rather than accept it.
 | `WINDOWS_NATIVE_ACCEPTANCE` | `OWNER_LOCAL_REQUIRED` |
 | `NATIVE_ISOLATION_ACCEPTANCE` | `NOT_CLAIMED` (worker-only control) |
 | `NATIVE_NEGATIVE_CONTROL` | `INDEPENDENT` — separate subtree, explicit `NO_ACCESS` for every restricted role |
+| `PROBE_RESOURCE_TYPE_SOURCE` | `OWNER_BEFORE_IMPERSONATION` (`_resource_kinds`) |
+| `PROBE_METADATA_UNDER_RESTRICTED_TOKEN` | `NONE` |
 | `WORKER_ACCESS_PROBE_RESOURCE` | `UNCHANGED` (`$ProbeRoot` / `$ProbePayload`) |
 | `ORIGINAL_MODEL_MODIFIED` | `NO` |
 | `ORIGINAL_KEY_REGENERATED` | `NO` |
