@@ -617,26 +617,57 @@ Write-Host "--- custody classification (owner/local paths stay on this machine) 
 # and it is where the earlier automatic-variable corruption actually happened.
 function Get-CustodyClass {
     param([string]$Path, [string]$Label)
-    if (-not (Test-Path $Path)) {
+    if (-not (Test-Path -LiteralPath $Path)) {
         Add-Blocker "custody_path_missing" "$Label not found"
         return "MISSING"
     }
-    $json = & $BackendPython (Join-Path $PSScriptRoot "describe_acl.py") $Path
+    $DescribeScript = Join-Path $PSScriptRoot "describe_acl.py"
+    $ClassifyScript = Join-Path $PSScriptRoot "classify_acl.py"
+
+    $json = & $BackendPython -I $DescribeScript $Path
     if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "custody_read_failed" "$Label ACL could not be read"
+        # The reader's own code, not a generic phrase: "could not be read" hid whether the
+        # path was wrong, the descriptor was malformed, or a SID would not convert.
+        $reason = ($json | Out-String).Trim()
+        Add-Blocker "custody_read_failed" "$Label ACL could not be read: $reason"
         return "UNREADABLE"
     }
-    $sd = $json | ConvertFrom-Json
-    # Only the ACE list is handed over; classify_acl.py pairs it with the owner SID.
-    $acesJson = $sd.aces | ConvertTo-Json -Depth 4 -Compress
-    $class = & $BackendPython (Join-Path $PSScriptRoot "classify_acl.py") $acesJson $sd.owner
-    if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "custody_classify_failed" "$Label classification failed"
+    $DescriptorJson = ($json | Out-String).Trim()
+
+    # R2C-4 custody transport correction. The descriptor is piped in WHOLE, on stdin, as
+    # UTF-8. It used to go on the command line -- and only $sd.aces was sent at all, so
+    # classify_acl.py received an ACE collection where it expected the descriptor:
+    #
+    #   * several ACEs  -> a JSON array; list.get() does not exist; every classification
+    #                      failed, which is what the owner observed on all four resources;
+    #   * ONE ACE       -> ConvertTo-Json emits a bare object, parsing succeeded, "aces"
+    #                      was absent, the empty ACE list classified as PROTECTED, and a
+    #                      resource nobody had examined was reported private;
+    #   * no ACEs       -> the same silent PROTECTED.
+    #
+    # PowerShell 5.1 also re-quotes arguments passed to a native command, so raw JSON was
+    # never intact by the time Python saw it. Nothing about the descriptor touches the
+    # command line any more, and the three collection shapes are one code path.
+    # No encoding is forced. describe_acl.py emits SIDs, integers and booleans, so the
+    # document is pure ASCII by construction -- and ASCII is encoded identically by
+    # PowerShell 5.1's default ($OutputEncoding = ASCII) and by PowerShell 7's (UTF-8).
+    # Touching $OutputEncoding here would change how every later native call in this
+    # script is fed, to buy nothing.
+    $ClassifyOutput = $DescriptorJson | & $BackendPython -I $ClassifyScript 2>&1
+    $ClassifyExit = $LASTEXITCODE
+
+    $Class = ($ClassifyOutput | Out-String).Trim()
+    if ($ClassifyExit -ne 0) {
+        # The classifier names the cause. Swallowing it behind "classification failed" is
+        # how a null DACL and a truncated descriptor looked like the same problem.
+        Add-Blocker "custody_classify_failed" "$Label classification refused: $Class"
         return "UNCLASSIFIED"
     }
+
+    $sd = $DescriptorJson | ConvertFrom-Json
     $protected = if ($sd.protected) { "protected" } else { "INHERITED" }
-    Write-Fact $Label "$class ($protected DACL)"
-    return $class
+    Write-Fact $Label ("$Class ($protected DACL; dacl_present=$($sd.dacl_present); dacl_is_null=$($sd.dacl_is_null); aces=$(@($sd.aces).Count))")
+    return $Class
 }
 
 $BundleParent = Split-Path $BundleRoot -Parent

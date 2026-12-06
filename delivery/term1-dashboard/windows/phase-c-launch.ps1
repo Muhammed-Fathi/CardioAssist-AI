@@ -628,11 +628,15 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             Fail "backend_config_missing: write it first (see the package README); this script will not invent IPC secrets"
         }
         $backendConfig = Get-Content $BackendConfigPath -Raw | ConvertFrom-Json
-        $descriptor = & $BackendPython (Join-Path $PSScriptRoot "describe_acl.py") $BackendConfigPath
-        if ($LASTEXITCODE -ne 0) { Fail "backend_config_acl_unreadable" }
-        $sd = $descriptor | ConvertFrom-Json
-        $acesJson = $sd.aces | ConvertTo-Json -Depth 4 -Compress
-        $backendConfigClass = & $BackendPython (Join-Path $PSScriptRoot "classify_acl.py") $acesJson $sd.owner
+        # R2C-4 custody transport: the WHOLE descriptor goes over stdin. Sending only the
+        # ACE collection -- and sending it on the command line -- was the composition the
+        # owner's Phase A exposed; this call site had the same shape.
+        $descriptor = & $BackendPython -I (Join-Path $PSScriptRoot "describe_acl.py") $BackendConfigPath
+        if ($LASTEXITCODE -ne 0) { Fail ("backend_config_acl_unreadable: " + (($descriptor | Out-String).Trim())) }
+        # The descriptor is ASCII by construction, so no encoding need be forced.
+        $backendConfigClass = (($descriptor | Out-String).Trim() | & $BackendPython -I (Join-Path $PSScriptRoot "classify_acl.py") 2>&1 | Out-String).Trim()
+        $classifyExit = $LASTEXITCODE
+        if ($classifyExit -ne 0) { Fail ("backend_config_acl_unclassified: " + $backendConfigClass) }
         Write-Host "BACKEND_CONFIG_ACL=$backendConfigClass"
         if ($backendConfigClass -ne "PROTECTED") {
             Fail "backend_config_not_private: the file carrying IPC secrets is readable beyond its owner"
@@ -715,11 +719,13 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
 
         # The config is private because it carries the IPC token, and the launcher
         # refuses keys it does not know. Both are checked before anything starts.
-        $descriptor = & $BackendPython (Join-Path $PSScriptRoot "describe_acl.py") $ConfigPath
-        if ($LASTEXITCODE -ne 0) { Fail "ocr_config_acl_unreadable" }
-        $sd = $descriptor | ConvertFrom-Json
-        $acesJson = $sd.aces | ConvertTo-Json -Depth 4 -Compress
-        $configClass = & $BackendPython (Join-Path $PSScriptRoot "classify_acl.py") $acesJson $sd.owner
+        # R2C-4 custody transport: same stdin composition as Phase A and the backend config.
+        $descriptor = & $BackendPython -I (Join-Path $PSScriptRoot "describe_acl.py") $ConfigPath
+        if ($LASTEXITCODE -ne 0) { Fail ("ocr_config_acl_unreadable: " + (($descriptor | Out-String).Trim())) }
+        # The descriptor is ASCII by construction, so no encoding need be forced.
+        $configClass = (($descriptor | Out-String).Trim() | & $BackendPython -I (Join-Path $PSScriptRoot "classify_acl.py") 2>&1 | Out-String).Trim()
+        $classifyExit = $LASTEXITCODE
+        if ($classifyExit -ne 0) { Fail ("ocr_config_acl_unclassified: " + $configClass) }
         Write-Host "OCR_CONFIG_ACL=$configClass"
         if ($configClass -ne "PROTECTED") {
             Fail "ocr_config_not_private: the file carrying the IPC token is readable beyond its owner"
