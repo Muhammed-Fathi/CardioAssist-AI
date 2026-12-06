@@ -71,6 +71,52 @@ function Fail {
     exit 2
 }
 
+# R2C-4 native membership correction, applied here for the same reason as Phase A. Under
+# Set-StrictMode -Version Latest the previous
+#
+#     $members = Get-LocalGroupMember -Group $group.Name -ErrorAction SilentlyContinue
+#     if ($members.SID.Value -contains $existing.SID.Value) { $group.Name }
+#
+# threw ``PropertyNotFoundStrict: The property 'SID' cannot be found on this object`` on the
+# first local group with no members, because $members is $null there. SilentlyContinue also
+# made an enumeration FAILURE look like an empty group, and "Administrators" is a localized
+# display name that never matches on a non-English Windows.
+#
+#   empty group         -> Ok = $true,  Sids = @()    (nobody is in it)
+#   members             -> Ok = $true,  Sids = @(...) (every member's SID)
+#   query could not run -> Ok = $false                (UNKNOWN, never "nobody")
+function Get-GroupMemberSids {
+    param([Parameter(Mandatory = $true)][string]$GroupName)
+
+    $result = [pscustomobject]@{ Ok = $false; Sids = @(); Error = $null }
+    try {
+        # @() materializes the result, so an empty group is an EMPTY ARRAY and never $null.
+        $members = @(Get-LocalGroupMember -Group $GroupName -ErrorAction Stop)
+    }
+    catch {
+        $result.Error = $_.Exception.Message
+        return $result
+    }
+    $sids = New-Object System.Collections.Generic.List[string]
+    foreach ($member in $members) {
+        # Explicit per-member extraction; a singleton and a multiple-member collection take
+        # the same path, so neither shape is special-cased.
+        $value = $null
+        try { $value = $member.SID.Value } catch { $value = $null }
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            $result.Error = "a member of '$GroupName' has no readable SID"
+            return $result
+        }
+        $sids.Add($value)
+    }
+    $result.Ok = $true
+    $result.Sids = $sids.ToArray()
+    return $result
+}
+
+# The built-in Administrators group keeps this SID on every locale; its name does not.
+$AdministratorsSid = "S-1-5-32-544"
+
 if ($AccountName -notmatch '^[A-Za-z0-9][A-Za-z0-9_-]{2,19}$') {
     # A name this script would not be able to reason about is not a name it should create.
     Fail "account_name_invalid: use 3-20 characters, letters, digits, underscore or hyphen"
@@ -147,15 +193,45 @@ switch ($Action) {
         Write-Host "ACCOUNT_SID=$($existing.SID.Value)"
         Write-Host "ACCOUNT_ENABLED=$($existing.Enabled)"
         # Membership would silently defeat isolation even with a distinct SID, so it is
-        # reported rather than assumed.
-        $groups = Get-LocalGroup | ForEach-Object {
-            $group = $_
-            $members = Get-LocalGroupMember -Group $group.Name -ErrorAction SilentlyContinue
-            if ($members.SID.Value -contains $existing.SID.Value) { $group.Name }
+        # reported rather than assumed -- and an unreadable membership is reported as
+        # unknown, never as "not a member".
+        $groups = New-Object System.Collections.Generic.List[string]
+        $unreadable = New-Object System.Collections.Generic.List[string]
+        $isAdministrator = $false
+        $localGroups = $null
+        try {
+            $localGroups = @(Get-LocalGroup -ErrorAction Stop)
         }
-        Write-Host "ACCOUNT_GROUPS=$(($groups | Where-Object { $_ }) -join ',')"
-        if ($groups -contains "Administrators") {
-            Write-Host "DASHBOARD_IDENTITY=NOT_ACCEPTABLE (Administrators membership defeats the separation)"
+        catch {
+            Write-Host "ACCOUNT_GROUPS=UNKNOWN"
+            Write-Host "DASHBOARD_IDENTITY=NOT_ACCEPTABLE (local groups could not be enumerated: $($_.Exception.Message))"
+            exit 2
+        }
+        foreach ($group in $localGroups) {
+            $groupSid = $null
+            try { $groupSid = $group.SID.Value } catch { $groupSid = $null }
+            if ([string]::IsNullOrWhiteSpace($groupSid)) {
+                $unreadable.Add("$($group.Name): group SID unreadable")
+                continue
+            }
+            $membership = Get-GroupMemberSids -GroupName $group.Name
+            if (-not $membership.Ok) {
+                $unreadable.Add("$($group.Name) [$groupSid]: $($membership.Error)")
+                continue
+            }
+            if ($membership.Sids -contains $existing.SID.Value) {
+                $groups.Add($group.Name + " [" + $groupSid + "]")
+                if ($groupSid -eq $AdministratorsSid) { $isAdministrator = $true }
+            }
+        }
+        Write-Host "ACCOUNT_GROUPS=$($groups -join ',')"
+        if ($unreadable.Count -gt 0) {
+            Write-Host "ACCOUNT_GROUPS_UNREADABLE=$($unreadable -join '; ')"
+            Write-Host "DASHBOARD_IDENTITY=UNKNOWN (membership of $($unreadable.Count) local group(s) could not be read)"
+            exit 2
+        }
+        if ($isAdministrator) {
+            Write-Host "DASHBOARD_IDENTITY=NOT_ACCEPTABLE (membership of the built-in Administrators group $AdministratorsSid defeats the separation)"
             exit 2
         }
         Write-Host "DASHBOARD_IDENTITY=SEPARATED_AND_USABLE"

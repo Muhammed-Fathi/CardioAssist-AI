@@ -472,18 +472,115 @@ foreach ($role in $RoleSids.Keys) {
 }
 if ($script:Blockers.Count -gt 0) { Stop-Phase "identity_discovery" }
 
+# --------------------------------------------------------------------------- #
+# A5a. Local group membership, read defensively
+# --------------------------------------------------------------------------- #
+# R2C-4 native membership correction. The previous one-liner was
+#
+#     $members = Get-LocalGroupMember -Group $g.Name -ErrorAction SilentlyContinue
+#     if ($members.SID.Value -contains $RoleSids[$role]) { $g.Name }
+#
+# and it stopped the owner's run at the first group with NO members:
+#
+#     PropertyNotFoundStrict: The property 'SID' cannot be found on this object.
+#
+# Under Set-StrictMode -Version Latest, $members is $null for an empty group, so reading
+# .SID threw. Two further defects of the same shape had not surfaced yet, because the run
+# never got past the first one:
+#
+#   * -ErrorAction SilentlyContinue made an enumeration FAILURE indistinguishable from an
+#     empty group, so "the query was denied" was recorded as "not a member". That is the
+#     dangerous direction: it would quietly clear a role that IS an administrator.
+#   * "Administrators" is a LOCALIZED display name. On any non-English Windows the
+#     containment test never matches and the administrator blocker never fires.
+#
+# Three outcomes must therefore stay distinct:
+#
+#   empty group         -> Ok = $true,  Sids = @()    (a real answer: nobody is in it)
+#   members             -> Ok = $true,  Sids = @(...) (every member's SID)
+#   query could not run -> Ok = $false                (UNKNOWN, never "nobody")
+#
+# A member whose own SID cannot be read collapses the answer to unknown too: a partial list
+# that happens to omit the role is precisely the false negative this correction removes.
+function Get-GroupMemberSids {
+    param([Parameter(Mandatory = $true)][string]$GroupName)
+
+    $result = [pscustomobject]@{ Ok = $false; Sids = @(); Error = $null }
+    try {
+        # @() materializes the result, so an empty group is an EMPTY ARRAY and never $null.
+        $members = @(Get-LocalGroupMember -Group $GroupName -ErrorAction Stop)
+    }
+    catch {
+        $result.Error = $_.Exception.Message
+        return $result
+    }
+    $sids = New-Object System.Collections.Generic.List[string]
+    foreach ($member in $members) {
+        # Explicit, per-member extraction -- a singleton collection and a multiple-member
+        # collection take the same path, so neither shape is special-cased.
+        $value = $null
+        try { $value = $member.SID.Value } catch { $value = $null }
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            $result.Error = "a member of '$GroupName' has no readable SID"
+            return $result
+        }
+        $sids.Add($value)
+    }
+    $result.Ok = $true
+    $result.Sids = $sids.ToArray()
+    return $result
+}
+
+# The built-in Administrators group keeps this SID on every locale. Its display name does
+# not, which is why the name was never a safe identity for it.
+$AdministratorsSid = "S-1-5-32-544"
+
 # Membership would silently defeat the isolation even with distinct SIDs.
+try {
+    $LocalGroups = @(Get-LocalGroup -ErrorAction Stop)
+}
+catch {
+    $LocalGroups = @()
+    Add-Blocker "local_group_enumeration_failed" ("could not enumerate local groups: " + $_.Exception.Message)
+}
+if ($LocalGroups.Count -eq 0 -and $script:Blockers.Count -eq 0) {
+    Add-Blocker "local_group_enumeration_empty" "no local groups were returned, so membership cannot be established"
+}
+
 foreach ($role in $RoleSids.Keys) {
     # whoami reports the CALLING user's groups, so it cannot answer this for another
     # account. Enumerate the local groups and test the account's SID in each.
-    $memberOf = (Get-LocalGroup | ForEach-Object {
-        $g = $_
-        $members = Get-LocalGroupMember -Group $g.Name -ErrorAction SilentlyContinue
-        if ($members.SID.Value -contains $RoleSids[$role]) { $g.Name }
-    })
-    Write-Fact ("GROUPS_" + $role.ToUpper()) (($memberOf | Where-Object { $_ }) -join ",")
-    if ($memberOf -contains "Administrators") {
-        Add-Blocker "role_is_administrator" "$role is a member of Administrators"
+    $roleSid = $RoleSids[$role]
+    $memberOf = New-Object System.Collections.Generic.List[string]
+    $unreadable = New-Object System.Collections.Generic.List[string]
+    $isAdministrator = $false
+
+    foreach ($group in $LocalGroups) {
+        $groupSid = $null
+        try { $groupSid = $group.SID.Value } catch { $groupSid = $null }
+        if ([string]::IsNullOrWhiteSpace($groupSid)) {
+            $unreadable.Add($group.Name + " (group SID unreadable)")
+            continue
+        }
+
+        $membership = Get-GroupMemberSids -GroupName $group.Name
+        if (-not $membership.Ok) {
+            # Unknown, not "absent". Fail closed instead of clearing the role.
+            $unreadable.Add($group.Name + " [" + $groupSid + "]: " + $membership.Error)
+            continue
+        }
+        if ($membership.Sids -contains $roleSid) {
+            $memberOf.Add($group.Name + " [" + $groupSid + "]")
+            if ($groupSid -eq $AdministratorsSid) { $isAdministrator = $true }
+        }
+    }
+
+    Write-Fact ("GROUPS_" + $role.ToUpper()) ($memberOf -join ",")
+    if ($unreadable.Count -gt 0) {
+        Add-Blocker "group_membership_unreadable" ($role + ": membership of " + $unreadable.Count + " local group(s) could not be read: " + ($unreadable -join "; "))
+    }
+    if ($isAdministrator) {
+        Add-Blocker "role_is_administrator" ($role + " is a member of the built-in Administrators group " + $AdministratorsSid)
     }
 }
 if ($script:Blockers.Count -gt 0) { Stop-Phase "identity_membership" }
