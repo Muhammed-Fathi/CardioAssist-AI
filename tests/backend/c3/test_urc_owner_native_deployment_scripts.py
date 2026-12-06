@@ -285,9 +285,15 @@ def test_the_prepared_stage_is_selected_as_a_constructor_argument_not_a_variable
     assert "allow_prepared_integration_stage=True" in text, (
         "the backend must be started with the constructor opt-in"
     )
-    assert "CARDIOASSIST_ALLOW_PREPARED_STAGE" not in text, (
-        "no code reads this variable; setting it would silently do nothing"
-    )
+    # R4: the name may appear only as something the launcher CLEARS. Setting it would
+    # silently do nothing, which is why it must never be assigned; removing a stale
+    # value is a different act, and it is the only use the package makes of the name.
+    if "CARDIOASSIST_ALLOW_PREPARED_STAGE" in text:
+        assert text.count("CARDIOASSIST_ALLOW_PREPARED_STAGE") == 2, (
+            "the variable is expected exactly twice: in the removal guard and the "
+            "removal itself"
+        )
+        assert 'Remove-Item "Env:CARDIOASSIST_ALLOW_PREPARED_STAGE"' in text
     # Prove the claim rather than asserting it: nothing in the backend reads it.
     hits = [
         path

@@ -89,7 +89,21 @@ def main(argv: list[str]) -> int:
         "--bundle", required=True, help="the original artifact directory"
     )
     parser.add_argument(
-        "--key-dir", required=True, help="the directory holding the key"
+        "--key-dir",
+        required=True,
+        help=(
+            "the directory holding the original HMAC key. The worker must be able to "
+            "READ it in no form, so this object is asserted DENIED, not read-only."
+        ),
+    )
+    parser.add_argument(
+        "--key-file",
+        default=None,
+        help=(
+            "the exact key file, if it is known. Checked in addition to --key-dir: a "
+            "directory that denies read still says nothing about a file whose own ACE "
+            "grants it, because file rights do not require directory read."
+        ),
     )
     parser.add_argument("--account", required=True, help=r"DOMAIN\account or .\account")
     parser.add_argument(
@@ -140,10 +154,44 @@ def main(argv: list[str]) -> int:
         )
 
         verdict: dict[str, bool] = {}
-        for label, raw in (
-            ("bundle", arguments.bundle),
-            ("key_dir", arguments.key_dir),
+
+        # --- the artifact: the worker MUST be able to read it, and MUST NOT write it.
+        if not Path(arguments.bundle).exists():
+            return _fail("bundle_missing")
+        try:
+            snapshot = _open_snapshot(Path(arguments.bundle))
+        except OSError:
+            return _fail("bundle_unopenable")
+        # ok=True means: read-only mask granted, every mutation right denied.
+        result = security.check_effective_access_with_token(
+            snapshot.self_relative_sd, token, is_directory=True
+        )
+        print(f"BUNDLE_GRANTED_MASK=0x{result.granted_mask:08x}")
+        print(
+            "BUNDLE_DENIED_RIGHTS="
+            + (",".join(result.denied_rights_verified) or "none")
+        )
+        if not result.ok:
+            print(f"BUNDLE_DETAIL={result.detail}")
+            return _fail("bundle_not_read_only")
+        verdict["bundle_read_only"] = True
+
+        # --- the original HMAC key: the worker MUST NOT be able to read it, in ANY form.
+        #
+        # This is the check R4-F02(B) named as missing. The previous version asserted
+        # "read succeeds and write is denied" on the key DIRECTORY, which is the opposite
+        # of the requirement: holding read on the key is holding signing authority. It
+        # also passed the bundle's PARENT as --key-dir, which proved nothing about the
+        # key at all.
+        #
+        # Both the directory and (when named) the file are checked, because a file's own
+        # ACE can grant read independently of its parent directory's.
+        for label, raw, is_directory in (
+            ("key_dir", arguments.key_dir, True),
+            ("key_file", arguments.key_file, False),
         ):
+            if raw is None:
+                continue
             path = Path(raw)
             if not path.exists():
                 return _fail(f"{label}_missing")
@@ -151,22 +199,26 @@ def main(argv: list[str]) -> int:
                 snapshot = _open_snapshot(path)
             except OSError:
                 return _fail(f"{label}_unopenable")
-            # ok=True means: read-only mask granted, every mutation right denied.
-            result = security.check_effective_access_with_token(
-                snapshot.self_relative_sd, token, is_directory=True
+            denied = security.check_effective_access_denied_with_token(
+                snapshot.self_relative_sd, token, is_directory=is_directory
             )
-            print(f"{label.upper()}_GRANTED_MASK=0x{result.granted_mask:08x}")
+            print(f"{label.upper()}_READ_GRANTED={denied.read_granted}")
             print(
-                f"{label.upper()}_DENIED_RIGHTS="
-                + (",".join(result.denied_rights_verified) or "none")
+                f"{label.upper()}_GRANTED_MASK=0x{denied.granted_mask:08x}"
             )
-            if not result.ok:
-                print(f"{label.upper()}_DETAIL={result.detail}")
-                return _fail(f"{label}_not_read_only")
-            verdict[f"{label}_read_only"] = True
+            if denied.read_granted:
+                # The worker token can read key material. That is the failure this
+                # whole design exists to prevent; it is not a warning.
+                print(
+                    f"{label.upper()}_DETAIL=the worker token can read this object; "
+                    "the original key must be unreadable to the restricted account"
+                )
+                return _fail(f"{label}_readable_by_worker")
+            verdict[f"{label}_denied"] = True
 
         print("EFFECTIVE_ACCESS=" + json.dumps(verdict, sort_keys=True))
         print("OWNER_TO_WORKER_AUTHORITY_HANDOFF=READ_ONLY_VERIFICATION_PROVEN")
+        print("ORIGINAL_HMAC_KEY_ACCESS=DENIED_FOR_WORKER")
         return 0
     finally:
         if token is not None:

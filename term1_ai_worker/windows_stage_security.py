@@ -2192,6 +2192,100 @@ def check_effective_access_with_token(
         kernel32.CloseHandle(imp_token)
 
 
+class EffectiveDenialResult:
+    """Outcome of a DENY-oriented ``AccessCheck`` against an actual worker token.
+
+    The accepted :func:`check_effective_access_with_token` asks "was the read-only mask
+    granted and every mutation right denied?". That is the right question for a staged
+    artifact. It is the WRONG question for the original HMAC key, where the requirement
+    is that the worker cannot read it at all: holding read on that key is holding signing
+    authority, and "read succeeded but write was denied" is precisely the failure.
+
+    This is the mirror-image check. It is deliberately a separate function rather than a
+    flag on the accepted one, so neither question can be answered by the other's code.
+    """
+
+    read_granted: bool
+    granted_mask: int
+    detail: str = ""
+
+
+def check_effective_access_denied_with_token(
+    self_relative_sd: bytes,
+    primary_token_handle: Any,
+    *,
+    is_directory: bool,
+) -> EffectiveDenialResult:
+    """Prove the worker token is DENIED read on this object.
+
+    Uses ``AccessCheck`` with an explicit read-only desired mask and requires
+    ``AccessStatus`` to be false — i.e. the kernel refused the read. A grant of any read
+    bit returns ``read_granted=True``; the caller must treat that as a hard failure, not
+    a warning, because it means key material is reachable from the restricted account.
+
+    ``MAXIMUM_ALLOWED_ACCESS`` is not used here on purpose: it answers "what could this
+    token get", and the question is the narrower and stronger "is read refused".
+    """
+    api = _win32()
+    wintypes = api["wintypes"]
+    kernel32 = api["kernel32"]
+    advapi32 = api["advapi32"]
+
+    imp_token = wintypes.HANDLE()
+    if not advapi32.DuplicateToken(
+        primary_token_handle, SECURITY_IDENTIFICATION_LEVEL, ctypes.byref(imp_token)
+    ):
+        err = ctypes.get_last_error()
+        raise ProtectedStagingError(
+            "duplicate_token_failed",
+            f"DuplicateToken(SecurityIdentification) failed (winerr={err}).",
+        )
+
+    mapping = api["GENERIC_MAPPING"](
+        GenericRead=WORKER_ALLOWED_FILE_MASK,
+        GenericWrite=0x00120116,
+        GenericExecute=0x001200A0,
+        GenericAll=0x001F01FF,
+    )
+    sd_buf = ctypes.create_string_buffer(self_relative_sd, len(self_relative_sd))
+    desired_read = WORKER_ALLOWED_DIR_MASK if is_directory else WORKER_ALLOWED_FILE_MASK
+
+    try:
+        priv_buf = ctypes.create_string_buffer(256)
+        priv_len = wintypes.DWORD(ctypes.sizeof(priv_buf))
+        granted = wintypes.DWORD(0)
+        status = wintypes.BOOL(0)
+        if not advapi32.AccessCheck(
+            sd_buf,
+            imp_token,
+            desired_read,
+            ctypes.byref(mapping),
+            priv_buf,
+            ctypes.byref(priv_len),
+            ctypes.byref(granted),
+            ctypes.byref(status),
+        ):
+            err = ctypes.get_last_error()
+            raise ProtectedStagingError(
+                "access_check_failed",
+                f"AccessCheck(read denial) failed (winerr={err}).",
+            )
+        granted_mask = int(granted.value)
+        if bool(status.value) and (granted_mask & WORKER_ALLOWED_FILE_MASK):
+            return EffectiveDenialResult(
+                read_granted=True,
+                granted_mask=granted_mask,
+                detail=(
+                    "AccessCheck granted read to the worker token "
+                    f"(mask=0x{granted_mask:08x})."
+                ),
+            )
+        # AccessStatus false, or no read bit in the granted mask: read is refused.
+        return EffectiveDenialResult(read_granted=False, granted_mask=granted_mask)
+    finally:
+        kernel32.CloseHandle(imp_token)
+
+
 def check_worker_can_execute_file(
     executable_path: Path, worker_primary_token: Any
 ) -> bool:

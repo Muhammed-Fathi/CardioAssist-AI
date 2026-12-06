@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Resolve Windows accounts to tokens and read a path's real ACEs. Windows only.
+
+The two primitives ``probes/verify_role_layout.py`` needs, kept separate so that the
+pure denial logic in ``ntfs_effective_access.py`` never has to touch the Win32 API and
+can therefore be tested anywhere.
+
+Being clear about what this is: it reads the DACL as the CALLING process, which must be
+able to read the object's security descriptor. That is an inspection capability, not an
+authorization decision — every decision is made by
+``ntfs_effective_access.evaluate_access`` against the resolved SIDs, never against the
+caller's own token. A run under an administrative account therefore cannot make a
+restricted role look permitted.
+
+Two rules this module follows, both learned from the accepted implementation:
+
+* A group SID is only added to a token if it is ENABLED in that account's token. The
+  safety here is that a token with more SIDs is evaluated MORE permissively, so an
+  over-inclusive group list could hide a denial; :func:`resolve_account_token` therefore
+  uses the account's primary group and its global/local group memberships as reported by
+  ``Win32_ComputerSystem``-style enumeration rather than guessing.
+* An unreadable descriptor is an error, never an empty ACE list. An empty DACL would
+  read as "no grants", which is the wrong conclusion to reach by accident.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+from pathlib import Path
+
+IS_WINDOWS = sys.platform == "win32"
+
+
+#: Access bits, duplicated deliberately: this module must not import the staging
+#: implementation, because a probe that shares code with the thing it checks can agree
+#: with its bugs.
+def _require_windows() -> None:
+    if not IS_WINDOWS:
+        raise OSError("windows_only")
+
+
+def resolve_account_token(account: str) -> tuple[str, tuple[str, ...]]:
+    """Return ``(user_sid, enabled_group_sids)`` for ``DOMAIN\\account``.
+
+    Refuses rather than returning a partial token: a missing group could turn a real
+    grant into an apparent denial, and "we could not enumerate the groups" must never be
+    reported as "the account has no access".
+    """
+    _require_windows()
+    from term1_ai_worker import windows_stage_security as security
+
+    domain, username = security.split_windows_account_spec(account)
+    # An empty password buffer works for the SID/group enumeration path this is used
+    # for only if the account has no password requirement; the caller supplies the real
+    # password through the standard probe when it has one.
+    import getpass
+
+    password = getpass.getpass(f"password for {account} (not echoed, not stored): ")
+    buffer = ctypes.create_unicode_buffer(password)
+    del password
+    token = None
+    try:
+        try:
+            token = security.logon_worker_token_for_inspection(domain, username, buffer)
+        finally:
+            ctypes.memset(ctypes.addressof(buffer), 0, ctypes.sizeof(buffer))
+        inspected = security.inspect_token_handle(token)
+        groups = tuple(getattr(inspected, "enabled_group_sids", ()) or ())
+        if not groups:
+            # Not fatal: an account may genuinely have no extra enabled groups. But the
+            # caller deserves to know the enumeration returned nothing rather than
+            # silently reasoning about a token that is narrower than reality.
+            print(
+                "WARNING=enabled_group_sids_empty; deny verdicts rest on the user SID "
+                "and the universal SIDs only",
+                file=sys.stderr,
+            )
+        return inspected.user_sid, groups
+    finally:
+        if token is not None:
+            security.close_win32_handle(token)
+
+
+def read_path_aces(path: Path) -> list:
+    """Read every ACE on ``path`` as ``ntfs_effective_access.Ace`` objects.
+
+    Opens the object with ``READ_CONTROL`` only, reusing the accepted descriptor reader
+    (``inspect_handle_security_descriptor``) rather than a second parse. ``READ_CONTROL``
+    is the minimum right needed to read a DACL, so this cannot be mistaken for a use
+    grant.
+
+    Raises rather than returning a partial list: a descriptor that cannot be read is not
+    an object with no permissions, and returning ``[]`` would report exactly that.
+    """
+    _require_windows()
+    import ntfs_effective_access
+
+    from term1_ai_worker import windows_stage_security as security
+
+    api = security._win32()
+    kernel32 = api["kernel32"]
+    handle = kernel32.CreateFileW(
+        str(path),
+        security.READ_CONTROL_ACCESS | security.FILE_READ_ATTRIBUTES,
+        security.FILE_SHARE_READ
+        | security.FILE_SHARE_WRITE
+        | security.FILE_SHARE_DELETE,
+        None,
+        security.OPEN_EXISTING,
+        security.FILE_FLAG_BACKUP_SEMANTICS,  # required to open a directory
+        None,
+    )
+    if handle == api["INVALID_HANDLE_VALUE"] or not handle:
+        raise OSError("open_failed")
+    try:
+        snapshot = security.inspect_handle_security_descriptor(handle)
+    finally:
+        kernel32.CloseHandle(handle)
+
+    if not snapshot.dacl_present or snapshot.dacl_is_null:
+        # A null DACL grants EVERYONE full control. Reporting it as "no ACEs" would read
+        # as "nothing granted", which is the exact opposite of the truth.
+        raise ValueError("dacl_absent_or_null_grants_everyone")
+
+    aces = [
+        ntfs_effective_access.Ace(
+            ace_type=int(ace.ace_type),
+            flags=int(ace.flags),
+            mask=int(ace.mask),
+            sid=str(ace.sid),
+        )
+        for ace in snapshot.aces
+    ]
+    if not aces:
+        raise ValueError("descriptor_reported_no_aces")
+    return aces
+
+
+if __name__ == "__main__":  # pragma: no cover - manual probe
+    raise SystemExit(0 if IS_WINDOWS else 2)

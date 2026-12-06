@@ -99,30 +99,21 @@ function Ask-Observed {
 }
 
 function Get-DurableCounts {
+    <#
+        Durable counts from the real schema, read-only.
+
+        The probe is a protected file: passing a multi-line program to ``python -c``
+        is unsafe under PowerShell 5.1. ``evidence_classes`` is read from the
+        ``evidence_class`` column that exists, so this can never be satisfied by a
+        column that was invented to look like evidence.
+    #>
     if (-not $DatabaseUrl -or -not $BackendPython) { return $null }
-    $probe = @'
-import json, os, sqlite3, sys
-url = os.environ["CARDIOASSIST_DATABASE_URL"]
-path = url[len("sqlite:///"):] if url.startswith("sqlite:///") else url
-con = sqlite3.connect("file:" + path + "?mode=ro", uri=True)
-def one(sql, *args):
-    try:
-        return con.execute(sql, args).fetchone()
-    except sqlite3.Error as error:
-        return ("error", str(error))
-counts = {
-    "inference_result": one("SELECT COUNT(*) FROM inference_result")[0],
-    "assessments": one("SELECT COUNT(*) FROM assessment")[0],
-    "evidence_rows": one("SELECT COUNT(*) FROM a3_execution_evidence")[0],
-    "workflow_audit": one("SELECT COUNT(*) FROM workflow_audit_event")[0],
-}
-rows = con.execute("SELECT evidence_class FROM a3_execution_evidence").fetchall()
-counts["evidence_classes"] = sorted({r[0] for r in rows})
-con.close()
-print(json.dumps(counts))
-'@
+    $ProbePath = Join-Path $PSScriptRoot "probes\read_durable_counts.py"
+    if (-not (Test-Path -LiteralPath $ProbePath)) {
+        Stop-Acceptance "probe_missing: probes\read_durable_counts.py"
+    }
     $env:CARDIOASSIST_DATABASE_URL = $DatabaseUrl
-    $out = & $BackendPython -c $probe
+    $out = & $BackendPython -I $ProbePath
     if ($LASTEXITCODE -ne 0) { return $null }
     return ($out | ConvertFrom-Json)
 }

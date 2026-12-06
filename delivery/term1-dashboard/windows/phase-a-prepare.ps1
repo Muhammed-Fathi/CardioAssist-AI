@@ -37,6 +37,17 @@ param(
     [string]$BackendAccount = "",
     [string]$OcrAccount = "",
     [string]$WorkerAccount = "",
+    # R4: the dashboard is a fourth role with its own identity. It reads the API and
+    # holds no private document, model or database access; separating it here is what
+    # lets the layout check state that rather than assume it.
+    [string]$DashboardAccount = "",
+
+    # R4: the ORIGINAL HMAC key's location. Supplied explicitly, never guessed: the
+    # default location is documented, but a probe that assumed it would be proving a
+    # fact about a path the owner did not name. Both the directory and the file are
+    # asserted UNREADABLE to the worker (see the kernel probe below).
+    [Parameter(Mandatory = $true)][string]$HmacKeyDir,
+    [string]$HmacKeyFile = "",
 
     # The prepared stage is applied, so this is expected. Recorded, not trusted.
     [switch]$PreparedStageApplied
@@ -139,44 +150,17 @@ Write-Fact "DATABASE_SIZE_BYTES" $DbSize
 
 # The database is opened READ-ONLY and with immutable=1 so SQLite cannot create a
 # -wal/-shm beside it or take a write lock. Nothing in phase A may mutate it.
-$DbProbe = @'
-import json, sqlite3, sys
-path = sys.argv[1]
-con = sqlite3.connect(f"file:{path}?mode=ro&immutable=1", uri=True)
-try:
-    tables = {r[0] for r in con.execute(
-        "SELECT name FROM sqlite_master WHERE type='table'")}
-    stage = ("a3_publication_grant", "a3_execution_evidence",
-             "a3_ocr_scope_grant", "a3_patient_b_grant")
-    counts = {}
-    for name in stage:
-        counts[name] = (
-            con.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
-            if name in tables else None)
-    activation = None
-    if "a3_activation_state" in tables:
-        row = con.execute(
-            "SELECT state FROM a3_activation_state WHERE singleton=1").fetchone()
-        activation = row[0] if row else "ABSENT_ROW"
-    head = None
-    if "alembic_version" in tables:
-        head = con.execute("SELECT version_num FROM alembic_version").fetchone()
-        head = head[0] if head else None
-    integrity = con.execute("PRAGMA integrity_check").fetchone()[0]
-    fk = con.execute("PRAGMA foreign_key_check").fetchall()
-finally:
-    con.close()
-print(json.dumps({
-    "table_count": len(tables),
-    "stage_tables": {k: counts[k] for k in stage},
-    "activation_state": activation,
-    "alembic_head": head,
-    "integrity": integrity,
-    "foreign_key_violations": len(fk),
-}))
-'@
+# R4-F02(E): the probe lives in a file, not in a here-string. PowerShell 5.1 mangles
+# multi-line strings passed to ``-c`` (quoting, line continuations and encoding all
+# change what Python receives), and a probe whose corruption looks like a refusal is
+# worse than no probe. ``-I`` isolates it from PYTHONPATH and user site-packages.
+$DbProbePath = Join-Path $PSScriptRoot "probes\read_prepared_database.py"
+if (-not (Test-Path -LiteralPath $DbProbePath)) {
+    Add-Blocker "probe_missing" "probes\read_prepared_database.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+$DbProbeOut = & $BackendPython -I $DbProbePath $PreparedDatabase
 
-$DbProbeOut = & $BackendPython -c $DbProbe $PreparedDatabase
 if ($LASTEXITCODE -ne 0) {
     Add-Blocker "database_probe_failed" "read-only probe exited $LASTEXITCODE"
     Stop-Phase "database_probe_failed"
@@ -208,52 +192,45 @@ if ($script:Blockers.Count -gt 0) { Stop-Phase "database_preflight" }
 # A3. Runtimes: prove the interpreter AND the dependency closure each role needs
 # --------------------------------------------------------------------------- #
 function Test-Runtime {
-    param([string]$Role, [string]$Python, [string]$Probe)
-    if (-not (Test-Path $Python)) {
+    <#
+        Prove one role's interpreter AND its dependency closure.
+
+        The closure is defined in probes\check_runtime.py, which is passed as a FILE.
+        PowerShell 5.1 is not a reliable way to hand a multi-line Python program to
+        ``-c``: quoting, line continuation and console encoding all alter what arrives,
+        and the resulting failure is indistinguishable from a runtime that is genuinely
+        missing a dependency. A file has no such failure mode.
+    #>
+    param([string]$Role, [string]$Python)
+    if (-not (Test-Path -LiteralPath $Python)) {
         Add-Blocker "runtime_missing" "$Role interpreter not found: $Python"
         return
     }
-    $Version = (& $Python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')")
-    if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "runtime_broken" "$Role interpreter will not run"
+    # -I: ignore PYTHONPATH and user site-packages, so a package present only because a
+    # developer's profile added it cannot stand in for the role's real closure.
+    $RuntimeProbe = Join-Path $PSScriptRoot "probes\check_runtime.py"
+    if (-not (Test-Path -LiteralPath $RuntimeProbe)) {
+        Add-Blocker "probe_missing" "probes\check_runtime.py is not in the package"
         return
     }
-    Write-Fact ("RUNTIME_" + $Role.ToUpper()) "$Python ($Version)"
-    & $Python -c $Probe
+    $Result = & $Python -I $RuntimeProbe $Role 2>&1
+    $Result | ForEach-Object { Write-Host $_ }
     if ($LASTEXITCODE -ne 0) {
-        Add-Blocker "runtime_dependencies" "$Role interpreter lacks a required import"
+        Add-Blocker "runtime_dependencies" "$Role interpreter does not satisfy its closure (see RUNTIME_MISSING / RUNTIME_FORBIDDEN_PRESENT above)"
+        return
     }
+    foreach ($line in $Result) {
+        if ($line -match "^(RUNTIME_PYTHON|RUNTIME_PINS)=") {
+            Write-Fact ("RUNTIME_" + $Role.ToUpper() + "_" + ($Matches[1] -replace "RUNTIME_", "")) $line
+        }
+    }
+    Write-Fact ("RUNTIME_" + $Role.ToUpper()) "$Python (closure complete)"
 }
 
-# The backend must NOT carry the ML stack (the worker owns it), and the worker must.
-Test-Runtime -Role "backend" -Python $BackendPython -Probe @'
-import importlib, sys
-required = ["fastapi", "sqlalchemy", "uvicorn", "alembic"]
-missing = [m for m in required if importlib.util.find_spec(m) is None]
-assert not missing, f"backend venv missing {missing}"
-'@
-
-Test-Runtime -Role "ocr" -Python $OcrPython -Probe @'
-import importlib
-required = ["pytesseract", "PIL", "pdfminer", "pypdfium2"]
-missing = [m for m in required if importlib.util.find_spec(m) is None]
-assert not missing, f"OCR venv missing {missing}"
-# and it must NOT hold the research stack: the OCR role has no scientific authority
-leaked = [m for m in ("sklearn", "scipy") if importlib.util.find_spec(m) is not None]
-print("OCR_EXTRA_SCIENTIFIC=" + (",".join(leaked) or "none"))
-'@
-
-Test-Runtime -Role "worker" -Python $WorkerPython -Probe @'
-import importlib, json
-required = ["numpy", "scipy", "sklearn", "joblib", "threadpoolctl"]
-missing = [m for m in required if importlib.util.find_spec(m) is None]
-assert not missing, f"worker runtime missing {missing}"
-import numpy, scipy, sklearn, joblib, threadpoolctl
-print("WORKER_PINS=" + json.dumps({
-    "numpy": numpy.__version__, "scipy": scipy.__version__,
-    "sklearn": sklearn.__version__, "joblib": joblib.__version__,
-    "threadpoolctl": threadpoolctl.__version__}))
-'@
+# Each probe asserts both what the role needs and what it must not have.
+Test-Runtime -Role "backend" -Python $BackendPython
+Test-Runtime -Role "ocr" -Python $OcrPython
+Test-Runtime -Role "worker" -Python $WorkerPython
 
 if (-not (Test-Path $Tesseract)) {
     Add-Blocker "tesseract_missing" $Tesseract
@@ -293,7 +270,12 @@ function Get-AccountSid {
     } catch { return $null }
 }
 
-$RoleAccounts = [ordered]@{ backend = $BackendAccount; ocr = $OcrAccount; worker = $WorkerAccount }
+$RoleAccounts = [ordered]@{
+    backend   = $BackendAccount
+    ocr       = $OcrAccount
+    worker    = $WorkerAccount
+    dashboard = $DashboardAccount
+}
 $RoleSids = @{}
 foreach ($role in $RoleAccounts.Keys) {
     $name = $RoleAccounts[$role]
@@ -311,10 +293,11 @@ foreach ($role in $RoleAccounts.Keys) {
 }
 
 # Distinctness is the isolation property. Two roles on one identity is not isolation,
-# and a different interpreter is not a different identity.
-$Distinct = $RoleSids.Values | Select-Object -Unique
-if ($RoleSids.Count -eq 3 -and $Distinct.Count -ne 3) {
-    Add-Blocker "identities_not_distinct" "the three roles must be three distinct SIDs"
+# and a different interpreter is not a different identity. Every supplied role must be
+# distinct from every other supplied role - not just the first three.
+$Distinct = @($RoleSids.Values | Select-Object -Unique)
+if ($Distinct.Count -ne $RoleSids.Count) {
+    Add-Blocker "identities_not_distinct" "all $($RoleSids.Count) roles must be distinct SIDs; found $($Distinct.Count)"
 }
 foreach ($role in $RoleSids.Keys) {
     if ($RoleSids[$role] -eq $Current.User.Value) {
@@ -338,6 +321,27 @@ foreach ($role in $RoleSids.Keys) {
     }
 }
 if ($script:Blockers.Count -gt 0) { Stop-Phase "identity_membership" }
+
+# --------------------------------------------------------------------------- #
+# A5b. The original key's location, validated before it is probed
+# --------------------------------------------------------------------------- #
+if (-not (Test-Path -LiteralPath $HmacKeyDir)) {
+    Add-Blocker "hmac_key_dir_missing" "the original HMAC key directory does not exist: $HmacKeyDir"
+    Stop-Phase "hmac_key_dir_missing"
+}
+if ($HmacKeyFile -and -not (Test-Path -LiteralPath $HmacKeyFile)) {
+    Add-Blocker "hmac_key_file_missing" "the named HMAC key file does not exist: $HmacKeyFile"
+    Stop-Phase "hmac_key_file_missing"
+}
+# The key must not live on the worker's staging tree, and the artifact must not live in
+# the key directory: either would make the two custody questions the same question.
+if ($BundleRoot -like "$HmacKeyDir*") {
+    Add-Blocker "key_and_artifact_share_a_tree" "the bundle must not sit under the key directory"
+    Stop-Phase "key_and_artifact_share_a_tree"
+}
+Write-Fact "HMAC_KEY_DIR" $HmacKeyDir
+if ($HmacKeyFile) { Write-Fact "HMAC_KEY_FILE" $HmacKeyFile }
+Write-Fact "HMAC_KEY_CUSTODY" "OWNER_ONLY (asserted by the kernel probe below)"
 
 # --------------------------------------------------------------------------- #
 # A5. Custody of the private resources, classified rather than dumped
@@ -379,27 +383,58 @@ $WorkRootAcl = Get-CustodyClass -Path $WorkRoot    -Label "WORK_ROOT_ACL"
 $DbAcl       = Get-CustodyClass -Path $PreparedDatabase -Label "DATABASE_ACL"
 
 # The DECISIVE check is the kernel's, using the accepted implementation. It is run
-# as the worker's real logon token and can only answer "can read" / "denied".
+# as the worker's real logon token and answers two separate questions:
+#
+#   1. can the worker READ the artifact (and is every mutation right denied)?  -> must be YES
+#   2. can the worker READ the original HMAC key, in any form?                -> must be NO
+#
+# R4-F02(B): the previous version asked only the first question, and it asked it about
+# the bundle's PARENT directory while calling it --key-dir. That is not a key-custody
+# probe at all: the key is not there, and holding read on the key is holding signing
+# authority. Both the key directory and the key file are now named explicitly.
 Write-Host ""
 Write-Host "--- kernel effective-access probe against the worker token ---"
 Write-Host "Enter the worker account password when prompted. It is read into a locked"
-Write-Host "buffer and never written, echoed or logged. Press Enter to skip the probe;"
-Write-Host "skipping leaves OWNER_TO_WORKER_AUTHORITY_HANDOFF=UNPROVEN."
+Write-Host "buffer and never written, echoed or logged."
+Write-Host ""
+Write-Host "This probe must PASS. A skipped or inconclusive probe is a BLOCKER, not an"
+Write-Host "UNPROVEN note: the whole restricted-execution design rests on the worker"
+Write-Host "being able to read the artifact and unable to read the key. If that cannot"
+Write-Host "be established, no later phase may grant authority on this deployment."
 $ProbeScript = Join-Path $PSScriptRoot "probe_worker_access.py"
-$ProbeArgs = @($ProbeScript, "--bundle", $BundleRoot, "--key-dir", (Split-Path $BundleRoot -Parent),
-               "--account", $RoleAccounts["worker"])
-if (-not [string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
-    & $BackendPython @ProbeArgs
-    $ProbeExit = $LASTEXITCODE
-    if ($ProbeExit -eq 0) {
-        Write-Fact "OWNER_TO_WORKER_AUTHORITY_HANDOFF" "READ_ONLY_VERIFICATION_PROVEN"
-    } elseif ($ProbeExit -eq 3) {
-        Write-Fact "OWNER_TO_WORKER_AUTHORITY_HANDOFF" "UNPROVEN (probe skipped)"
-    } else {
-        Add-Blocker "authority_handoff_unproven" "the kernel probe did not establish read"
-    }
-} else {
+if (-not (Test-Path -LiteralPath $ProbeScript)) {
+    Add-Blocker "probe_missing" "probe_worker_access.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
     Add-Blocker "authority_handoff_unproven" "no worker account was supplied"
+} else {
+    # --key-file is passed when the key is present so the FILE's own ACE is checked too;
+    # a directory that denies read does not imply its children do.
+    $ProbeArgs = @($ProbeScript, "--bundle", $BundleRoot,
+                   "--key-dir", $HmacKeyDir, "--account", $RoleAccounts["worker"])
+    if ($HmacKeyFile -and (Test-Path -LiteralPath $HmacKeyFile)) {
+        $ProbeArgs += @("--key-file", $HmacKeyFile)
+    }
+    & $BackendPython -I @ProbeArgs
+    $ProbeExit = $LASTEXITCODE
+    switch ($ProbeExit) {
+        0 {
+            Write-Fact "OWNER_TO_WORKER_AUTHORITY_HANDOFF" "READ_ONLY_VERIFICATION_PROVEN"
+            Write-Fact "ORIGINAL_HMAC_KEY_ACCESS" "DENIED_FOR_WORKER"
+        }
+        2 {
+            Add-Blocker "authority_handoff_unproven" "the kernel probe refused (see REFUSED= above)"
+        }
+        3 {
+            # R4-F02(B): this used to be recorded as UNPROVEN and execution continued.
+            # A mandatory probe that was not run cannot authorize anything downstream.
+            Add-Blocker "authority_handoff_probe_skipped" "the mandatory kernel probe was not run; every later authority-granting phase is blocked"
+        }
+        default {
+            Add-Blocker "authority_handoff_unproven" "the kernel probe exited $ProbeExit"
+        }
+    }
 }
 
 if ($script:Blockers.Count -gt 0) { Stop-Phase "custody_preflight" }
@@ -439,18 +474,13 @@ if ($LASTEXITCODE -ne 0) {
 # The ops root must satisfy the ACCEPTED private policy, so it is verified with the
 # accepted verifier rather than with this package's classifier. Two different
 # questions, two different tools, and the accepted one is authoritative here.
-$OpsPolicyProbe = @'
-import sys
-sys.path.insert(0, sys.argv[1])
-from pathlib import Path
-from ai.filesystem_security import verify_access_control
-result = verify_access_control(Path(sys.argv[2]), expect_directory=True,
-                               strict_private=True)
-print("OPS_ROOT_POLICY=" + ("PRIVATE" if result.ok else result.reason_category))
-print("OPS_ROOT_DETAIL=" + (result.detail or "ok"))
-sys.exit(0 if result.ok else 4)
-'@
-& $BackendPython -c $OpsPolicyProbe $RepoRoot $OpsRoot
+$OpsPolicyPath = Join-Path $PSScriptRoot "probes\check_ops_root_policy.py"
+if (-not (Test-Path -LiteralPath $OpsPolicyPath)) {
+    Add-Blocker "probe_missing" "probes\check_ops_root_policy.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+
+& $BackendPython -I $OpsPolicyPath $RepoRoot $OpsRoot
 if ($LASTEXITCODE -ne 0) {
     Add-Blocker "ops_root_not_private" "verify_access_control refused the new ops root"
     Stop-Phase "ops_root_not_private"
@@ -514,6 +544,85 @@ server.serve_forever()   # exits after the single execution it accepts
 '@ | Set-Content -Path $LauncherPath -Encoding utf8
 Write-Fact "WORKER_LAUNCHER" $LauncherPath
 
+# --------------------------------------------------------------------------- #
+# A6b-restricted. The restricted, credential-free worker launcher (R4-F01)
+# --------------------------------------------------------------------------- #
+# A SECOND launcher, not a mode of the first. It calls ``restricted_admitted_context``,
+# which has no signing-key parameter, so there is no code path here through which the
+# original HMAC key could be read. Generating it separately is the point: the restricted
+# deployment must not be one boolean away from the owner path.
+$RestrictedLauncherPath = Join-Path $OpsRoot "launchers\run_worker_restricted.py"
+@'
+"""The restricted educational worker launcher: no HMAC key, by construction.
+
+Generated by phase-a-prepare.ps1. It calls ``restricted_admitted_context``, which takes no
+signing key parameter at all. The worker authenticates the artifact from an owner-signed
+deployment attestation, verified against a protected public trust anchor.
+
+Running THIS file as the worker account is the claim. A launcher that merely happens not
+to read the key is not, because a later edit could make it read one; the signature of the
+function it calls is what makes the claim durable.
+
+Required environment (secrets come from files, never from a command line):
+    CAI_ROOT                     the reviewed checkout
+    CARDIOASSIST_DATABASE_URL    the shared prepared database
+    CAI_WORKER_PORT              the listen port
+    CAI_DEPLOYMENT_ID            this deployment's canonical UUID
+    CAI_TOKEN_PATH               the 64-hex worker token (secret, a FILE)
+    CAI_ATTESTATION_PATH         the owner-signed attestation
+    CAI_TRUST_ANCHOR_PATH        the protected public trust anchor
+    CAI_STAGING_ROOT             the read-only staged bundle tree
+    CAI_DEPLOYMENT_KEY_ID        the public key id the OWNER recorded out of band
+    CAI_PRODUCER_KEY_ID          the pinned producer (HMAC) key id
+"""
+import os
+import pathlib
+import sys
+
+ROOT = pathlib.Path(os.environ["CAI_ROOT"])
+sys.path.insert(0, str(ROOT))
+
+from backend.app.storage.database import Database
+from backend.app.term1.timeutil import Clock
+from term1_ai_worker import d4r1_educational_worker as worker_module
+
+
+def _require(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value:
+        raise SystemExit(f"{name} is required and was not set")
+    return value
+
+
+# Note what is absent: read_existing_local_signing_key is never imported, and
+# CAI_BUNDLE_DIR is not used (the staging root plus the attested bundle name locate the
+# artifact). The restricted context accepts no key, so neither does this launcher.
+context = worker_module.restricted_admitted_context(
+    database=Database(_require("CARDIOASSIST_DATABASE_URL")),
+    clock=Clock(),
+    attestation_path=pathlib.Path(_require("CAI_ATTESTATION_PATH")),
+    trust_anchor_path=pathlib.Path(_require("CAI_TRUST_ANCHOR_PATH")),
+    staging_root=pathlib.Path(_require("CAI_STAGING_ROOT")),
+    deployment_id=_require("CAI_DEPLOYMENT_ID"),
+    expected_deployment_key_id=_require("CAI_DEPLOYMENT_KEY_ID"),
+    expected_producer_key_id=_require("CAI_PRODUCER_KEY_ID"),
+    repo_root=ROOT,
+)
+print("authentication path:", context["authentication_path"], flush=True)
+print("running revision:", context["running_revision"], flush=True)
+
+token = pathlib.Path(_require("CAI_TOKEN_PATH")).read_text().strip()
+if len(token) != 64 or any(c not in "0123456789abcdef" for c in token):
+    raise SystemExit("worker token is not 64 lowercase hex characters")
+
+server = worker_module.EducationalWorker(
+    int(_require("CAI_WORKER_PORT")), token, context
+)
+print("worker listening on", server.server_address, flush=True)
+server.serve_forever()   # exits after the single execution it accepts
+'@ | Set-Content -Path $RestrictedLauncherPath -Encoding utf8
+Write-Fact "RESTRICTED_WORKER_LAUNCHER" $RestrictedLauncherPath
+
 # The token the backend must present, and the worker must accept, is one value. It
 # is generated once here if absent, written privately, and never printed.
 $TokenPath = Join-Path $OpsRoot "secrets\worker.token"
@@ -533,6 +642,84 @@ if ($existing.Length -ne 64 -or $existing -notmatch '^[0-9a-f]{64}$') {
 Write-Fact "WORKER_TOKEN" "PRESENT (not displayed)"
 
 # --------------------------------------------------------------------------- #
+# A6c. Per-role protected staging layout, checked account by account
+# --------------------------------------------------------------------------- #
+# R4-F02(C). The DACL classification above answers "is this object private". It does not
+# answer "can cai-ocr reach the application database", "can the worker write the model
+# directory", or "does one restricted role's runtime root grant another". Those are the
+# questions that decide whether the restricted-execution story is true, so they are
+# asked explicitly, per account, from that account's own SIDs.
+#
+# The runtime roots are created here and nowhere else: each role gets its own writable
+# directory, so a role that writes a log cannot thereby write another role's stage.
+$RuntimeDirs = [ordered]@{}
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    $dir = Join-Path $OpsRoot ("runtime\" + $role)
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $RuntimeDirs[$role] = $dir
+}
+$RoleStagingRoot = Join-Path $OpsRoot "staging"
+New-Item -ItemType Directory -Path $RoleStagingRoot -Force | Out-Null
+
+# Each restricted role needs READ on its own runtime root and its own staging sub-tree,
+# and NOTHING on any other role's. The grants are additive to the owner-only root above,
+# are scoped to exactly these directories, and touch no historical ACL.
+function Grant-RoleRead {
+    param([string]$Path, [string]$Account)
+    if ([string]::IsNullOrWhiteSpace($Account)) { return }
+    & icacls $Path /grant:r "${Account}:(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Add-Blocker "role_grant_failed" "could not grant read on $Path to $Account"
+        return
+    }
+    Write-Fact ("ACL_" + (Split-Path $Path -Leaf).ToUpper()) "READ granted to $Account (this directory only)"
+}
+foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
+    if ($role -ne "backend" -and $role -ne "dashboard") {
+        Grant-RoleRead -Path (Join-Path $RoleStagingRoot $role) -Account $RoleAccounts[$role]
+    }
+}
+
+$LayoutManifest = [ordered]@{
+    accounts = [ordered]@{
+        owner     = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        backend   = $RoleAccounts["backend"]
+        ocr       = $RoleAccounts["ocr"]
+        worker    = $RoleAccounts["worker"]
+        dashboard = $RoleAccounts["dashboard"]
+    }
+    staging_root  = $RoleStagingRoot
+    code_root     = $RepoRoot
+    database_path = $PreparedDatabase
+    sqlite_dir    = (Split-Path $PreparedDatabase -Parent)
+    document_root = (Join-Path $OpsRoot "documents")
+    model_root    = $BundleRoot
+    anchor_path   = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
+    launcher_root = (Join-Path $OpsRoot "launchers")
+    runtime_dirs  = $RuntimeDirs
+    hmac_key_dir  = $HmacKeyDir
+    hmac_key_file = $(if ($HmacKeyFile) { $HmacKeyFile } else { $null })
+}
+New-Item -ItemType Directory -Path $LayoutManifest.document_root -Force | Out-Null
+$ManifestPath = Join-Path $OpsRoot "role-layout.json"
+$LayoutManifest | ConvertTo-Json -Depth 6 | Set-Content -Path $ManifestPath -Encoding utf8
+
+$LayoutProbe = Join-Path $PSScriptRoot "probes\verify_role_layout.py"
+if (-not (Test-Path -LiteralPath $LayoutProbe)) {
+    Add-Blocker "probe_missing" "probes\verify_role_layout.py is not in the package"
+    Stop-Phase "probe_missing"
+}
+Write-Host ""
+Write-Host "--- per-role layout verification (prompts once per role account) ---"
+Write-Host "Each role's own SIDs are used; the owner's token is never the subject."
+& $BackendPython -I $LayoutProbe --manifest $ManifestPath
+if ($LASTEXITCODE -ne 0) {
+    Add-Blocker "role_layout_failed" "see LAYOUT_FAILURE lines above; no later phase may grant authority on this layout"
+    Stop-Phase "role_layout_failed"
+}
+Write-Fact "ROLE_LAYOUT" "PASS (role-layout.json)"
+
+# --------------------------------------------------------------------------- #
 # A7. Report
 # --------------------------------------------------------------------------- #
 $Report = [ordered]@{
@@ -550,6 +737,10 @@ $Report = [ordered]@{
     work_root_acl              = $WorkRootAcl
     database_acl               = $DbAcl
     ops_root_acl               = $OpsAcl
+    role_layout                = "PASS"
+    role_layout_manifest       = $ManifestPath
+    runtime_dirs               = $RuntimeDirs
+    key_custody                = "original HMAC key denied to every restricted role"
     blockers                   = $script:Blockers
     facts                      = $script:Facts
 }

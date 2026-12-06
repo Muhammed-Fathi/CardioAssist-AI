@@ -43,6 +43,12 @@ param(
     [string]$DeploymentId,
 
     [string]$DatabaseUrl = "",
+    # The revision and tree this deployment approved. When supplied, Phase B refuses a
+    # Phase A report that reviewed a different pair, so a report cannot authorize a
+    # revision the owner did not approve.
+    [string]$ApprovedCommit = "",
+    [string]$ApprovedTree = "",
+
     [string]$BackendPython = "",
     [string]$AssessmentId = "",
     [ValidateSet("patient-b", "ocr-scope")][string]$RevokeKind = "patient-b"
@@ -50,6 +56,12 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# Script-scoped so the functions below can read the reviewed pair and the validated
+# Phase A report without re-reading (and therefore re-validating) them.
+$script:ApprovedCommit = $ApprovedCommit
+$script:ApprovedTree = $ApprovedTree
+$script:PhaseAReport = $null
 
 # PRIVILEGE=standard
 
@@ -66,9 +78,53 @@ function Stop-Decision {
 if (-not $BackendPython) { Stop-Decision "backend_python_not_supplied" }
 if (-not (Test-Path $BackendPython)) { Stop-Decision "backend_python_missing" }
 if (-not $DatabaseUrl)    { Stop-Decision "database_url_not_supplied" }
-if (-not (Test-Path (Join-Path $OpsRoot "phase-a-report.json"))) {
+# --------------------------------------------------------------------------- #
+# Phase A must have SUCCEEDED, and its evidence must agree with this run
+# --------------------------------------------------------------------------- #
+# R4-F02(F). A present report is not a successful report. The previous version checked
+# only for existence, so a report left over from a failed or half-finished Phase A -- or
+# one from a different deployment -- authorized every later decision. The checks below
+# are the ones the report can actually answer: its phase, the blockers it listed, the
+# revision it reviewed, the layout verdict, and the database it was taken against.
+$ReportFile = Join-Path $OpsRoot "phase-a-report.json"
+if (-not (Test-Path -LiteralPath $ReportFile)) {
     Stop-Decision "phase_a_report_missing: run phase-a-prepare.ps1 first and read its verdict"
 }
+$ReportAge = (Get-Date) - (Get-Item -LiteralPath $ReportFile).LastWriteTime
+if ($ReportAge.TotalDays -gt 7) {
+    Stop-Decision "phase_a_report_stale: the report is $([int]$ReportAge.TotalDays) days old; re-run Phase A"
+}
+$PhaseA = Get-Content -LiteralPath $ReportFile -Raw | ConvertFrom-Json
+if ($PhaseA.phase -ne "A") {
+    Stop-Decision "phase_a_report_wrong_phase: expected A, found '$($PhaseA.phase)'"
+}
+if ($PhaseA.blockers -and @($PhaseA.blockers).Count -gt 0) {
+    Stop-Decision "phase_a_reported_blockers: $((@($PhaseA.blockers) -join '; '))"
+}
+if ($PhaseA.database_unchanged -ne $true) {
+    Stop-Decision "phase_a_database_mutated: Phase A changed the prepared database"
+}
+if ($PhaseA.role_layout -ne "PASS") {
+    Stop-Decision "phase_a_role_layout_not_proven: the per-role staging layout was not verified"
+}
+if ($PhaseA.worktree -ne "CLEAN") {
+    Stop-Decision "phase_a_worktree_not_clean"
+}
+$ReportDbHash = "$($PhaseA.database_sha256_post)".ToUpperInvariant()
+$ActualDbPath = $DatabaseUrl -replace "^sqlite:///", ""
+if (-not (Test-Path -LiteralPath $ActualDbPath)) {
+    Stop-Decision "database_missing: $ActualDbPath"
+}
+$ActualDbHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $ActualDbPath).Hash.ToUpperInvariant()
+if ($ReportDbHash -and $ReportDbHash -ne $ActualDbHash) {
+    Stop-Decision "phase_a_database_drifted: the prepared database is not the one Phase A reviewed"
+}
+if ($PhaseA.ops_root -ne $OpsRoot) {
+    Stop-Decision "phase_a_ops_root_mismatch: the report describes '$($PhaseA.ops_root)'"
+}
+Write-Host "PHASE_A_REPORT=VALIDATED (phase A, no blockers, layout PASS, database unchanged)"
+Write-Host "PHASE_A_OPS_ROOT=$($PhaseA.ops_root)"
+$script:PhaseAReport = $PhaseA
 
 # ---- the state every decision inherits -------------------------------------- #
 $env:CAI_ROOT                    = $RepoRoot
@@ -90,12 +146,41 @@ function Assert-ReviewedRevision {
     if ($LASTEXITCODE -ne 0) { Stop-Decision "verify_identity_refused" }
     $commit = ($identity | Where-Object { $_ -like "REVIEWED_COMMIT=*" }) -replace ".*=", ""
     $tree   = ($identity | Where-Object { $_ -like "REVIEWED_TREE=*" }) -replace ".*=", ""
-    $report = Get-Content (Join-Path $OpsRoot "phase-a-report.json") -Raw | ConvertFrom-Json
+    $report = $script:PhaseAReport
+    if (-not $report) {
+        $report = Get-Content (Join-Path $OpsRoot "phase-a-report.json") -Raw | ConvertFrom-Json
+    }
     if ($commit -ne $report.head) { Stop-Decision "commit_drifted_since_phase_a" }
     if ($tree   -ne $report.tree) { Stop-Decision "tree_drifted_since_phase_a" }
+    # The reviewed pair must also be the pair the owner approved; a Phase A that
+    # reviewed a different commit than this deployment approved is not a pass.
+    if ($script:ApprovedCommit -and $report.head -ne $script:ApprovedCommit) {
+        Stop-Decision "phase_a_reviewed_a_different_commit"
+    }
+    if ($script:ApprovedTree -and $report.tree -ne $script:ApprovedTree) {
+        Stop-Decision "phase_a_reviewed_a_different_tree"
+    }
     Write-Host "REVIEWED_COMMIT=$commit"
     Write-Host "REVIEWED_TREE=$tree"
 }
+
+# --------------------------------------------------------------------------- #
+# Protected read-back probes
+# --------------------------------------------------------------------------- #
+# These live in files under probes\ and are passed to python with -I. Passing a
+# multi-line program to ``python -c`` is unsafe under PowerShell 5.1, and a read-back
+# that fails because of quoting is indistinguishable from a grant that is not in force.
+function Assert-Probe {
+    param([string]$Name)
+    $path = Join-Path $PSScriptRoot ("probes\" + $Name)
+    if (-not (Test-Path -LiteralPath $path)) {
+        Write-Host "BLOCKER probe_missing $path" -ForegroundColor Red
+        exit 2
+    }
+    return $path
+}
+$ActivationProbe = Assert-Probe "read_activation_state.py"
+$OcrScopeProbe = Assert-Probe "read_ocr_scope_state.py"
 
 function Read-Back {
     <#
@@ -103,23 +188,8 @@ function Read-Back {
         wrote; the gate reports what the application will honor, and only the second
         answers the question the owner is actually asking.
     #>
-    param([string]$Label, [scriptblock]$Probe)
-    & $BackendPython -c @"
-import json, os, sys
-sys.path.insert(0, os.environ['CAI_ROOT'])
-from backend.app.storage.database import Database
-from backend.app.term1.tx import read_transaction
-from backend.app.term1 import actual_integration
-
-database = Database(os.environ['CARDIOASSIST_DATABASE_URL'])
-with read_transaction(database) as session:
-    activation = actual_integration._activation_pinned_row(session)
-    if activation is None:
-        print('READBACK_STATE=(no activation)')
-    else:
-        print('READBACK_STATE=' + actual_integration._read_publication_status(session, activation))
-database.engine.dispose()
-"@
+    param([string]$Label)
+    & $BackendPython -I $ActivationProbe
     if ($LASTEXITCODE -ne 0) { Stop-Decision "${Label}_readback_failed: the durable state could not be read" }
 }
 
@@ -187,20 +257,7 @@ switch ($Decision) {
         if ($LASTEXITCODE -ne 0) { Stop-Decision "ocr_scope_failed" }
 
         # Durable read-back, from the database rather than from the console.
-        $readback = & $BackendPython -c @"
-import os, sqlite3, sys
-url = os.environ['CARDIOASSIST_DATABASE_URL']
-path = url[len('sqlite:///'):] if url.startswith('sqlite:///') else url
-con = sqlite3.connect('file:' + path + '?mode=ro', uri=True)
-row = con.execute("SELECT state, scope_id, reviewed_commit FROM a3_ocr_scope_grant "
-                  "WHERE singleton=1").fetchone()
-con.close()
-print('DURABLE_SCOPE=' + repr(row))
-if row is None or row[0] != 'GRANTED':
-    sys.exit(4)
-print('SCOPE_READBACK=OK')
-"@
-        $readback | Out-Host
+        & $BackendPython -I $OcrScopeProbe --expect-state GRANTED | Out-Host
         if ($LASTEXITCODE -ne 0) { Stop-Decision "scope_readback_failed: the grant is not durably in force" }
     }
 
@@ -253,17 +310,8 @@ print('SCOPE_READBACK=OK')
 
         # A revocation you did not read back is a revocation you do not know happened.
         if ($RevokeKind -eq "ocr-scope") {
-            $state = & $BackendPython -c @"
-import os, sqlite3
-url = os.environ['CARDIOASSIST_DATABASE_URL']
-path = url[len('sqlite:///'):] if url.startswith('sqlite:///') else url
-con = sqlite3.connect('file:' + path + '?mode=ro', uri=True)
-row = con.execute("SELECT state FROM a3_ocr_scope_grant WHERE singleton=1").fetchone()
-con.close()
-print('SCOPE_STATE=' + (row[0] if row else '(absent)'))
-"@
-            $state | Out-Host
-            if ($state -notmatch "REVOKED") { Stop-Decision "revocation_not_effective" }
+            & $BackendPython -I $OcrScopeProbe --expect-state REVOKED | Out-Host
+            if ($LASTEXITCODE -ne 0) { Stop-Decision "revocation_not_effective" }
         } else {
             if (-not $AssessmentId) { Stop-Decision "assessment_id_required_for_readback" }
             & $BackendPython $Operate patient-b-status --assessment-id $AssessmentId

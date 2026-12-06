@@ -47,11 +47,21 @@ param(
     [int]$OcrWorkerPort = 8098,
     [string]$DashboardPort = "8501",
 
+    # The artifact root, needed by the owner-path worker (CAI_BUNDLE_DIR).
+    [string]$BundleRoot = "",
+
     # Role accounts. Supplied by the owner; never invented, never defaulted to the
     # owner's own account (that would silently remove the isolation).
     [string]$BackendAccount = "",
     [string]$OcrAccount = "",
-    [string]$WorkerAccount = ""
+    [string]$WorkerAccount = "",
+
+    # R4: launch the RESTRICTED worker (no HMAC key), and the two public pins it needs.
+    # Both pins come from the owner's own records: reading them out of the trust anchor
+    # would verify a file against its own claim.
+    [switch]$RestrictedWorker,
+    [string]$DeploymentKeyId = "",
+    [string]$ProducerKeyId = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -178,12 +188,39 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
             Fail "backend_config_not_private: the file carrying IPC secrets is readable beyond its owner"
         }
 
+        # R4-F02(D): the backend must receive the EDUCATIONAL WORKER url and token
+        # BEFORE it starts. They are read at application construction, so a backend
+        # launched without them comes up in a state where the C2 handover cannot work --
+        # and the failure would surface much later as a dispatch error rather than as a
+        # launch error. Both are supplied here, and the token is read from a file.
+        $WorkerTokenPath = Join-Path $OpsRoot "secrets\worker.token"
+        if (-not (Test-Path -LiteralPath $WorkerTokenPath)) {
+            Fail "worker_token_missing: the backend needs the educational worker token before it can start"
+        }
         $env:CAI_ROOT = $RepoRoot
         $env:CAI_PORT = "$BackendPort"
         $env:CARDIOASSIST_DATABASE_URL      = $DatabaseUrl
         $env:CARDIOASSIST_PRIVATE_DOC_DIR   = $backendConfig.CARDIOASSIST_PRIVATE_DOC_DIR
         $env:CARDIOASSIST_OCR_WORKER_URL    = "http://127.0.0.1:$OcrWorkerPort"
         $env:CARDIOASSIST_OCR_IPC_TOKEN     = (Get-Content (Join-Path $OpsRoot "secrets\ocr-ipc.token") -Raw).Trim()
+        $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:$EducationalWorkerPort"
+        $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content $WorkerTokenPath -Raw).Trim()
+
+        # No stale-session variables: anything the previous run set that this run does
+        # not set is removed, so a backend started now cannot inherit an old endpoint.
+        $BackendEnvNames = @(
+            "CAI_ROOT", "CAI_PORT", "CARDIOASSIST_DATABASE_URL",
+            "CARDIOASSIST_PRIVATE_DOC_DIR", "CARDIOASSIST_OCR_WORKER_URL",
+            "CARDIOASSIST_OCR_IPC_TOKEN", "CARDIOASSIST_EDUCATIONAL_WORKER_URL",
+            "CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN"
+        )
+        Write-Host ("BACKEND_ENV_NAMES=" + ($BackendEnvNames -join ","))
+        # The prepared stage is selected by the launcher's explicit create_app
+        # argument. No code reads an environment variable for it, so a stale value from
+        # an earlier session is cleared rather than left to look meaningful.
+        if (Test-Path "Env:CARDIOASSIST_ALLOW_PREPARED_STAGE") {
+            Remove-Item "Env:CARDIOASSIST_ALLOW_PREPARED_STAGE"
+        }
 
         $proc = Start-Process -FilePath $BackendPython `
             -ArgumentList $Launcher `
@@ -273,23 +310,64 @@ uvicorn.run(app, host="127.0.0.1", port=int(os.environ["CAI_PORT"]), log_level="
         if (-not $WorkerAccount) { Fail "worker_account_not_supplied" }
         if (-not $DeploymentId) { Fail "deployment_id_not_supplied" }
 
-        $WorkerScript = Join-Path $OpsRoot "launchers\run_worker.py"
-        if (-not (Test-Path $WorkerScript)) {
-            Fail "worker_launcher_missing: phase-a does not generate it and this script will not guess at admitted_context arguments"
-        }
         $Admission = Join-Path $OpsRoot "admission.json"
-        if (-not (Test-Path $Admission)) { Fail "admission_missing: run section B2 first; the worker refuses to start without it" }
+        if (-not $RestrictedWorker) {
+            $WorkerScript = Join-Path $OpsRoot "launchers\run_worker.py"
+            if (-not (Test-Path $WorkerScript)) {
+                Fail "worker_launcher_missing: phase-a generates it; this script will not guess at admitted_context arguments"
+            }
+            if (-not (Test-Path $Admission)) {
+                Fail "admission_missing: run section B2 first; the worker refuses to start without it"
+            }
+        }
 
+        # R4-F02(D): the worker branch previously omitted CAI_BUNDLE_DIR and
+        # CAI_TOKEN_PATH, which the generated launcher reads unconditionally, so the
+        # worker could not start from these variables at all. Both are set here.
+        #
+        # The token is read from a FILE into the environment. It is never passed on a
+        # command line (visible in the process table) and never printed.
         $env:CAI_ROOT                = $RepoRoot
         $env:CAI_WORKER_PORT         = "$EducationalWorkerPort"
-        $env:CAI_ADMISSION_PATH      = $Admission
         $env:CAI_DEPLOYMENT_ID       = $DeploymentId
         $env:CARDIOASSIST_DATABASE_URL = $DatabaseUrl
+        $env:CAI_TOKEN_PATH          = (Join-Path $OpsRoot "secrets\worker.token")
 
-        # The backend dials the worker with THESE two names, and the token must be
-        # the same 64 lowercase hex value the launcher puts in CAI_TOKEN_PATH.
+        # The backend dials the worker with THESE two names, and the token must be the
+        # same 64 lowercase hex value the launcher reads from CAI_TOKEN_PATH.
         $env:CARDIOASSIST_EDUCATIONAL_WORKER_URL   = "http://127.0.0.1:$EducationalWorkerPort"
-        $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content (Join-Path $OpsRoot "secrets\worker.token") -Raw).Trim()
+        $env:CARDIOASSIST_EDUCATIONAL_WORKER_TOKEN = (Get-Content $env:CAI_TOKEN_PATH -Raw).Trim()
+
+        if ($RestrictedWorker) {
+            # R4: the restricted launcher. It takes NO signing key, so the key path and
+            # the admission path are not set at all here -- a variable that is present
+            # but unused is a variable a later edit can start using.
+            foreach ($name in @("CAI_ADMISSION_PATH", "CARDIOASSIST_LOCAL_HMAC_KEY_PATH")) {
+                if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
+            }
+            $WorkerScript = Join-Path $OpsRoot "launchers\run_worker_restricted.py"
+            if (-not (Test-Path $WorkerScript)) {
+                Fail "restricted_worker_launcher_missing: phase-a generates it; re-run phase A"
+            }
+            $env:CAI_ATTESTATION_PATH   = (Join-Path $OpsRoot "attestation.json")
+            $env:CAI_TRUST_ANCHOR_PATH  = (Join-Path $OpsRoot "secrets\deployment_attestation_trust_anchor.json")
+            $env:CAI_STAGING_ROOT       = (Join-Path $OpsRoot "staging\worker")
+            $env:CAI_DEPLOYMENT_KEY_ID  = $DeploymentKeyId
+            $env:CAI_PRODUCER_KEY_ID    = $ProducerKeyId
+            foreach ($pair in @(
+                @("CAI_ATTESTATION_PATH", $env:CAI_ATTESTATION_PATH),
+                @("CAI_TRUST_ANCHOR_PATH", $env:CAI_TRUST_ANCHOR_PATH),
+                @("CAI_STAGING_ROOT", $env:CAI_STAGING_ROOT))) {
+                if (-not (Test-Path -LiteralPath $pair[1])) { Fail "$($pair[0])_missing: $($pair[1])" }
+            }
+            if (-not $DeploymentKeyId -or -not $ProducerKeyId) {
+                Fail "restricted_worker_pins_missing: supply -DeploymentKeyId and -ProducerKeyId from the owner's records, not from a file this script reads"
+            }
+        } else {
+            $env:CAI_ADMISSION_PATH = $Admission
+            $env:CAI_BUNDLE_DIR     = $BundleRoot
+            if (-not (Test-Path -LiteralPath $BundleRoot)) { Fail "bundle_dir_missing: $BundleRoot" }
+        }
 
         $supervisor = Join-Path $RepoRoot "delivery\term1-dashboard\scripts\worker_supervisor.py"
         if (-not (Test-Path $supervisor)) { Fail "supervisor_missing" }
