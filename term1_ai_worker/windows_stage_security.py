@@ -2192,6 +2192,7 @@ def check_effective_access_with_token(
         kernel32.CloseHandle(imp_token)
 
 
+@dataclass(frozen=True, slots=True)
 class EffectiveDenialResult:
     """Outcome of a DENY-oriented ``AccessCheck`` against an actual worker token.
 
@@ -2216,15 +2217,12 @@ def check_effective_access_denied_with_token(
     *,
     is_directory: bool,
 ) -> EffectiveDenialResult:
-    """Prove the worker token is DENIED read on this object.
+    """Check content-read (file) or list-directory (directory) access independently.
 
-    Uses ``AccessCheck`` with an explicit read-only desired mask and requires
-    ``AccessStatus`` to be false — i.e. the kernel refused the read. A grant of any read
-    bit returns ``read_granted=True``; the caller must treat that as a hard failure, not
-    a warning, because it means key material is reachable from the restricted account.
-
-    ``MAXIMUM_ALLOWED_ACCESS`` is not used here on purpose: it answers "what could this
-    token get", and the question is the narrower and stronger "is read refused".
+    A refused composite generic-read mask does not prove that FILE_READ_DATA or
+    FILE_LIST_DIRECTORY is denied. Request the decisive right alone. This does not
+    claim denial of metadata access or traversal; the caller checks the key file
+    separately from its directory. A Win32 failure is not an access denial.
     """
     api = _win32()
     wintypes = api["wintypes"]
@@ -2248,7 +2246,7 @@ def check_effective_access_denied_with_token(
         GenericAll=0x001F01FF,
     )
     sd_buf = ctypes.create_string_buffer(self_relative_sd, len(self_relative_sd))
-    desired_read = WORKER_ALLOWED_DIR_MASK if is_directory else WORKER_ALLOWED_FILE_MASK
+    desired_read = FILE_LIST_DIRECTORY if is_directory else FILE_READ_DATA
 
     try:
         priv_buf = ctypes.create_string_buffer(256)
@@ -2271,7 +2269,7 @@ def check_effective_access_denied_with_token(
                 f"AccessCheck(read denial) failed (winerr={err}).",
             )
         granted_mask = int(granted.value)
-        if bool(status.value) and (granted_mask & WORKER_ALLOWED_FILE_MASK):
+        if bool(status.value) or (granted_mask & desired_read):
             return EffectiveDenialResult(
                 read_granted=True,
                 granted_mask=granted_mask,
@@ -2280,7 +2278,7 @@ def check_effective_access_denied_with_token(
                     f"(mask=0x{granted_mask:08x})."
                 ),
             )
-        # AccessStatus false, or no read bit in the granted mask: read is refused.
+        # A successful API call explicitly refused the requested content/list right.
         return EffectiveDenialResult(read_granted=False, granted_mask=granted_mask)
     finally:
         kernel32.CloseHandle(imp_token)

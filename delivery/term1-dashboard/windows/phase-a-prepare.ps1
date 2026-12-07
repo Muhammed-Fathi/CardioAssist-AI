@@ -1696,8 +1696,17 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
     #
     # --key-file is passed when the key is present so the FILE's own ACE is checked too;
     # a directory that denies read does not imply its children do.
+    # Keep the resolved account for ACL operations. The accepted parser permits an
+    # unqualified local name, but not a Unicode machine qualifier. Use that form
+    # only if the named local account has the already resolved worker SID.
+    $WorkerProbeAccount = $RoleAccounts["worker"]
+    $LocalWorker = Get-LocalUser -Name "cai-a1-stage-worker" -ErrorAction SilentlyContinue
+    if ($null -ne $LocalWorker -and $LocalWorker.SID.Value -eq $RoleSids["worker"]) {
+        $WorkerProbeAccount = $LocalWorker.Name
+    }
     $ProbeArgs = @($ProbeScript, "--bundle", $ProbeRoot,
-                   "--key-dir", $HmacKeyDir, "--account", $RoleAccounts["worker"])
+                   "--key-dir", $HmacKeyDir, "--account", $WorkerProbeAccount,
+                   "--expected-sid", $RoleSids["worker"])
     if ($HmacKeyFile -and (Test-Path -LiteralPath $HmacKeyFile)) {
         $ProbeArgs += @("--key-file", $HmacKeyFile)
     }

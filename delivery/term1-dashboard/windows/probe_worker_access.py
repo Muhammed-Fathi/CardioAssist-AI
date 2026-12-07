@@ -106,6 +106,7 @@ def main(argv: list[str]) -> int:
         ),
     )
     parser.add_argument("--account", required=True, help=r"DOMAIN\account or .\account")
+    parser.add_argument("--expected-sid", default=None, help="Require the actual logon token to match the resolved role SID.")
     parser.add_argument(
         "--skip", action="store_true", help="record as NOT_RUN instead of prompting"
     )
@@ -140,12 +141,16 @@ def main(argv: list[str]) -> int:
             _wipe(buffer)
 
         worker = security.inspect_token_handle(token)
+        if arguments.expected_sid is not None and worker.user_sid != arguments.expected_sid:
+            return _fail("worker_token_sid_mismatch")
         custodian = security.inspect_current_process_token()
         decision = security.evaluate_custodian_and_worker_tokens(custodian, worker)
         if not decision.ok:
             return _fail(decision.code or "worker_token_policy_failed")
 
         print(f"WORKER_SID={worker.user_sid}")
+        if arguments.expected_sid is not None:
+            print("WORKER_TOKEN_SID_BINDING=PASS")
         print(f"WORKER_ACCOUNT={worker.account_name_local_only}")
         print(f"WORKER_INTEGRITY=0x{worker.integrity_rid:04x}")
         print(
