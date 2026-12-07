@@ -262,6 +262,7 @@ def run(
     denied: list[Path],
     deny_listing: list[Path],
     kinds: dict[str, bool],
+    expected_sid: str | None = None,
 ) -> int:
     """Perform the native checks under ``account``'s impersonation.
 
@@ -271,10 +272,26 @@ def run(
     from term1_ai_worker.windows_stage_security import (
         close_win32_handle,
         logon_worker_token_for_inspection,
+        inspect_token_handle,
+        ProtectedStagingError,
     )
 
     domain, username = _split_account(account)
-    primary = logon_worker_token_for_inspection(domain, username, password_buf)
+    try:
+        primary = logon_worker_token_for_inspection(domain, username, password_buf)
+    except ProtectedStagingError as error:
+        print(f"TRAVERSAL_LOGON_REFUSED={error.code} winerrors={error.winerrors}", flush=True)
+        return _fail(error.code)
+    if expected_sid is not None:
+        try:
+            identity = inspect_token_handle(primary)
+            if identity.user_sid != expected_sid:
+                close_win32_handle(primary)
+                return _fail("traversal_token_sid_mismatch")
+        except Exception:
+            close_win32_handle(primary)
+            raise
+        print("TRAVERSAL_TOKEN_SID_BINDING=PASS", flush=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -467,6 +484,7 @@ def main() -> int:
         help="which role this run tests (backend|ocr|worker); the result covers ONLY it",
     )
     parser.add_argument("--account", required=True, help=r"DOMAIN\account of the role")
+    parser.add_argument("--expected-sid", default=None, help="Bind the native logon token to the resolved role SID.")
     parser.add_argument(
         "--container", action="append", default=[],
         help="an ancestor that must NOT be writable or listable by the role",
@@ -526,6 +544,7 @@ def main() -> int:
             denied=denied,
             deny_listing=deny_listing,
             kinds=kinds,
+            expected_sid=arguments.expected_sid,
         )
     finally:
         _wipe(password_buf)

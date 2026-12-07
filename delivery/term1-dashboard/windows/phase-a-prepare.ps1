@@ -1079,9 +1079,12 @@ function Grant-RoleAccess {
             if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
         }
         "READ_WRITE" {
-            # M = Modify: read, write, create/delete children. Deliberately NOT F: a role
-            # with FULL could rewrite its own DACL and remove the restriction.
-            & icacls $Path /grant:r "${Account}:${inherit}M" | Out-Null
+            # RX + write/append/EA/attributes, with DELETE_CHILD only for directories.
+            # Do not grant DELETE, WRITE_DAC or WRITE_OWNER on this object.
+            # DELETE_CHILD permits cleanup of children (including SQLite sidecars);
+            # this is not a claim that every child is undeletable.
+            $rights = if ($isDirectory) { "(0x001201FF)" } else { "(0x001201BF)" }
+            & icacls $Path /grant:r "${Account}:${inherit}${rights}" | Out-Null
             if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
         }
         "PROTECTED_EXECUTABLE" {
@@ -1170,9 +1173,13 @@ foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
 foreach ($role in @("backend", "ocr", "worker", "dashboard")) {
     $own = $RuntimeDirs[$role]
     Grant-RoleAccess -Path $own -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("RUNTIME_" + $role.ToUpper())
+    # tmp was independently protected with inheritance disabled.
+    $ownTemp = $RoleTempDirs[$role]
+    Grant-RoleAccess -Path $ownTemp -Account $RoleAccounts[$role] -Mode "READ_WRITE" -Label ("RUNTIME_TMP_" + $role.ToUpper())
     foreach ($other in @("backend", "ocr", "worker", "dashboard")) {
         if ($other -eq $role) { continue }
         Grant-RoleAccess -Path $own -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("RUNTIME_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
+        Grant-RoleAccess -Path $ownTemp -Account $RoleAccounts[$other] -Mode "NO_ACCESS" -Label ("RUNTIME_TMP_" + $role.ToUpper() + "_DENY_" + $other.ToUpper())
     }
 }
 
@@ -1820,7 +1827,8 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
     $TraversalArgs = @(
         $TraversalProbe,
         "--role", "worker",
-        "--account", $RoleAccounts["worker"],
+        "--account", $WorkerProbeAccount,
+        "--expected-sid", $RoleSids["worker"],
         "--container", $OpsRoot,
         "--deny-listing", $OpsRoot,
         "--reachable", $ProtectedPython["worker"],
