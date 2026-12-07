@@ -1618,7 +1618,7 @@ def _main(argv: list[str]) -> int:
         return 0
 
     if arguments.preparation:
-        document = json.loads(Path(arguments.preparation).read_text(encoding="utf-8"))
+        document = json.loads(Path(arguments.preparation).read_text(encoding="utf-8-sig"))
         gaps = preparation_resource_gaps(document)
         for name in gaps:
             print(f"PREPARATION_MISSING_KEY={name}")
@@ -1629,7 +1629,7 @@ def _main(argv: list[str]) -> int:
         # comparing against a value written when the copy was made.
         recorded = Path(document.get("protected_source_record") or "")
         if recorded.is_file():
-            protected = json.loads(recorded.read_text(encoding="utf-8"))
+            protected = json.loads(recorded.read_text(encoding="utf-8-sig"))
             for reason in protected_source_gaps(
                 protected,
                 expected_head=str(document.get("protected_source_head") or ""),
@@ -1656,7 +1656,7 @@ def _main(argv: list[str]) -> int:
         return _database_mode_check(arguments)
 
     if arguments.readiness:
-        document = json.loads(Path(arguments.readiness).read_text(encoding="utf-8"))
+        document = json.loads(Path(arguments.readiness).read_text(encoding="utf-8-sig"))
         gaps = readiness_gaps(document)
         for name in gaps:
             print(f"READINESS_MISSING_KEY={name}")

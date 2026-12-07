@@ -120,7 +120,11 @@ def _add_repo_root(explicit: str) -> None:
 
 
 def _load_manifest(path: Path) -> dict:
-    document = json.loads(path.read_text(encoding="utf-8"))
+    # Windows PowerShell 5.1 Set-Content -Encoding utf8 emits a BOM.
+    # utf-8-sig accepts that exact transport as well as BOM-free UTF-8.
+    document = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(document, dict):
+        raise ValueError("manifest_not_object")
     missing = [name for name in _REQUIRED if name not in document]
     if missing:
         raise SystemExit(f"LAYOUT_ERROR=manifest_missing:{sorted(missing)}")

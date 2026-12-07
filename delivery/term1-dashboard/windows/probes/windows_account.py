@@ -26,6 +26,7 @@ Two rules this module follows, both learned from the accepted implementation:
 from __future__ import annotations
 
 import ctypes
+import unicodedata
 import sys
 from pathlib import Path
 
@@ -40,6 +41,24 @@ def _require_windows() -> None:
         raise OSError("windows_only")
 
 
+def _split_inspection_account(account: str) -> tuple[str, str]:
+    """Parse an explicit Windows account for inspection, not worker admission.
+
+    Preserve the supplied domain verbatim, including Unicode machine names.
+    The subsequent Windows SID lookup and actual logon must agree.
+    """
+    if not isinstance(account, str) or account != account.strip() or not account:
+        raise ValueError("inspection_account_invalid")
+    if any(unicodedata.category(char) in {"Cc", "Cs"} for char in account):
+        raise ValueError("inspection_account_invalid")
+    parts = account.split("\\")
+    if len(parts) == 1:
+        return ".", parts[0]
+    if len(parts) != 2 or not all(parts):
+        raise ValueError("inspection_account_invalid")
+    return parts[0], parts[1]
+
+
 def resolve_account_token(account: str) -> tuple[str, tuple[str, ...]]:
     """Return ``(user_sid, enabled_group_sids)`` for ``DOMAIN\\account``.
 
@@ -50,10 +69,13 @@ def resolve_account_token(account: str) -> tuple[str, tuple[str, ...]]:
     _require_windows()
     from term1_ai_worker import windows_stage_security as security
 
-    domain, username = security.split_windows_account_spec(account)
-    # An empty password buffer works for the SID/group enumeration path this is used
-    # for only if the account has no password requirement; the caller supplies the real
-    # password through the standard probe when it has one.
+    # This is read-only inspection of *all* deployment roles, not admission as
+    # the restricted model worker. The worker-only parser intentionally refuses
+    # backend/OCR accounts and Unicode computer names. Keep that policy unchanged.
+    domain, username = _split_inspection_account(account)
+    expected_sid = _account_to_sid_string(account)
+    if not expected_sid:
+        raise ValueError("inspection_account_sid_unresolved")
     import getpass
 
     password = getpass.getpass(f"password for {account} (not echoed, not stored): ")
@@ -66,6 +88,8 @@ def resolve_account_token(account: str) -> tuple[str, tuple[str, ...]]:
         finally:
             ctypes.memset(ctypes.addressof(buffer), 0, ctypes.sizeof(buffer))
         inspected = security.inspect_token_handle(token)
+        if inspected.user_sid != expected_sid:
+            raise ValueError("inspection_token_sid_mismatch")
         groups = tuple(getattr(inspected, "enabled_group_sids", ()) or ())
         if not groups:
             # Not fatal: an account may genuinely have no extra enabled groups. But the
@@ -269,6 +293,12 @@ def _account_to_sid_string(account: str) -> str | None:
 
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 
+    advapi32.LookupAccountNameW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.LookupAccountNameW.restype = wintypes.BOOL
     sid_size = wintypes.DWORD(0)
     domain_size = wintypes.DWORD(0)
     use = wintypes.DWORD(0)
@@ -298,4 +328,7 @@ def _account_to_sid_string(account: str) -> str | None:
     try:
         return string_ptr.value
     finally:
-        ctypes.WinDLL("kernel32").LocalFree(string_ptr)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+        kernel32.LocalFree(string_ptr)
