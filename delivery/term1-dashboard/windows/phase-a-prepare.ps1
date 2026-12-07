@@ -1445,11 +1445,33 @@ foreach ($plan in $RuntimePlan) {
         Add-Blocker "protected_runtime_failed" "$role protected runtime could not be built and verified (see PROTECTED_RUNTIME_REFUSED above)"
         continue
     }
-    # The interpreter the LATER PHASES launch is the one inside the protected tree. This
-    # is the single value recorded, so Phase C cannot fall back to the historical path.
-    $ProtectedPython[$role] = $Canonical.runtime_copy_python.$role
-    Write-Fact ("PROTECTED_PYTHON_" + $role.ToUpper()) $ProtectedPython[$role]
+    # The builder verifies and records its actual interpreter, including standalone
+    # Python at the runtime root rather than Scripts/python.exe.
+    try {
+        $runtimeRecord = Get-Content -LiteralPath (Join-Path $destination "protected-runtime.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+        $recordPython = [IO.Path]::GetFullPath([string]$runtimeRecord.python)
+        $allowedPython = @(
+            (Join-Path $destination "Scripts\python.exe"),
+            (Join-Path $destination "python.exe")
+        )
+        if ($runtimeRecord.record_kind -ne "protected_runtime" -or
+            $runtimeRecord.role -ne $role -or
+            $runtimeRecord.source_modified -ne $false -or
+            [IO.Path]::GetFullPath([string]$runtimeRecord.destination) -ne [IO.Path]::GetFullPath($destination) -or
+            [IO.Path]::GetFullPath([string]$runtimeRecord.source_python) -ne [IO.Path]::GetFullPath($plan.Source) -or
+            $recordPython -notin $allowedPython -or
+            [IO.Path]::GetFullPath([string]$runtimeRecord.executable) -ne $recordPython -or
+            -not (Test-Path -LiteralPath $recordPython -PathType Leaf)) {
+            throw "runtime_record_identity_mismatch"
+        }
+        $ProtectedPython[$role] = $recordPython
+        Write-Fact ("PROTECTED_PYTHON_" + $role.ToUpper()) $ProtectedPython[$role]
+    } catch {
+        Add-Blocker "protected_runtime_record_invalid" "$role : $($_.Exception.Message)"
+    }
 }
+
+if ($script:Blockers.Count -gt 0) { Stop-Phase "protected_runtime_preflight" }
 
 # --- the GIT installation: CHECKED, never modified -----------------------------------
 #
@@ -1518,7 +1540,7 @@ foreach ($role in @("backend", "ocr", "worker")) {
     }
     # The interpreter file itself is checked separately from its directory: a directory
     # that denies mutation does not imply its children do.
-    $copyPython = $Canonical.runtime_copy_python.$role
+    $copyPython = $ProtectedPython[$role]
     if ($copyPython -and (Test-Path -LiteralPath $copyPython)) {
         Grant-RoleAccess -Path $copyPython -Account $RoleAccounts[$role] -Mode "PROTECTED_EXECUTABLE" -Label ("PROTECTED_RUNTIME_PYTHON_" + $role.ToUpper())
         # The TREES contain other roles' entries; every non-owner is denied.
@@ -1801,7 +1823,7 @@ if ([string]::IsNullOrWhiteSpace($RoleAccounts["worker"])) {
         "--account", $RoleAccounts["worker"],
         "--container", $OpsRoot,
         "--deny-listing", $OpsRoot,
-        "--reachable", $Canonical.runtime_copy_python["worker"],
+        "--reachable", $ProtectedPython["worker"],
         "--denied", $NegativeControl,
         "--json-out", (Join-Path $OpsRoot "container-traversal-verdict.json")
     )

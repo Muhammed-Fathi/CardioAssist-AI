@@ -142,6 +142,13 @@ def read_path_aces(path: Path) -> list:
     finally:
         kernel32.CloseHandle(handle)
 
+    return _snapshot_to_aces(snapshot)
+
+
+def _snapshot_to_aces(snapshot) -> list:
+    """Translate the accepted ParsedWindowsAce schema, preserving order and full masks."""
+    import ntfs_effective_access
+
     if not snapshot.dacl_present or snapshot.dacl_is_null:
         # A null DACL grants EVERYONE full control. Reporting it as "no ACEs" would read
         # as "nothing granted", which is the exact opposite of the truth.
@@ -150,8 +157,8 @@ def read_path_aces(path: Path) -> list:
     aces = [
         ntfs_effective_access.Ace(
             ace_type=int(ace.ace_type),
-            flags=int(ace.flags),
-            mask=int(ace.mask),
+            flags=int(ace.ace_flags),
+            mask=int(ace.access_mask),
             sid=str(ace.sid),
         )
         for ace in snapshot.aces
