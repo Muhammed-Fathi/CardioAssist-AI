@@ -728,6 +728,12 @@ if (-not (Test-Path -LiteralPath $AclLibrary)) {
     Stop-Phase "acl_library_missing"
 }
 . $AclLibrary
+$RoleAclLibrary = Join-Path $PSScriptRoot "role-acl-provisioning.ps1"
+if (-not (Test-Path -LiteralPath $RoleAclLibrary -PathType Leaf)) {
+    Add-Blocker "role_acl_library_missing" "role-acl-provisioning.ps1 is absent"
+    Stop-Phase "role_acl_library_missing"
+}
+. $RoleAclLibrary
 
 New-Item -ItemType Directory -Path $OpsRoot | Out-Null
 Write-Fact "OPS_ROOT" $OpsRoot
@@ -1035,67 +1041,34 @@ Write-Fact "WORKER_TOKEN" "PRESENT (not displayed)"
 # --------------------------------------------------------------------------- #
 
 function Grant-RoleAccess {
-    <#
-        Grant one role one access MODE on one object.
-
-        ADDITIVE and scoped: it never removes an ACE, never recurses into another role's
-        tree, and never touches a historical deployment. The mode determines the icacls
-        rights string, so the same four-mode vocabulary the verifier checks is the
-        vocabulary used to provision -- rather than a second, looser list of rights.
-    #>
     param([string]$Path, [string]$Account, [string]$Mode, [string]$Label)
-
     if ([string]::IsNullOrWhiteSpace($Account)) {
-        # An absent optional identity is recorded, not granted. This is the dashboard on
-        # the owner's machine: never provisioned, so never a prerequisite.
         Write-Fact ("GRANT_" + $Label.ToUpper()) "SKIPPED (no account supplied)"
         return
     }
-    if (-not (Test-Path -LiteralPath $Path)) {
-        Add-Blocker "grant_target_missing" "refusing to apply an ACE to a path that does not exist: $Path"
-        return
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $rootPrefix = [IO.Path]::GetFullPath($OpsRoot).TrimEnd('\') + '\'
+        if (-not $fullPath.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            throw "role_acl_outside_new_deployment"
+        }
+        $cursor = $fullPath
+        while ($cursor.StartsWith($rootPrefix,[StringComparison]::OrdinalIgnoreCase)) {
+            if ((Get-Item -LiteralPath $cursor -Force -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "role_acl_reparse_ancestor"
+            }
+            $cursor = Split-Path -Parent $cursor
+        }
+        $matchingRoles = @($RoleAccounts.Keys | Where-Object { $RoleAccounts[$_] -eq $Account })
+        if ($matchingRoles.Count -ne 1 -or -not $RoleSids.ContainsKey($matchingRoles[0])) { throw "role_acl_unbound_account" }
+        $sid = [System.Security.Principal.SecurityIdentifier]::new([string]$RoleSids[$matchingRoles[0]])
+        if ((Get-AccountSid $Account) -ne $sid.Value) { throw "role_acl_sid_changed" }
+        Set-CaiRoleAccessRule -Path $fullPath -Sid $sid -Mode $Mode
+        Write-Fact ("GRANT_" + $Label.ToUpper()) "$Mode -> $Account ($Path)"
+    } catch {
+        Add-Blocker "role_grant_failed" "$Label : $($_.Exception.Message)"
+        Stop-Phase "role_acl_provisioning"
     }
-    # (OI)(CI) only applies to directories; on a file the inheritance flags are rejected.
-    $isDirectory = (Get-Item -LiteralPath $Path).PSIsContainer
-    $inherit = ""
-    if ($isDirectory) { $inherit = "(OI)(CI)" }
-
-    switch ($Mode) {
-        "NO_ACCESS" {
-            # Denial is a real ACE, not an absence. An absence inherits whatever an
-            # ancestor grants, so "we did not grant it" is not the same as "it is denied".
-            #
-            # F02: this used to write (RX). Denying read and traverse does NOT deny
-            # mutation -- an inherited Modify ACE still lets the holder create, replace
-            # and delete inside the tree, and a read-only assertion reports the row as
-            # denied while that is true. The mask below is the full protected-rights
-            # bit set, so the denial covers write, append, delete, delete-child,
-            # write-attributes, WRITE_DAC and WRITE_OWNER as well as read and execute.
-            & icacls $Path /deny "${Account}:${inherit}(0x001F01FF)" | Out-Null
-            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not deny $Mode on $Path to $Account" }
-        }
-        "READ_ONLY" {
-            & icacls $Path /grant:r "${Account}:${inherit}RX" | Out-Null
-            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
-        }
-        "READ_WRITE" {
-            # RX + write/append/EA/attributes, with DELETE_CHILD only for directories.
-            # Do not grant DELETE, WRITE_DAC or WRITE_OWNER on this object.
-            # DELETE_CHILD permits cleanup of children (including SQLite sidecars);
-            # this is not a claim that every child is undeletable.
-            $rights = if ($isDirectory) { "(0x001201FF)" } else { "(0x001201BF)" }
-            & icacls $Path /grant:r "${Account}:${inherit}${rights}" | Out-Null
-            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
-        }
-        "PROTECTED_EXECUTABLE" {
-            & icacls $Path /grant:r "${Account}:${inherit}RX" | Out-Null
-            if ($LASTEXITCODE -ne 0) { Add-Blocker "role_grant_failed" "could not grant $Mode on $Path to $Account" }
-        }
-        default {
-            Add-Blocker "grant_mode_unknown" "the contract names a mode this script cannot provision: $Mode"
-        }
-    }
-    Write-Fact ("GRANT_" + $Label.ToUpper()) "$Mode -> $Account ($Path)"
 }
 
 # The disposable probe resource exists and is READ_ONLY to the worker, NO_ACCESS to the
