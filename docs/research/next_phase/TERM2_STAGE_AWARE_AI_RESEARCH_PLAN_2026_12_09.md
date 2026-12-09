@@ -92,3 +92,8 @@ Reuse FastAPI, existing database and review workflow. React doctor/admin and Flu
 - [ ] Update Chapters 2/4 with verified results only. Keep proposed, implemented, tested, research-evaluated and clinically validated statuses distinct.
 
 **Preservation:** No existing protocol, feature dictionary, authorization manifest, model, dataset, runtime, API, tracker status or clinical gate is changed by this note. No new training, data access, distribution, patient use, external-validation claim or supervisor approval. Gate PT P-3 is not opened. The owner must review this proposal and independently authorize later execution. Documentation-only; executable regression not applicable to this addition, and no test-run claim is made.
+
+
+## 9. Integrated continuation and existing scientific decisions
+
+Use the [integrated Term 2 AI research continuation index](TERM2_AI_RESEARCH_CONTINUATION_INDEX_2026_12_09.md) as the resumption entry point. RD-06 and RD-07 retain NO-GO for AI-9.2 and AI-10.2 in the existing release; future real studies need new reviewed decisions, and are not prerequisites for that release. RD-05 records AngioCAD P25 RED; the source remains metadata-only and not admitted. Do not reinterpret earlier source roles as permission. Preserve RH-04 through RH-08 acceptance order and reconcile actual live evidence before starting any new scope.
