@@ -607,3 +607,6 @@ For every completed stage, record its exact PR and merge SHA; source/head SHA; c
 ## Term 2 continuation proposal (2026-12-09)
 
 See [Stage-aware CAD assessment and incremental feature value research](next_phase/TERM2_STAGE_AWARE_AI_RESEARCH_PLAN_2026_12_09.md) for the preserved five-field baseline, proposed seven-field clinical-plus-laboratory comparison under AI-9, conditional new eleven-field exercise-panel research proposal, optional separately gated conventional benchmark, and AI-10 locked independent-assessment requirements. This companion is documentation only; it neither changes existing milestone status or acceptance order nor authorizes execution, data access, clinical use or any new experiment.
+
+
+The [integrated Term 2 AI research continuation index](next_phase/TERM2_AI_RESEARCH_CONTINUATION_INDEX_2026_12_09.md) connects this proposal to the existing eight-source strategy, literature register, D-047/M3a evidence, RH acceptance sequence, and Term 1 F6-08 application baseline. Read it with the canonical trackers; no status or authorization changes.
