@@ -602,3 +602,11 @@ For every completed stage, record its exact PR and merge SHA; source/head SHA; c
 **Version 1.5 change summary (2026-10-28):** Adopts mandatory maintainer-local Windows acceptance for each applicable milestone, documents observed protected-path AI-8 12/12 demo reproducibility and failed 98-case Windows suite (`83 passed, 2 failed, 13 errors`), records Issue #69 as next AI-8W fix, and holds AI-8R until that regression is verified fixed. Engineering merge status remains separate from local acceptance and clinical validity. No clinical approval, research protocol, real-data permission or A3 frozen scope was changed.
 
 **Version 1.6 change summary (2026-10-29):** Records AI-8W PR #71 merge, exact Windows pre-/post-merge pytest, synthetic demo repeatability, private bundle/HMAC/rejection and privacy evidence, alongside the original-checkout ignored authorization-manifest test discrepancy. Marks AI-8W locally accepted for **synthetic engineering only**, leaves AI-8R planned and real-data/clinical governance unresolved.
+
+
+## Term 2 continuation proposal (2026-12-09)
+
+See [Stage-aware CAD assessment and incremental feature value research](next_phase/TERM2_STAGE_AWARE_AI_RESEARCH_PLAN_2026_12_09.md) for the preserved five-field baseline, proposed seven-field clinical-plus-laboratory comparison under AI-9, conditional new eleven-field exercise-panel research proposal, optional separately gated conventional benchmark, and AI-10 locked independent-assessment requirements. This companion is documentation only; it neither changes existing milestone status or acceptance order nor authorizes execution, data access, clinical use or any new experiment.
+
+
+The [integrated Term 2 AI research continuation index](next_phase/TERM2_AI_RESEARCH_CONTINUATION_INDEX_2026_12_09.md) connects this proposal to the existing eight-source strategy, literature register, D-047/M3a evidence, RH acceptance sequence, and Term 1 F6-08 application baseline. Read it with the canonical trackers; no status or authorization changes.
